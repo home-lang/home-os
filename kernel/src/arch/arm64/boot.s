@@ -30,12 +30,6 @@ _start:
     and     x4, x4, #0xff
     cbnz    x4, park_secondary
 
-    /* The device tree address is the one thing the bootloader gives us that
-       cannot be recovered later, so save it before anything can clobber x0. */
-    adrp    x5, dtb_address
-    add     x5, x5, :lo12:dtb_address
-    str     x0, [x5]
-
     /* Mask every interrupt: there are no vectors installed yet, so anything
        arriving now would go to whatever address VBAR_EL1 happens to hold. */
     msr     daifset, #0xf
@@ -88,10 +82,11 @@ zero_bss:
     b       zero_bss
 bss_done:
 
-    /* Hand the device tree address to the kernel as its first argument. */
+    /* x0 still holds the bootloader's DTB address. Publish it after clearing
+       BSS and pass it as the first argument to the kernel. */
     adrp    x4, dtb_address
     add     x4, x4, :lo12:dtb_address
-    ldr     x0, [x4]
+    str     x0, [x4]
 
     bl      kernel_main
 
