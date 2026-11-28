@@ -8,20 +8,11 @@
 
 HomeOS is in early bring-up. Read this before anything else in the repository.
 
-A Home-compiled kernel **boots in QEMU and prints on the serial console**.
-That is the entirety of what executes today. The tree also holds a large body
-of Home source — a TCP stack, a compositor, a CFS scheduler, 80+ coreutils —
-all of which has been written and parses, and **none of which has ever run**.
-
-| Gate | What it proves | Status |
-|---|---|---|
-| `parse-rate` | every kernel `.home` file parses | **410/410 (100%)** |
-| `stub-register` | the stub register matches the source | **green** |
-| `boot-qemu-x86_64` | Home-compiled code boots and prints on serial | **green** |
-| `mvk-compiles` | how much of the kernel reaches codegen | **35/35** ✅ |
-| `typecheck` | how much of the kernel has zero type errors | **35/35** ✅ |
-| `boot-to-shell` | an interactive shell over serial | not started |
-| everything after | see the phase map | not started |
+The Home-compiled x86-64 kernel passes its QEMU initialization milestones. The
+separate AArch64 proof of life boots on QEMU's generic `virt` machine. The
+[measured implementation status](IMPLEMENTATION_STATUS.md) distinguishes
+compiled sources, executed checks and hardware milestones. A Raspberry Pi 5
+image and a real-board serial boot are still open.
 
 Try it yourself:
 
@@ -78,7 +69,7 @@ home-os/
    ```bash
    pantry install
    ```
-3. **For Raspberry Pi 5:** blocked on the Home arm64 backend (milestone A6).
+3. **For Raspberry Pi 5:** follow the [Pi 5 build and hardware gates](docs/RASPBERRY_PI_5.md).
 
 ### Build Commands
 

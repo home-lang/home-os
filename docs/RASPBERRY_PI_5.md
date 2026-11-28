@@ -1,12 +1,31 @@
-> **Status:** describes target behavior; see [IMPLEMENTATION_STATUS.md](../IMPLEMENTATION_STATUS.md) for current reality.
-
 # HomeOS on Raspberry Pi 5
 
-Complete guide for building, deploying, and testing HomeOS on the Raspberry Pi 5.
+The AArch64 kernel proof of life boots on QEMU's generic `virt` machine. The Pi 5
+has different boot and peripheral hardware. [Implementation status](../IMPLEMENTATION_STATUS.md)
+records the executed emulator gate. The native Pi image build and real-board
+serial boot remain open in [#54](https://github.com/home-lang/home-os/issues/54)
+and [#63](https://github.com/home-lang/home-os/issues/63).
 
-## Overview
+For the current executable AArch64 check, use the compiler pinned in
+[CI](../.github/workflows/ci.yml) and run:
 
-HomeOS now supports the Raspberry Pi 5, utilizing its ARM64 architecture (Cortex-A76 CPU cores). The OS boots directly on bare metal without QEMU emulation, using the Raspberry Pi's native bootloader.
+```sh
+./scripts/boot-gate-aarch64.sh
+```
+
+The board setup notes below describe bring-up targets. Use a verified target
+artifact and captured serial evidence before treating a Pi milestone as passed.
+
+## Drone companion target
+
+The first integration milestone is a native Pi 5 telemetry receiver. It needs a
+measured boot, a verified link, a monotonic receive clock and evidence that
+disconnect produces stale or unavailable telemetry. The flight controller and
+independent pilot link retain authority during companion bring-up. Running the
+existing Drone app also requires a qualified native runtime contract.
+[Drone companion qualification](https://github.com/stacksjs/drone/issues/114)
+
+## Hardware planning
 
 ### Hardware Requirements
 
@@ -60,54 +79,12 @@ HomeOS now supports the Raspberry Pi 5, utilizing its ARM64 architecture (Cortex
 
    Place these in: `~/Code/home-os/rpi5/`
 
-## Building HomeOS for Raspberry Pi 5
+## Raspberry Pi 5 build target
 
-### Quick Build
-
-```bash
-cd ~/Code/home-os
-./scripts/build.sh rpi5
-```
-
-The build script will:
-1. ✅ Compile the Home kernel source to ARM64
-2. ✅ Assemble the ARM64 boot code
-3. ✅ Link with the Raspberry Pi 5 linker script
-4. ✅ Create `home-kernel.img` binary
-5. ✅ Prepare boot configuration files
-6. ✅ Organize files for SD card deployment
-
-### Build Output
-
-```
-build/rpi5/boot/
-├── home-kernel.img      # HomeOS kernel (our OS!)
-├── config.txt           # Bootloader configuration
-├── cmdline.txt          # Kernel command line
-├── start4.elf          # Raspberry Pi GPU firmware
-├── fixup4.dat          # GPU memory config
-└── bcm2712-rpi-5-b.dtb # Device tree for Pi 5
-```
-
-### Manual Build (for development)
-
-If you need to build manually:
-
-```bash
-# 1. Assemble boot code
-cd ~/Code/home-os
-aarch64-linux-gnu-as ~/Code/home/packages/kernel/src/arm64/boot.s -o build/boot.o
-
-# 2. Compile kernel (temporary Zig build until Home self-hosts)
-cd ~/Code/home/packages/kernel
-zig build -Dtarget=aarch64-freestanding -Doptimize=ReleaseSmall
-
-# 3. Create kernel image
-aarch64-linux-gnu-objcopy zig-out/bin/home-kernel.elf -O binary home-kernel.img
-
-# 4. Copy to boot directory
-cp home-kernel.img ~/Code/home-os/build/rpi5/boot/
-```
+The current `./scripts/build.sh rpi5` dispatcher exits with an error. The
+`.home` entry and ARM64 assembly are in the tree. Issue [#54](https://github.com/home-lang/home-os/issues/54)
+tracks the native compile, link, image and boot-media pipeline. Run the emulator
+gate above for a repeatable test while the board target is being integrated.
 
 ## Preparing the SD Card
 
@@ -347,7 +324,7 @@ gpu_freq=800
 
 ### Multi-Core Boot
 
-Currently, HomeOS boots only CPU core 0. To enable all 4 cores, you'll need to implement:
+The planned initial Pi target uses core 0. All-core bring-up requires:
 
 1. Secondary CPU startup via PSCI
 2. Per-core stacks
@@ -393,9 +370,9 @@ To avoid constantly swapping SD cards:
 
 (Documentation for this coming soon)
 
-## What Works
+## Board behavior to verify
 
-✅ **Currently Implemented:**
+The following paths require evidence on a real Pi 5:
 - ARM64 boot sequence (EL2 → EL1)
 - Device tree parsing
 - UART serial console (115200 baud)
