@@ -88,6 +88,9 @@ bss_done:
     add     x4, x4, :lo12:dtb_address
     str     x0, [x4]
 
+    /* Optional second kernel argument. Read the generic counter frequency
+       at EL1 before entering Home. Single-argument entries ignore x1. */
+    mrs     x1, cntfrq_el0
     bl      kernel_main
 
     /* kernel_main is declared to loop forever. If it ever returns, halting is
