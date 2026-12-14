@@ -18,24 +18,97 @@ fn accumulate(crc: u64, value: u64): u64 {
   return ((crc >> 8) ^ (t << 8) ^ (t << 3) ^ (t >> 4)) & 65535
 }
 
-// 0 ignores this frame, 1..256 carries sequence + 1, 257 changes profile.
-fn heartbeat(): u64 {
+// MAVLink 2 omits trailing zero bytes. The checksum follows the actual
+// payload, so never read past size while restoring a numeric field.
+fn payload_byte(header: u64, offset: u64): u64 {
+  if offset >= octet(1) { return 0 }
+  return octet(header + offset)
+}
+
+fn payload_word(header: u64, offset: u64): u64 {
+  let low = payload_byte(header, offset) + 256 * payload_byte(header, offset + 1)
+  let high = payload_byte(header, offset + 2) + 256 * payload_byte(header, offset + 3)
+  return low + 65536 * high
+}
+
+fn battery(header: u64, sequence: u64, now: u64) {
+  if arch.mmio_read64(REPORT + 48) == sequence { return }
+  let value = payload_byte(header, 30)
+  if value > 100 {
+    if value != 255 { return }
+  }
+  arch.mmio_write64(REPORT + 48, sequence)
+  arch.mmio_write64(REPORT + 56, value)
+  arch.mmio_write64(REPORT + 64, now)
+  arch.mmio_write64(REPORT + 72, arch.mmio_read64(REPORT + 72) + 1)
+}
+
+fn position(header: u64, now: u64) {
+  let boot = payload_word(header, 0)
+  let count = arch.mmio_read64(REPORT + 96)
+  if count != 0 {
+    let previous = arch.mmio_read64(REPORT + 80)
+    let advance = (boot + 4294967296 - previous) & 4294967295
+    if advance == 0 { return }
+    if advance >= 2147483648 { return }
+  }
+  // Reject all NaN and infinite Float32 components before committing
+  // any of the six LOCAL_NED position and velocity words.
+  var offset: u64 = 4
+  loop {
+    if offset == 28 { break }
+    let bits = payload_word(header, offset)
+    if (bits & 2139095040) == 2139095040 { return }
+    offset = offset + 4
+  }
+  offset = 4
+  loop {
+    if offset == 28 { break }
+    arch.mmio_write32(REPORT + 100 + offset, payload_word(header, offset))
+    offset = offset + 4
+  }
+  arch.mmio_write64(REPORT + 80, boot)
+  arch.mmio_write64(REPORT + 88, now)
+  arch.mmio_write64(REPORT + 96, count + 1)
+}
+
+// Only heartbeats return a sequence plus one, or 257 for a profile change.
+fn receive_frame(last: u64, now: u64): u64 {
   var header: u64 = 6
+  var sequence: u64 = octet(2) + 1
+  var message: u64 = octet(5)
   let size = octet(1)
   if octet(0) == 253 {
     header = 10
     if octet(2) != 0 { return 0 }
     if size < 1 { return 0 }
-    if size > 9 { return 0 }
     if octet(5) != 1 { return 0 }
     if octet(6) != 1 { return 0 }
-    if octet(7) + octet(8) + octet(9) != 0 { return 0 }
+    if octet(8) + octet(9) != 0 { return 0 }
+    sequence = octet(4) + 1
+    message = octet(7)
   } else {
-    if size != 9 { return 0 }
     if octet(3) != 1 { return 0 }
     if octet(4) != 1 { return 0 }
-    if octet(5) != 0 { return 0 }
   }
+  var extra: u64 = 50
+  var required: u64 = 9
+  var maximum: u64 = 9
+  if message == 1 {
+    extra = 124
+    required = 31
+    maximum = 43
+  } else if message == 32 {
+    extra = 185
+    required = 28
+    maximum = 28
+  } else if message != 0 {
+    return 0
+  }
+  if header == 6 {
+    if size != required { return 0 }
+  }
+  if size > maximum { return 0 }
   let end = header + size
   var crc: u64 = 65535
   var i: u64 = 1
@@ -44,13 +117,31 @@ fn heartbeat(): u64 {
     crc = accumulate(crc, octet(i))
     i = i + 1
   }
-  crc = accumulate(crc, 50)
+  crc = accumulate(crc, extra)
   if crc != octet(end) + 256 * octet(end + 1) { return 0 }
-  if size < 6 { return 257 }
-  if octet(header + 4) != 2 { return 257 }
-  if octet(header + 5) != 12 { return 257 }
-  if header == 6 { return octet(2) + 1 }
-  return octet(4) + 1
+  if message == 0 {
+    if size < 6 { return 257 }
+    if octet(header + 4) != 2 { return 257 }
+    if octet(header + 5) != 12 { return 257 }
+    return sequence
+  }
+  if last != 0 {
+    if message == 1 { battery(header, sequence, now) }
+    if message == 32 { position(header, now) }
+  }
+  return 0
+}
+
+// The sample can be no newer than its oldest constituent on this clock.
+fn publish_age_anchor() {
+  if arch.mmio_read64(REPORT + 72) == 0 { return }
+  if arch.mmio_read64(REPORT + 96) == 0 { return }
+  var oldest = arch.mmio_read64(REPORT + 16)
+  let power = arch.mmio_read64(REPORT + 64)
+  let fix = arch.mmio_read64(REPORT + 88)
+  if power < oldest { oldest = power }
+  if fix < oldest { oldest = fix }
+  arch.mmio_write64(REPORT + 128, oldest)
 }
 
 export fn kernel_main(dtb: u64): void {
@@ -65,12 +156,19 @@ export fn kernel_main(dtb: u64): void {
   var accepted: u64 = 0
   var last: u64 = 0
   var received: u64 = 0
+  var address: u64 = REPORT
+  loop {
+    if address == REPORT + 136 { break }
+    arch.mmio_write64(address, 0)
+    address = address + 8
+  }
   arch.mmio_write32(REPORT, 1)
   loop {
     let now = arch.timestamp()
     if last != 0 {
       if now - received > EXPIRY_TICKS {
         arch.mmio_write64(REPORT + 40, now)
+        arch.mmio_write64(REPORT + 128, 0)
         arch.mmio_write32(REPORT, 3)
         return
       }
@@ -78,10 +176,12 @@ export fn kernel_main(dtb: u64): void {
     if (arch.mmio_read32(UART + 24) & 16) == 0 {
       let word = arch.mmio_read32(UART)
       if word > 255 {
+        arch.mmio_write64(REPORT + 128, 0)
         arch.mmio_write32(REPORT, 5)
         return
       }
       if used >= 280 {
+        arch.mmio_write64(REPORT + 128, 0)
         arch.mmio_write32(REPORT, 5)
         return
       }
@@ -101,9 +201,10 @@ export fn kernel_main(dtb: u64): void {
       }
       if used == 0 {
         if octet(0) != 0 {
-          let next = heartbeat()
+          let next = receive_frame(last, now)
           if next == 257 {
             if last != 0 {
+              arch.mmio_write64(REPORT + 128, 0)
               arch.mmio_write32(REPORT, 4)
               return
             }
@@ -118,6 +219,7 @@ export fn kernel_main(dtb: u64): void {
               arch.mmio_write32(REPORT, 2)
             }
           }
+          publish_age_anchor()
         }
       }
       bytes = bytes + 1
