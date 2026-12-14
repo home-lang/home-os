@@ -105,7 +105,7 @@ Subcommands (kernel builds):
                       Home compiler + Zig.
 
 Subcommands (Pi / image builds):
-  rpi5                Build the kernel for Raspberry Pi 5 (BCM2712).
+  rpi5 [--profile=serial]  Build Raspberry Pi 5 serial boot files.
   pi-image [opts]     Create a minimal SD-card image for Pi 3/4.
                       Options: --target={rpi3|rpi4} --size=2G
                                --boot-size=256M --profile=NAME
@@ -131,7 +131,7 @@ Subcommands (extras):
 
 Convenience flags (forwarded to "unified"):
   --target=ARCH       x86-64 | arm64 | rpi3 | rpi4 | rpi5
-  --profile=NAME      minimal-headless | server | desktop | pi-optimized
+  --profile=NAME      minimal-headless | server | desktop | pi-optimized | serial
   --release | --debug
   --iso               Create bootable ISO (x86-64).
   --run               Boot the kernel in QEMU after building.
@@ -474,98 +474,76 @@ cmd_standalone() {
 # Subcommand: rpi5 (Raspberry Pi 5 build)
 # Replaces: scripts/build-rpi5.sh
 # ---------------------------------------------------------------------------
-cmd_rpi5() {
-    local rpi5_build_dir="$PROJECT_BUILD_DIR/rpi5"
-
-    echo "╔════════════════════════════════════════╗"
-    echo "║  Building HomeOS for Raspberry Pi 5   ║"
-    echo "╚════════════════════════════════════════╝"
-    echo ""
+cmd_rpi5() (
+    case "$#:${1:-}" in
+        0:|1:--profile=serial) ;;
+        *)
+            log_error "Usage: ./scripts/build.sh rpi5 [--profile=serial]"
+            exit 2
+            ;;
+    esac
 
     require_home_compiler
+    if [[ -n ${ZIG:-} ]]; then require_tool "$ZIG"; else require_zig; fi
+    require_tool curl
+    require_tool shasum
 
-    log_info "Creating build directory..."
-    mkdir -p "$rpi5_build_dir/boot"
-
-    log_info "Copying ARM64 boot code..."
-    if [ -f "$HOME_REPO/packages/kernel/src/arm64/boot.s" ]; then
-        cp "$HOME_REPO/packages/kernel/src/arm64/boot.s" "$rpi5_build_dir/boot.s"
-    else
-        log_error "ARM64 boot.s not found at $HOME_REPO/packages/kernel/src/arm64/boot.s"
+    local target="$PROJECT_BUILD_DIR/rpi5"
+    local stage="" module name lock="$PROJECT_BUILD_DIR/.rpi5.lock"
+    local objects=()
+    mkdir -p "$PROJECT_BUILD_DIR"
+    if ! mkdir "$lock"; then
+        log_error "Cannot acquire $lock for the Pi 5 build"
         exit 1
     fi
-
-    log_info "Assembling ARM64 boot code..."
-    aarch64-linux-gnu-as "$rpi5_build_dir/boot.s" -o "$rpi5_build_dir/boot.o"
-
-    # No silent fallback (MASTER_PLAN Phase 0, stub register S1). The Pi 5
-    # kernel build has no working entry point today:
-    #   * kernel/src/rpi5_main.zig never existed (and Zig kernel sources are
-    #     out of policy per CLAUDE.md), and
-    #   * a .home ARM64 boot path needs the Home arm64 backend, milestone A6,
-    #     which gates Phase 7b entirely.
-    # Fail loudly rather than emitting a build.zig around a dead path.
-    log_error "The rpi5 kernel build has no entry point yet."
-    log_error "It is blocked on Home compiler milestone A6 (arm64 backend) — MASTER_PLAN Phase 7b."
-    log_error "See home-lang/home-os#8. Boot code assembled at: $rpi5_build_dir/boot.o"
-    exit 1
-
-    log_info "Creating kernel image..."
-    aarch64-linux-gnu-objcopy "$rpi5_build_dir/bin/home-kernel.elf" -O binary "$rpi5_build_dir/boot/home-kernel.img"
-
-    log_info "Preparing Raspberry Pi 5 firmware files..."
-    echo "   Note: download from https://github.com/raspberrypi/firmware/tree/master/boot"
-    echo ""
-
-    local firmware_needed=("start4.elf" "fixup4.dat" "bcm2712-rpi-5-b.dtb")
-    local firmware_available=true
-    local f
-    for f in "${firmware_needed[@]}"; do
-        if [ ! -f "$RPI5_DIR/$f" ]; then
-            log_warn "Missing firmware: $f"
-            firmware_available=false
-        else
-            log_success "Found: $f"
-            cp "$RPI5_DIR/$f" "$rpi5_build_dir/boot/"
+    trap 'if [[ -n $stage ]]; then rm -rf "$stage"; fi; rmdir "$lock"' EXIT
+    require_fresh_target() {
+        if [[ -e $target || -L $target ]]; then
+            log_error "Refusing to replace $target. Set PROJECT_BUILD_DIR to a fresh directory."
+            exit 1
         fi
-    done
+    }
+    require_fresh_target
+    stage="$(mktemp -d "$PROJECT_BUILD_DIR/.serial.XXXXXXXX")"
+    mkdir -p "$stage/bundle/boot" "$stage/bundle/bin"
 
-    log_info "Copying boot configuration..."
-    cp "$RPI5_DIR/config.txt" "$rpi5_build_dir/boot/"
-    cp "$RPI5_DIR/cmdline.txt" "$rpi5_build_dir/boot/"
+    while IFS= read -r module; do
+        name="$(basename "$module" .home)"
+        log_info "Compiling $module for aarch64-freestanding"
+        "$HOME_COMPILER" build "$REPO_ROOT/$module" --kernel --target=aarch64-freestanding \
+            -o "$stage/$name.s"
+        if grep -nE '# (ERROR|unsupported)' "$stage/$name.s" >&2; then
+            log_error "The Home compiler could not lower $module"
+            exit 1
+        fi
+        "$ZIG" cc -c -x assembler -target aarch64-freestanding "$stage/$name.s" \
+            -o "$stage/$name.o"
+        objects+=("$stage/$name.o")
+    done < "$SCRIPT_DIR/pi5-file-set.txt"
 
-    echo ""
-    log_info "Kernel Information:"
-    aarch64-linux-gnu-size "$rpi5_build_dir/bin/home-kernel.elf"
-
-    echo ""
-    log_success "Build complete!"
-    echo ""
-    echo "Build output: $rpi5_build_dir/boot/"
-
-    if [ "$firmware_available" = false ]; then
-        echo ""
-        log_warn "Some firmware files are missing!"
-        echo "  Download from https://github.com/raspberrypi/firmware/tree/master/boot"
-        echo "  Required:"
-        for f in "${firmware_needed[@]}"; do
-            echo "    - $f"
-        done
-        echo "  Place them in: $RPI5_DIR/"
+    "$ZIG" cc -c -x assembler -target aarch64-freestanding \
+        "$KERNEL_DIR/src/arch/arm64/boot.s" -o "$stage/boot.o"
+    "$ZIG" ld.lld -T "$KERNEL_DIR/linker-rpi5.ld" -o "$stage/home-kernel.elf" \
+        "$stage/boot.o" "${objects[@]}"
+    "$ZIG" objcopy -O binary "$stage/home-kernel.elf" "$stage/bundle/boot/kernel_2712.img"
+    test -s "$stage/bundle/boot/kernel_2712.img"
+    mv "$stage/home-kernel.elf" "$stage/bundle/bin/"
+    cp "$RPI5_DIR/config.txt" "$stage/bundle/boot/"
+    if ! awk '
+        /^[[:space:]]*kernel[[:space:]]*=/ { names++; if ($0 != "kernel=kernel_2712.img") exit 1 }
+        /^[[:space:]]*kernel_address[[:space:]]*=/ { addresses++; if ($0 != "kernel_address=0x80000") exit 1 }
+        END { if (names != 1 || addresses != 1) exit 1 }
+    ' "$stage/bundle/boot/config.txt"; then
+        log_error "Pi 5 configuration does not match the linked kernel"
+        exit 1
     fi
+    bash "$SCRIPT_DIR/pi/fetch-firmware-dtb.sh" "$stage/bundle/boot"
 
-    echo ""
-    echo "Next steps:"
-    echo "  1. Download missing firmware files (if any)"
-    echo "  2. Format SD card with FAT32 partition"
-    echo "  3. Copy contents of $rpi5_build_dir/boot/ to SD card"
-    echo "  4. Insert SD card into Raspberry Pi 5"
-    echo "  5. Connect USB-to-serial adapter to GPIO 14/15 (pins 8/10)"
-    echo "  6. Open serial console at 115200 baud"
-    echo "  7. Power on the Raspberry Pi 5"
-    echo ""
-    echo "For detailed instructions, see: $REPO_ROOT/docs/RASPBERRY_PI_5.md"
-}
+    # Publish all files together on the same filesystem.
+    require_fresh_target
+    mv "$stage/bundle" "$target"
+    log_success "Pi 5 serial bring-up files staged in $target/boot/"
+)
 
 # ---------------------------------------------------------------------------
 # Subcommand: pi-image (SD card image for Pi 3/4)
@@ -1805,7 +1783,7 @@ Usage: ./scripts/build.sh unified [target] [options]
 
 Targets:
   x86-64    Build for x86-64 (default)
-  arm64     Build for ARM64 generic
+  arm64     Build the ARM64 Raspberry Pi 5 serial profile
   rpi3      Build for Raspberry Pi 3
   rpi4      Build for Raspberry Pi 4
   rpi5      Build for Raspberry Pi 5
@@ -1828,6 +1806,7 @@ Build profiles:
   server             48MB kernel, full networking, containers, no GUI
   pi-optimized       24MB kernel, optimized for Raspberry Pi with GUI
   desktop            64MB kernel, full desktop experience (default)
+  serial             Raspberry Pi 5 debug UART bring-up
 EOF
 }
 
@@ -1841,7 +1820,7 @@ cmd_unified() {
     local create_iso=false
     local run_qemu=false
     local run_tests=false
-    local profile="desktop"
+    local profile_option=""
     local profile_dir="$KERNEL_DIR/profiles"
 
     unified_load_profile() {
@@ -2038,7 +2017,7 @@ EOF
 
     unified_build_rpi5() {
         log_info "Building for Raspberry Pi 5..."
-        cmd_rpi5
+        cmd_rpi5 "$@"
     }
 
     unified_build_all() {
@@ -2111,7 +2090,7 @@ EOF
             --run)            run_qemu=true ;;
             --test)           run_tests=true ;;
             --target=*)       target="${1#*=}" ;;
-            --profile=*)      profile="${1#*=}" ;;
+            --profile=*)      profile_option="$1" ;;
             --list-profiles)
                 echo "Available build profiles:"
                 echo ""
@@ -2140,6 +2119,19 @@ EOF
         shift
     done
 
+    case "$target" in
+        arm64|rpi5)
+            if [ "$create_iso" = true ] || [ "$run_qemu" = true ] || [ "$run_tests" = true ]; then
+                log_error "The Pi 5 serial build accepts no --iso, --run or --test option"
+                return 2
+            fi
+            unified_build_rpi5 "${profile_option:---profile=serial}"
+            return
+            ;;
+    esac
+
+    local profile="${profile_option:---profile=desktop}"
+    profile="${profile#--profile=}"
     [ -n "$profile" ] && unified_load_profile "$profile"
 
     echo "Build configuration:"
@@ -2156,10 +2148,8 @@ EOF
 
     case "$target" in
         x86-64) unified_build_x86 ;;
-        arm64)  unified_build_arm64 ;;
         rpi3)   unified_build_rpi3 ;;
         rpi4)   unified_build_rpi4 ;;
-        rpi5)   unified_build_rpi5 ;;
         all)    unified_build_all ;;
         *)      log_error "Unknown target: $target"; exit 1 ;;
     esac
