@@ -74,9 +74,27 @@ available to check the board, power and serial connection independently.
 [Raspberry Pi serial configuration](https://www.raspberrypi.com/documentation/computers/configuration.html#enable-early-console-for-linux)
 and [Raspberry Pi Debug Probe](https://www.raspberrypi.com/documentation/microcontrollers/debug-probe.html).
 
-For an AArch64 regression check on the development machine, run
-`./scripts/boot-gate-aarch64.sh` with the pinned Home compiler and
-`qemu-system-aarch64`.
+## Check the shared boot code on a development machine
+
+Use the same Home and Zig versions as the serial build above. The
+[CI pin c1818b32](https://github.com/home-lang/home/blob/c1818b32ac776b35ccb31a27cedd3400ffbbac12/src/main.zig#L3303-L3340)
+predates the [AArch64 kernel backend](https://github.com/home-lang/home/commit/29b9eb740).
+The native application backend in that revision does not handle freestanding
+kernel builds. Keep the shared pin migration gated on the full Appendix A checks.
+
+With QEMU and LLVM tools on PATH, run from the HomeOS checkout.
+
+```sh
+./scripts/boot-gate-aarch64.sh
+./scripts/build.sh mvk
+./scripts/boot-test.sh
+```
+
+The first command checks the generic ARM64 guest at direct ELF entry and raw
+EL2 entry. Both paths must print the unsigned decimal limits and verify
+unaligned byte fills and copies, zero lengths and untouched guard bytes.
+The other commands build and boot a separate x86 proof of life. These tests
+do not execute the Pi UART driver or establish physical boot.
 
 ## Drone companion target
 
