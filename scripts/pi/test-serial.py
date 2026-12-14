@@ -1,0 +1,95 @@
+"""Exercise the host CLI against a real pseudo-terminal, without a Pi."""
+import os
+import pty
+import select
+import subprocess
+import tempfile
+import termios
+import unittest
+from pathlib import Path
+
+CLI = Path(__file__).resolve().with_name("pi-serial.sh")
+
+
+class Probe(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.log = self.root / "console.log"
+        self.master, self.slave = pty.openpty()
+        self.addCleanup(os.close, self.master)
+        self.addCleanup(os.close, self.slave)
+        self.original = termios.tcgetattr(self.slave)
+        self.env = dict(HOME=tmp.name, PATH=os.environ["PATH"], PI_SERIAL_DEV=os.ttyname(self.slave))
+        config = self.root / ".config/homeos/pi.env"
+        config.parent.mkdir(parents=True)
+        config.write_text('PI_SERIAL_DEV=/missing\nPI_ARTIFACT_DIR="$HOME/logs"\nPI_SERIAL_BAUD=9600\n')
+
+    def run_capture(self, expected, *args, data=(), stop=False):
+        with subprocess.Popen([CLI, "-v", "--timeout=.25", f"--out={self.log}", *args],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env) as proc:
+            try:
+                if data or stop:
+                    self.assertTrue(select.select([proc.stderr], [], [], 3)[0])
+                    line = proc.stderr.readline()
+                    self.assertTrue(line.startswith(b"ready "), line)
+                    self.assertIn(b"baud=9600 ", line)
+                    for chunk in data:
+                        os.write(self.master, chunk)
+                    if stop:
+                        proc.terminate()
+                stdout, stderr = proc.communicate(timeout=4)
+                self.assertEqual(proc.returncode, expected, stderr)
+                self.assertEqual(termios.tcgetattr(self.slave), self.original)
+                self.assertFalse(select.select([self.master], [], [], 0)[0], "unexpected UART output")
+                return stdout
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def test_banner(self):
+        chunks = [b"EEPROM\r\nHome", b"OS 5\r\n"]
+        self.assertEqual(self.run_capture(0, "--expect=^HomeOS [0-9]$", data=chunks), b"".join(chunks))
+        self.assertRegex(self.log.read_bytes(), rb"^\[\d{3}\.\d{3}\] EEPROM\r\n\[\d{3}\.\d{3}\] HomeOS 5\r\n$")
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+        self.run_capture(1)
+        self.run_capture(5, "--append", "--expect=HomeOS", data=[b"other\n"])
+        self.assertIn(b"HomeOS 5", self.log.read_bytes())
+
+    def test_default_output(self):
+        (self.root / ".config/homeos/pi.env").unlink()
+        with subprocess.Popen([CLI, "-v", "--timeout=2", "--expect=^OK$"], cwd=self.root,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env) as proc:
+            self.assertTrue(select.select([proc.stderr], [], [], 3)[0])
+            self.assertIn(b"baud=115200 ", proc.stderr.readline())
+            self.assertEqual(termios.tcgetattr(self.slave)[5], termios.B115200)
+            os.write(self.master, b"OK\n")
+            self.assertEqual(proc.communicate(timeout=3)[0], b"OK\n")
+            self.assertEqual(proc.returncode, 0)
+        log, = (self.root / "artifacts/pi").glob("serial-*.log")
+        self.assertTrue(log.read_bytes().endswith(b"] OK\n"))
+
+    def test_silent(self):
+        self.run_capture(1)
+        self.run_capture(5, "--expect=HomeOS", "--append")
+
+    def test_partial(self):
+        self.assertEqual(self.run_capture(5, "--expect=HomeOS", data=[b"HomeOS"]), b"HomeOS")
+        self.assertEqual(self.run_capture(0, "--append", data=[b"\xff"]), b"\xff")
+
+    def test_interrupted(self):
+        self.run_capture(1, stop=True)
+
+    def test_rejections(self):
+        self.run_capture(2, "--timeout=nan")
+        self.run_capture(2, "--expect=[")
+        self.run_capture(2, "--baud=0")
+        self.run_capture(4, "--device=/missing")
+        self.run_capture(4, f"--device={CLI}")
+        self.log.symlink_to(CLI)
+        self.run_capture(1, "--append")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,14 +12,11 @@ the `scripts/pi/` helpers that every later gate calls.
 - **Companion:** [`PI5_E2E.md`](PI5_E2E.md) — the staged test playbook that
   runs on this rig
 
-> **Nothing in this document has been built or measured.** No HomeOS build
-> has ever executed on a Raspberry Pi 5 (see
-> [IMPLEMENTATION_STATUS.md](../../IMPLEMENTATION_STATUS.md)), the
-> `scripts/pi/` helpers described in §6 **do not exist yet**, and
-> `.github/workflows/pi-hardware-test.yml` currently probes the runner's own
-> Linux rather than a HomeOS image (#56). This page is written first, on
-> purpose, so that the helpers are implemented *against a contract* instead
-> of accreting one.
+> The serial capture helper has host pseudo-terminal tests. Physical
+> Pi 5 boot, power cycling, deployment and HDMI capture still need rig
+> evidence. The existing pi-hardware-test workflow probes its own runner.
+> See [IMPLEMENTATION_STATUS.md](../../IMPLEMENTATION_STATUS.md).
+
 
 ---
 
@@ -336,8 +333,7 @@ Two ways back when a bad EEPROM configuration makes the Pi unbootable:
 
 ## 6. `scripts/pi/` helper contracts
 
-**These scripts do not exist yet.** This section is their specification;
-#48 implements them against it. Every helper is a POSIX `sh`/`bash` script,
+Section 6.2 is implemented on the host. The other helpers are planned in #48. Every helper is a POSIX `sh`/`bash` script,
 runs on the Mac, prints machine-greppable status to stdout and human
 diagnostics to stderr, and communicates outcome through its exit code.
 
@@ -349,7 +345,7 @@ diagnostics to stderr, and communicates outcome through its exit code.
 
   | Variable | Default | Meaning |
   |---|---|---|
-  | `PI_SERIAL_DEV` | first match of `/dev/tty.usbmodem*` | Debug Probe device |
+  | `PI_SERIAL_DEV` | sole match of `/dev/tty.usbmodem*` | Debug Probe device |
   | `PI_SERIAL_BAUD` | `115200` | Console baud |
   | `PI_TFTP_ROOT` | `/private/tftpboot` | TFTP server root |
   | `PI_SERIAL_NUMBER` | unset | Pi serial, for the `<serial>/` TFTP layout |
@@ -399,7 +395,21 @@ a shorter gap produces warm restarts that hide reset bugs.
 
 ### 6.2 `pi-serial.sh [--timeout=N] [--out=FILE] [--expect=REGEX]`
 
-Captures the Debug Probe console to a file.
+Captures the Debug Probe console to a file. The shell entry point uses
+Python 3 standard library terminal support on the Mac. No Pi software is
+required for the reader. Test with `python3 scripts/pi/test-serial.py`.
+
+Use an explicit device if several USB modems are present (exit 3).
+Give the reader exclusive use of the console. It clears pending input on
+entry and exit and restores terminal settings. Start power only after
+`-v` prints `ready` to stderr. Times are relative to reader readiness,
+so retain the separate power-on time for boot measurements.
+
+The reader creates a new private file unless given `--append`. Only
+complete LF or CRLF lines from this run can match a Python bytes regex.
+A partial line at timeout is retained. A disconnect or unterminated
+line beyond 64 KiB fails capture. A matching banner alone cannot qualify
+the interactive shell in #63.
 
 | Aspect | Contract |
 |---|---|
