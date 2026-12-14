@@ -106,8 +106,8 @@ Subcommands (kernel builds):
 
 Subcommands (Pi / image builds):
   rpi5                Build the kernel for Raspberry Pi 5 (BCM2712).
-  pi-image [opts]     Create a minimal SD-card image for Pi 3/4/5.
-                      Options: --target={rpi3|rpi4|rpi5} --size=2G
+  pi-image [opts]     Create a minimal SD-card image for Pi 3/4.
+                      Options: --target={rpi3|rpi4} --size=2G
                                --boot-size=256M --profile=NAME
   pi3-minimal [opts]  Pi 3 B+ minimal image (1GB RAM target).
                       Options: --release --debug --image --dry-run
@@ -568,7 +568,7 @@ cmd_rpi5() {
 }
 
 # ---------------------------------------------------------------------------
-# Subcommand: pi-image (SD card image for Pi 3/4/5)
+# Subcommand: pi-image (SD card image for Pi 3/4)
 # Replaces: scripts/build-pi-image.sh
 # ---------------------------------------------------------------------------
 cmd_pi_image() {
@@ -585,19 +585,24 @@ cmd_pi_image() {
             --profile=*)   profile="${1#*=}" ;;
             --help|-h)
                 echo "Usage: ./scripts/build.sh pi-image [options]"
-                echo "  --target=TARGET    Pi target (rpi3 | rpi4 | rpi5)"
+                echo "  --target=TARGET    Pi target (rpi3 | rpi4)"
                 echo "  --size=SIZE        Image size (e.g., 2G, 4G)"
                 echo "  --boot-size=SIZE   Boot partition size (e.g., 256M)"
                 echo "  --profile=NAME     Build profile to use"
                 return 0
                 ;;
             *)
-                log_warn "Unknown option: $1"
+                log_error "Unknown pi-image option: $1"
+                return 2
                 ;;
         esac
         shift
     done
 
+    if [ "$target" = rpi5 ]; then
+        log_error "Pi 5 disk image packaging is unavailable. See home-lang/home-os#108."
+        return 2
+    fi
     local image_dir="$PROJECT_BUILD_DIR/pi-image"
 
     echo ""
@@ -678,41 +683,8 @@ disable_splash=1
 boot_delay=0
 EOF
             ;;
-        rpi5)
-            cat > "$image_dir/boot/config.txt" <<'EOF'
-# HomeOS Raspberry Pi 5 Configuration
-
-# 64-bit mode
-arm_64bit=1
-
-# Kernel
-kernel=home-kernel.img
-
-# Serial console
-enable_uart=1
-uart_2ndstage=1
-
-# GPU memory
-gpu_mem=64
-
-# CPU settings (Pi 5 runs at 2.4GHz)
-arm_freq=2400
-
-# PCIe support
-dtoverlay=pcie-32bit-dma
-
-# NVMe support
-dtparam=nvme
-
-# Disable splash
-disable_splash=1
-
-# Fast boot
-boot_delay=0
-EOF
-            ;;
         *)
-            log_error "Unknown target: $target (expected rpi3, rpi4, or rpi5)"
+            log_error "Unknown target: $target (expected rpi3 or rpi4)"
             exit 1
             ;;
     esac
