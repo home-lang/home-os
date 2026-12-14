@@ -18,12 +18,9 @@ stage is reachable at all.
 
 ## Reachability at a glance
 
-> **Only Stage 0 has been run.** Everything from Stage 1 onward is
-> **NOT YET REACHABLE**: no Home code has ever executed on a Raspberry Pi 5,
-> `./scripts/build.sh rpi5` exits 1 by design because there is no aarch64
-> kernel entry point, the compiler's kernel codegen is x86-only, and
-> `arch/arm64/arm64.home` MMIO is a no-op. See
-> [IMPLEMENTATION_STATUS.md](../../IMPLEMENTATION_STATUS.md).
+> The host can exercise AArch64 boot and PL011 output on QEMU virt.
+> Physical Raspberry Pi 5 boot, the interactive shell and later hardware
+> stages still require the rig. See [IMPLEMENTATION_STATUS.md](../../IMPLEMENTATION_STATUS.md).
 >
 > The stages below are written now so the procedure exists before the
 > hardware does. **Do not read a stage as a report.** A stage becomes a
@@ -96,10 +93,46 @@ cd ~/Code/Home/os
 ./scripts/boot-gate.sh          # x86-64 QEMU boot gate
 ```
 
-both exit `0`. That is the "the host can build HomeOS" bar, and it is the
-only thing in this playbook that is currently measured — see the parse
-rate and boot status on
-[IMPLEMENTATION_STATUS.md](../../IMPLEMENTATION_STATUS.md).
+Both commands must exit 0. Check ARM startup separately with the same
+compiler. Provide an ELF-capable symbol reader via `NM` if needed.
+
+```bash
+./scripts/boot-gate-aarch64.sh --keep
+```
+
+The gate boots the same linked Home kernel twice on QEMU virt. The first
+run loads the ELF directly. The second starts the raw image at 0x40080000
+with virtualization enabled. Both runs must print every serial milestone in
+order. The raw run also checks the CPU registers before the first instruction
+at each of two symbols. At `_start`, expect EL2h and an aligned device-tree
+pointer in guest RAM. At `kernel_main`, expect EL1h, the identical x0 value
+and a 16-byte-aligned SP at the linked stack top. A kernel can print all
+milestones even if BSS clearing erased the pointer.
+
+Inspect `build/aarch64-virt/serial.log`, `serial-el2.log` and `handoff.log`
+after a retained run. This checks pointer preservation. Parsing the tree,
+the Pi EEPROM, the Pi debug port and the physical boot time require
+separate evidence.
+
+### Pi 5 device trees
+
+Fetch the three Model B variants from the [pinned Raspberry Pi firmware
+revision](https://github.com/raspberrypi/firmware/commit/6f0881cba8bea8ec24956a5718714730e9936ec5).
+Use a private staging directory. This step requires Bash, curl and shasum.
+
+```bash
+staging="$(mktemp -d)"
+./scripts/pi/fetch-firmware-dtb.sh "$staging"
+./scripts/pi/fetch-firmware-dtb.sh --verify "$staging"
+```
+
+The first command refuses existing output names and checks all downloads
+before moving them into place. Use only a successful result. The second
+command checks the three pinned SHA-256 values offline. Run
+`./scripts/pi/test-firmware-dtb.sh` to exercise a fresh download, overwrite
+refusal and missing, symlinked and corrupt files. These are firmware input
+files. A bootable image also needs a kernel and a matching configuration.
+The firmware can modify its selected tree before handing it to HomeOS.
 
 ### 0.2 Rig host tools
 
@@ -211,10 +244,8 @@ proves our image was fetched and executed.
 ## Stage 2 — The Home kernel on serial
 
 > ### 🚧 NOT YET REACHABLE — blocked by #51, #52, #53, #54, #58, #59, #60, #61; gate #63
-> The Home compiler's kernel codegen is x86-64 only. There is no aarch64
-> lowering, no `--target=aarch64-freestanding`, and `arch/arm64/arm64.home`
-> MMIO is a no-op stub. This stage is the epic's critical path and its
-> longest pole.
+> The AArch64 host gate exercises a minimal kernel. Stage 2 still requires
+> a Pi-specific kernel, drivers and interactive shell on real hardware.
 
 **What it proves:** the same Home kernel that reaches 55/55 init milestones
 under x86-64 QEMU reaches its milestones on real ARM silicon, and gives you
@@ -226,8 +257,8 @@ export HOME_REPO=~/Code/Home/lang
 
 # ARM regression wall first — never take a compiler change to hardware
 # that has not passed QEMU (#55)
-./scripts/mvk-compiles.sh --target=aarch64
-./scripts/qemu-boot-test.sh --target=aarch64        # -M virt, PL011 serial
+./scripts/mvk-compiles.sh --arch=aarch64 --list
+./scripts/boot-gate-aarch64.sh --keep
 
 # Then hardware
 ./scripts/build.sh rpi5 --profile=serial

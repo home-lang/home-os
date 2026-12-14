@@ -4,7 +4,8 @@
 # Builds the ARM64 kernel through the Home compiler, links it against the
 # ARM64 boot assembly, boots it on QEMU's `virt` machine, and asserts every
 # line of scripts/boot-milestones-aarch64.txt appears on the serial console in
-# order.
+# order on both direct ELF entry and a raw EL2 boot. The latter checks the
+# actual exception level, x0 and stack at kernel_main before its first instruction.
 #
 # QEMU has no Raspberry Pi 5 machine model — there is no RP1 — so `virt` is
 # what can run on every commit. It proves the compiler, the frame layout, the
@@ -19,6 +20,7 @@
 # Environment:
 #   HOME_COMPILER  path to the `home` binary
 #   ZIG            path to a zig binary, used only as assembler and linker
+#   NM             ELF symbol reader (default llvm-nm or nm)
 #   QEMU           path to qemu-system-aarch64
 #   BOOT_TIMEOUT   seconds to wait for the milestones (default 30)
 set -uo pipefail
@@ -164,57 +166,107 @@ echo "==> assembling boot code and linking"
     || fail "link failed"
 
 # --- boot --------------------------------------------------------------------
-echo "==> booting on qemu virt (cortex-a76, timeout ${BOOT_TIMEOUT}s)"
-LOG="$BUILD/serial.log"
-: > "$LOG"
-"$QEMU" -M virt -cpu cortex-a76 -m 512M -nographic \
-        -kernel "$BUILD/kernel.elf" -serial mon:stdio >"$LOG" 2>&1 &
-QPID=$!
+boot() {
+    local LOG="$1" QPID deadline last_needed rc pos missing line found
+    shift
+    echo "==> booting on qemu virt (cortex-a76, timeout ${BOOT_TIMEOUT}s, $(basename "$LOG"))"
+    "$QEMU" -cpu cortex-a76 -m 512M -nographic -serial mon:stdio "$@" >"$LOG" 2>&1 &
+    QPID=$!
 
-# Poll rather than sleeping the whole timeout: a passing run should finish in
-# well under a second, and a CI job should not pay 30s for it.
-deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
-last_needed="$(grep -vE '^\s*(#|$)' "$MILESTONES" | tail -1)"
-while [ "$(date +%s)" -lt "$deadline" ]; do
-    if [ -n "$last_needed" ] && grep -qF "$last_needed" "$LOG" 2>/dev/null; then
-        break
+    # Poll rather than sleeping the whole timeout: a passing run should finish in
+    # well under a second, and a CI job should not pay 30s for it.
+    deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
+    last_needed="$(grep -vE '^\s*(#|$)' "$MILESTONES" | tail -1)"
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if [ -n "$last_needed" ] && grep -qF "$last_needed" "$LOG" 2>/dev/null; then
+            break
+        fi
+        kill -0 "$QPID" 2>/dev/null || break
+        sleep 0.2
+    done
+    kill "$QPID" 2>/dev/null
+    wait "$QPID" 2>/dev/null
+
+    # --- assert ------------------------------------------------------------------
+    # Order matters: a milestone appearing before the one that must precede it means
+    # initialisation ran out of sequence, which is a defect even though every line
+    # is present.
+    rc=0
+    pos=0
+    missing=0
+    while IFS= read -r line; do
+        case "$line" in ''|\#*) continue ;; esac
+        found="$(grep -nF "$line" "$LOG" 2>/dev/null | head -1 | cut -d: -f1)"
+        if [ -z "$found" ]; then
+            echo "MISSING  $line" >&2
+            missing=$((missing + 1))
+            rc=1
+        elif [ "$found" -lt "$pos" ]; then
+            echo "OUT OF ORDER  $line (line $found, after $pos)" >&2
+            rc=1
+        else
+            pos="$found"
+            echo "ok  $line"
+        fi
+    done < "$MILESTONES"
+
+    if [ "$rc" != 0 ]; then
+        echo "" >&2
+        echo "boot-aarch64: FAIL ($missing milestone(s) missing)" >&2
+        echo "--- serial log:" >&2
+        cat "$LOG" >&2
+        exit 1
     fi
-    kill -0 "$QPID" 2>/dev/null || break
-    sleep 0.2
-done
-kill "$QPID" 2>/dev/null
-wait "$QPID" 2>/dev/null
+}
 
-# --- assert ------------------------------------------------------------------
-# Order matters: a milestone appearing before the one that must precede it means
-# initialisation ran out of sequence, which is a defect even though every line
-# is present.
-rc=0
-pos=0
-missing=0
-while IFS= read -r line; do
-    case "$line" in ''|\#*) continue ;; esac
-    found="$(grep -nF "$line" "$LOG" 2>/dev/null | head -1 | cut -d: -f1)"
-    if [ -z "$found" ]; then
-        echo "MISSING  $line" >&2
-        missing=$((missing + 1))
-        rc=1
-    elif [ "$found" -lt "$pos" ]; then
-        echo "OUT OF ORDER  $line (line $found, after $pos)" >&2
-        rc=1
-    else
-        pos="$found"
-        echo "ok  $line"
-    fi
-done < "$MILESTONES"
+# Preserve the original ELF gate. Direct ELF entry does not exercise QEMU's
+# raw-image boot stub or its device-tree handoff.
+boot "$BUILD/serial.log" -M virt -kernel "$BUILD/kernel.elf"
 
-if [ "$rc" != 0 ]; then
-    echo "" >&2
-    echo "boot-aarch64: FAIL ($missing milestone(s) missing)" >&2
-    echo "--- serial log:" >&2
-    cat "$LOG" >&2
-    exit 1
+NM="${NM:-}"
+if [ -z "$NM" ]; then
+    NM="$(command -v llvm-nm || command -v nm)" || fail "an ELF symbol reader is required (set NM)"
 fi
+"$NM" "$BUILD/kernel.elf" >"$BUILD/symbols" || fail "cannot read kernel symbols with $NM"
+symbol() {
+    local address
+    address="$(awk -v name="$1" '$3 == name {print tolower($1)}' "$BUILD/symbols")"
+    [[ "$address" =~ ^[0-9a-f]{16}$ ]] || return 1
+    printf '%s' "$address"
+}
+start="$(symbol _start)" || fail "missing or ambiguous _start"
+entry="$(symbol kernel_main)" || fail "missing or ambiguous kernel_main"
+stack="$(symbol __stack_top)" || fail "missing or ambiguous __stack_top"
+[ "$start" = 0000000040080000 ] || fail "unexpected virt raw kernel address"
+[[ "$stack" =~ ^00000000[45][0-9a-f]{6}0$ ]] || fail "invalid virt stack address"
+
+"$ZIG" objcopy -O binary "$BUILD/kernel.elf" "$BUILD/kernel.img" || fail "cannot extract raw kernel"
+[ -s "$BUILD/kernel.img" ] || fail "empty raw kernel"
+trace="$BUILD/handoff.log"
+: > "$trace" || fail "cannot clear handoff log"
+boot "$BUILD/serial-el2.log" -M virt,virtualization=on -kernel "$BUILD/kernel.img" \
+    -d cpu -dfilter "0x$start+4,0x$entry+4" -D "$trace"
+
+# Trace only the two entry blocks. Require an aligned DTB pointer in this
+# machine's 512 MiB RAM, the same x0 at Home entry, and the linked EL1 stack.
+# String comparisons avoid awk converting register values to floating point.
+awk -v start="$start" -v entry="$entry" -v stack="$stack" '
+    $1 ~ /^PC=/ {
+        blocks++
+        if (blocks == 1 && $1 == "PC=" start && $2 ~ /^X00=00000000[45][0-9a-f]+[08]$/ && length($2) == 20)
+            initial = $2
+        if (blocks == 2 && $1 == "PC=" entry && initial && $2 == initial)
+            preserved = 1
+    }
+    blocks == 2 && $3 == "SP=" stack { aligned = 1 }
+    /^PSTATE=/ {
+        if (blocks == 1 && / EL2h( |$)/) el2 = 1
+        if (blocks == 2 && / EL1h( |$)/) el1 = 1
+    }
+    END {
+        if (blocks != 2 || !preserved || !aligned || !el2 || !el1) exit 1
+        print "ok  EL2 to EL1, preserved " initial ", SP=" stack
+    }
+' "$trace" || { cat "$trace" >&2; fail "raw ARM64 entry contract failed"; }
 
 echo "boot-aarch64: PASS"
-exit 0
