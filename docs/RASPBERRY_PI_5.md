@@ -9,6 +9,25 @@ shell are tracked in [#57](https://github.com/home-lang/home-os/issues/57) and
 Build profiles and CI are tracked in [#54](https://github.com/home-lang/home-os/issues/54).
 The first boot capture on a Raspberry Pi 5 Model B is still pending.
 
+## Separate receive-only emulator test
+
+The [virt telemetry entry](../kernel/src/virt_heartbeat.home) runs on QEMU
+AArch64 virt only. It reserves the emulated PL011 for reception and reports
+to guest RAM. It is separate from the Pi debug console and the serial media
+below. The [Drone harness](https://github.com/stacksjs/drone/blob/main/docs/raspberry-pi.md#test-the-homeos-heartbeat-receiver-in-qemu)
+checks the guest against a second receiver and rejects any serial output.
+
+The test page starts at 0x41000000. Offset 8 counts consumed bytes.
+Offsets 160, 168, 176, 184 and 192 hold little-endian 64-bit counts of
+decoded frames, heartbeats from other sources, other autopilots, generic
+vehicles and other vehicle types. Only checksum-valid unsigned frames
+of the three supported message types enter the decoded count. Each
+mismatched heartbeat enters one category, in that order. The selected
+source is system 1 and component 1. It must report PX4 and a quadrotor.
+An identity change on that source after matching ends the session.
+Diagnostics cannot renew a receipt. These offsets are for host tests
+only. No application ABI or board telemetry port has been qualified.
+
 ## Build serial media
 
 The tested Apple silicon build uses [Home 9724bc1](https://github.com/home-lang/home/commit/9724bc1f23430c0593c7ea9e039de6f94bda6d83)
