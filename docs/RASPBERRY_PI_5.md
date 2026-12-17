@@ -17,6 +17,28 @@ to guest RAM. It is separate from the Pi debug console and the serial media
 below. The [Drone harness](https://github.com/stacksjs/drone/blob/main/docs/raspberry-pi.md#test-the-homeos-heartbeat-receiver-in-qemu)
 checks the guest against a second receiver and rejects any serial output.
 
+The [linked monitor](../apps/telemetry_monitor.home) runs at kernel privilege
+on the same core. This interface provides no process isolation. Its v1 call
+takes eight unsigned 64-bit scalars in x0 through x7 in order, with no device
+handles or pointers. Link 1 means the emulated PL011 and fixed PX4 quadrotor
+profile (system 1, component 1). It is followed by receiver state, local
+counter, frequency in Hz, heartbeat, battery and position receipt ticks,
+then battery percentage. Receipts use the same counter. Zero means unseen.
+Future receipts and ages over one second are unavailable.
+
+The kernel copies the x0 result to offset 200 as a little-endian u64.
+Bits 24 through 31 hold version 1, bits 16 through 23 repeat receiver state,
+bits 8 through 15 flag missing heartbeat (1), battery (2) and position (4).
+The low byte is 0 to 100 only for a matched receiver with all three fresh
+samples and a valid percentage. Otherwise it is 255. Upper bits are zero.
+Unknown links or states and matched frequencies outside 1000 to 4294967295 Hz
+return a zero word. Freshness alone cannot establish a valid navigation fix.
+
+The [isolated test entry](../kernel/src/virt_monitor.home) reads a count
+from 0x42000000 followed by up to 24 rows of eight u64 arguments. It
+writes results at 0x41000008 and publishes the count at 0x41000000 last.
+It boots separately from the serial receiver.
+
 The test page starts at 0x41000000. Offset 8 counts consumed bytes.
 Offsets 160, 168, 176, 184 and 192 hold little-endian 64-bit counts of
 decoded frames, heartbeats from other sources, other autopilots, generic
