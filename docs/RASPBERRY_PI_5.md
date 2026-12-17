@@ -28,6 +28,19 @@ An identity change on that source after matching ends the session.
 Diagnostics cannot renew a receipt. These offsets are for host tests
 only. No application ABI or board telemetry port has been qualified.
 
+The receiver retains up to 280 bytes. After a length or checksum failure
+on one of the three known unsigned messages, it scans the retained suffix
+for a following frame. A dropped byte can otherwise hide a valid change of
+autopilot. Every scan consumes at least one byte or waits for more input.
+Unknown message IDs and signed envelopes are skipped as units. An
+incomplete declared envelope can still delay reception until more bytes
+arrive. The heartbeat timeout remains independent of that buffer.
+
+Run the linked Drone harness with this checkout. Its recovery cases split
+the next start marker across writes and check that a changed autopilot
+ends the session even after a damaged length. The checks cover both
+MAVLink versions on the emulator. They do not qualify a physical UART.
+
 ## Build serial media
 
 The tested Apple silicon build uses [Home 9724bc1](https://github.com/home-lang/home/commit/9724bc1f23430c0593c7ea9e039de6f94bda6d83)
