@@ -47,6 +47,19 @@ of the three supported message types enter the decoded count. Each
 mismatched heartbeat enters one category, in that order. The selected
 source is system 1 and component 1. It must report PX4 and a quadrotor.
 An identity change on that source after matching ends the session.
+The final six 64-bit words before the frame buffer measure coverage on
+the guest clock. Offsets 208 and 216 hold the first fully fresh tick
+and the sum of closed fresh intervals. Offsets 224 and 232 hold the
+number and longest duration of recovered gaps. Offset 240 holds the
+open gap start or zero. Offset 248 sums recovered gap ticks. Changing
+between incomplete masks does not split a gap. Startup contributes
+nothing. Once coverage has begun and the receiver terminates, subtract
+240 from 144 (using their stored values) to get terminal gap ticks.
+A stop while fresh produces a zero terminal gap. All three durations
+must sum to the elapsed ticks since first coverage. Read after the
+terminal state is published. These counts time observed transitions,
+including any delay while the virtual CPU is paused.
+
 Diagnostics cannot renew a receipt. These offsets are for host tests
 only. No application ABI or board telemetry port has been qualified.
 
