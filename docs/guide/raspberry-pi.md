@@ -416,7 +416,7 @@ To enable all 4 cores (advanced):
 3. Add spinlocks and synchronization
 4. Configure interrupt routing to all cores
 
-See `~/Code/home/packages/kernel/src/arm64/arch.zig` for PSCI implementation.
+See `packages/kernel/src/arm64/arch.zig` for PSCI implementation.
 
 ### JTAG Debugging
 

@@ -21,7 +21,7 @@ Only use non-Home languages in these specific cases:
 
 #### Exception: Home's own standard library (media packages)
 
-The Home standard library is shipped by the Home toolchain, not by this repo. Like the already-blessed kernel support modules (`~/Code/Home/lang/packages/kernel/`), the media packages `~/Code/Home/lang/packages/{audio,video,image,media}` are **Home standard library** and may be used from HomeOS. This is an exception about *where Home's own runtime lives*, NOT a licence to write Zig for HomeOS.
+The Home standard library is shipped by the Home toolchain, not by this repo. Like the already-blessed kernel support modules (now in this repo under `packages/kernel/`), the media packages `~/Code/Home/lang/packages/{audio,video,image,media}` are **Home standard library** and may be used from HomeOS. This is an exception about *where Home's own runtime lives*, NOT a licence to write Zig for HomeOS.
 
 The exception applies ONLY when all three conditions hold:
 
@@ -80,7 +80,7 @@ When Home doesn't have a feature we need:
 
 **GREAT NEWS:** All kernel development features are already implemented in Home!
 
-📦 **Location:** `~/Code/home/packages/kernel/`
+📦 **Location:** `packages/kernel/`
 
 **All Features Available:**
 
@@ -244,7 +244,7 @@ As of October 28, 2025:
   - `kernel/src/*.s` - Assembly only for boot/initialization
   - `~/Code/home/` - Home compiler (extend this when features are needed)
   - `~/Code/home/packages/basics/src/os/` - Home's OS basics modules
-  - `~/Code/home/packages/kernel/src/` - Home's comprehensive kernel package
+  - `packages/kernel/src/` - Home's comprehensive kernel package
 
 - **Current Task**: Write all OS code in `.home` files, extend Home compiler as needed
 - **Philosophy**: If Home doesn't have it, add it to Home - never work around with other languages
@@ -265,7 +265,7 @@ As of October 28, 2025:
 
 1. **Current State (Phase 1 - Foundation)**:
    - ✅ Always write `.home` files for all OS code
-   - ✅ Reference Home's kernel package (`~/Code/home/packages/kernel/`) for architecture
+   - ✅ Reference Home's kernel package (`packages/kernel/`) for architecture
    - ✅ Use Home language features that exist today
    - ✅ Extend Home compiler when features are missing
 

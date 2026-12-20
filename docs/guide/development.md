@@ -450,7 +450,7 @@ c
 
 ### Code References
 
-- `~/Code/home/packages/kernel/` - Home kernel package
+- `packages/kernel/` - Home kernel package
 - `kernel/src/core/` - Core kernel implementation
 - `kernel/src/drivers/` - Driver examples
 - `docs/api/` - API reference
