@@ -209,6 +209,23 @@ boot or a failed counter check needs investigation.
 This step reads the debug UART in one direction. It cannot verify TFTP,
 remote power cycling, HDMI, the shell or reception of aircraft telemetry.
 
+### Check the polling driver without a board
+
+After building the serial profile, run `python3 scripts/pi/test-pl011.py`
+from the repository root with LLVM nm and the Python Unicorn package
+(tested with 2.1.4). Keep `PROJECT_BUILD_DIR` set if you used a custom
+build directory. The test uses the linked ELF symbols to execute the
+driver in the corresponding raw image against instrumented ARM64 registers.
+
+The boot path only transmits. It inherits the firmware clock, baud and
+FIFO configuration. The separate nonblocking receive function checks
+UARTEN and RXE before looking at the FIFO. Accept only results below 256
+as bytes. Higher results preserve the four DR error bits or report an
+empty FIFO (0x1000) or disabled receiver (0x2000). The test checks each
+register access, including that empty and disabled reads consume no data.
+It does not exercise a physical wire, interrupt delivery or shell input.
+Reserve UART10 for the debug console.
+
 ---
 
 ## Stage 2 — The Home kernel on serial
