@@ -184,6 +184,24 @@ Raspberry Pi 5 loads its firmware from the board's EEPROM.
    HomeOS rpi5: counter advanced
    ```
 
+   From the HomeOS checkout, select the verified probe and use a fresh log.
+   Wait for the reader to print `ready` before applying power. Keep the
+   console connected for the full window.
+
+   ```sh
+   umask 077
+   session=$(mktemp -d) || exit 1
+   echo "$session"
+   scripts/pi/pi-serial.sh --check-pi5-boot --baud 115200 -v --timeout 60 \
+     --device /dev/cu.usbmodemYOURPROBE --out "$session/console.log"
+   ```
+
+   Exit 0 confirms only the expected text in this capture. Exit 5 means
+   missing, invalid or extra output. Other nonzero results indicate a
+   setup or capture failure. Keep the log private. The input queue is
+   flushed before readiness, but a replay after that point can still
+   produce matching text.
+
 4. Record the Pi board revision, EEPROM version and kernel image digest with the
    serial capture in [#57](https://github.com/home-lang/home-os/issues/57).
    Include the last firmware output if any line is missing or unexpected.

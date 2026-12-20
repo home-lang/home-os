@@ -31,7 +31,7 @@ stage is reachable at all.
 | Stage | What it proves | Status | Unblocked by |
 |---|---|---|---|
 | **0 — Host setup** | The Mac can build, talk to the Pi, serve TFTP, capture HDMI, cycle power | **Reachable today** (build half); rig half needs the BOM | — / #48 |
-| **1 — Rig smoke** | The rig works, end to end, with assembly-only boot code | **NOT YET REACHABLE** | #48 + #57 |
+| **1 — Rig smoke** | One complete serial-profile startup | **Physical capture pending** | #48 + #57 |
 | **2 — Home kernel on serial** | The Home kernel boots on real silicon to an interactive shell | **NOT YET REACHABLE** | #51, #52, #53, #54, #57–#61 → gate #63 |
 | **3 — Storage & network** | SD, PCIe/RP1, USB and Ethernet work on hardware | **NOT YET REACHABLE** | #66, #67, #68, #69 |
 | **4 — Display & audio** | First pixel, HVS planes, HDMI audio | **NOT YET REACHABLE** | #73, #74, #79 |
@@ -193,51 +193,21 @@ EEPROM, the network path and the console all work.
 
 ---
 
-## Stage 1 — Rig smoke: the assembly UART banner
+## Stage 1 — Capture a Pi 5 serial boot
 
-> ### 🚧 NOT YET REACHABLE — blocked by #48 (rig + helper scripts) and #57 (Pi 5 `boot.s` entry)
-> No assembly banner has been built or run. `./scripts/build.sh rpi5`
-> currently exits 1 with "The rpi5 kernel build has no entry point yet."
+The [serial build and media guide](../RASPBERRY_PI_5.md#build-serial-media)
+covers the native Home image. The first real Model B capture is still
+pending in #57. Keep the Pi on the bench with the aircraft disconnected.
 
-**What it proves:** the rig — power, TFTP, EEPROM, serial — carries a byte
-from the Mac to the Pi and back, with the smallest possible thing running
-on the target. Assembly is permitted for boot code (`CLAUDE.md`); this is
-the one and only place it is the *whole* payload.
+Use the [full startup check](../RASPBERRY_PI_5.md#capture-the-first-physical-boot).
+Start the reader before powering the board. Retain the original log, image
+digest, board revision, EEPROM version and power-on time. Compare the log
+with the four kernel lines in the guide. A single line containing HomeOS
+does not qualify the sequence. A timeout, missing console output, a second
+boot or a failed counter check needs investigation.
 
-```bash
-cd ~/Code/Home/os
-export HOME_REPO=~/Code/Home/lang
-
-./scripts/build.sh rpi5 --profile=smoke
-scripts/pi/pi-cycle-and-capture.sh \
-    --boot-dir=build/rpi5/boot \
-    --timeout=30 \
-    --expect='HomeOS' \
-    --out-dir=artifacts/pi/stage1
-```
-
-**Expected serial output** (shape, not a transcript — the exact bootloader
-text depends on the EEPROM version):
-
-```
-[000.031] RPi: BOOTLOADER release VERSION:<...> DATE: <...>
-[000.104] net_boot: server <mac-ip> client <pi-ip>
-[000.512] Loading kernel_2712.img from <mac-ip>
-[000.918] HomeOS: Raspberry Pi 5 (BCM2712) — assembly UART banner
-[000.919] EL: 1   MIDR: 0x414fd0b1
-```
-
-**Expected capture:** nothing meaningful. The banner writes to UART only;
-`frame.png` at this stage is the firmware's rainbow splash or a black
-frame, and either is acceptable.
-
-**Pass criterion:** `pi-cycle-and-capture.sh` exits `0`, and `serial.log`
-contains the bootloader's own output *followed by* the banner line. Both
-halves matter: the bootloader line proves the EEPROM path, the banner line
-proves our image was fetched and executed.
-
-**Unblocked by:** #48 (rig), #57 (BCM2712 entry, EL2→EL1, corrected
-`config.txt`), #54 (a real `rpi5` build pipeline).
+This step reads the debug UART in one direction. It cannot verify TFTP,
+remote power cycling, HDMI, the shell or reception of aircraft telemetry.
 
 ---
 

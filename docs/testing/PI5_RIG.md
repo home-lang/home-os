@@ -393,7 +393,7 @@ Controls mains power to the Pi's PSU.
 The 3 s off period is not arbitrary: the Pi 5 PMIC holds rails briefly, and
 a shorter gap produces warm restarts that hide reset bugs.
 
-### 6.2 `pi-serial.sh [--timeout=N] [--out=FILE] [--expect=REGEX]`
+### 6.2 `pi-serial.sh [--timeout=N] [--out=FILE] [--expect=REGEX | --check-pi5-boot]`
 
 Captures the Debug Probe console to a file. The shell entry point uses
 Python 3 standard library terminal support on the Mac. No Pi software is
@@ -411,13 +411,23 @@ A partial line at timeout is retained. A disconnect or unterminated
 line beyond 64 KiB fails capture. A matching banner alone cannot qualify
 the interactive shell in #63.
 
+For the [Pi 5 serial profile](../RASPBERRY_PI_5.md#capture-the-first-physical-boot),
+`--check-pi5-boot` requires 115200 baud and a new log. It rejects
+`--append` and `--expect`. It waits for the whole timeout so a second
+startup cannot pass as a single clean boot. Firmware preamble may precede
+the first HomeOS marker. The kernel must then emit exactly four consecutive
+complete lines reporting entry, a nonzero device tree address, a decimal
+frequency of 1000 to 4294967295 Hz and counter progress. Unexpected output
+after the fourth line also fails. The host cannot authenticate these bytes
+or calibrate the clock from them.
+
 | Aspect | Contract |
 |---|---|
 | Options | `--timeout=N` seconds (default `30`); `--out=FILE` (default `$PI_ARTIFACT_DIR/serial-<UTC timestamp>.log`); `--expect=REGEX` an early-exit success pattern; `--device=PATH`, `--baud=N` overrides; `--append` |
 | Behaviour | Opens `PI_SERIAL_DEV` at `PI_SERIAL_BAUD`, reads until the timeout or, with `--expect`, until the regex matches a line |
 | stdout | The captured stream, line-buffered, so it can be piped and watched live |
 | Output file | The same stream, with each line prefixed `[SSS.mmm] ` — seconds since capture start. The prefix makes boot-time measurement a `grep`, not a stopwatch |
-| Exit | `0` if `--expect` matched, or if no `--expect` was given and the timeout elapsed with **at least one byte** received; `4` if the device does not exist or cannot be opened; `5` if `--expect` was given and did not match before the timeout; `1` if zero bytes were received |
+| Exit | `0` if the selected check passed, or if neither check was given and the timeout elapsed with **at least one byte** received; `4` if the device does not exist or cannot be opened; `5` if either selected check failed at timeout; `1` for a capture error or silence without a check |
 
 "Zero bytes is a failure" is deliberate: a silent console is the single
 most common rig fault, and it must not be reported as a pass.

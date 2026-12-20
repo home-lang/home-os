@@ -13,7 +13,51 @@ import time
 from pathlib import Path
 
 
-def capture(fd, log, timeout, pattern):
+class Pi5Boot:
+    """One serial-profile startup, followed by the kernel halt loop."""
+
+    def __init__(self):
+        self.lines = 0
+        self.frequency = None
+        self.failure = None
+
+    def observe(self, line):
+        if self.failure:
+            return
+        if not line.endswith(b"\n"):
+            self.failure = "unterminated console line"
+            return
+        body = line[:-2] if line.endswith(b"\r\n") else line[:-1]
+        if self.lines == 0:
+            if b"HomeOS rpi5:" not in body:
+                return  # EEPROM/firmware preamble
+            valid = body == b"HomeOS rpi5: EL1 kernel_main reached"
+        elif self.lines == 1:
+            valid = body == b"HomeOS rpi5: device tree address received"
+        elif self.lines == 2:
+            match = re.fullmatch(rb"HomeOS rpi5: counter Hz ([1-9][0-9]{3,9})", body)
+            valid = match and int(match[1]) <= 0xffffffff
+            if valid:
+                self.frequency = int(match[1])
+        elif self.lines == 3:
+            valid = body == b"HomeOS rpi5: counter advanced"
+        else:
+            self.failure = "unexpected output after counter check"
+            return
+        if valid:
+            self.lines += 1
+        else:
+            self.failure = f"unexpected Pi 5 startup line {self.lines + 1}"
+
+    def finish(self):
+        if self.failure or self.lines != 4:
+            print(self.failure or f"incomplete Pi 5 startup ({self.lines}/4 lines)", file=sys.stderr)
+            return 5
+        print(f"Pi 5 serial text matched, reported counter {self.frequency} Hz", file=sys.stderr)
+        return 0
+
+
+def capture(fd, log, timeout, pattern, boot):
     start = time.monotonic()
     pending = b""
     received = False
@@ -23,6 +67,8 @@ def capture(fd, log, timeout, pattern):
         log.flush()
         sys.stdout.buffer.write(line)
         sys.stdout.buffer.flush()
+        if boot:
+            boot.observe(line)
         return pattern is not None and pattern.search(line.rstrip(b"\r\n")) is not None
 
     while True:
@@ -48,6 +94,8 @@ def capture(fd, log, timeout, pattern):
             raise OSError("serial line exceeds 64 KiB")
     if pending:
         emit(pending)  # Keep a truncated last line, never certify it as a banner.
+    if boot:
+        return boot.finish()
     if pattern is not None:
         print("serial expectation timed out", file=sys.stderr)
         return 5
@@ -60,13 +108,18 @@ def capture(fd, log, timeout, pattern):
 def main():
     parser = argparse.ArgumentParser(prog="pi-serial.sh", description=__doc__)
     parser.add_argument("--timeout", type=float, default=30)
-    parser.add_argument("--expect")
+    expectation = parser.add_mutually_exclusive_group()
+    expectation.add_argument("--expect")
+    expectation.add_argument("--check-pi5-boot", action="store_true",
+                             help="check one complete Pi 5 serial startup over the full capture window")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--append", action="store_true")
     parser.add_argument("--device", default=os.getenv("PI_SERIAL_DEV"))
     parser.add_argument("--baud", default=os.getenv("PI_SERIAL_BAUD", "115200"))
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
+    if args.check_pi5_boot and (args.append or args.baud != "115200"):
+        parser.error("--check-pi5-boot requires 115200 baud and a new log")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("expected a positive finite timeout")
     speed = getattr(termios, "B" + args.baud, None)
@@ -113,7 +166,7 @@ def main():
                 termios.tcsetattr(fd, termios.TCSAFLUSH, mode)
                 if args.verbose:
                     print(f"ready {args.device} baud={args.baud} log={path}", file=sys.stderr, flush=True)
-                return capture(fd, log, args.timeout, pattern)
+                return capture(fd, log, args.timeout, pattern, Pi5Boot() if args.check_pi5_boot else None)
             finally:
                 termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
     finally:

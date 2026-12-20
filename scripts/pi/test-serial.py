@@ -9,6 +9,11 @@ import unittest
 from pathlib import Path
 
 CLI = Path(__file__).resolve().with_name("pi-serial.sh")
+ENTRY = b"HomeOS rpi5: EL1 kernel_main reached\r\n"
+TREE = b"HomeOS rpi5: device tree address received\r\n"
+RATE = b"HomeOS rpi5: counter Hz 54000000\r\n"
+ADVANCED = b"HomeOS rpi5: counter advanced\r\n"
+BOOT = ENTRY + TREE + RATE + ADVANCED
 
 
 class Probe(unittest.TestCase):
@@ -34,7 +39,8 @@ class Probe(unittest.TestCase):
                     self.assertTrue(select.select([proc.stderr], [], [], 3)[0])
                     line = proc.stderr.readline()
                     self.assertTrue(line.startswith(b"ready "), line)
-                    self.assertIn(b"baud=9600 ", line)
+                    baud = self.env.get("PI_SERIAL_BAUD", "9600")
+                    self.assertIn(f"baud={baud} ".encode(), line)
                     for chunk in data:
                         os.write(self.master, chunk)
                     if stop:
@@ -56,6 +62,43 @@ class Probe(unittest.TestCase):
         self.run_capture(1)
         self.run_capture(5, "--append", "--expect=HomeOS", data=[b"other\n"])
         self.assertIn(b"HomeOS 5", self.log.read_bytes())
+
+    def test_pi5_boot(self):
+        self.env["PI_SERIAL_BAUD"] = "115200"
+        for hz in (1000, 54000000, 4294967295):
+            data = b"EEPROM\r\n\r\n" + BOOT.replace(b"54000000", str(hz).encode())
+            with self.subTest(hz=hz):
+                self.assertEqual(self.run_capture(0, "--check-pi5-boot", data=[data[:17], data[17:]]), data)
+                self.assertTrue(self.log.read_bytes().endswith(ADVANCED))
+                self.log.unlink()
+
+    def test_pi5_failed_boot_retains_the_full_window(self):
+        self.env["PI_SERIAL_BAUD"] = "115200"
+        for data in (b"EEPROM\n", ADVANCED, ENTRY, BOOT[:-1], ENTRY + RATE + TREE + ADVANCED,
+                     BOOT.replace(TREE, b"HomeOS rpi5: missing device tree address\r\n"),
+                     BOOT.replace(ADVANCED, b"HomeOS rpi5: counter did not advance\r\n"),
+                     BOOT.replace(TREE, TREE + b"reset\n"), b"prefix " + BOOT, BOOT + BOOT,
+                     BOOT + b"partial", BOOT.replace(b"54000000", b"999"),
+                     BOOT.replace(b"54000000", b"01000"), BOOT.replace(b"54000000", b"4294967296")):
+            with self.subTest(data=data):
+                self.assertEqual(self.run_capture(5, "--check-pi5-boot", data=[data]), data)
+                self.assertTrue(self.log.read_bytes().endswith(data.splitlines(keepends=True)[-1]))
+                self.log.unlink()
+
+    def test_pi5_requires_fresh_capture(self):
+        self.run_capture(2, "--check-pi5-boot")
+        self.env["PI_SERIAL_BAUD"] = "115200"
+        self.run_capture(2, "--check-pi5-boot", "--expect=HomeOS")
+        self.run_capture(2, "--check-pi5-boot", "--append")
+        # Queue an entire previous banner before the reader configures the tty.
+        quiet = termios.tcgetattr(self.slave)
+        quiet[3] &= ~termios.ECHO
+        termios.tcsetattr(self.slave, termios.TCSANOW, quiet)
+        self.original = termios.tcgetattr(self.slave)
+        os.write(self.master, BOOT)
+        self.assertTrue(select.select([self.slave], [], [], 1)[0])
+        self.assertEqual(self.run_capture(5, "--check-pi5-boot"), b"")
+        self.assertEqual(self.log.read_bytes(), b"")
 
     def test_default_output(self):
         (self.root / ".config/homeos/pi.env").unlink()
