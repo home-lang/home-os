@@ -18,6 +18,18 @@ to guest RAM. It is separate from the Pi debug console and the serial media
 below. The [Drone harness](https://github.com/stacksjs/drone/blob/main/docs/raspberry-pi.md#test-the-homeos-heartbeat-receiver-in-qemu)
 checks the guest against a second receiver and rejects any serial output.
 
+The guest links only the [receive module](../kernel/src/drivers/serial/pl011_rx.home)
+of the polling driver. The virt entry sets up its own emulated UART with
+transmit disabled. An empty FIFO preserves partial input. A disabled
+receiver or any data register error ends the session in state 5, clears
+the freshness mask and invalidates the monitor sample. The host exercises
+a serial break inside a frame after establishing all three fresh readings.
+
+The Pi serial image includes the same receive module for the
+[register tests](testing/PI5_E2E.md#check-the-polling-driver-without-a-board).
+Its startup path only prints diagnostics. Keep UART10 dedicated to the
+debug console. This check establishes no physical telemetry link.
+
 The [linked monitor](../apps/telemetry_monitor.home) runs at kernel privilege
 on the same core. This interface provides no process isolation. Its v1 call
 takes eight unsigned 64-bit scalars in x0 through x7 in order, with no device

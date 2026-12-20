@@ -21,7 +21,7 @@ class Polling(unittest.TestCase):
         listing = subprocess.check_output(
             ["llvm-nm", TARGET / "bin/home-kernel.elf"], text=True)
         cls.entries = {line.split()[-1].split("__")[-1]: int(line.split()[0], 16)
-                       for line in listing.splitlines() if " T drivers_serial_pl011__" in line}
+                       for line in listing.splitlines() if " T drivers_serial_pl011" in line}
         cls.image = (TARGET / "boot/kernel_2712.img").read_bytes()
 
     def invoke(self, name, control, flags=0, data=0):
