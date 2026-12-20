@@ -88,6 +88,26 @@ A fixed delay present from the first fix cancels out. Clock drift, host
 scheduling and buffering can all change these measurements. They cannot
 establish sample age or identify where a queue formed.
 
+### Counter frequency on QEMU 10.2.2
+
+The TCG emulator [computes a whole-nanosecond period](https://github.com/qemu/qemu/blob/v10.2.2/target/arm/cpu.c#L1164-L1186)
+and [divides the virtual clock by that period](https://github.com/qemu/qemu/blob/v10.2.2/target/arm/helper.c#L1258-L1262).
+The declared counter frequency alone cannot establish the correspondence
+between guest milliseconds and virtual time.
+
+| Declared frequency | Period used by QEMU | Virtual time for 1,500 guest ms |
+| --- | --- | --- |
+| 54 MHz | 18 ns | 1,458 ms |
+| 62.5 MHz | 16 ns | 1,500 ms |
+| 1 GHz | 1 ns | 1,500 ms |
+
+At 54 MHz the counter therefore advances about 2.88% faster than the
+declaration implies. A gap near the deadline can expire on that guest
+and renew at 62.5 MHz. The receiver expires only after the threshold,
+on its next check. Host writes and guest consumption also differ in time.
+Keep the measured ticks, declared frequencies and deadlines intact in
+replay reports. The table describes this emulator, not a physical Pi clock.
+
 Diagnostics cannot renew a receipt. These offsets are for host tests
 only. No application ABI or board telemetry port has been qualified.
 
