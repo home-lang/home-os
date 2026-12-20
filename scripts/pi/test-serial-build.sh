@@ -42,6 +42,12 @@ grep -Eq 'Machine: +AArch64$' "$root/header"
 grep -Eq 'Entry point address: +0x80000$' "$root/header"
 llvm-objcopy -O binary "$elf" "$root/raw"
 cmp "$root/raw" "$target/boot/kernel_2712.img"
+llvm-objdump -d "$elf" > "$root/disassembly"
+grep -qi CNTFRQ_EL0 "$root/disassembly"
+grep -qi CNTVCT_EL0 "$root/disassembly"
+for message in "counter Hz " "counter advanced" "counter did not advance" "counter frequency below 1000 Hz"; do
+    LC_ALL=C grep -aFq "HomeOS rpi5: $message" "$root/raw"
+done
 cmp "$here/../../rpi5/config.txt" "$target/boot/config.txt"
 reject "$build" rpi5
 grep -q 'Refusing to replace' "$root/rejected.log"

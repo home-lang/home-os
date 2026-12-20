@@ -2,7 +2,8 @@
 
 The serial profile builds a native Home kernel and stages the files for a
 Raspberry Pi 5 Model B boot partition. It uses the dedicated debug UART for an
-early banner and reports whether x0 is nonzero. It never reads memory through
+early banner and reports whether x0 is nonzero, the declared counter frequency
+and a counter progress check. It never reads memory through
 that unbounded address. The serial profile has no Linux or Bun runtime. Physical boot and the serial
 shell are tracked in [#57](https://github.com/home-lang/home-os/issues/57) and
 [#63](https://github.com/home-lang/home-os/issues/63).
@@ -171,18 +172,29 @@ Raspberry Pi 5 loads its firmware from the board's EEPROM.
    with the correct cable to the Pi 5's dedicated three-pin debug connector.
    Open the serial port at 115200 baud, 8 data bits, no parity, one stop bit
    and no flow control.
-3. Start a serial capture before powering on the board. Look for both candidate HomeOS lines below. Firmware text alone
+3. Start a serial capture before powering on the board. Look for the four
+   lines below. The frequency is an example. Firmware text alone
    cannot demonstrate kernel entry. The code assumes the firmware has already
    enabled UART10 transmit at the Model B debug UART address.
 
    ```text
    HomeOS rpi5: EL1 kernel_main reached
    HomeOS rpi5: device tree address received
+   HomeOS rpi5: counter Hz 54000000
+   HomeOS rpi5: counter advanced
    ```
 
 4. Record the Pi board revision, EEPROM version and kernel image digest with the
    serial capture in [#57](https://github.com/home-lang/home-os/issues/57).
-   Include the last firmware output if either line is missing.
+   Include the last firmware output if any line is missing or unexpected.
+
+The decimal frequency comes from CNTFRQ_EL0. Record the actual value.
+The kernel samples CNTVCT_EL0 before and after printing that frequency.
+A value below 1000 Hz falls outside the emulator receiver range. An equal
+or decreasing sample pair reports `counter did not advance` for an in-range
+frequency. Neither test calibrates elapsed time against a reference clock.
+A full UART FIFO for a million consecutive polls ends output immediately.
+The kernel returns to the boot halt loop without enabling telemetry.
 
 Use a suitable power supply and keep a known-good Raspberry Pi OS card
 available to check the board, power and serial connection independently.
