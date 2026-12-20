@@ -73,6 +73,32 @@ must sum to the elapsed ticks since first coverage. Read after the
 terminal state is published. These counts time observed transitions,
 including any delay while the virtual CPU is paused.
 
+### Which readings were missing?
+
+After first full coverage, each incomplete interval contributes ticks
+to exactly one group based on the prior freshness bits. Changes between
+incomplete combinations keep the same gap open. The receiver moves the
+open counts to recovered counts and clears them only when all readings
+are fresh again. On termination the open counts describe the final gap.
+
+| Missing readings | Recovered offset | Open offset |
+| --- | ---: | ---: |
+| Heartbeat | 296 | 352 |
+| Battery | 304 | 360 |
+| Heartbeat and battery | 312 | 368 |
+| Position | 320 | 376 |
+| Heartbeat and position | 328 | 384 |
+| Battery and position | 336 | 392 |
+| All three | 344 | 400 |
+
+Read these little-endian u64 words after termination. The recovered
+column must sum to the ticks at 248. After first full coverage, the
+open column must sum to the end tick at 144 minus the gap start at 240.
+A stop while fully fresh leaves all open counts zero. Older guests used
+these addresses for frame bytes. Always pair the guest and host revisions.
+These groups explain local availability only. Buffered readings can
+still be old at their source.
+
 ### Position timing in the emulator
 
 Only accepted LOCAL_POSITION_NED fixes update these additional little-endian
@@ -88,7 +114,7 @@ duplicates, ambiguous or backward changes and nonfinite vectors.
 | 280 | Largest observed rise, indicating relative lag growth |
 | 288 | Largest observed drop, indicating catch-up |
 
-The frame buffer starts at offset 296. Read the timing values only when
+The frame buffer starts at offset 408. Read the timing values only when
 status is 1, after input has settled or the guest has stopped. Divide each
 value by the counter frequency at 152 for milliseconds. The receiver uses
 integer thousandths of a tick. Each change is 1000 times the local tick
