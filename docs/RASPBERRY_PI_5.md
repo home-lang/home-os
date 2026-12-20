@@ -47,7 +47,7 @@ of the three supported message types enter the decoded count. Each
 mismatched heartbeat enters one category, in that order. The selected
 source is system 1 and component 1. It must report PX4 and a quadrotor.
 An identity change on that source after matching ends the session.
-The final six 64-bit words before the frame buffer measure coverage on
+Six 64-bit words at offsets 208 through 248 measure coverage on
 the guest clock. Offsets 208 and 216 hold the first fully fresh tick
 and the sum of closed fresh intervals. Offsets 224 and 232 hold the
 number and longest duration of recovered gaps. Offset 240 holds the
@@ -59,6 +59,34 @@ A stop while fresh produces a zero terminal gap. All three durations
 must sum to the elapsed ticks since first coverage. Read after the
 terminal state is published. These counts time observed transitions,
 including any delay while the virtual CPU is paused.
+
+### Position timing in the emulator
+
+Only accepted LOCAL_POSITION_NED fixes update these additional little-endian
+u64 words. The receiver compares elapsed guest ticks with the controller's
+unsigned 32-bit boot milliseconds. It accepts forward wrap and excludes
+duplicates, ambiguous or backward changes and nonfinite vectors.
+
+| Offset | Meaning |
+| --- | --- |
+| 256 | 0 until two valid positions, 1 for measured changes, 2 for a timing range error |
+| 264 | Current rise above the lowest earlier or current offset |
+| 272 | Current drop below the highest earlier or current offset |
+| 280 | Largest observed rise, indicating relative lag growth |
+| 288 | Largest observed drop, indicating catch-up |
+
+The frame buffer starts at offset 296. Read the timing values only when
+status is 1, after input has settled or the guest has stopped. Divide each
+value by the counter frequency at 152 for milliseconds. The receiver uses
+integer thousandths of a tick. Each change is 1000 times the local tick
+advance minus the frequency times the source millisecond advance. No
+per-frame time rounding is needed. A regressing counter, a scaled local
+interval or an accumulated rise or drop above 2^63 − 1 invalidates timing
+for the rest of the boot. Reception and heartbeat expiry continue.
+
+A fixed delay present from the first fix cancels out. Clock drift, host
+scheduling and buffering can all change these measurements. They cannot
+establish sample age or identify where a queue formed.
 
 Diagnostics cannot renew a receipt. These offsets are for host tests
 only. No application ABI or board telemetry port has been qualified.
