@@ -521,7 +521,7 @@ pub const TlbShootdownManager = struct {
     /// Global shootdown manager
     var global: TlbShootdownManager = .{
         .generation = atomic.AtomicU64.init(0),
-        .pending_requests = [_]?*TlbShootdownRequest{null} ** 256,
+        .pending_requests = @as([256]?*TlbShootdownRequest, @splat(null)),
         .lock = sync.Spinlock.init(),
     };
 

@@ -181,7 +181,7 @@ pub const XattrStore = struct {
 
     pub fn init() XattrStore {
         return .{
-            .attrs = [_]?Xattr{null} ** 16,
+            .attrs = @as([16]?Xattr, @splat(null)),
             .count = 0,
             .lock = sync.RwLock.init(),
         };
@@ -321,7 +321,7 @@ pub const Acl = struct {
 
     pub fn init() Acl {
         return .{
-            .entries = [_]?AclEntry{null} ** 32,
+            .entries = @as([32]?AclEntry, @splat(null)),
             .count = 0,
             .mask = 0x7, // rwx by default
             .lock = sync.RwLock.init(),
@@ -390,7 +390,7 @@ pub const InodeCache = struct {
 
     pub fn init() InodeCache {
         return .{
-            .entries = [_]?CacheEntry{null} ** 256,
+            .entries = @as([256]?CacheEntry, @splat(null)),
             .lru_head = null,
             .lru_tail = null,
             .hit_count = atomic.AtomicU64.init(0),

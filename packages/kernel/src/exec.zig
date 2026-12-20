@@ -538,7 +538,7 @@ pub fn waitAny(parent: *process.Process) !struct { pid: process.Pid, exit_code: 
 // ============================================================================
 
 test "detect executable format" {
-    const elf_header = ELF_MAGIC ++ [_]u8{ 2, 1, 1 } ++ [_]u8{0} ** 9;
+    const elf_header = ELF_MAGIC ++ [_]u8{ 2, 1, 1 } ++ @as([9]u8, @splat(0));
     const format = detectFormat(&elf_header);
     try Basics.testing.expectEqual(ExecutableFormat.ELF64, format);
 }

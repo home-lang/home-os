@@ -180,7 +180,7 @@ pub const SyscallFuzzer = struct {
             .iterations = atomic.AtomicU64.init(0),
             .crash_count = atomic.AtomicU32.init(0),
             .violation_count = atomic.AtomicU32.init(0),
-            .results = [_]FuzzResult{FuzzResult.init()} ** 1024,
+            .results = @as([1024]FuzzResult, @splat(FuzzResult.init())),
             .result_idx = atomic.AtomicU32.init(0),
             .lock = sync.Spinlock.init(),
         };
@@ -327,7 +327,7 @@ pub const MemoryFuzzer = struct {
     pub fn init() MemoryFuzzer {
         return .{
             .generator = InputGenerator.init(.RANDOM),
-            .allocations = [_]?usize{null} ** 256,
+            .allocations = @as([256]?usize, @splat(null)),
             .allocation_count = 0,
             .lock = sync.Spinlock.init(),
         };
@@ -386,7 +386,7 @@ pub const CoverageMap = struct {
 
     pub fn init() CoverageMap {
         return .{
-            .coverage = [_]u8{0} ** 8192,
+            .coverage = @as([8192]u8, @splat(0)),
             .total_blocks = 8192 * 8,
             .covered_blocks = atomic.AtomicU32.init(0),
             .lock = sync.Spinlock.init(),
@@ -453,7 +453,7 @@ pub const CrashInfo = struct {
         return .{
             .crash_type = .NONE,
             .fault_addr = 0,
-            .input = [_]u8{0} ** 256,
+            .input = @as([256]u8, @splat(0)),
             .input_len = 0,
             .timestamp = 0,
         };
@@ -480,7 +480,7 @@ pub const CrashDetector = struct {
 
     pub fn init() CrashDetector {
         return .{
-            .crashes = [_]CrashInfo{CrashInfo.init()} ** 64,
+            .crashes = @as([64]CrashInfo, @splat(CrashInfo.init())),
             .crash_count = atomic.AtomicU32.init(0),
             .lock = sync.Spinlock.init(),
         };

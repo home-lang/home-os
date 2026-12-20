@@ -95,12 +95,12 @@ pub fn PageTable(comptime EntryType: type) type {
 
         pub fn init() Self {
             return .{
-                .entries = [_]EntryType{Basics.mem.zeroes(EntryType)} ** NUM_ENTRIES,
+                .entries = @as([NUM_ENTRIES]EntryType, @splat(Basics.mem.zeroes(EntryType))),
             };
         }
 
         pub fn clear(self: *Self) void {
-            self.entries = [_]EntryType{Basics.mem.zeroes(EntryType)} ** NUM_ENTRIES;
+            self.entries = @as([NUM_ENTRIES]EntryType, @splat(Basics.mem.zeroes(EntryType)));
         }
 
         pub fn getEntry(self: *Self, index: usize) *EntryType {
@@ -639,7 +639,7 @@ pub const PageRefCount = struct {
     /// Global reference count table
     /// In production, this should be a proper hash map
     /// For now, we use a simplified array-based approach
-    var ref_counts: [4096]atomic.AtomicU32 = [_]atomic.AtomicU32{atomic.AtomicU32.init(0)} ** 4096;
+    var ref_counts: [4096]atomic.AtomicU32 = @as([4096]atomic.AtomicU32, @splat(atomic.AtomicU32.init(0)));
     var ref_counts_initialized: bool = false;
 
     pub fn init() void {

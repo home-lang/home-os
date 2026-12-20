@@ -50,7 +50,7 @@ pub const EntropyPool = struct {
 
     pub fn init() EntropyPool {
         var pool: EntropyPool = undefined;
-        pool.pool = [_]u8{0} ** POOL_SIZE;
+        pool.pool = @as([POOL_SIZE]u8, @splat(0));
         pool.pool_pos = atomic.AtomicU32.init(0);
         pool.entropy_count = atomic.AtomicU32.init(0);
         pool.lock = sync.Spinlock.init();

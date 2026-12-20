@@ -48,7 +48,7 @@ pub const IommuDomain = struct {
     pub fn init(id: u32) IommuDomain {
         return .{
             .id = id,
-            .mappings = [_]?DmaMapping{null} ** 256,
+            .mappings = @as([256]?DmaMapping, @splat(null)),
             .mapping_count = atomic.AtomicU32.init(0),
             .lock = sync.RwLock.init(),
             .strict = atomic.AtomicBool.init(true),
@@ -140,7 +140,7 @@ pub const Iommu = struct {
 
     pub fn init() Iommu {
         return .{
-            .domains = [_]?IommuDomain{null} ** 16,
+            .domains = @as([16]?IommuDomain, @splat(null)),
             .domain_count = atomic.AtomicU32.init(0),
             .enabled = atomic.AtomicBool.init(false),
             .lock = sync.RwLock.init(),

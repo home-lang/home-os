@@ -278,7 +278,7 @@ pub const IoApic = struct {
 
 const MAX_IOAPICS = 8;
 
-var ioapics: [MAX_IOAPICS]?IoApic = [_]?IoApic{null} ** MAX_IOAPICS;
+var ioapics: [MAX_IOAPICS]?IoApic = @as([MAX_IOAPICS]?IoApic, @splat(null));
 var ioapic_count: usize = 0;
 var ioapic_lock = sync.Spinlock.init();
 

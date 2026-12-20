@@ -160,7 +160,7 @@ pub const FilterChain = struct {
 
     pub fn init(default_action: Action) FilterChain {
         return .{
-            .rules = [_]?FilterRule{null} ** MAX_RULES,
+            .rules = @as([MAX_RULES]?FilterRule, @splat(null)),
             .count = 0,
             .default_action = default_action,
             .lock = sync.RwLock.init(),

@@ -106,9 +106,9 @@ pub const SecurityContext = struct {
 
     pub fn init() SecurityContext {
         var ctx: SecurityContext = undefined;
-        ctx.user = [_]u8{0} ** 32;
-        ctx.role = [_]u8{0} ** 32;
-        ctx.domain = [_]u8{0} ** 32;
+        ctx.user = @as([32]u8, @splat(0));
+        ctx.role = @as([32]u8, @splat(0));
+        ctx.domain = @as([32]u8, @splat(0));
         ctx.level = 0;
         ctx.categories = 0;
 
@@ -232,7 +232,7 @@ pub const Avc = struct {
 
     pub fn init() Avc {
         return .{
-            .cache = [_]?AvcEntry{null} ** 256,
+            .cache = @as([256]?AvcEntry, @splat(null)),
             .cache_size = atomic.AtomicU32.init(0),
             .hit_count = atomic.AtomicU64.init(0),
             .miss_count = atomic.AtomicU64.init(0),
@@ -299,8 +299,8 @@ pub const TeRule = struct {
 
     pub fn init(source: []const u8, target: []const u8, class: ObjectClass, allowed: AccessVector) TeRule {
         var rule: TeRule = undefined;
-        rule.source_type = [_]u8{0} ** 32;
-        rule.target_type = [_]u8{0} ** 32;
+        rule.source_type = @as([32]u8, @splat(0));
+        rule.target_type = @as([32]u8, @splat(0));
         rule.class = class;
         rule.allowed = allowed;
 
@@ -332,7 +332,7 @@ pub const TypeEnforcement = struct {
 
     pub fn init() TypeEnforcement {
         return .{
-            .rules = [_]?TeRule{null} ** 1024,
+            .rules = @as([1024]?TeRule, @splat(null)),
             .rule_count = atomic.AtomicU32.init(0),
             .lock = sync.RwLock.init(),
         };
@@ -402,7 +402,7 @@ pub const PathRule = struct {
         }
 
         var rule: PathRule = undefined;
-        rule.path = [_]u8{0} ** 256;
+        rule.path = @as([256]u8, @splat(0));
         rule.path_len = path.len;
         rule.access = access;
 
@@ -438,10 +438,10 @@ pub const Profile = struct {
         }
 
         var profile: Profile = undefined;
-        profile.name = [_]u8{0} ** 64;
+        profile.name = @as([64]u8, @splat(0));
         profile.name_len = name.len;
         profile.mode = mode;
-        profile.path_rules = [_]?PathRule{null} ** 128;
+        profile.path_rules = @as([128]?PathRule, @splat(null));
         profile.rule_count = 0;
         profile.lock = sync.RwLock.init();
 

@@ -35,10 +35,10 @@ pub const ModuleSignature = struct {
     pub fn init(algorithm: SignatureAlgorithm) ModuleSignature {
         return .{
             .algorithm = algorithm,
-            .key_id = [_]u8{0} ** 32,
-            .signature = [_]u8{0} ** 512,
+            .key_id = @as([32]u8, @splat(0)),
+            .signature = @as([512]u8, @splat(0)),
             .signature_len = 0,
-            .module_hash = [_]u8{0} ** 64,
+            .module_hash = @as([64]u8, @splat(0)),
             .hash_len = 32, // SHA-256
         };
     }
@@ -122,10 +122,10 @@ pub const PublicKey = struct {
 
         var key: PublicKey = undefined;
         key.algorithm = algorithm;
-        key.key_id = [_]u8{0} ** 32;
-        key.key_data = [_]u8{0} ** 512;
+        key.key_id = @as([32]u8, @splat(0));
+        key.key_data = @as([512]u8, @splat(0));
         key.key_len = 0;
-        key.description = [_]u8{0} ** 64;
+        key.description = @as([64]u8, @splat(0));
         key.desc_len = description.len;
         key.trusted = false;
 
@@ -163,7 +163,7 @@ pub const PublicKeyRing = struct {
 
     pub fn init() PublicKeyRing {
         return .{
-            .keys = [_]?PublicKey{null} ** 16,
+            .keys = @as([16]?PublicKey, @splat(null)),
             .key_count = atomic.AtomicU32.init(0),
             .lock = sync.RwLock.init(),
         };
@@ -376,10 +376,10 @@ pub const TrustedModule = struct {
         }
 
         var module: TrustedModule = undefined;
-        module.name = [_]u8{0} ** 64;
+        module.name = @as([64]u8, @splat(0));
         module.name_len = name.len;
-        module.hash = [_]u8{0} ** 32;
-        module.key_id = [_]u8{0} ** 32;
+        module.hash = @as([32]u8, @splat(0));
+        module.key_id = @as([32]u8, @splat(0));
 
         @memcpy(module.name[0..name.len], name);
 
@@ -397,7 +397,7 @@ pub const TrustStore = struct {
 
     pub fn init() TrustStore {
         return .{
-            .modules = [_]?TrustedModule{null} ** 256,
+            .modules = @as([256]?TrustedModule, @splat(null)),
             .module_count = atomic.AtomicU32.init(0),
             .lock = sync.RwLock.init(),
         };
@@ -530,7 +530,7 @@ test "trust store" {
 
     try store.addModule(module);
 
-    var check_hash = [_]u8{0} ** 32;
+    var check_hash = @as([32]u8, @splat(0));
     check_hash[0] = 0x42;
 
     try Basics.testing.expect(store.isTrusted("test_module", &check_hash));

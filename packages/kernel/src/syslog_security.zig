@@ -27,11 +27,11 @@ pub const LogEntry = struct {
 
         var entry: LogEntry = undefined;
         entry.level = level;
-        entry.message = [_]u8{0} ** 256;
+        entry.message = @as([256]u8, @splat(0));
         entry.msg_len = message.len;
         entry.timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
         entry.sequence = sequence;
-        entry.hmac = [_]u8{0} ** 32;
+        entry.hmac = @as([32]u8, @splat(0));
 
         @memcpy(entry.message[0..message.len], message);
 
@@ -94,7 +94,7 @@ pub const SecureLog = struct {
 
     pub fn init() SecureLog {
         return .{
-            .entries = [_]?LogEntry{null} ** 1024,
+            .entries = @as([1024]?LogEntry, @splat(null)),
             .index = atomic.AtomicU32.init(0),
             .sequence = atomic.AtomicU64.init(0),
             .lock = sync.Spinlock.init(),

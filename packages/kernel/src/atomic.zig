@@ -434,7 +434,7 @@ pub fn AtomicBitset(comptime size: usize) type {
 
         pub fn init() Self {
             return .{
-                .words = [_]Atomic(WordType){Atomic(WordType).init(0)} ** NUM_WORDS,
+                .words = @as([NUM_WORDS]Atomic(WordType), @splat(Atomic(WordType).init(0))),
             };
         }
 

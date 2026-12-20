@@ -458,7 +458,7 @@ test "W^X enforcement in segment loading" {
     var page_mapper = paging.PageMapper.init(testing.allocator) catch return;
     defer page_mapper.deinit();
 
-    const dummy_data = [_]u8{0} ** 0x1000;
+    const dummy_data = @as([0x1000]u8, @splat(0));
 
     const result = SegmentLoader.loadSegment(
         &page_mapper,

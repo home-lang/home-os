@@ -35,7 +35,7 @@ const PageFlags = packed struct(u64) {
 
 const PageRefCount = struct {
     const COW_BIT: u3 = 0x1;
-    var ref_counts: [4096]u32 = [_]u32{0} ** 4096;
+    var ref_counts: [4096]u32 = @as([4096]u32, @splat(0));
 
     fn getIndex(phys_addr: u64) usize {
         const page_num = phys_addr >> 12;
@@ -394,7 +394,7 @@ fn testTableSize(expect: *testing.ModernTest.Expect) !void {
 }
 
 fn testTableInit(expect: *testing.ModernTest.Expect) !void {
-    const table: [512]u64 = [_]u64{0} ** 512;
+    const table: [512]u64 = @as([512]u64, @splat(0));
 
     var all_zero = true;
     for (table) |entry| {

@@ -278,7 +278,7 @@ pub const Idt = struct {
     /// Initialize IDT with all entries set to default handler
     pub fn init() Idt {
         var idt = Idt{
-            .entries = [_]IdtEntry{Basics.mem.zeroes(IdtEntry)} ** NUM_ENTRIES,
+            .entries = @as([NUM_ENTRIES]IdtEntry, @splat(Basics.mem.zeroes(IdtEntry))),
             .pointer = undefined,
         };
 
@@ -663,7 +663,7 @@ pub const InterruptManager = struct {
     pub fn init() InterruptManager {
         return .{
             .idt = Idt.init(),
-            .handlers = [_]?IrqHandler{null} ** 256,
+            .handlers = @as([256]?IrqHandler, @splat(null)),
         };
     }
 
@@ -720,7 +720,7 @@ pub const InterruptStats = struct {
 
     pub fn init() InterruptStats {
         return .{
-            .counts = [_]u64{0} ** 256,
+            .counts = @as([256]u64, @splat(0)),
             .total = 0,
         };
     }
@@ -735,7 +735,7 @@ pub const InterruptStats = struct {
     }
 
     pub fn reset(self: *InterruptStats) void {
-        self.counts = [_]u64{0} ** 256;
+        self.counts = @as([256]u64, @splat(0));
         self.total = 0;
     }
 };

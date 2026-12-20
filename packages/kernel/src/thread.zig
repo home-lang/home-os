@@ -70,7 +70,7 @@ pub const Tls = struct {
 
     pub fn init() Tls {
         return .{
-            .data = [_]u8{0} ** TLS_SIZE,
+            .data = @as([TLS_SIZE]u8, @splat(0)),
         };
     }
 

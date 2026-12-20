@@ -100,7 +100,7 @@ pub const SmpContext = struct {
 
     pub fn init(allocator: Basics.Allocator) SmpContext {
         return .{
-            .per_cpu_data = [_]?PerCpuData{null} ** MAX_CPUS,
+            .per_cpu_data = @as([MAX_CPUS]?PerCpuData, @splat(null)),
             .cpu_count = atomic.AtomicUsize.init(0),
             .online_count = atomic.AtomicUsize.init(0),
             .bsp_id = 0,

@@ -58,7 +58,7 @@ pub const ShadowMemory = struct {
 
     pub fn init() ShadowMemory {
         return .{
-            .shadow = [_]u8{0} ** SHADOW_SIZE,
+            .shadow = @as([SHADOW_SIZE]u8, @splat(0)),
             .lock = sync.Spinlock.init(),
             .enabled = atomic.AtomicBool.init(true),
             .detection_count = atomic.AtomicU64.init(0),
@@ -191,7 +191,7 @@ pub const AllocationInfo = struct {
             .addr = addr,
             .size = size,
             .timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
-            .stack = [_]usize{0} ** 4,
+            .stack = @as([4]usize, @splat(0)),
             .freed = false,
         };
     }
@@ -209,7 +209,7 @@ pub const AllocationTracker = struct {
 
     pub fn init() AllocationTracker {
         return .{
-            .allocations = [_]?AllocationInfo{null} ** 1024,
+            .allocations = @as([1024]?AllocationInfo, @splat(null)),
             .allocation_count = atomic.AtomicU32.init(0),
             .free_count = atomic.AtomicU32.init(0),
             .lock = sync.Spinlock.init(),
@@ -347,7 +347,7 @@ pub const StackProtector = struct {
 
     pub fn init(shadow: *ShadowMemory) StackProtector {
         return .{
-            .frames = [_]?StackFrame{null} ** 64,
+            .frames = @as([64]?StackFrame, @splat(null)),
             .frame_count = 0,
             .shadow = shadow,
             .lock = sync.Spinlock.init(),

@@ -324,7 +324,7 @@ test "constant time comparison" {
 }
 
 test "memory poisoning" {
-    var data = [_]u8{0} ** 10;
+    var data = @as([10]u8, @splat(0));
 
     poisonMemory(&data, 10);
 

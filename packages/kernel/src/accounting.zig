@@ -319,7 +319,7 @@ pub const ResourceQuota = struct {
 
 const MAX_UIDS = 1024;
 
-var uid_quotas: [MAX_UIDS]?ResourceQuota = [_]?ResourceQuota{null} ** MAX_UIDS;
+var uid_quotas: [MAX_UIDS]?ResourceQuota = @as([MAX_UIDS]?ResourceQuota, @splat(null));
 var quota_lock = sync.RwLock.init();
 
 /// Set quota for UID

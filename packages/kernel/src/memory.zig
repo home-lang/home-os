@@ -352,7 +352,7 @@ pub const BuddyAllocator = struct {
 
     pub fn init(base: usize, size: usize) @This() {
         return .{
-            .free_lists = [_]?*Block{null} ** MAX_ORDER,
+            .free_lists = @as([MAX_ORDER]?*Block, @splat(null)),
             .base_address = base,
             .total_size = size,
             .lock = sync.Spinlock.init(),

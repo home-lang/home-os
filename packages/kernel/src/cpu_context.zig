@@ -194,7 +194,7 @@ pub const FpuState = extern struct {
     data: [512]u8 align(16),
 
     pub fn init() FpuState {
-        return .{ .data = [_]u8{0} ** 512 };
+        return .{ .data = @as([512]u8, @splat(0)) };
     }
 
     /// Save FPU state

@@ -58,7 +58,7 @@ pub const SeccompFilter = struct {
     pub fn init(mode: SeccompMode) SeccompFilter {
         var filter = SeccompFilter{
             .mode = mode,
-            .whitelist = [_]bool{false} ** 64,
+            .whitelist = @as([64]bool, @splat(false)),
             .default_action = .SECCOMP_RET_KILL_THREAD,
             .locked = false,
         };

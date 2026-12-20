@@ -298,7 +298,7 @@ pub const MessageQueue = struct {
 
 const MAX_QUEUES = 256;
 
-var mqueue_registry: [MAX_QUEUES]?*MessageQueue = [_]?*MessageQueue{null} ** MAX_QUEUES;
+var mqueue_registry: [MAX_QUEUES]?*MessageQueue = @as([MAX_QUEUES]?*MessageQueue, @splat(null));
 var mqueue_lock = sync.SpinLock.init();
 
 /// Open or create a message queue
@@ -389,7 +389,7 @@ pub fn mqUnlink(name: []const u8) !void {
 // ============================================================================
 
 const MAX_MQ_FDS = 1024;
-var mq_fd_map: [MAX_MQ_FDS]?*MessageQueue = [_]?*MessageQueue{null} ** MAX_MQ_FDS;
+var mq_fd_map: [MAX_MQ_FDS]?*MessageQueue = @as([MAX_MQ_FDS]?*MessageQueue, @splat(null));
 var mq_fd_lock = sync.SpinLock.init();
 var next_mq_fd = atomic.AtomicI32.init(1000); // Start at 1000 to avoid conflicts
 

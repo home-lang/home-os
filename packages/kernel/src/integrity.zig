@@ -15,7 +15,7 @@ pub const Hash = struct {
     bytes: [HASH_SIZE]u8,
 
     pub fn init() Hash {
-        return .{ .bytes = [_]u8{0} ** HASH_SIZE };
+        return .{ .bytes = @as([HASH_SIZE]u8, @splat(0)) };
     }
 
     pub fn equal(self: *const Hash, other: *const Hash) bool {
@@ -113,7 +113,7 @@ pub const IntegrityDB = struct {
 
     pub fn init() IntegrityDB {
         return .{
-            .records = [_]?IntegrityRecord{null} ** MAX_MONITORED_FILES,
+            .records = @as([MAX_MONITORED_FILES]?IntegrityRecord, @splat(null)),
             .count = 0,
             .lock = sync.RwLock.init(),
         };

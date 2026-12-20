@@ -148,7 +148,7 @@ pub const CpuScheduler = struct {
             .current = null,
             .idle_thread = null,
             .run_queues = undefined,
-            .priority_bitmap = [_]u64{0} ** 4,
+            .priority_bitmap = @as([4]u64, @splat(0)),
             .lock = sync.IrqSpinlock.init(),
             .total_switches = atomic.AtomicU64.init(0),
             .total_ticks = atomic.AtomicU64.init(0),
@@ -389,7 +389,7 @@ pub const CpuScheduler = struct {
 
 const MAX_CPUS = 256;
 
-var cpu_schedulers: [MAX_CPUS]?CpuScheduler = [_]?CpuScheduler{null} ** MAX_CPUS;
+var cpu_schedulers: [MAX_CPUS]?CpuScheduler = @as([MAX_CPUS]?CpuScheduler, @splat(null));
 var num_cpus: atomic.AtomicU8 = atomic.AtomicU8.init(0);
 var scheduler_lock = sync.Spinlock.init();
 

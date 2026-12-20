@@ -35,7 +35,7 @@ pub const CpuSample = struct {
     pub fn init(ip: u64, cpu: u8) CpuSample {
         return .{
             .instruction_pointer = ip,
-            .stack_trace = [_]u64{0} ** 16,
+            .stack_trace = @as([16]u64, @splat(0)),
             .stack_depth = 0,
             .cpu_id = cpu,
             .process_id = 0,
@@ -149,7 +149,7 @@ pub const MemoryAllocation = struct {
             .address = addr,
             .size = size,
             .timestamp = timer.getTimeNs(),
-            .stack_trace = [_]u64{0} ** 8,
+            .stack_trace = @as([8]u64, @splat(0)),
             .stack_depth = 0,
         };
     }
@@ -269,7 +269,7 @@ pub const LockContention = struct {
             .wait_time_ns = 0,
             .hold_time_ns = 0,
             .contention_count = 0,
-            .stack_trace = [_]u64{0} ** 8,
+            .stack_trace = @as([8]u64, @splat(0)),
             .stack_depth = 0,
         };
     }

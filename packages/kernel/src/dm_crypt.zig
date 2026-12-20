@@ -52,7 +52,7 @@ pub const EncryptionKey = struct {
         };
 
         var key: EncryptionKey = undefined;
-        key.key_material = [_]u8{0} ** 64;
+        key.key_material = @as([64]u8, @splat(0));
         key.key_size = key_size;
         key.cipher = cipher;
         key.generation_time = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
@@ -317,9 +317,9 @@ pub const KeySlot = struct {
         return .{
             .slot = slot,
             .active = false,
-            .salt = [_]u8{0} ** 32,
+            .salt = @as([32]u8, @splat(0)),
             .iterations = 100000, // Default PBKDF2 iterations
-            .encrypted_master_key = [_]u8{0} ** 64,
+            .encrypted_master_key = @as([64]u8, @splat(0)),
             .hash = .SHA256,
         };
     }
@@ -516,7 +516,7 @@ test "block cipher encrypt/decrypt" {
     var cipher = BlockCipher.init(.AES_256_XTS);
     cipher.key.generate();
 
-    const plaintext = [_]u8{0x42} ** 4096;
+    const plaintext = @as([4096]u8, @splat(0x42));
     var ciphertext: [4096]u8 = undefined;
     var decrypted: [4096]u8 = undefined;
 
@@ -535,7 +535,7 @@ test "encrypted device operations" {
     try device.open(key);
     try Basics.testing.expect(device.opened.load(.Acquire));
 
-    const plaintext = [_]u8{0x55} ** 4096;
+    const plaintext = @as([4096]u8, @splat(0x55));
     var ciphertext: [4096]u8 = undefined;
     var decrypted: [4096]u8 = undefined;
 

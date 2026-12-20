@@ -383,7 +383,7 @@ pub const SyscallTable = struct {
 
     pub fn init() SyscallTable {
         return .{
-            .handlers = [_]?SyscallHandler{null} ** MAX_SYSCALLS,
+            .handlers = @as([MAX_SYSCALLS]?SyscallHandler, @splat(null)),
         };
     }
 

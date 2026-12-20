@@ -45,7 +45,7 @@ pub const Pcr = struct {
     pub fn init(index: u8, hash_size: usize) Pcr {
         return .{
             .index = index,
-            .value = [_]u8{0} ** 64,
+            .value = @as([64]u8, @splat(0)),
             .value_len = hash_size,
             .extend_count = atomic.AtomicU64.init(0),
             .lock = sync.Spinlock.init(),
@@ -278,12 +278,12 @@ pub const Quote = struct {
 
     pub fn init() Quote {
         return .{
-            .nonce = [_]u8{0} ** 32,
+            .nonce = @as([32]u8, @splat(0)),
             .nonce_len = 0,
-            .pcr_indices = [_]u8{0} ** 24,
-            .pcr_values = [_][64]u8{[_]u8{0} ** 64} ** 24,
+            .pcr_indices = @as([24]u8, @splat(0)),
+            .pcr_values = @as([24][64]u8, @splat(@as([64]u8, @splat(0)))),
             .pcr_count = 0,
-            .signature = [_]u8{0} ** 256,
+            .signature = @as([256]u8, @splat(0)),
             .signature_len = 0,
             .timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
         };
@@ -350,10 +350,10 @@ pub const SealedData = struct {
 
     pub fn init() SealedData {
         return .{
-            .pcr_selection = [_]u8{0} ** 24,
+            .pcr_selection = @as([24]u8, @splat(0)),
             .pcr_count = 0,
-            .expected_pcr_values = [_][64]u8{[_]u8{0} ** 64} ** 24,
-            .encrypted_data = [_]u8{0} ** 1024,
+            .expected_pcr_values = @as([24][64]u8, @splat(@as([64]u8, @splat(0)))),
+            .encrypted_data = @as([1024]u8, @splat(0)),
             .data_len = 0,
         };
     }

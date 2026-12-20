@@ -99,7 +99,7 @@ pub const FileLockTable = struct {
 
     pub fn init() FileLockTable {
         return .{
-            .locks = [_]?FileLock{null} ** MAX_LOCKS_PER_FILE,
+            .locks = @as([MAX_LOCKS_PER_FILE]?FileLock, @splat(null)),
             .count = 0,
             .lock = sync.Spinlock.init(),
         };
@@ -197,7 +197,7 @@ const LockedFile = struct {
     lock_table: FileLockTable,
 };
 
-var locked_files: [MAX_LOCKED_FILES]?LockedFile = [_]?LockedFile{null} ** MAX_LOCKED_FILES;
+var locked_files: [MAX_LOCKED_FILES]?LockedFile = @as([MAX_LOCKED_FILES]?LockedFile, @splat(null));
 var global_lock = sync.RwLock.init();
 
 /// Get or create lock table for a file

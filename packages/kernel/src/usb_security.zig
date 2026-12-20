@@ -42,7 +42,7 @@ pub const UsbDevice = struct {
             .vendor_id = vendor_id,
             .product_id = product_id,
             .device_class = device_class,
-            .serial = [_]u8{0} ** 64,
+            .serial = @as([64]u8, @splat(0)),
             .serial_len = 0,
             .authorized = atomic.AtomicBool.init(false),
             .trusted = false,
@@ -88,7 +88,7 @@ pub const UsbAuthority = struct {
     pub fn init(policy: AuthorizationPolicy) UsbAuthority {
         return .{
             .policy = atomic.AtomicU8.init(@intFromEnum(policy)),
-            .allowed_devices = [_]?UsbDevice{null} ** 64,
+            .allowed_devices = @as([64]?UsbDevice, @splat(null)),
             .device_count = atomic.AtomicU32.init(0),
             .lock = sync.RwLock.init(),
             .block_hid = atomic.AtomicBool.init(false),
