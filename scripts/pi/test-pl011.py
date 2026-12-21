@@ -27,25 +27,27 @@ class Polling(unittest.TestCase):
                             if line.endswith(" halt_forever")), 16)
         cls.image = (TARGET / "boot/kernel_2712.img").read_bytes()
 
-    def invoke(self, name, control, flags=0, data=0):
+    def invoke(self, name, control, flags=0, data=0, raw=0, during_read=0, arg=UART):
         cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         cpu.mem_map(RETURN, 0x10000)
         cpu.mem_map(0x80000, (len(self.image) + 4095) & ~4095)
         cpu.mem_write(0x80000, self.image)
         cpu.mem_map(UART, 4096)
-        for offset, value in [(0x30, control), (0x18, flags), (0, data)]:
+        for offset, value in [(0x30, control), (0x18, flags), (0x3c, raw), (0, data)]:
             cpu.mem_write(UART + offset, struct.pack("<I", value))
         events = []
 
         def access(cpu, kind, address, size, value, context):
             self.assertEqual(size, 4)
+            if kind == UC_MEM_READ and address == UART and during_read:
+                cpu.mem_write(UART + 0x3c, struct.pack("<I", during_read))
             events.append(address - UART if kind == UC_MEM_READ else ("write", address - UART, value))
 
         cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, access,
                      begin=UART, end=UART + 4095)
         cpu.reg_write(UC_ARM64_REG_SP, 0x80000)
         cpu.reg_write(UC_ARM64_REG_LR, RETURN)
-        cpu.reg_write(UC_ARM64_REG_X0, UART)
+        cpu.reg_write(UC_ARM64_REG_X0, arg)
         cpu.reg_write(UC_ARM64_REG_X1, data)
         cpu.emu_start(self.entries[name], RETURN, count=2000)
         self.assertEqual(cpu.reg_read(UC_ARM64_REG_PC), RETURN)
@@ -101,14 +103,39 @@ class Polling(unittest.TestCase):
         for control in (0, 1, 0x101, 0x200, 0x281, 0x381):
             self.assertEqual(self.invoke("pl011_try_getc", control), (0x2000, [0x30]))
 
+    def test_fault_summary_excludes_received_octet(self):
+        for word, code in [(0, 0), (255, 0), (0x1000, 0), (0x2000, 0x20)]:
+            self.assertEqual(self.invoke("pl011_rx_fault", 0, arg=word), (code, []))
+        for bits in range(1, 16):
+            for byte in (0, 0x7f, 0xff):
+                self.assertEqual(self.invoke("pl011_rx_fault", 0, arg=(bits << 8) | byte),
+                                 (0x10 | bits, []))
+            self.assertEqual(self.invoke("pl011_rx_fault", 0, arg=0x3000 | (bits << 7)),
+                             (0x30 | bits, []))
+
+    def test_pending_line_fault_precedes_empty_flag_and_data(self):
+        for raw in (0x80, 0x100, 0x200, 0x400, 0x7ff):
+            for flags in (0, 16):
+                with self.subTest(raw=raw, flags=flags):
+                    self.assertEqual(self.invoke("pl011_try_getc", 0x201, flags, 65, raw),
+                                     (0x3000 | (raw & 0x780), [0x30, 0x3c]))
+
+    def test_overrun_during_read_invalidates_byte(self):
+        self.assertEqual(self.invoke("pl011_try_getc", 0x201, data=65, during_read=0x400),
+                         (0x3400, [0x30, 0x3c, 0x18, 0, 0x3c]))
+
+    def test_unrelated_raw_interrupts_do_not_hide_data(self):
+        self.assertEqual(self.invoke("pl011_try_getc", 0x201, data=65, raw=0x7f),
+                         (65, [0x30, 0x3c, 0x18, 0, 0x3c]))
+
     def test_empty(self):
-        self.assertEqual(self.invoke("pl011_try_getc", 0x201, 16), (0x1000, [0x30, 0x18]))
+        self.assertEqual(self.invoke("pl011_try_getc", 0x201, 16), (0x1000, [0x30, 0x3c, 0x18]))
 
     def test_byte_and_error_bits(self):
         for word in (0, 0x7f, 0xff, 0x101, 0x202, 0x404, 0x808, 0xfff):
             with self.subTest(word=word):
                 self.assertEqual(self.invoke("pl011_try_getc", 0x301, 32, 0xfffff000 | word),
-                                 (word, [0x30, 0x18, 0]))
+                                 (word, [0x30, 0x3c, 0x18, 0, 0x3c]))
 
     def test_transmit(self):
         for control in (0, 1, 0x100, 0x201):

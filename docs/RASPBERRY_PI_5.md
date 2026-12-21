@@ -114,7 +114,7 @@ duplicates, ambiguous or backward changes and nonfinite vectors.
 | 280 | Largest observed rise, indicating relative lag growth |
 | 288 | Largest observed drop, indicating catch-up |
 
-The frame buffer starts at offset 408. Read the timing values only when
+The frame buffer starts at offset 416. Read the timing values only when
 status is 1, after input has settled or the guest has stopped. Divide each
 value by the counter frequency at 152 for milliseconds. The receiver uses
 integer thousandths of a tick. Each change is 1000 times the local tick
@@ -126,6 +126,32 @@ for the rest of the boot. Reception and heartbeat expiry continue.
 A fixed delay present from the first fix cancels out. Clock drift, host
 scheduling and buffering can all change these measurements. They cannot
 establish sample age or identify where a queue formed.
+
+### Distinguish a receive error from silence
+
+In the virt guest, read the 64-bit word at offset 408 after terminal
+state 5. Zero means no UART fault was recorded. The upper nibble of
+the code identifies its source. The lower nibble uses bits 3 through
+0 for overrun, break, parity and framing errors respectively.
+
+| Code | Observation |
+| --- | --- |
+| 0x11 to 0x1f | UARTDR error flags, excluding the received octet |
+| 0x20 | Receiver disabled or internal loopback selected |
+| 0x31 to 0x3f | UARTRIS line error flags |
+
+The poll checks [raw status bits 10 through 7](https://github.com/torvalds/linux/blob/master/include/linux/amba/serial.h)
+before testing the empty flag and again after reading data. Pending
+errors stop the poll before the data read. Errors observed on the
+second check discard the word, even when its own flags were clear.
+Neither check acknowledges interrupts or clears errors. A raw fault
+describes the link and cannot identify the affected byte. A fault
+after the final check can only be observed on a subsequent poll.
+
+Run `python3 -B scripts/pi/test-pl011.py` with Unicorn 2.1.4, LLVM tools
+and the same PROJECT_BUILD_DIR as the serial build. The test instruments
+the compiled driver at the Pi debug address. The serial boot entry only
+reports control state. It never polls for aircraft data.
 
 ### Counter frequency on QEMU 10.2.2
 
