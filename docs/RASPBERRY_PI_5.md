@@ -135,8 +135,9 @@ no eligible frame. Earlier builds used this offset for frame bytes. Pair
 the reader with the matching guest. The 280-byte buffer now starts at 424
 and its 280 first-read timestamps start at 704 within the 4 KiB test page.
 
-The receiver checks the time from reading a candidate's first byte to
-decoding its complete envelope. It checks valid checksums for system 1,
+The receiver measures from the start of the poll for a candidate's
+first byte through the return of the final poll that enables decoding.
+The span includes a stall inside either poll. It checks valid checksums for system 1,
 component 1 heartbeats and, after a match, battery and local position
 messages. When resynchronizing after a damaged envelope, the retained
 bytes keep their own timestamps. A span greater than one counter second
@@ -144,6 +145,22 @@ ends reception in state 5, with the span at 416 and zero UART error at
 408. The delayed frame cannot refresh the monitor. The independent
 heartbeat deadline still applies. The test cannot bound time before a
 byte was read, including any complete frame waiting in the UART.
+
+A valid data read gets a second counter sample after the poll. The receiver
+uses that tick for the receipt and checks the previous heartbeat deadline
+again before decoding. If the gap exceeds 1.5 seconds the session expires
+in state 3. The consumed byte at offset 8 counts toward the total, but the
+previous receipt, sequence and accepted count stay unchanged. A UART fault
+reported by the poll still takes precedence and ends reception in state 5.
+
+Run `python3 -B scripts/pi/test-virt-receipts.py path/to/kernel.elf`
+against the linked virt heartbeat image using Unicorn 2.1.4, LLVM nm and
+objcopy. The Drone harness can run this on its guest ELF when
+`HOMEOS_TEST_PYTHON` names that interpreter. The test advances the emulated
+counter during the final data read at 54 MHz, 62.5 MHz and 1,000,000,001 Hz.
+It checks equality and one tick past the frame and session limits. These
+are instruction-level tests. They cannot measure physical UART latency,
+CPU ordering on a board or the upstream age of a queued frame.
 
 ### Distinguish a receive error from silence
 
