@@ -114,7 +114,7 @@ duplicates, ambiguous or backward changes and nonfinite vectors.
 | 280 | Largest observed rise, indicating relative lag growth |
 | 288 | Largest observed drop, indicating catch-up |
 
-The frame buffer starts at offset 416. Read the timing values only when
+Read the position timing values only when
 status is 1, after input has settled or the guest has stopped. Divide each
 value by the counter frequency at 152 for milliseconds. The receiver uses
 integer thousandths of a tick. Each change is 1000 times the local tick
@@ -126,6 +126,24 @@ for the rest of the boot. Reception and heartbeat expiry continue.
 A fixed delay present from the first fix cancels out. Clock drift, host
 scheduling and buffering can all change these measurements. They cannot
 establish sample age or identify where a queue formed.
+
+### Check time spent assembling a frame
+
+In the virt guest, offset 416 stores the longest local frame span in raw
+counter ticks. Divide by the frequency at 152 for seconds. Zero can mean
+no eligible frame. Earlier builds used this offset for frame bytes. Pair
+the reader with the matching guest. The 280-byte buffer now starts at 424
+and its 280 first-read timestamps start at 704 within the 4 KiB test page.
+
+The receiver checks the time from reading a candidate's first byte to
+decoding its complete envelope. It checks valid checksums for system 1,
+component 1 heartbeats and, after a match, battery and local position
+messages. When resynchronizing after a damaged envelope, the retained
+bytes keep their own timestamps. A span greater than one counter second
+ends reception in state 5, with the span at 416 and zero UART error at
+408. The delayed frame cannot refresh the monitor. The independent
+heartbeat deadline still applies. The test cannot bound time before a
+byte was read, including any complete frame waiting in the UART.
 
 ### Distinguish a receive error from silence
 
