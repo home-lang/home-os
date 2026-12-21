@@ -5,9 +5,10 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from unicorn import (Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_MEM_READ,
+from serial_capture import Pi5Boot
+from unicorn import (UC_HOOK_INSN, Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_MEM_READ,
                      UC_HOOK_MEM_WRITE, UC_MEM_READ)
-from unicorn.arm64_const import (UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP,
+from unicorn.arm64_const import (UC_ARM64_INS_MRS, UC_ARM64_REG_LR, UC_ARM64_REG_PC, UC_ARM64_REG_SP,
                                  UC_ARM64_REG_X0, UC_ARM64_REG_X1)
 
 TARGET = Path(os.environ.get("PROJECT_BUILD_DIR", "build")) / "rpi5"
@@ -22,6 +23,8 @@ class Polling(unittest.TestCase):
             ["llvm-nm", TARGET / "bin/home-kernel.elf"], text=True)
         cls.entries = {line.split()[-1].split("__")[-1]: int(line.split()[0], 16)
                        for line in listing.splitlines() if " T drivers_serial_pl011" in line}
+        cls.halt = int(next(line.split()[0] for line in listing.splitlines()
+                            if line.endswith(" halt_forever")), 16)
         cls.image = (TARGET / "boot/kernel_2712.img").read_bytes()
 
     def invoke(self, name, control, flags=0, data=0):
@@ -48,8 +51,54 @@ class Polling(unittest.TestCase):
         self.assertEqual(cpu.reg_read(UC_ARM64_REG_PC), RETURN)
         return cpu.reg_read(UC_ARM64_REG_X0), events
 
+    def test_ready_check_leaves_pending_data_untouched(self):
+        for control in (0, 1, 0x100, 0x101, 0x200, 0x201, 0x301, 0x281, 0x381, 0xc301):
+            with self.subTest(control=control):
+                enabled = int(control in (0x201, 0x301, 0xc301))
+                self.assertEqual(self.invoke("pl011_external_rx_enabled", control, data=65),
+                                 (enabled, [0x30]))
+
+    def test_boot_reports_receive_setting_without_reading_data(self):
+        for control, expected in [(0x101, "unavailable"), (0x301, "enabled"), (0x381, "unavailable")]:
+            with self.subTest(control=control):
+                cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+                cpu.mem_map(0x80000, 0x20000)
+                cpu.mem_write(0x80000, self.image)
+                cpu.mem_map(UART, 4096)
+                cpu.mem_write(UART + 0x30, struct.pack("<I", control))
+                ticks = iter((100, 101))
+                output = bytearray()
+
+                def counter(cpu, reg, cp, context):
+                    if cp.crn != 14 or cp.crm != 0:
+                        return False
+                    self.assertIn(cp.op2, (0, 2))
+                    cpu.reg_write(reg, 54000000 if cp.op2 == 0 else next(ticks))
+                    return True
+
+                def uart(cpu, kind, address, size, value, context):
+                    self.assertEqual(size, 4)
+                    if kind == UC_MEM_READ:
+                        self.assertIn(address - UART, (0x30, 0x18))
+                    else:
+                        self.assertEqual(address, UART)
+                        output.append(value)
+
+                cpu.hook_add(UC_HOOK_INSN, counter, None, 1, 0, UC_ARM64_INS_MRS)
+                cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, uart,
+                             begin=UART, end=UART + 4095)
+                cpu.reg_write(UC_ARM64_REG_X0, 0xdead0000)
+                cpu.emu_start(0x80000, self.halt, count=1000000)
+                self.assertEqual(cpu.reg_read(UC_ARM64_REG_PC), self.halt)
+                reader = Pi5Boot()
+                for line in bytes(output).splitlines(keepends=True):
+                    reader.observe(line)
+                self.assertEqual(reader.finish(), 0)
+                self.assertEqual(reader.rx, expected)
+                self.assertEqual(reader.frequency, 54000000)
+
     def test_disabled(self):
-        for control in (0, 1, 0x101, 0x200):
+        for control in (0, 1, 0x101, 0x200, 0x281, 0x381):
             self.assertEqual(self.invoke("pl011_try_getc", control), (0x2000, [0x30]))
 
     def test_empty(self):

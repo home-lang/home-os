@@ -19,6 +19,7 @@ class Pi5Boot:
     def __init__(self):
         self.lines = 0
         self.frequency = None
+        self.rx = None
         self.failure = None
 
     def observe(self, line):
@@ -35,11 +36,15 @@ class Pi5Boot:
         elif self.lines == 1:
             valid = body == b"HomeOS rpi5: device tree address received"
         elif self.lines == 2:
+            valid = body in (b"HomeOS rpi5: debug RX enabled", b"HomeOS rpi5: debug RX unavailable")
+            if valid:
+                self.rx = body.split()[-1].decode("ascii")
+        elif self.lines == 3:
             match = re.fullmatch(rb"HomeOS rpi5: counter Hz ([1-9][0-9]{3,9})", body)
             valid = match and int(match[1]) <= 0xffffffff
             if valid:
                 self.frequency = int(match[1])
-        elif self.lines == 3:
+        elif self.lines == 4:
             valid = body == b"HomeOS rpi5: counter advanced"
         else:
             self.failure = "unexpected output after counter check"
@@ -50,10 +55,10 @@ class Pi5Boot:
             self.failure = f"unexpected Pi 5 startup line {self.lines + 1}"
 
     def finish(self):
-        if self.failure or self.lines != 4:
-            print(self.failure or f"incomplete Pi 5 startup ({self.lines}/4 lines)", file=sys.stderr)
+        if self.failure or self.lines != 5:
+            print(self.failure or f"incomplete Pi 5 startup ({self.lines}/5 lines)", file=sys.stderr)
             return 5
-        print(f"Pi 5 serial text matched, reported counter {self.frequency} Hz", file=sys.stderr)
+        print(f"Pi 5 serial text matched, reported counter {self.frequency} Hz, debug RX {self.rx}", file=sys.stderr)
         return 0
 
 

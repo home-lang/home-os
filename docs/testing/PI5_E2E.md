@@ -202,7 +202,7 @@ pending in #57. Keep the Pi on the bench with the aircraft disconnected.
 Use the [full startup check](../RASPBERRY_PI_5.md#capture-the-first-physical-boot).
 Start the reader before powering the board. Retain the original log, image
 digest, board revision, EEPROM version and power-on time. Compare the log
-with the four kernel lines in the guide. A single line containing HomeOS
+with the five kernel lines in the guide. A single line containing HomeOS
 does not qualify the sequence. A timeout, missing console output, a second
 boot or a failed counter check needs investigation.
 
@@ -217,12 +217,14 @@ from the repository root with LLVM nm and the Python Unicorn package
 build directory. The test uses the linked ELF symbols to execute the
 driver in the corresponding raw image against instrumented ARM64 registers.
 
-The boot path only transmits. It inherits the firmware clock, baud and
+The boot path reports the RX setting without reading any bytes. It inherits the firmware clock, baud and
 FIFO configuration. The separate nonblocking receive function checks
-UARTEN and RXE before looking at the FIFO. Accept only results below 256
+UARTEN, RXE and the loopback bit before looking at the FIFO. Accept only results below 256
 as bytes. Higher results preserve the four DR error bits or report an
-empty FIFO (0x1000) or disabled receiver (0x2000). The test checks each
-register access, including that empty and disabled reads consume no data.
+empty FIFO (0x1000) or unavailable external receiver (0x2000). The test checks each
+register access, including that empty, disabled and loopback reads consume no data.
+It also feeds the emulated startup output to the host checker with
+receive enabled, transmit only and internal loopback.
 It does not exercise a physical wire, interrupt delivery or shell input.
 Reserve UART10 for the debug console.
 

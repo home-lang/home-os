@@ -45,7 +45,7 @@ cmp "$root/raw" "$target/boot/kernel_2712.img"
 llvm-objdump -d "$elf" > "$root/disassembly"
 grep -qi CNTFRQ_EL0 "$root/disassembly"
 grep -qi CNTVCT_EL0 "$root/disassembly"
-for message in "counter Hz " "counter advanced" "counter did not advance" "counter frequency below 1000 Hz"; do
+for message in "debug RX enabled" "debug RX unavailable" "counter Hz " "counter advanced" "counter did not advance" "counter frequency below 1000 Hz"; do
     LC_ALL=C grep -aFq "HomeOS rpi5: $message" "$root/raw"
 done
 cmp "$here/../../rpi5/config.txt" "$target/boot/config.txt"

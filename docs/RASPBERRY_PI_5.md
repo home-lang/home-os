@@ -2,7 +2,7 @@
 
 The serial profile builds a native Home kernel and stages the files for a
 Raspberry Pi 5 Model B boot partition. It uses the dedicated debug UART for an
-early banner and reports whether x0 is nonzero, the declared counter frequency
+early banner and reports whether x0 is nonzero, the debug receive setting, the counter frequency
 and a counter progress check. It never reads memory through
 that unbounded address. The serial profile has no Linux or Bun runtime. Physical boot and the serial
 shell are tracked in [#57](https://github.com/home-lang/home-os/issues/57) and
@@ -21,7 +21,7 @@ checks the guest against a second receiver and rejects any serial output.
 The guest links only the [receive module](../kernel/src/drivers/serial/pl011_rx.home)
 of the polling driver. The virt entry sets up its own emulated UART with
 transmit disabled. An empty FIFO preserves partial input. A disabled
-receiver or any data register error ends the session in state 5, clears
+receiver, internal loopback or any data register error ends the session in state 5, clears
 the freshness mask and invalidates the monitor sample. The host exercises
 a serial break inside a frame after establishing all three fresh readings.
 
@@ -166,7 +166,7 @@ MAVLink versions on the emulator. They do not qualify a physical UART.
 ## Build serial media
 
 The tested Apple silicon build uses [Home 9724bc1](https://github.com/home-lang/home/commit/9724bc1f23430c0593c7ea9e039de6f94bda6d83)
-in Debug mode and Zig `0.17.0-dev.2163+89ff10d56`. This compiler is specific to
+in Debug mode and Zig `0.17.0-dev.2163+89ff10d56`. The debug RX build also passed with Zig `0.17.1`. This compiler is specific to
 the test below. Qualification for the shared HomeOS toolchain is still
 [open](https://github.com/home-lang/home-os/issues/115). The separate
 AArch64 QEMU gate runs on the generic virt machine.
@@ -210,7 +210,7 @@ Raspberry Pi 5 loads its firmware from the board's EEPROM.
    with the correct cable to the Pi 5's dedicated three-pin debug connector.
    Open the serial port at 115200 baud, 8 data bits, no parity, one stop bit
    and no flow control.
-3. Start a serial capture before powering on the board. Look for the four
+3. Start a serial capture before powering on the board. Look for the five
    lines below. The frequency is an example. Firmware text alone
    cannot demonstrate kernel entry. The code assumes the firmware has already
    enabled UART10 transmit at the Model B debug UART address.
@@ -218,9 +218,22 @@ Raspberry Pi 5 loads its firmware from the board's EEPROM.
    ```text
    HomeOS rpi5: EL1 kernel_main reached
    HomeOS rpi5: device tree address received
+   HomeOS rpi5: debug RX enabled
    HomeOS rpi5: counter Hz 54000000
    HomeOS rpi5: counter advanced
    ```
+
+   The third line can also read `HomeOS rpi5: debug RX unavailable`.
+   Both values are valid boot evidence. Use the reader shipped with the
+   image. The five-line checker rejects older four-line captures.
+   Firmware may enable transmit alone. The kernel reads UART10 control
+   once for this check, leaves queued data untouched and does not change
+   the port configuration. Enabled requires UARTEN and RXE set and LBE
+   clear in the [PL011 control register](https://github.com/torvalds/linux/blob/master/include/linux/amba/serial.h).
+   This says nothing about pin routing, baud accuracy or received bytes.
+   Keep the [dedicated debug port](https://www.raspberrypi.com/documentation/computers/configuration.html#configure-uarts)
+   separate from the aircraft link. In the virt receiver, disabled RX or
+   internal loopback ends the session before consuming a data byte.
 
    From the HomeOS checkout, select the verified probe and use a fresh log.
    Wait for the reader to print `ready` before applying power. Keep the

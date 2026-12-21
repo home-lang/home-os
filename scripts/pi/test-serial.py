@@ -13,7 +13,8 @@ ENTRY = b"HomeOS rpi5: EL1 kernel_main reached\r\n"
 TREE = b"HomeOS rpi5: device tree address received\r\n"
 RATE = b"HomeOS rpi5: counter Hz 54000000\r\n"
 ADVANCED = b"HomeOS rpi5: counter advanced\r\n"
-BOOT = ENTRY + TREE + RATE + ADVANCED
+RX = b"HomeOS rpi5: debug RX enabled\r\n"
+BOOT = ENTRY + TREE + RX + RATE + ADVANCED
 
 
 class Probe(unittest.TestCase):
@@ -72,9 +73,16 @@ class Probe(unittest.TestCase):
                 self.assertTrue(self.log.read_bytes().endswith(ADVANCED))
                 self.log.unlink()
 
+    def test_pi5_transmit_only_boot(self):
+        self.env["PI_SERIAL_BAUD"] = "115200"
+        data = BOOT.replace(RX, b"HomeOS rpi5: debug RX unavailable\r\n")
+        self.assertEqual(self.run_capture(0, "--check-pi5-boot", data=[data]), data)
+
     def test_pi5_failed_boot_retains_the_full_window(self):
         self.env["PI_SERIAL_BAUD"] = "115200"
-        for data in (b"EEPROM\n", ADVANCED, ENTRY, BOOT[:-1], ENTRY + RATE + TREE + ADVANCED,
+        for data in (b"EEPROM\n", ADVANCED, ENTRY, BOOT[:-1], ENTRY + RATE + TREE + RX + ADVANCED,
+                     BOOT.replace(RX, b""), BOOT.replace(RX, RX + RX),
+                     BOOT.replace(RX, b"HomeOS rpi5: debug RX unknown\r\n"),
                      BOOT.replace(TREE, b"HomeOS rpi5: missing device tree address\r\n"),
                      BOOT.replace(ADVANCED, b"HomeOS rpi5: counter did not advance\r\n"),
                      BOOT.replace(TREE, TREE + b"reset\n"), b"prefix " + BOOT, BOOT + BOOT,
