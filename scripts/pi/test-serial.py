@@ -32,7 +32,7 @@ class Probe(unittest.TestCase):
         config.parent.mkdir(parents=True)
         config.write_text('PI_SERIAL_DEV=/missing\nPI_ARTIFACT_DIR="$HOME/logs"\nPI_SERIAL_BAUD=9600\n')
 
-    def run_capture(self, expected, *args, data=(), stop=False):
+    def run_capture(self, expected, *args, data=(), stop=False, diagnostic=None):
         with subprocess.Popen([CLI, "-v", "--timeout=.25", f"--out={self.log}", *args],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env) as proc:
             try:
@@ -48,6 +48,8 @@ class Probe(unittest.TestCase):
                         proc.terminate()
                 stdout, stderr = proc.communicate(timeout=4)
                 self.assertEqual(proc.returncode, expected, stderr)
+                if diagnostic is not None:
+                    self.assertEqual(stderr.splitlines()[-1], diagnostic)
                 self.assertEqual(termios.tcgetattr(self.slave), self.original)
                 self.assertFalse(select.select([self.master], [], [], 0)[0], "unexpected UART output")
                 return stdout
@@ -91,6 +93,21 @@ class Probe(unittest.TestCase):
             with self.subTest(data=data):
                 self.assertEqual(self.run_capture(5, "--check-pi5-boot", data=[data]), data)
                 self.assertTrue(self.log.read_bytes().endswith(data.splitlines(keepends=True)[-1]))
+                self.log.unlink()
+
+    def test_pi5_first_failure_survives_later_output(self):
+        self.env["PI_SERIAL_BAUD"] = "115200"
+        for data, reason in (
+            (BOOT.replace(TREE, b"HomeOS rpi5: missing device tree address\r\n"), b"missing device tree address"),
+            (BOOT.replace(b"54000000", b"999"), b"counter frequency below 1000 Hz"),
+            (BOOT.replace(ADVANCED, b"HomeOS rpi5: counter did not advance\r\n"), b"counter did not advance"),
+            (BOOT.replace(b"54000000", b"099"), b"unexpected Pi 5 startup line 4"),
+            (BOOT.replace(TREE, RATE), b"unexpected Pi 5 startup line 2"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.run_capture(5, "--check-pi5-boot", data=[data, BOOT],
+                                                  diagnostic=reason), data + BOOT)
+                self.assertTrue(self.log.read_bytes().endswith(ADVANCED))
                 self.log.unlink()
 
     def test_pi5_requires_fresh_capture(self):

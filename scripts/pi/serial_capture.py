@@ -29,6 +29,17 @@ class Pi5Boot:
             self.failure = "unterminated console line"
             return
         body = line[:-2] if line.endswith(b"\r\n") else line[:-1]
+        # Only diagnose exact kernel messages at their expected positions.
+        # Never echo untrusted console text to the diagnostic stream.
+        if self.lines == 1 and body == b"HomeOS rpi5: missing device tree address":
+            self.failure = "missing device tree address"
+            return
+        if self.lines == 3 and re.fullmatch(rb"HomeOS rpi5: counter Hz (0|[1-9][0-9]{0,2})", body):
+            self.failure = "counter frequency below 1000 Hz"
+            return
+        if self.lines == 4 and body == b"HomeOS rpi5: counter did not advance":
+            self.failure = "counter did not advance"
+            return
         if self.lines == 0:
             if b"HomeOS rpi5:" not in body:
                 return  # EEPROM/firmware preamble

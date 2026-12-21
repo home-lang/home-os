@@ -60,44 +60,81 @@ class Polling(unittest.TestCase):
                 self.assertEqual(self.invoke("pl011_external_rx_enabled", control, data=65),
                                  (enabled, [0x30]))
 
+    def boot(self, control=0x301, hz=54000000, samples=(100, 101), dtb=0xdead0000, disable_after=None):
+        cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
+        cpu.mem_map(0x80000, 0x20000)
+        cpu.mem_write(0x80000, self.image)
+        cpu.mem_map(UART, 4096)
+        cpu.mem_write(UART + 0x30, struct.pack("<I", control))
+        ticks = iter(samples)
+        output = bytearray()
+
+        def counter(cpu, reg, cp, context):
+            if cp.crn != 14 or cp.crm != 0:
+                return False
+            self.assertIn(cp.op2, (0, 2))
+            cpu.reg_write(reg, hz if cp.op2 == 0 else next(ticks))
+            return True
+
+        def uart(cpu, kind, address, size, value, context):
+            self.assertEqual(size, 4)
+            if kind == UC_MEM_READ:
+                self.assertIn(address - UART, (0x30, 0x18))
+            else:
+                self.assertEqual(address, UART)
+                output.append(value)
+                if len(output) == disable_after:
+                    cpu.mem_write(UART + 0x30, bytes(4))
+
+        cpu.hook_add(UC_HOOK_INSN, counter, None, 1, 0, UC_ARM64_INS_MRS)
+        cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, uart,
+                     begin=UART, end=UART + 4095)
+        cpu.reg_write(UC_ARM64_REG_X0, dtb)
+        cpu.emu_start(0x80000, self.halt, count=1000000)
+        self.assertEqual(cpu.reg_read(UC_ARM64_REG_PC), self.halt)
+        reader = Pi5Boot()
+        for line in bytes(output).splitlines(keepends=True):
+            reader.observe(line)
+        return reader, bytes(output)
+
     def test_boot_reports_receive_setting_without_reading_data(self):
         for control, expected in [(0x101, "unavailable"), (0x301, "enabled"), (0x381, "unavailable")]:
             with self.subTest(control=control):
-                cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-                cpu.mem_map(0x80000, 0x20000)
-                cpu.mem_write(0x80000, self.image)
-                cpu.mem_map(UART, 4096)
-                cpu.mem_write(UART + 0x30, struct.pack("<I", control))
-                ticks = iter((100, 101))
-                output = bytearray()
-
-                def counter(cpu, reg, cp, context):
-                    if cp.crn != 14 or cp.crm != 0:
-                        return False
-                    self.assertIn(cp.op2, (0, 2))
-                    cpu.reg_write(reg, 54000000 if cp.op2 == 0 else next(ticks))
-                    return True
-
-                def uart(cpu, kind, address, size, value, context):
-                    self.assertEqual(size, 4)
-                    if kind == UC_MEM_READ:
-                        self.assertIn(address - UART, (0x30, 0x18))
-                    else:
-                        self.assertEqual(address, UART)
-                        output.append(value)
-
-                cpu.hook_add(UC_HOOK_INSN, counter, None, 1, 0, UC_ARM64_INS_MRS)
-                cpu.hook_add(UC_HOOK_MEM_READ | UC_HOOK_MEM_WRITE, uart,
-                             begin=UART, end=UART + 4095)
-                cpu.reg_write(UC_ARM64_REG_X0, 0xdead0000)
-                cpu.emu_start(0x80000, self.halt, count=1000000)
-                self.assertEqual(cpu.reg_read(UC_ARM64_REG_PC), self.halt)
-                reader = Pi5Boot()
-                for line in bytes(output).splitlines(keepends=True):
-                    reader.observe(line)
+                reader, _ = self.boot(control)
                 self.assertEqual(reader.finish(), 0)
                 self.assertEqual(reader.rx, expected)
-                self.assertEqual(reader.frequency, 54000000)
+
+    def test_boot_counter_boundaries(self):
+        for hz in (1000, 62500000, 4294967295):
+            with self.subTest(hz=hz):
+                reader, _ = self.boot(hz=hz)
+                self.assertEqual(reader.finish(), 0)
+                self.assertEqual(reader.frequency, hz)
+
+    def test_boot_failure_reaches_reader(self):
+        for options, reason in [
+            (dict(dtb=0), "missing device tree address"),
+            (dict(hz=0), "counter frequency below 1000 Hz"),
+            (dict(hz=999), "counter frequency below 1000 Hz"),
+            (dict(samples=(100, 100)), "counter did not advance"),
+            (dict(samples=(101, 100)), "counter did not advance"),
+        ]:
+            with self.subTest(options=options):
+                reader, output = self.boot(**options)
+                self.assertIn(b"HomeOS rpi5: " + reason.encode() + b"\r\n", output)
+                self.assertEqual(reader.finish(), 5)
+                self.assertEqual(reader.failure, reason)
+
+    def test_boot_disabled_or_interrupted_transmitter(self):
+        reader, output = self.boot(control=0x201)
+        self.assertEqual(output, b"")
+        self.assertEqual(reader.finish(), 5)
+        _, complete = self.boot()
+        for stop in (12, complete.index(b"counter Hz"), len(complete) - 1):
+            with self.subTest(stop=stop):
+                reader, output = self.boot(disable_after=stop)
+                self.assertEqual(output, complete[:stop])
+                self.assertEqual(reader.finish(), 5)
 
     def test_disabled(self):
         for control in (0, 1, 0x101, 0x200, 0x281, 0x381):

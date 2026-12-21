@@ -185,7 +185,11 @@ after the final check can only be observed on a subsequent poll.
 
 Run `python3 -B scripts/pi/test-pl011.py` with Unicorn 2.1.4, LLVM tools
 and the same PROJECT_BUILD_DIR as the serial build. The test instruments
-the compiled driver at the Pi debug address. The serial boot entry only
+the compiled driver at the Pi debug address. It also runs the staged kernel
+from its load address to the halt loop with emulated registers and checks
+the emitted bytes with the host boot reader. Cases include a missing device
+tree, a stopped or regressing counter and interrupted transmission. This
+does not exercise the EEPROM, the physical UART or a real Pi. The serial boot entry only
 reports control state. It never polls for aircraft data.
 
 ### Counter frequency on QEMU 10.2.2
@@ -317,6 +321,10 @@ Raspberry Pi 5 loads its firmware from the board's EEPROM.
 4. Record the Pi board revision, EEPROM version and kernel image digest with the
    serial capture in [#57](https://github.com/home-lang/home-os/issues/57).
    Include the last firmware output if any line is missing or unexpected.
+   The reader retains the first failure through the capture window. It
+   identifies a missing device tree address, a reported frequency below
+   1000 Hz or a counter that failed to advance. Other malformed messages
+   retain the line number. A later valid banner cannot clear the failure.
 
 The decimal frequency comes from CNTFRQ_EL0. Record the actual value.
 The kernel samples CNTVCT_EL0 before and after printing that frequency.
