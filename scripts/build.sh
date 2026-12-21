@@ -106,8 +106,9 @@ Subcommands (kernel builds):
 
 Subcommands (Pi / image builds):
   rpi5 [--profile=serial]  Build Raspberry Pi 5 serial boot files.
-  pi-image [opts]     Create a minimal SD-card image for Pi 3/4.
-                      Options: --target={rpi3|rpi4} --size=2G
+  pi-image [opts]     Build Pi 5 serial disk media or stage legacy Pi 3/4 files.
+                      Pi 5: --target=rpi5 --profile=serial
+                      Legacy: --target={rpi3|rpi4} --size=2G
                                --boot-size=256M --profile=NAME
   pi3-minimal [opts]  Pi 3 B+ minimal image (1GB RAM target).
                       Options: --release --debug --image --dry-run
@@ -151,6 +152,7 @@ Examples:
   ./scripts/build.sh home                  # build via Home compiler
   ./scripts/build.sh rpi5                  # build for Raspberry Pi 5
   ./scripts/build.sh pi-image --target=rpi4
+  ./scripts/build.sh pi-image --target=rpi5 --profile=serial
   ./scripts/build.sh initramfs --profile=minimal
   ./scripts/build.sh --target=rpi5 --release    # forwarded to unified
   ./scripts/build.sh unified all --iso          # build all targets + ISO
@@ -546,7 +548,7 @@ cmd_rpi5() (
 )
 
 # ---------------------------------------------------------------------------
-# Subcommand: pi-image (SD card image for Pi 3/4)
+# Subcommand: pi-image (Pi 5 serial disk image or legacy Pi 3/4 staging)
 # Replaces: scripts/build-pi-image.sh
 # ---------------------------------------------------------------------------
 cmd_pi_image() {
@@ -554,19 +556,26 @@ cmd_pi_image() {
     local image_size="2G"
     local boot_size="256M"
     local profile="pi-optimized"
+    local target_set=0 profile_set=0 custom_size=0
 
     while [ $# -gt 0 ]; do
         case "$1" in
-            --target=*)    target="${1#*=}" ;;
-            --size=*)      image_size="${1#*=}" ;;
-            --boot-size=*) boot_size="${1#*=}" ;;
-            --profile=*)   profile="${1#*=}" ;;
+            --target=*)
+                if (( target_set )); then log_error "Duplicate image target"; return 2; fi
+                target_set=1
+                target="${1#*=}" ;;
+            --size=*)      custom_size=1; image_size="${1#*=}" ;;
+            --boot-size=*) custom_size=1; boot_size="${1#*=}" ;;
+            --profile=*)
+                if (( profile_set )); then log_error "Duplicate image profile"; return 2; fi
+                profile_set=1
+                profile="${1#*=}" ;;
             --help|-h)
                 echo "Usage: ./scripts/build.sh pi-image [options]"
-                echo "  --target=TARGET    Pi target (rpi3 | rpi4)"
+                echo "  --target=TARGET    Pi target (rpi3 | rpi4 | rpi5)"
                 echo "  --size=SIZE        Image size (e.g., 2G, 4G)"
                 echo "  --boot-size=SIZE   Boot partition size (e.g., 256M)"
-                echo "  --profile=NAME     Build profile to use"
+                echo "  --profile=NAME     Pi 5 requires serial and fixed sizes"
                 return 0
                 ;;
             *)
@@ -578,7 +587,18 @@ cmd_pi_image() {
     done
 
     if [ "$target" = rpi5 ]; then
-        log_error "Pi 5 disk image packaging is unavailable. See home-lang/home-os#108."
+        if [[ $profile != serial || $custom_size != 0 ]]; then
+            log_error "Use pi-image --target=rpi5 --profile=serial without size overrides. TV is pending under #108."
+            return 2
+        fi
+        require_tool python3
+        if [[ -n ${ZIG:-} ]]; then require_tool "$ZIG"; else require_zig; fi
+        cmd_rpi5 --profile=serial
+        ZIG="$ZIG" python3 -B "$SCRIPT_DIR/pi/serial_image.py" "$PROJECT_BUILD_DIR/rpi5"
+        return
+    fi
+    if [[ $profile == serial ]]; then
+        log_error "The serial image requires --target=rpi5"
         return 2
     fi
     local image_dir="$PROJECT_BUILD_DIR/pi-image"

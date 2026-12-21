@@ -267,10 +267,42 @@ against the SHA-256 digest from the pinned Raspberry Pi firmware revision.
 Raspberry Pi 5 loads its firmware from the board's EEPROM.
 [Raspberry Pi firmware documentation](https://www.raspberrypi.com/documentation/computers/config_txt.html#boot-options)
 
+## Build a serial disk image
+
+Use the compiler paths and tools above, Python 3.9 or later and a private
+host filesystem supporting hard links. This command includes the serial
+build. Start with an empty directory even if you already staged the files.
+
+```sh
+PROJECT_BUILD_DIR=$(mktemp -d) || exit 1
+export PROJECT_BUILD_DIR
+./scripts/build.sh pi-image --target=rpi5 --profile=serial
+shasum -a 256 "$PROJECT_BUILD_DIR/rpi5/home-os-rpi5-serial.img"
+```
+
+The 513 MiB raw image has an MBR and one 512 MiB [FAT32](https://www.pcjs.org/documents/papers/microsoft/MS_FAT_OVERVIEW_103-2000-12-06.pdf)
+boot partition starting at sector 2048. The host writer checks all five files
+and reads back the entire image before publishing it. It opens no drive.
+FAT timestamps default to 2000-01-01 UTC. An explicit `SOURCE_DATE_EPOCH`
+must fall in 1980 through 2107 and rounds down to two-second resolution.
+The serial profile has fixed sizes. A/B root filesystems, data storage and
+TV setup remain open under [#108](https://github.com/home-lang/home-os/issues/108).
+
+With 7-Zip (`7z`), LLVM and Python Unicorn 2.1.4 installed, run
+`./scripts/pi/test-serial-image.sh`. It compares two builds, extracts
+the files independently, runs the emulated register checks on the recovered
+kernel and exercises rejection of damaged inputs. These tests cannot verify
+EEPROM startup, board timing or electrical connections.
+
 ## Capture the first physical boot
 
-1. Copy the contents of `build/rpi5/boot/` to the root of a FAT32 partition on
-   a spare microSD card. Eject the card and insert it in the Pi 5.
+1. Use a blank spare microSD. **Writing the disk image erases the selected
+   drive.** In [Raspberry Pi Imager](https://www.raspberrypi.com/software/),
+   select the extracted `home-os-rpi5-serial.img` as a custom image, confirm
+   the spare card by name and capacity, skip OS customisation and let
+   verification finish. Eject the card and insert it in the unpowered Pi 5.
+   If using only the staged files instead, copy the five files inside
+   `boot/` to the root of an existing empty FAT32 boot partition.
 2. Connect a Raspberry Pi Debug Probe or a compatible 3.3 V UART adapter
    with the correct cable to the Pi 5's dedicated three-pin debug connector.
    Open the serial port at 115200 baud, 8 data bits, no parity, one stop bit

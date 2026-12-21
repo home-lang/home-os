@@ -1,3 +1,5 @@
+> **Design notes only.** For Pi 5 serial diagnostics, follow the [current image and debug connector instructions](RASPBERRY_PI_5.md#build-a-serial-disk-image). Skip the setup and wiring below. Physical boot is pending.
+
 > **Status:** describes target behavior; see [IMPLEMENTATION_STATUS.md](../IMPLEMENTATION_STATUS.md) for current reality.
 
 # Quick Start: HomeOS on Raspberry Pi 5

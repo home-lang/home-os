@@ -1,3 +1,5 @@
+> **Design notes only.** For Pi 5 serial diagnostics, follow the [current image and debug connector instructions](../RASPBERRY_PI_5.md#build-a-serial-disk-image). Skip the setup and wiring below. Physical boot is pending.
+
 # Raspberry Pi 5 Guide
 
 Complete guide for deploying HomeOS on the Raspberry Pi 5 with full hardware support.
