@@ -165,6 +165,12 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Invalid comparison against 'undefined' (use null or @ptrFromInt(0)) in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
+      if (!trimmed.startsWith("//") && /@atomic(?:CmpXchg|FetchAdd|FetchSub)\b/.test(trimmed)) {
+        issues.push({
+          code: "LEGACY_ATOMIC_BUILTIN",
+          message: `Legacy '@atomic*' builtin (use spinlock.atomic_* / arch_atomic_*) in ${path.relative(repoRoot, kf)}:${idx + 1}`,
+        });
+      }
     }
   }
 
