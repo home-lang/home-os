@@ -9,7 +9,7 @@ const GDB_PORT: u16 = 1234
 const GDB_BIND_LOOPBACK: u32 = 0x7F000001  // 127.0.0.1 only (never expose raw ptrace on 0.0.0.0)
 const MAX_PACKET_SIZE: u32 = 4096
 
-var gdb_socket: u32 = 0
+var gdb_socket: u32 = 0xFFFFFFFF
 var target_pid: u32 = 0
 var gdb_connected: u32 = 0
 
@@ -27,15 +27,29 @@ export fn gdb_server_init() {
   }
 
   // Bind to loopback only so remote hosts cannot attach unauthenticated ptrace.
-  network.socket_bind(gdb_socket, GDB_BIND_LOOPBACK, GDB_PORT)
+  if network.socket_bind(gdb_socket, GDB_BIND_LOOPBACK, GDB_PORT) != 0 {
+    foundation.serial_write_string("[GDB] Failed to bind loopback port\n")
+    network.socket_close(gdb_socket)
+    gdb_socket = 0xFFFFFFFF
+    return
+  }
 
   // Listen
-  network.socket_listen(gdb_socket, 1)
+  if network.socket_listen(gdb_socket, 1) != 0 {
+    foundation.serial_write_string("[GDB] Failed to listen on socket\n")
+    network.socket_close(gdb_socket)
+    gdb_socket = 0xFFFFFFFF
+    return
+  }
 
   foundation.serial_write_string("[GDB] Waiting for loopback connection...\n")
 }
 
 export fn gdb_server_run() {
+  if gdb_socket == 0xFFFFFFFF {
+    foundation.serial_write_string("[GDB] Server socket not initialized\n")
+    return
+  }
   // Accept connection
   var client_socket: u32 = network.socket_accept(gdb_socket)
 
@@ -120,6 +134,7 @@ fn gdb_send_packet(socket: u32, data: u64, len: u32) {
   if len > MAX_PACKET_SIZE - 4 { return }
   if len > 0 and data == 0 { return }
   var packet: [u8; 4096] = [0; 4096]
+  if packet.len < 4 { return }
 
   packet[0] = '$'
 
@@ -127,16 +142,25 @@ fn gdb_send_packet(socket: u32, data: u64, len: u32) {
   var i: u32 = 0
   while i < len {
     let b: u8 = unsafe { @as(*u8, @ptrFromInt(data + @as(u64, i))).* }
-    packet[1 + i] = b
+    let idx: u32 = 1 + i
+    if idx < packet.len {
+      packet[idx] = b
+    } else {
+      return
+    }
     checksum = checksum + b
     i = i + 1
   }
 
-  packet[1 + len] = '#'
-  packet[2 + len] = gdb_hex_char((checksum >> 4) & 0xF)
-  packet[3 + len] = gdb_hex_char(checksum & 0xF)
-
-  network.socket_send(socket, @intFromPtr(&packet[0]), 4 + len)
+  let tail0: u32 = 1 + len
+  let tail1: u32 = 2 + len
+  let tail2: u32 = 3 + len
+  if tail2 < packet.len {
+    packet[tail0] = '#'
+    packet[tail1] = gdb_hex_char((checksum >> 4) & 0xF)
+    packet[tail2] = gdb_hex_char(checksum & 0xF)
+    network.socket_send(socket, @intFromPtr(&packet[0]), 4 + len)
+  }
 }
 
 fn gdb_send_ack(socket: u32) {
@@ -198,7 +222,10 @@ fn gdb_handle_packet(socket: u32, data: u64, len: u32) {
 
 fn gdb_cmd_read_registers(socket: u32) {
   var regs: [u64; 16] = [0; 16]
-  ptrace.ptrace(12, target_pid, 0, @intFromPtr(&regs[0]))  // PTRACE_GETREGS
+  if ptrace.ptrace(12, target_pid, 0, @intFromPtr(&regs[0])) < 0 {
+    gdb_send_packet(socket, @intFromPtr("E01"), 3)
+    return
+  }
 
   // GDB RSP transmits x86_64 registers in little-endian byte order (LSB byte first).
   var response: [u8; 256] = [0; 256]
@@ -206,12 +233,19 @@ fn gdb_cmd_read_registers(socket: u32) {
 
   var i: u32 = 0
   while i < 16 {
+    let ridx: u32 = i
+    if ridx >= regs.len { break }
+    let rval: u64 = regs[ridx]
     var b: u32 = 0
     while b < 8 {
-      let byte_val: u8 = @truncate((regs[i] >> @as(u64, b * 8)) & 0xFF, u8)
-      response[pos] = gdb_hex_char((byte_val >> 4) & 0xF)
-      response[pos + 1] = gdb_hex_char(byte_val & 0xF)
-      pos = pos + 2
+      let byte_val: u8 = @truncate((rval >> @as(u64, b * 8)) & 0xFF, u8)
+      let p0: u32 = pos
+      let p1: u32 = pos + 1
+      if p1 < response.len {
+        response[p0] = gdb_hex_char((byte_val >> 4) & 0xF)
+        response[p1] = gdb_hex_char(byte_val & 0xF)
+        pos = pos + 2
+      }
       b = b + 1
     }
     i = i + 1
@@ -226,21 +260,52 @@ fn gdb_cmd_write_registers(socket: u32, data: u64, len: u32) {
 }
 
 fn gdb_cmd_read_memory(socket: u32, data: u64, len: u32) {
+  if data == 0 or len == 0 {
+    gdb_send_packet(socket, @intFromPtr("E22"), 3)
+    return
+  }
   // Parse: m<addr>,<length>
   var addr: u64 = gdb_parse_hex(data, len)
-  var read_len: u32 = 64  // Simplified
+  var read_len: u32 = 0
+  var comma_pos: u32 = 0
+  while comma_pos < len {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(data + @as(u64, comma_pos))).* }
+    if ch == ',' {
+      if comma_pos + 1 < len {
+        let parsed_len: u64 = gdb_parse_hex(data + @as(u64, comma_pos + 1), len - comma_pos - 1)
+        read_len = if parsed_len > 128 { 128 } else { @truncate(parsed_len, u32) }
+      }
+      break
+    }
+    comma_pos = comma_pos + 1
+  }
+  if read_len == 0 { read_len = 64 }
+  if read_len > 128 { read_len = 128 }
 
   var response: [u8; 256] = [0; 256]
   var pos: u32 = 0
 
   var i: u32 = 0
   while i < read_len {
-    var value: i64 = ptrace.ptrace(2, target_pid, addr + @as(u64, i), 0)  // PTRACE_PEEKDATA
+    let cur_addr: u64 = addr + @as(u64, i)
+    if cur_addr < addr {
+      gdb_send_packet(socket, @intFromPtr("E14"), 3)
+      return
+    }
+    var value: i64 = ptrace.ptrace(2, target_pid, cur_addr, 0)  // PTRACE_PEEKDATA
+    if value < 0 {
+      gdb_send_packet(socket, @intFromPtr("E14"), 3)
+      return
+    }
     var byte: u8 = @truncate(@bitCast(value, u64), u8)
 
-    response[pos] = gdb_hex_char((byte >> 4) & 0xF)
-    response[pos + 1] = gdb_hex_char(byte & 0xF)
-    pos = pos + 2
+    let p0: u32 = pos
+    let p1: u32 = pos + 1
+    if p1 < response.len {
+      response[p0] = gdb_hex_char((byte >> 4) & 0xF)
+      response[p1] = gdb_hex_char(byte & 0xF)
+      pos = pos + 2
+    }
 
     i = i + 1
   }
@@ -254,51 +319,52 @@ fn gdb_cmd_write_memory(socket: u32, data: u64, len: u32) {
 
 fn gdb_cmd_continue(socket: u32) {
   ptrace.ptrace(7, target_pid, 0, 0)  // PTRACE_CONT
-  gdb_send_packet(socket, @ptrFromInt("OK"), 2)
+  gdb_send_packet(socket, @intFromPtr("OK"), 2)
 }
 
 fn gdb_cmd_step(socket: u32) {
   ptrace.ptrace(9, target_pid, 0, 0)  // PTRACE_SINGLESTEP
-  gdb_send_packet(socket, @ptrFromInt("S05"), 3)  // SIGTRAP
+  gdb_send_packet(socket, @intFromPtr("S05"), 3)  // SIGTRAP
 }
 
 fn gdb_cmd_insert_breakpoint(socket: u32, data: u64, len: u32) {
-  gdb_send_packet(socket, @ptrFromInt("OK"), 2)
+  gdb_send_packet(socket, @intFromPtr("OK"), 2)
 }
 
 fn gdb_cmd_remove_breakpoint(socket: u32, data: u64, len: u32) {
-  gdb_send_packet(socket, @ptrFromInt("OK"), 2)
+  gdb_send_packet(socket, @intFromPtr("OK"), 2)
 }
 
 fn gdb_cmd_halt_reason(socket: u32) {
-  gdb_send_packet(socket, @ptrFromInt("S05"), 3)  // SIGTRAP
+  gdb_send_packet(socket, @intFromPtr("S05"), 3)  // SIGTRAP
 }
 
 fn gdb_cmd_query(socket: u32, data: u64, len: u32) {
   // Handle qSupported, qAttached, etc.
-  gdb_send_packet(socket, @ptrFromInt(""), 0)
+  gdb_send_packet(socket, @intFromPtr(""), 0)
 }
 
 fn gdb_parse_hex(data: u64, len: u32): u64 {
+  if data == 0 { return 0 }
   var result: u64 = 0
-  
+
   var i: u32 = 0
   while i < len {
-    var ch: u8 = @intToPtr(data + i, u8)
-    
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(data + @as(u64, i))).* }
+
     if ch >= '0' and ch <= '9' {
-      result = (result << 4) | (ch - '0')
+      result = (result << 4) | @as(u64, ch - '0')
     } else if ch >= 'a' and ch <= 'f' {
-      result = (result << 4) | (ch - 'a' + 10)
+      result = (result << 4) | @as(u64, ch - 'a' + 10)
     } else if ch >= 'A' and ch <= 'F' {
-      result = (result << 4) | (ch - 'A' + 10)
+      result = (result << 4) | @as(u64, ch - 'A' + 10)
     } else {
       break
     }
-    
+
     i = i + 1
   }
-  
+
   return result
 }
 
