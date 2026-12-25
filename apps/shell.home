@@ -4,6 +4,7 @@
 
 import "../kernel/src/core/foundation.home" as foundation
 import "../kernel/src/core/memory.home" as memory
+import "../kernel/src/core/filesystem.home" as vfs
 import "../kernel/src/ipc/pipe.home" as pipe
 import "../kernel/src/console/den.home" as den
 import "lib/syscalls.home" as syscalls
@@ -618,24 +619,34 @@ fn execute_pipeline(cmdline: *u8): u32 {
   foundation.serial_write_string(" stages\n")
 
   if num_stages == 0 { return 1 }
-  // Create pipes between stages
-  var pipe_ids: [MAX_PIPELINE_STAGES]u32 = undefined
+  // Create separate (read_fd, write_fd) pairs for each pipe between stages
+  var pipe_rfd: [MAX_PIPELINE_STAGES]u32 = [0; MAX_PIPELINE_STAGES]
+  var pipe_wfd: [MAX_PIPELINE_STAGES]u32 = [0; MAX_PIPELINE_STAGES]
+  var child_pids: [MAX_PIPELINE_STAGES]i32 = [0; MAX_PIPELINE_STAGES]
+  var child_count: u32 = 0
+
   var i: u32 = 0
   loop {
     if i >= num_stages - 1 or i >= MAX_PIPELINE_STAGES { break }
-    pipe_ids[i] = pipe.pipe_create()
-    if pipe_ids[i] == 0xFFFFFFFF {
+    var rfd: u32 = 0
+    var wfd: u32 = 0
+    if vfs.vfs_pipe(&rfd, &wfd) != 0 {
       foundation.serial_write_string("[pipe] Failed to create pipe\n")
+      var c: u32 = 0
+      while c < i {
+        _ = syscalls.sys_close(@as(i32, pipe_rfd[c]))
+        _ = syscalls.sys_close(@as(i32, pipe_wfd[c]))
+        c = c + 1
+      }
       return 1
     }
+    pipe_rfd[i] = rfd
+    pipe_wfd[i] = wfd
     i = i + 1
   }
 
-  // Execute each stage
+  // Spawn all stages BEFORE waiting so concurrent pipeline stages do not deadlock
   i = 0
-  var prev_output: [4096]u8
-  var prev_output_len: u32 = 0
-
   loop {
     if i >= num_stages { break }
 
@@ -645,52 +656,49 @@ fn execute_pipeline(cmdline: *u8): u32 {
     foundation.serial_write_string(&stages[i].command[0] as *u8)
     foundation.serial_write_string("\n")
 
-    // Execute pipeline stages using fork/exec and pipe file descriptors.
-    // Each stage reads from the previous stage's pipe output and writes
-    // to the next stage's pipe input, forming a real connected pipeline.
-
-    // Parse the stage command
     var stage_argc: u32 = parse_command(&stages[i].command[0] as *u8)
 
     if stage_argc > 0 {
       let stage_cmd: *u8 = get_arg(&stages[i].command[0] as *u8, 0)
 
       if stage_cmd != 0 {
-        // Check if builtin
         let builtin: u32 = is_builtin(stage_cmd)
 
         if builtin != 0 {
-          // Builtins run in-process; redirect their output through pipe fd
-          // if not the last stage
           execute_builtin(builtin, &stages[i].command[0] as *u8, stage_argc)
         } else {
-          // Fork child process for external command
+          // Build argv pointer array from parsed stage arguments
+          var stage_argv: [33]*u8 = [null; 33]
+          var ai: u32 = 0
+          while ai < stage_argc and ai < 32 {
+            stage_argv[ai] = get_arg(&stages[i].command[0] as *u8, ai)
+            ai = ai + 1
+          }
+          stage_argv[ai] = null
+
           var child_pid: i32 = syscalls.sys_fork()
           if child_pid == 0 {
-            // Child: connect stdin to previous pipe's read end
+            // Child: wire stdin to previous pipe's READ end and stdout to this pipe's WRITE end
             if i > 0 and i - 1 < MAX_PIPELINE_STAGES {
-              _ = syscalls.sys_dup2(@as(i32, pipe_ids[i - 1]), 0)  // stdin
-              _ = syscalls.sys_close(@as(i32, pipe_ids[i - 1]))
+              _ = syscalls.sys_dup2(@as(i32, pipe_rfd[i - 1]), 0)
             }
-            // Connect stdout to this pipe's write end (if not last stage)
             if i < num_stages - 1 and i < MAX_PIPELINE_STAGES {
-              _ = syscalls.sys_dup2(@as(i32, pipe_ids[i]), 1)  // stdout
-              _ = syscalls.sys_close(@as(i32, pipe_ids[i]))
+              _ = syscalls.sys_dup2(@as(i32, pipe_wfd[i]), 1)
             }
-            // Exec the command
-            _ = syscalls.sys_execve(stage_cmd, @ptrFromInt(0), @ptrFromInt(0))
+            // Close all inherited pipe FDs in child before exec
+            var pc: u32 = 0
+            while pc < num_stages - 1 and pc < MAX_PIPELINE_STAGES {
+              _ = syscalls.sys_close(@as(i32, pipe_rfd[pc]))
+              _ = syscalls.sys_close(@as(i32, pipe_wfd[pc]))
+              pc = pc + 1
+            }
+            _ = syscalls.sys_execve(stage_cmd, &stage_argv[0], @ptrFromInt(0))
             syscalls.sys_exit(127)
           } else if child_pid > 0 {
-            // Parent: close pipe ends we don't need
-            if i > 0 and i - 1 < MAX_PIPELINE_STAGES {
-              _ = syscalls.sys_close(@as(i32, pipe_ids[i - 1]))
+            if child_count < MAX_PIPELINE_STAGES {
+              child_pids[child_count] = child_pid
+              child_count = child_count + 1
             }
-            if i < num_stages - 1 and i < MAX_PIPELINE_STAGES {
-              _ = syscalls.sys_close(@as(i32, pipe_ids[i]))
-            }
-            // Wait for child
-            var status: i32 = 0
-            _ = syscalls.sys_waitpid(child_pid, &status, 0)
           } else {
             foundation.serial_write_string("[pipe] Fork failed for stage ")
             foundation.serial_write_u64(i + 1)
@@ -703,11 +711,23 @@ fn execute_pipeline(cmdline: *u8): u32 {
     i = i + 1
   }
 
-  // Close all pipes
+  // Parent closes all pipe ends ONLY AFTER every stage has forked, so downstream
+  // readers receive EOF once upstream writers exit.
   i = 0
   loop {
-    if i >= num_stages - 1 { break }
-    pipe.pipe_close(pipe_ids[i])
+    if i >= num_stages - 1 or i >= MAX_PIPELINE_STAGES { break }
+    _ = syscalls.sys_close(@as(i32, pipe_rfd[i]))
+    _ = syscalls.sys_close(@as(i32, pipe_wfd[i]))
+    i = i + 1
+  }
+
+  // Wait for all spawned stages after the full pipeline is running
+  var wi: u32 = 0
+  while wi < child_count {
+    var status: i32 = 0
+    _ = syscalls.sys_waitpid(child_pids[wi], &status, 0)
+    wi = wi + 1
+  }
     i = i + 1
   }
 

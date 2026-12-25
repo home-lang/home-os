@@ -26,11 +26,14 @@
 
 import "../lib/libc.home" as libc
 import "../lib/sys.home" as sys
+import "../../kernel/src/crypto/ed25519.home" as ed25519
 
 var cwd_buf: [u8; 256] = undefined
 var path_buf: [u8; 256] = undefined
 var dir_entries: [u8; 8960] = undefined    // 32 * sys.DIRENT_SIZE (280)
 var pkg_hdr: [u8; 4096] = undefined
+var pkg_full: [u8; 66560] = undefined      // 16 + 65536 + 4 + 64 + margin
+var pubkey_buf: [u8; 33] = undefined
 var stat_buf: [u8; 88] = undefined
 var script_cmd_buf: [u8; 256] = undefined
 
@@ -423,25 +426,57 @@ fn hpkg_magic_ok(n: u32): u32 {
   return 1
 }
 
+fn pkg_full_u32(off: u32, total: u32): u32 {
+  if total < 4 or off > total - 4 { return 0 }
+  return @as(u32, pkg_full[off]) |
+         (@as(u32, pkg_full[off + 1]) << 8) |
+         (@as(u32, pkg_full[off + 2]) << 16) |
+         (@as(u32, pkg_full[off + 3]) << 24)
+}
+
 fn cmd_verify(path: u64): u64 {
+  // Require sys_stat to succeed so file size is always known and checked.
+  if sys.sys_stat(path, @intFromPtr(&stat_buf)) != 0 {
+    libc.error_line("pantry verify: cannot stat package")
+    return 1
+  }
+  let fsize: u64 = unsafe { @as(*u64, @ptrFromInt(@intFromPtr(&stat_buf) + sys.ST_SIZE)).* }
+  if fsize < 84 or fsize > 66560 {
+    libc.error_line("pantry verify: invalid package file size")
+    return 1
+  }
+
   let fd: u64 = sys.sys_open(path, sys.O_RDONLY, 0)
   if fd == 0 or fd > 4096 {
     libc.error_line("pantry verify: cannot open package")
     return 1
   }
-  let got: u64 = sys.sys_read(fd, @intFromPtr(&pkg_hdr), 4096)
+  var total_read: u32 = 0
+  while total_read < 66560 {
+    let want: u64 = @as(u64, 66560 - total_read)
+    let got: u64 = sys.sys_read(fd, @intFromPtr(&pkg_full) + @as(u64, total_read), want)
+    if got == 0 { break }
+    if got > want {
+      sys.sys_close(fd)
+      libc.error_line("pantry verify: read error")
+      return 1
+    }
+    total_read = total_read + @as(u32, got)
+  }
   sys.sys_close(fd)
-  if got == 0 or got > 4096 {
-    libc.error_line("pantry verify: failed to read package header")
+
+  if @as(u64, total_read) != fsize or total_read < 16 {
+    libc.error_line("pantry verify: truncated read")
     return 1
   }
-  let n: u32 = @as(u32, got)
-  if hpkg_magic_ok(n) == 0 {
+  if pkg_full[0] != 72 or pkg_full[1] != 80 or pkg_full[2] != 75 or pkg_full[3] != 71 or
+     pkg_full[4] != 48 or pkg_full[5] != 48 or pkg_full[6] != 48 or pkg_full[7] != 49 {
     libc.error_line("pantry verify: invalid HPKG0001 magic")
     return 1
   }
-  let members: u32 = read_le32(8, n)
-  let payload: u32 = read_le32(12, n)
+
+  let members: u32 = pkg_full_u32(8, total_read)
+  let payload: u32 = pkg_full_u32(12, total_read)
   if members == 0 or members > 64 {
     libc.error_line("pantry verify: member count out of range (1..64)")
     return 1
@@ -450,18 +485,92 @@ fn cmd_verify(path: u64): u64 {
     libc.error_line("pantry verify: payload exceeds 64 KiB local installer cap")
     return 1
   }
-  // Verify archive size via stat so truncated payloads or missing signatures are rejected.
-  if sys.sys_stat(path, @intFromPtr(&stat_buf)) == 0 {
-    let fsize: u64 = unsafe { @as(*u64, @ptrFromInt(@intFromPtr(&stat_buf) + sys.ST_SIZE)).* }
-    let min_size: u64 = 16 + @as(u64, payload) + 4 + 128
-    if fsize < min_size {
-      libc.error_line("pantry verify: archive truncated (payload or signature incomplete)")
+  let body_len: u32 = 16 + payload
+  if total_read < body_len + 4 {
+    libc.error_line("pantry verify: archive truncated before signature length")
+    return 1
+  }
+  let sig_len: u32 = pkg_full_u32(body_len, total_read)
+  if sig_len != 64 {
+    libc.error_line("pantry verify: expected 64-byte Ed25519 signature")
+    return 1
+  }
+  if total_read - body_len - 4 < sig_len {
+    libc.error_line("pantry verify: archive truncated inside signature")
+    return 1
+  }
+
+  // Validate every member entry's name and data bounds inside the payload.
+  var at: u32 = 16
+  var m: u32 = 0
+  while m < members {
+    if at > body_len or body_len - at < 4 {
+      libc.error_line("pantry verify: malformed member header")
       return 1
     }
+    let name_len: u32 = pkg_full_u32(at, total_read)
+    at = at + 4
+    if name_len == 0 or name_len > 64 or name_len > body_len - at {
+      libc.error_line("pantry verify: invalid member name length")
+      return 1
+    }
+    var ni: u32 = 0
+    while ni < name_len {
+      let c: u8 = pkg_full[at + ni]
+      if c == 47 or c == 0 {
+        libc.error_line("pantry verify: illegal character in member name")
+        return 1
+      }
+      ni = ni + 1
+    }
+    if pkg_full[at] == 46 and (name_len == 1 or (name_len == 2 and pkg_full[at + 1] == 46)) {
+      libc.error_line("pantry verify: traversal member name rejected")
+      return 1
+    }
+    let name_pad: u32 = (name_len + 3) & ~3
+    if name_pad > body_len - at {
+      libc.error_line("pantry verify: member name overflows payload")
+      return 1
+    }
+    at = at + name_pad
+
+    if body_len - at < 4 {
+      libc.error_line("pantry verify: truncated member data length")
+      return 1
+    }
+    let data_len: u32 = pkg_full_u32(at, total_read)
+    at = at + 4
+    let data_pad: u32 = (data_len + 3) & ~3
+    if data_len > body_len - at or data_pad > body_len - at {
+      libc.error_line("pantry verify: member data overflows payload")
+      return 1
+    }
+    at = at + data_pad
+    m = m + 1
   }
+
+  // Load 32-byte Ed25519 trust key from /etc/pantry/keys/default.pub and verify signature.
+  let kfd: u64 = sys.sys_open(@intFromPtr("/etc/pantry/keys/default.pub"), sys.O_RDONLY, 0)
+  if kfd == 0 or kfd > 4096 {
+    libc.error_line("pantry verify: missing Ed25519 trust key /etc/pantry/keys/default.pub")
+    return 1
+  }
+  let kgot: u64 = sys.sys_read(kfd, @intFromPtr(&pubkey_buf), 33)
+  sys.sys_close(kfd)
+  if kgot != 32 {
+    libc.error_line("pantry verify: /etc/pantry/keys/default.pub must be 32-byte Ed25519 key")
+    return 1
+  }
+
+  let sig_ptr: u64 = @intFromPtr(&pkg_full) + @as(u64, body_len + 4)
+  if ed25519.ed25519_verify(@intFromPtr(&pubkey_buf), @intFromPtr(&pkg_full), body_len, sig_ptr) != 1 {
+    libc.error_line("pantry verify: Ed25519 signature verification FAILED")
+    return 1
+  }
+
   libc.puts("ok: ")
   libc.puts(path)
-  libc.puts(" (HPKG0001, ")
+  libc.puts(" (HPKG0001, Ed25519 verified, ")
   libc.put_u64(@as(u64, members))
   libc.puts(" members, ")
   libc.put_u64(@as(u64, payload))
@@ -564,10 +673,12 @@ fn cmd_cache(json_mode: u32): u64 {
   var cache_items: u64 = 0
   if has_cache == 1 {
     cache_items = sys.sys_getdents_path(@intFromPtr("/var/cache/pantry"), @intFromPtr(&dir_entries), 32)
+    if cache_items > 32 { cache_items = 0 }
   }
   var store_items: u64 = 0
   if has_store == 1 {
     store_items = sys.sys_getdents_path(@intFromPtr("/usr/local/pantry/store"), @intFromPtr(&dir_entries), 32)
+    if store_items > 32 { store_items = 0 }
   }
 
   if json_mode == 1 {
@@ -621,7 +732,7 @@ fn cmd_search(query: u64, json_mode: u32): u64 {
   var matched: u32 = 0
   if json_mode == 1 {
     libc.puts("{\"query\":\"")
-    libc.puts(query)
+    puts_json_escaped(query)
     libc.puts("\",\"matches\":[")
   } else {
     libc.puts("pantry search: ")
@@ -629,7 +740,8 @@ fn cmd_search(query: u64, json_mode: u32): u64 {
     libc.putc(10)
   }
 
-  let installed: u64 = sys.sys_getdents_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&dir_entries), 32)
+  var installed: u64 = sys.sys_getdents_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&dir_entries), 32)
+  if installed > 32 { installed = 0 }
   var i: u64 = 0
   while i < installed {
     let name_ptr: u64 = @intFromPtr(&dir_entries) + i * sys.DIRENT_SIZE + 24
@@ -637,7 +749,7 @@ fn cmd_search(query: u64, json_mode: u32): u64 {
       if json_mode == 1 {
         if matched > 0 { libc.putc(44) }
         libc.puts("{\"name\":\"")
-        libc.puts(name_ptr)
+        puts_json_escaped(name_ptr)
         libc.puts("\",\"source\":\"installed\"}")
       } else {
         libc.puts("  [installed] ")
@@ -649,7 +761,8 @@ fn cmd_search(query: u64, json_mode: u32): u64 {
     i = i + 1
   }
 
-  let cached: u64 = sys.sys_getdents_path(@intFromPtr("/var/cache/pantry"), @intFromPtr(&dir_entries), 32)
+  var cached: u64 = sys.sys_getdents_path(@intFromPtr("/var/cache/pantry"), @intFromPtr(&dir_entries), 32)
+  if cached > 32 { cached = 0 }
   i = 0
   while i < cached {
     let name_ptr: u64 = @intFromPtr(&dir_entries) + i * sys.DIRENT_SIZE + 24
@@ -657,7 +770,7 @@ fn cmd_search(query: u64, json_mode: u32): u64 {
       if json_mode == 1 {
         if matched > 0 { libc.putc(44) }
         libc.puts("{\"name\":\"")
-        libc.puts(name_ptr)
+        puts_json_escaped(name_ptr)
         libc.puts("\",\"source\":\"cache\"}")
       } else {
         libc.puts("  [cache] ")
@@ -682,10 +795,10 @@ fn cmd_search(query: u64, json_mode: u32): u64 {
 fn cmd_lock(dir: u64, json_mode: u32): u64 {
   join_path(dir, @intFromPtr("pantry.lock"))
   let fd: u64 = sys.sys_open(@intFromPtr(&path_buf), sys.O_RDONLY, 0)
-  if fd == 0 or fd == 0xFFFFFFFFFFFFFFFF {
+  if fd == 0 or fd > 4096 {
     if json_mode == 1 {
       libc.puts("{\"present\":false,\"path\":\"")
-      libc.puts(@intFromPtr(&path_buf))
+      puts_json_escaped(@intFromPtr(&path_buf))
       libc.puts("\",\"bytes\":0,\"lines\":0,\"entries\":0}\n")
     } else {
       libc.puts("pantry.lock: not found in ")
@@ -700,7 +813,7 @@ fn cmd_lock(dir: u64, json_mode: u32): u64 {
   let _ = closed
 
   var total_bytes: u64 = 0
-  if n != 0xFFFFFFFFFFFFFFFF {
+  if n <= 4096 {
     total_bytes = n
   }
   var lines: u64 = 0
@@ -727,7 +840,7 @@ fn cmd_lock(dir: u64, json_mode: u32): u64 {
 
   if json_mode == 1 {
     libc.puts("{\"present\":true,\"path\":\"")
-    libc.puts(@intFromPtr(&path_buf))
+    puts_json_escaped(@intFromPtr(&path_buf))
     libc.puts("\",\"bytes\":")
     libc.put_u64(total_bytes)
     libc.puts(",\"lines\":")
@@ -757,11 +870,12 @@ fn cmd_tree(dir: u64, json_mode: u32): u64 {
   let has_manifest: u32 = detect_manifest(dir)
   join_path(dir, @intFromPtr("pantry.lock"))
   let has_lock: u32 = path_exists(@intFromPtr(&path_buf))
-  let count: u64 = sys.sys_getdents_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&dir_entries), 32)
+  var count: u64 = sys.sys_getdents_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&dir_entries), 32)
+  if count > 32 { count = 0 }
 
   if json_mode == 1 {
     libc.puts("{\"dir\":\"")
-    libc.puts(dir)
+    puts_json_escaped(dir)
     libc.puts("\",\"manifest\":")
     if has_manifest == 1 { libc.puts("true") } else { libc.puts("false") }
     libc.puts(",\"lockfile\":")
@@ -772,7 +886,7 @@ fn cmd_tree(dir: u64, json_mode: u32): u64 {
       let name_ptr: u64 = @intFromPtr(&dir_entries) + i * sys.DIRENT_SIZE + sys.DE_NAME
       if i > 0 { libc.putc(44) }
       libc.putc(34)
-      libc.puts(name_ptr)
+      puts_json_escaped(name_ptr)
       libc.putc(34)
       i = i + 1
     }
@@ -826,7 +940,7 @@ fn cmd_audit(dir: u64, json_mode: u32): u64 {
     libc.puts("{\"ok\":")
     if failed == 0 { libc.puts("true") } else { libc.puts("false") }
     libc.puts(",\"dir\":\"")
-    libc.puts(dir)
+    puts_json_escaped(dir)
     libc.puts("\",\"passed\":")
     libc.put_u64(passed)
     libc.puts(",\"failed\":")
@@ -871,7 +985,8 @@ fn is_dot_entry(name_ptr: u64): u32 {
 }
 
 fn count_real_entries(dir_path: u64): u64 {
-  let raw: u64 = sys.sys_getdents_path(dir_path, @intFromPtr(&dir_entries), 32)
+  var raw: u64 = sys.sys_getdents_path(dir_path, @intFromPtr(&dir_entries), 32)
+  if raw > 32 { raw = 0 }
   var n: u64 = 0
   var i: u64 = 0
   while i < raw {
@@ -919,7 +1034,8 @@ fn count_lock_entries(dir: u64): u64 {
 
 fn cmd_clean(dry_run: u32, json_mode: u32): u64 {
   let cache_dir: u64 = @intFromPtr("/var/cache/pantry")
-  let raw: u64 = sys.sys_getdents_path(cache_dir, @intFromPtr(&dir_entries), 32)
+  var raw: u64 = sys.sys_getdents_path(cache_dir, @intFromPtr(&dir_entries), 32)
+  if raw > 32 { raw = 0 }
   var entries: u64 = 0
   var removed: u64 = 0
   var failed: u64 = 0
@@ -998,7 +1114,7 @@ fn cmd_outdated(dir: u64, json_mode: u32): u64 {
 
   if json_mode == 1 {
     libc.puts("{\"dir\":\"")
-    libc.puts(dir)
+    puts_json_escaped(dir)
     libc.puts("\",\"manifest\":")
     if has_manifest == 1 { libc.puts("true") } else { libc.puts("false") }
     libc.puts(",\"lockfile\":")
@@ -1074,7 +1190,7 @@ fn cmd_hash(file_path: u64, json_mode: u32): u64 {
   if fd > 0xFFFF0000 {
     if json_mode == 1 {
       libc.puts("{\"ok\":false,\"file\":\"")
-      libc.puts(file_path)
+      puts_json_escaped(file_path)
       libc.puts("\",\"error\":\"open_failed\"}\n")
     } else {
       libc.error_line("pantry hash: cannot open file")
@@ -1098,7 +1214,7 @@ fn cmd_hash(file_path: u64, json_mode: u32): u64 {
 
   if json_mode == 1 {
     libc.puts("{\"ok\":true,\"file\":\"")
-    libc.puts(file_path)
+    puts_json_escaped(file_path)
     libc.puts("\",\"bytes\":")
     libc.put_u64(total_bytes)
     libc.puts(",\"fnv1a64\":\"")
@@ -1164,7 +1280,7 @@ fn cmd_run(script_name: u64, dir: u64, json_mode: u32): u64 {
   if detect_manifest(dir) == 0 {
     if json_mode == 1 {
       libc.puts("{\"found\":false,\"error\":\"no_manifest\",\"script\":\"")
-      libc.puts(script_name)
+      puts_json_escaped(script_name)
       libc.puts("\"}\n")
     } else {
       libc.error_line("pantry run: no manifest found")
@@ -1183,9 +1299,9 @@ fn cmd_run(script_name: u64, dir: u64, json_mode: u32): u64 {
   if n == 0 or n > 4096 or find_script_in_buf(n, script_name) == 0 {
     if json_mode == 1 {
       libc.puts("{\"found\":false,\"script\":\"")
-      libc.puts(script_name)
+      puts_json_escaped(script_name)
       libc.puts("\",\"manifest\":\"")
-      libc.puts(@intFromPtr(&path_buf))
+      puts_json_escaped(@intFromPtr(&path_buf))
       libc.puts("\"}\n")
     } else {
       libc.puts("pantry run: script not found: ")
@@ -1197,11 +1313,11 @@ fn cmd_run(script_name: u64, dir: u64, json_mode: u32): u64 {
 
   if json_mode == 1 {
     libc.puts("{\"found\":true,\"script\":\"")
-    libc.puts(script_name)
+    puts_json_escaped(script_name)
     libc.puts("\",\"command\":\"")
-    libc.puts(@intFromPtr(&script_cmd_buf))
+    puts_json_escaped(@intFromPtr(&script_cmd_buf))
     libc.puts("\",\"manifest\":\"")
-    libc.puts(@intFromPtr(&path_buf))
+    puts_json_escaped(@intFromPtr(&path_buf))
     libc.puts("\"}\n")
     return 0
   }

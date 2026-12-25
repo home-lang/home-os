@@ -1504,6 +1504,46 @@ fn build_argv(line: u64): u64 {
   return (array_at - 64) & ~@as(u64, 15)
 }
 
+// Build user-stack argv directly from an array of NUL-terminated argument
+// string pointers (preserving embedded spaces in quoted words). Returns 0 on
+// E2BIG (too many args or total bytes exceed ARGV_BYTES_MAX).
+fn build_argv_array(argv_ptrs: u64, count_in: u32): u64 {
+  argv_base = 0
+  argv_count = 0
+  if count_in > ARGV_MAX { return 0 }
+
+  let strings_top: u64 = USER_STACK_TOP - 16
+  let strings_at: u64 = strings_top - @as(u64, ARGV_BYTES_MAX)
+  let array_at: u64 = strings_at - @as(u64, (ARGV_MAX + 1) * 8)
+
+  var written: u32 = 0
+  var count: u32 = 0
+  if argv_ptrs != 0 {
+    while count < count_in {
+      let arg_ptr: u64 = unsafe { @as(*u64, @ptrFromInt(argv_ptrs + @as(u64, count) * 8)).* }
+      if arg_ptr == 0 { break }
+      if written >= ARGV_BYTES_MAX { return 0 }
+      let word_at: u64 = strings_at + @as(u64, written)
+      var si: u32 = 0
+      loop {
+        let c: u8 = unsafe { @as(*u8, @ptrFromInt(arg_ptr + @as(u64, si))).* }
+        if written >= ARGV_BYTES_MAX { return 0 }
+        unsafe { @as(*u8, @ptrFromInt(strings_at + @as(u64, written))).* = c }
+        written = written + 1
+        if c == 0 { break }
+        si = si + 1
+      }
+      unsafe { @as(*u64, @ptrFromInt(array_at + @as(u64, count) * 8)).* = word_at }
+      count = count + 1
+    }
+  }
+
+  unsafe { @as(*u64, @ptrFromInt(array_at + @as(u64, count) * 8)).* = 0 }
+  argv_base = array_at
+  argv_count = count
+  return (array_at - 64) & ~@as(u64, 15)
+}
+
 // Load an ELF64 executable and run it at ring 3.
 //
 // Unlike run_user_program, the image says where it wants to live and what its
@@ -1856,8 +1896,147 @@ export fn job_exit_code(task: u32): u64 {
   return task_exit[task]
 }
 
+// Start `path` as a background task using structured argv pointers.
+// Returns task id, or 0 on load failure or E2BIG.
+export fn spawn_background_argv(path: u64, argv_ptrs: u64, count_in: u32): u32 {
+  var slot: u32 = 0xFFFFFFFF
+  var s: u32 = 1
+  while s < MAX_TASKS {
+    let si: u32 = s
+    if si < task_state.len {
+      if task_state[si] == TASK_UNUSED or task_state[si] == TASK_DONE {
+        slot = si
+        break
+      }
+    }
+    s = s + 1
+  }
+  if slot == 0xFFFFFFFF or slot == 0 or slot >= MAX_TASKS {
+    foundation.serial_write_string("[job] no free task slot\n")
+    return 0
+  }
+  let cslot: u32 = slot - 1
+  if cslot >= child_frame.len or cslot >= child_space.len { return 0 }
+  if slot >= task_kernel_rsp.len or slot >= task_cr3.len or slot >= task_kstack_top.len or slot >= task_frame.len or slot >= task_state.len or slot >= task_exit.len {
+    return 0
+  }
+
+  current_space = memory.vmm_kernel_space()
+  release_user_pages()
+
+  let entry: u64 = elf.elf_load(path)
+  if entry == 0 { return 0 }
+  if map_user_stack() == 0 {
+    foundation.serial_write_string("[job] could not map a stack\n")
+    return 0
+  }
+  let stack_at: u64 = build_argv_array(argv_ptrs, count_in)
+  if stack_at == 0 {
+    foundation.serial_write_string("[job] argument list too long (E2BIG)\n")
+    return 0
+  }
+
+  let space: u64 = memory.vmm_create_user_space()
+  if space == 0 {
+    foundation.serial_write_string("[job] could not create an address space\n")
+    return 0
+  }
+  if copy_user_pages(memory.vmm_kernel_space(), space) == 0 {
+    foundation.serial_write_string("[job] could not copy the image\n")
+    memory.vmm_destroy_user_space(space)
+    return 0
+  }
+
+  var i: u32 = 0
+  while i < FORK_FRAME_WORDS {
+    let fi: u32 = i
+    if fi < child_frame[cslot].len {
+      child_frame[cslot][fi] = 0
+    }
+    i = i + 1
+  }
+  if child_frame[cslot].len >= 15 {
+    child_frame[cslot][6] = @as(u64, argv_count)   // rdi: argc
+    child_frame[cslot][5] = argv_base              // rsi: argv
+    child_frame[cslot][10] = entry                 // rip
+    child_frame[cslot][11] = 0x1b                  // cs, ring 3
+    child_frame[cslot][12] = 0x202                 // rflags, interrupts on
+    child_frame[cslot][13] = stack_at              // rsp
+    child_frame[cslot][14] = 0x23                  // ss, ring 3
+  }
+
+  let ktop: u64 = @intFromPtr(&child_kstack) + @as(u64, slot * CHILD_KSTACK_BYTES)
+  let primed: u64 = ktop - 56
+  var z: u32 = 0
+  while z < 6 {
+    @as(*u64, @ptrFromInt(primed + @as(u64, z * 8))).* = 0
+    z = z + 1
+  }
+  @as(*u64, @ptrFromInt(primed + 48)).* = @intFromPtr(&process_first_run)
+
+  if child_space[cslot] != 0 {
+    memory.vmm_destroy_user_space(child_space[cslot])
+  }
+  child_space[cslot] = space
+  task_kernel_rsp[slot] = primed
+  task_cr3[slot] = space
+  task_kstack_top[slot] = ktop
+  task_frame[slot] = @intFromPtr(&child_frame[cslot])
+  task_exit[slot] = 0
+  task_state[slot] = TASK_RUNNABLE
+
+  return slot
+}
+
+// Reap a finished job slot, destroying its user address space and marking it unused.
+export fn job_reap(task: u32): u32 {
+  if task == 0 or task >= MAX_TASKS or task >= task_state.len { return 1 }
+  if task_state[task] != TASK_DONE { return 1 }
+  let cslot: u32 = task - 1
+  if cslot < child_space.len {
+    if child_space[cslot] != 0 {
+      memory.vmm_destroy_user_space(child_space[cslot])
+      child_space[cslot] = 0
+    }
+  }
+  release_task_pipe_ends(task)
+  if task < task_cr3.len { task_cr3[task] = 0 }
+  if task < task_exit.len { task_exit[task] = 0 }
+  task_state[task] = TASK_UNUSED
+  return 0
+}
+
 export fn job_max(): u32 {
   return MAX_TASKS
+}
+
+// Run an ELF64 executable using structured argv pointers.
+// Returns 0 on normal exit, 7 on E2BIG, 1 on load/stack failure.
+export fn run_user_elf_argv(path: u64, argv_ptrs: u64, count_in: u32): u32 {
+  current_space = memory.vmm_kernel_space()
+  scheduler_reset()
+  release_user_pages()
+
+  var entry: u64 = elf.elf_load(path)
+  if entry == 0 { return 1 }
+
+  if map_user_stack() == 0 {
+    foundation.serial_write_string("[User] could not map stack\n")
+    return 1
+  }
+
+  let stack_at: u64 = build_argv_array(argv_ptrs, count_in)
+  if stack_at == 0 {
+    foundation.serial_write_string("[User] argument list too long (E2BIG)\n")
+    return 7
+  }
+
+  foundation.serial_write_string("[User] entering ring 3 at ")
+  foundation.serial_write_hex(entry)
+  foundation.serial_write_string("\n")
+
+  unsafe { enter_usermode(entry, stack_at, @as(u64, argv_count), argv_base) }
+  return 0
 }
 
 export fn run_user_elf(path: u64, command_line: u64 = 0): u32 {
