@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const compat = @import("compat.zig");
 
 pub const pcr = @import("pcr.zig");
 pub const keys = @import("keys.zig");
@@ -93,17 +94,13 @@ pub const Context = struct {
         return self.capabilities.has_rng;
     }
 
-    /// Get random bytes from TPM
+    /// Get random bytes from TPM / OS CSPRNG
     pub fn getRandomBytes(self: *Context, buffer: []u8) !void {
         if (!self.capabilities.has_rng) {
             return error.NoHardwareRng;
         }
 
-        // In production, would use TPM hardware RNG
-        // Stub: fill with deterministic data based on buffer address
-        for (buffer, 0..) |*byte, i| {
-            byte.* = @truncate(i *% 0x9E3779B9);
-        }
+        try compat.randomSecure(buffer);
     }
 };
 

@@ -95,6 +95,9 @@ fn zeroPage(phys_addr: memory.PhysicalAddress, offset: usize, size: usize) void 
 // Complete ELF Segment Loader
 // ============================================================================
 
+/// User-space virtual address limit (canonical low half on x86-64)
+const USER_SPACE_END: u64 = 0x0000_7FFF_FFFF_FFFF;
+
 pub const SegmentLoader = struct {
     /// Load an ELF segment with full memory allocation and mapping
     pub fn loadSegment(
@@ -109,8 +112,21 @@ pub const SegmentLoader = struct {
         const offset = phdr.p_offset;
         const flags = phdr.p_flags;
 
-        // Validate segment
-        if (offset + filesz > elf_data.len) {
+        // Reject invalid file/memory sizes and overflow
+        if (filesz > memsz) {
+            return error.InvalidElfSegment;
+        }
+        if (memsz == 0) {
+            return;
+        }
+        const file_end = Basics.math.add(u64, offset, filesz) catch return error.InvalidElfSegment;
+        if (file_end > elf_data.len) {
+            return error.InvalidElfSegment;
+        }
+
+        // Enforce strict user virtual address range (prevent mapping over kernel space)
+        const end_addr = Basics.math.add(u64, vaddr, memsz) catch return error.InvalidElfSegment;
+        if (vaddr == 0 or vaddr >= USER_SPACE_END or end_addr > USER_SPACE_END) {
             return error.InvalidElfSegment;
         }
 
@@ -124,11 +140,13 @@ pub const SegmentLoader = struct {
             return error.WriteAndExecuteNotAllowed;
         }
 
-        // Calculate page-aligned range
+        // Calculate page-aligned range safely
         const page_size: u64 = memory.PAGE_SIZE;
         const start_page = memory.alignDown(vaddr);
-        const end_addr = vaddr + memsz;
         const end_page = memory.alignUp(end_addr);
+        if (end_page < end_addr or end_page > USER_SPACE_END + 1) {
+            return error.InvalidElfSegment;
+        }
         const num_pages = (end_page - start_page) / page_size;
 
         // Allocate and map pages
@@ -187,12 +205,13 @@ pub const SegmentLoader = struct {
         allocator: Basics.Allocator,
         elf_data: []const u8,
     ) !u64 {
-        // Parse ELF header
+        // Parse ELF header safely into an aligned local struct
         if (elf_data.len < @sizeOf(exec.Elf64_Ehdr)) {
             return error.InvalidElf;
         }
 
-        const ehdr = @as(*const exec.Elf64_Ehdr, @ptrCast(@alignCast(elf_data.ptr)));
+        var ehdr: exec.Elf64_Ehdr = undefined;
+        @memcpy(Basics.mem.asBytes(&ehdr), elf_data[0..@sizeOf(exec.Elf64_Ehdr)]);
 
         // Verify ELF magic
         if (!Basics.mem.eql(u8, ehdr.e_ident[0..4], &exec.ELF_MAGIC)) {
@@ -204,23 +223,38 @@ pub const SegmentLoader = struct {
             return error.Not64BitElf;
         }
 
-        // Get program headers
-        const ph_offset = ehdr.e_phoff;
-        const ph_num = ehdr.e_phnum;
-        const ph_size = ehdr.e_phentsize;
+        // Validate entry point stays inside user space
+        if (ehdr.e_entry == 0 or ehdr.e_entry >= USER_SPACE_END) {
+            return error.InvalidElf;
+        }
 
-        if (ph_offset + (ph_num * ph_size) > elf_data.len) {
+        // Get program headers with overflow-safe bounds checks
+        const ph_offset = ehdr.e_phoff;
+        const ph_num: usize = ehdr.e_phnum;
+        const ph_size: usize = ehdr.e_phentsize;
+
+        if (ph_num > 0 and ph_size < @sizeOf(exec.Elf64_Phdr)) {
+            return error.InvalidProgramHeader;
+        }
+        const ph_table_bytes = Basics.math.mul(u64, @as(u64, ph_num), @as(u64, ph_size)) catch {
+            return error.InvalidProgramHeader;
+        };
+        const ph_table_end = Basics.math.add(u64, ph_offset, ph_table_bytes) catch {
+            return error.InvalidProgramHeader;
+        };
+        if (ph_table_end > elf_data.len) {
             return error.InvalidProgramHeader;
         }
 
         // Load each PT_LOAD segment
         var i: usize = 0;
         while (i < ph_num) : (i += 1) {
-            const ph_ptr = elf_data.ptr + ph_offset + (i * ph_size);
-            const phdr = @as(*const exec.Elf64_Phdr, @ptrCast(@alignCast(ph_ptr)));
+            const ph_start: usize = @intCast(ph_offset + (@as(u64, i) * @as(u64, ph_size)));
+            var phdr: exec.Elf64_Phdr = undefined;
+            @memcpy(Basics.mem.asBytes(&phdr), elf_data[ph_start..][0..@sizeOf(exec.Elf64_Phdr)]);
 
             if (phdr.p_type == exec.PT_LOAD) {
-                try loadSegment(page_mapper, allocator, phdr, elf_data);
+                try loadSegment(page_mapper, allocator, &phdr, elf_data);
             }
         }
 
@@ -241,9 +275,19 @@ pub const StackSetup = struct {
         args: []const []const u8,
         envp: []const []const u8,
     ) !u64 {
-        // Calculate required size
-        _ = calculateArgSize(args, envp);
-        const stack_size = 2 * 1024 * 1024; // 2MB default stack
+        // Enforce array and total stack size limits before touching stack memory
+        if (args.len > 256 or envp.len > 256) {
+            return error.TooManyArguments;
+        }
+        const stack_size: usize = 2 * 1024 * 1024; // 2MB default stack
+        if (stack_base < stack_size or stack_base > USER_SPACE_END + 1) {
+            return error.InvalidStackAddress;
+        }
+        const required_size = calculateArgSize(args, envp) + @sizeOf(u64) + 32;
+        if (required_size > stack_size - memory.PAGE_SIZE) {
+            return error.ArgumentsTooLarge;
+        }
+
         const total_pages = (stack_size + memory.PAGE_SIZE - 1) / memory.PAGE_SIZE;
 
         // Allocate stack pages (from high to low address)

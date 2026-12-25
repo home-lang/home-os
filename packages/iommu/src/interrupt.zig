@@ -7,6 +7,7 @@ const iommu = @import("iommu.zig");
 /// Interrupt remapping table entry (IRTE)
 pub const IRTE = struct {
     present: bool,
+    reserved: bool = false,
     destination_id: u32, // Target CPU/APIC ID
     vector: u8, // Interrupt vector
     delivery_mode: DeliveryMode,
@@ -36,6 +37,7 @@ pub const IRTE = struct {
     pub fn init() IRTE {
         return .{
             .present = false,
+            .reserved = false,
             .destination_id = 0,
             .vector = 0,
             .delivery_mode = .fixed,
@@ -52,6 +54,7 @@ pub const IRTE = struct {
         delivery_mode: DeliveryMode,
     ) void {
         self.present = true;
+        self.reserved = true;
         self.destination_id = destination;
         self.vector = vector;
         self.delivery_mode = delivery_mode;
@@ -114,9 +117,10 @@ pub const InterruptRemappingTable = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Find first free entry
+        // Atomically find and reserve first free entry under table.mutex
         for (self.entries, 0..) |*entry, i| {
-            if (!entry.present) {
+            if (!entry.present and !entry.reserved) {
+                entry.reserved = true;
                 return i;
             }
         }
@@ -242,16 +246,22 @@ pub const InterruptRemappingManager = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Allocate IRTE
+        // Allocate and reserve IRTE atomically
         const index = self.table.allocateEntry() orelse return error.NoFreeEntries;
+        errdefer self.table.freeEntry(index) catch {};
 
-        // Configure IRTE
-        if (self.table.getEntry(index)) |entry| {
-            entry.configure(destination, vector, .fixed);
+        // Configure IRTE via locked table helper
+        var irte = IRTE.init();
+        irte.configure(destination, vector, .fixed);
+        try self.table.setEntry(index, irte);
+
+        // Map device to IRTE, freeing any previously mapped IRTE for this device
+        const gop = try self.device_mappings.getOrPut(device_id);
+        if (gop.found_existing) {
+            const old_index = gop.value_ptr.*;
+            self.table.freeEntry(old_index) catch {};
         }
-
-        // Map device to IRTE
-        try self.device_mappings.put(device_id, index);
+        gop.value_ptr.* = index;
 
         return index;
     }

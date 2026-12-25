@@ -103,6 +103,7 @@ pub const Key = struct {
     algorithm: Algorithm,
     attributes: KeyAttributes,
     public_key: []u8,
+    private_seed: [32]u8,
     auth_value: []u8,
     allocator: std.mem.Allocator,
 
@@ -113,11 +114,16 @@ pub const Key = struct {
         algorithm: Algorithm,
         attributes: KeyAttributes,
     ) !Key {
-        // Generate simulated public key
         const key_size = algorithm.keySize();
         const public_key = try allocator.alloc(u8, key_size);
         errdefer allocator.free(public_key);
-        try compat.randomSecure(public_key);
+        @memset(public_key, 0);
+
+        var seed: [32]u8 = undefined;
+        try compat.randomSecure(&seed);
+        const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+        const pk_bytes = kp.public_key.toBytes();
+        @memcpy(public_key[0..@min(pk_bytes.len, public_key.len)], pk_bytes[0..@min(pk_bytes.len, public_key.len)]);
 
         return .{
             .handle = handle,
@@ -125,16 +131,18 @@ pub const Key = struct {
             .algorithm = algorithm,
             .attributes = attributes,
             .public_key = public_key,
+            .private_seed = seed,
             .auth_value = &[_]u8{},
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *Key) void {
+        std.crypto.secureZero(u8, &self.private_seed);
         self.allocator.free(self.public_key);
         if (self.auth_value.len > 0) {
             // Secure erase
-            @memset(self.auth_value, 0);
+            std.crypto.secureZero(u8, self.auth_value);
             self.allocator.free(self.auth_value);
         }
     }
@@ -239,7 +247,7 @@ pub fn evictControl(
     // In production, would send TPM2_EvictControl command
 }
 
-/// Sign data with TPM key
+/// Sign data with TPM key (zero-initialized signature buffer, no heap leak)
 pub fn sign(
     allocator: std.mem.Allocator,
     key: *const Key,
@@ -249,17 +257,18 @@ pub fn sign(
         return error.KeyCannotSign;
     }
 
-    // In production, would send TPM2_Sign command
-    // For now, create simulated signature
-    const signature = try allocator.alloc(u8, key.algorithm.keySize());
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(data);
-    hasher.update(key.public_key);
+    const sig_len = @max(key.algorithm.keySize(), std.crypto.sign.Ed25519.Signature.encoded_length);
+    const signature = try allocator.alloc(u8, sig_len);
+    errdefer allocator.free(signature);
+    @memset(signature, 0);
 
     var digest: [32]u8 = undefined;
-    hasher.final(&digest);
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
 
-    @memcpy(signature[0..@min(32, signature.len)], digest[0..@min(32, signature.len)]);
+    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(key.private_seed);
+    const sig = try kp.sign(&digest, null);
+    const sig_bytes = sig.toBytes();
+    @memcpy(signature[0..sig_bytes.len], &sig_bytes);
 
     return signature;
 }

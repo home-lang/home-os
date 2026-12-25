@@ -413,8 +413,12 @@ export fn sys_open(args: syscall.SyscallArgs) callconv(.C) u64 {
         return returnError(err);
     };
 
-    const pathname: [*:0]const u8 = @ptrFromInt(pathname_ptr);
-    const path_slice = Basics.mem.sliceTo(pathname, 0);
+    // Bounded NUL search within [0..vmm.MAX_PATH_LEN) to avoid OOB scan
+    const raw_path: [*]const u8 = @ptrFromInt(pathname_ptr);
+    const nul_pos = Basics.mem.indexOfScalar(u8, raw_path[0..vmm.MAX_PATH_LEN], 0) orelse {
+        return returnError(error.InvalidArgument);
+    };
+    const path_slice = raw_path[0..nul_pos];
 
     // Sanitize path to prevent directory traversal
     vmm.sanitizePath(path_slice) catch |err| {
@@ -522,14 +526,19 @@ export fn sys_pipe(args: syscall.SyscallArgs) callconv(.C) u64 {
 
     if (pipefd_ptr == 0) return returnError(error.InvalidArgument);
 
-    const pipefd: *[2]i32 = @ptrFromInt(pipefd_ptr);
+    vmm.validateUserPointer(pipefd_ptr, @sizeOf([2]i32), true) catch |err| {
+        return returnError(err);
+    };
 
     const fds = pipe.createPipe() catch |err| {
         return returnError(err);
     };
 
-    pipefd[0] = fds[0];
-    pipefd[1] = fds[1];
+    vmm.copyToUser(pipefd_ptr, Basics.mem.asBytes(&fds)) catch |err| {
+        vfs.close(fds[0]) catch {};
+        vfs.close(fds[1]) catch {};
+        return returnError(err);
+    };
 
     return 0;
 }
@@ -540,14 +549,19 @@ export fn sys_pipe2(args: syscall.SyscallArgs) callconv(.C) u64 {
 
     if (pipefd_ptr == 0) return returnError(error.InvalidArgument);
 
-    const pipefd: *[2]i32 = @ptrFromInt(pipefd_ptr);
+    vmm.validateUserPointer(pipefd_ptr, @sizeOf([2]i32), true) catch |err| {
+        return returnError(err);
+    };
 
     const fds = pipe.createPipe2(flags) catch |err| {
         return returnError(err);
     };
 
-    pipefd[0] = fds[0];
-    pipefd[1] = fds[1];
+    vmm.copyToUser(pipefd_ptr, Basics.mem.asBytes(&fds)) catch |err| {
+        vfs.close(fds[0]) catch {};
+        vfs.close(fds[1]) catch {};
+        return returnError(err);
+    };
 
     return 0;
 }
@@ -584,38 +598,58 @@ export fn sys_rt_sigprocmask(args: syscall.SyscallArgs) callconv(.C) u64 {
 // Time Syscalls
 // ============================================================================
 
+const Timespec = extern struct {
+    tv_sec: i64,
+    tv_nsec: i64,
+};
+
 export fn sys_nanosleep(args: syscall.SyscallArgs) callconv(.C) u64 {
     const req_ptr = args.arg1;
     const rem_ptr = args.arg2;
 
     if (req_ptr == 0) return returnError(error.InvalidArgument);
 
-    // Read timespec from user memory
-    // struct timespec { time_t tv_sec; long tv_nsec; }
-    const req: *const extern struct { tv_sec: i64, tv_nsec: i64 } = @ptrFromInt(req_ptr);
+    // Validate and copy timespec safely from user space
+    var req: Timespec = undefined;
+    vmm.copyFromUser(Basics.mem.asBytes(&req), req_ptr, @sizeOf(Timespec)) catch |err| {
+        return returnError(err);
+    };
 
-    // Calculate total sleep time in milliseconds
-    const sleep_ms: u64 = @intCast(@max(0, req.tv_sec) * 1000 + @divFloor(@max(0, req.tv_nsec), 1_000_000));
+    // Validate rem_ptr before sleeping if caller supplied one
+    if (rem_ptr != 0) {
+        vmm.validateUserPointer(rem_ptr, @sizeOf(Timespec), true) catch |err| {
+            return returnError(err);
+        };
+    }
+
+    // POSIX requires tv_sec >= 0 and 0 <= tv_nsec < 1_000_000_000
+    if (req.tv_sec < 0 or req.tv_nsec < 0 or req.tv_nsec >= 1_000_000_000) {
+        return returnError(error.InvalidArgument);
+    }
+
+    // Overflow-safe conversion to milliseconds
+    const sec_u64: u64 = @intCast(req.tv_sec);
+    const nsec_ms: u64 = @intCast(@divTrunc(req.tv_nsec, 1_000_000));
+    const sec_ms = Basics.math.mul(u64, sec_u64, 1000) catch Basics.math.maxInt(u64);
+    const sleep_ms = Basics.math.add(u64, sec_ms, nsec_ms) catch Basics.math.maxInt(u64);
 
     if (sleep_ms > 0) {
-        // Use timer ticks to wait (1 tick = 1ms)
+        // Use wrap-safe elapsed ticks comparison (1 tick = 1ms)
         const timer_mod = @import("timer.zig");
         const start_ticks = timer_mod.getTicks();
-        const end_ticks = start_ticks + sleep_ms;
 
-        // Busy-wait or yield until time is up
-        // In a full implementation, this would block the thread
         const sched = @import("sched.zig");
-        while (timer_mod.getTicks() < end_ticks) {
+        while ((timer_mod.getTicks() -% start_ticks) < sleep_ms) {
             sched.yield();
         }
     }
 
-    // If rem_ptr is provided, set remaining time to 0 (we completed the full sleep)
+    // If rem_ptr is provided, copy zeroed remaining time back safely
     if (rem_ptr != 0) {
-        const rem: *extern struct { tv_sec: i64, tv_nsec: i64 } = @ptrFromInt(rem_ptr);
-        rem.tv_sec = 0;
-        rem.tv_nsec = 0;
+        const zero_rem = Timespec{ .tv_sec = 0, .tv_nsec = 0 };
+        vmm.copyToUser(rem_ptr, Basics.mem.asBytes(&zero_rem)) catch |err| {
+            return returnError(err);
+        };
     }
 
     return 0;
@@ -708,11 +742,13 @@ export fn sys_setns(args: syscall.SyscallArgs) callconv(.C) u64 {
     const ns_fd = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const ns_type = @as(u32, @truncate(args.arg2));
 
-    _ = ns_fd;
-    _ = ns_type;
+    // Reject negative or out-of-range file descriptors before @intCast
+    if (ns_fd < 0 or ns_fd >= 256) {
+        return returnError(error.BadFileDescriptor);
+    }
 
     // Check permission
-    if (!namespaces.canEnterNamespace(0)) {
+    if (!namespaces.canEnterNamespace(ns_type)) {
         audit.logSecurityViolation("Unprivileged setns attempt");
         return returnError(error.PermissionDenied);
     }
@@ -723,34 +759,44 @@ export fn sys_setns(args: syscall.SyscallArgs) callconv(.C) u64 {
     // Look up the namespace file descriptor
     const ns_file = current.getFile(@intCast(ns_fd)) orelse return returnError(error.BadFileDescriptor);
 
-    // Verify this is a namespace file (from /proc/[pid]/ns/)
-    // The file should have namespace data attached
+    // Verify private_data is a tagged NamespaceFileInfo (prevents type confusion with pipes/sockets/etc.)
     if (ns_file.private_data) |priv| {
+        const priv_addr = @intFromPtr(priv);
+        if (priv_addr % @alignOf(namespaces.NamespaceFileInfo) != 0) {
+            return returnError(error.InvalidArgument);
+        }
         const ns_info: *const namespaces.NamespaceFileInfo = @ptrCast(@alignCast(priv));
+        if (ns_info.magic != namespaces.NAMESPACE_FILE_MAGIC) {
+            return returnError(error.InvalidArgument);
+        }
+
+        current.lock.acquire();
+        defer current.lock.release();
+
+        const cur_ns = current.namespaces orelse return returnError(error.InvalidArgument);
 
         // Join the appropriate namespace based on type
         if (ns_type == 0 or ns_type == @intFromEnum(namespaces.NamespaceType.CLONE_NEWPID)) {
             if (ns_info.pid_ns) |target_ns| {
-                // Replace process's PID namespace
-                current.namespaces.?.pid_ns.release();
+                cur_ns.pid_ns.release();
                 target_ns.acquire();
-                current.namespaces.?.pid_ns = target_ns;
+                cur_ns.pid_ns = target_ns;
             }
         }
 
         if (ns_type == 0 or ns_type == @intFromEnum(namespaces.NamespaceType.CLONE_NEWNET)) {
             if (ns_info.net_ns) |target_ns| {
-                current.namespaces.?.net_ns.release();
+                cur_ns.net_ns.release();
                 target_ns.acquire();
-                current.namespaces.?.net_ns = target_ns;
+                cur_ns.net_ns = target_ns;
             }
         }
 
         if (ns_type == 0 or ns_type == @intFromEnum(namespaces.NamespaceType.CLONE_NEWNS)) {
             if (ns_info.mnt_ns) |target_ns| {
-                current.namespaces.?.mnt_ns.release();
+                cur_ns.mnt_ns.release();
                 target_ns.acquire();
-                current.namespaces.?.mnt_ns = target_ns;
+                cur_ns.mnt_ns = target_ns;
             }
         }
 

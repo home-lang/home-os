@@ -4,6 +4,44 @@ const std = @import("std");
 const pcr = @import("pcr.zig");
 const compat = @import("compat.zig");
 
+const Ed25519 = std.crypto.sign.Ed25519;
+
+var aik_seed: [32]u8 = @splat(0);
+var aik_initialized: bool = false;
+
+fn getAikKeyPair() !Ed25519.KeyPair {
+    if (!aik_initialized) {
+        try compat.randomSecure(&aik_seed);
+        aik_initialized = true;
+    }
+    return try Ed25519.KeyPair.generateDeterministic(aik_seed);
+}
+
+/// Export the TPM Attestation Identity Key (AIK) Ed25519 public key
+pub fn getAikPublicKey() ![Ed25519.PublicKey.encoded_length]u8 {
+    const kp = try getAikKeyPair();
+    return kp.public_key.toBytes();
+}
+
+fn computeQuoteDigest(nonce: *const [32]u8, pcr_values: []const pcr.PcrValue) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(nonce);
+    var count_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &count_buf, @intCast(pcr_values.len), .big);
+    hasher.update(&count_buf);
+    for (pcr_values) |pcr_val| {
+        hasher.update(&[_]u8{pcr_val.index});
+        const val = pcr_val.getValue();
+        var len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_buf, @intCast(val.len), .big);
+        hasher.update(&len_buf);
+        hasher.update(val);
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
 /// TPM Quote - signed statement of PCR values
 pub const Quote = struct {
     /// Nonce from challenger (prevents replay)
@@ -37,21 +75,20 @@ pub const Quote = struct {
         }
     }
 
-    /// Verify quote signature
+    /// Verify quote Ed25519 signature against AIK public key
     pub fn verify(self: *const Quote, public_key: []const u8) !bool {
-        _ = public_key;
-
-        // In production, would verify RSA/ECC signature
-        // For now, just check signature is non-zero
-        if (self.signature.len == 0) {
+        if (public_key.len != Ed25519.PublicKey.encoded_length) {
+            return false;
+        }
+        if (self.signature.len != Ed25519.Signature.encoded_length) {
             return false;
         }
 
-        for (self.signature) |byte| {
-            if (byte != 0) return true;
-        }
-
-        return false;
+        const pk = Ed25519.PublicKey.fromBytes(public_key[0..Ed25519.PublicKey.encoded_length].*) catch return false;
+        const sig = Ed25519.Signature.fromBytes(self.signature[0..Ed25519.Signature.encoded_length].*);
+        const digest = computeQuoteDigest(&self.nonce, self.pcr_values.items);
+        sig.verify(&digest, pk) catch return false;
+        return true;
     }
 
     pub fn format(
@@ -95,18 +132,14 @@ pub fn generateQuote(
         try quote.pcr_selection.select(index);
     }
 
-    // Generate signature (in production, TPM would sign with AIK)
-    // For now, create a simple hash-based signature
-    quote.signature = try allocator.alloc(u8, 32);
+    // Sign canonical quote digest with TPM AIK (Ed25519)
+    const kp = try getAikKeyPair();
+    const digest = computeQuoteDigest(&quote.nonce, quote.pcr_values.items);
+    const sig = try kp.sign(&digest, null);
+    const sig_bytes = sig.toBytes();
 
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&quote.nonce);
-
-    for (quote.pcr_values.items) |pcr_val| {
-        hasher.update(pcr_val.getValue());
-    }
-
-    hasher.final(quote.signature[0..32]);
+    quote.signature = try allocator.alloc(u8, sig_bytes.len);
+    @memcpy(quote.signature, &sig_bytes);
 
     return quote;
 }
@@ -193,14 +226,24 @@ pub const ExpectedPcrs = struct {
         try self.values.put(pcr_value.index, pcr_value);
     }
 
-    /// Verify quote PCRs match expected values
+    /// Verify quote contains every expected PCR and all values match
     pub fn verify(self: *const ExpectedPcrs, quote: *const Quote) !bool {
-        for (quote.pcr_values.items) |pcr_val| {
-            if (self.values.get(pcr_val.index)) |expected| {
-                if (!std.mem.eql(u8, expected.getValue(), pcr_val.getValue())) {
-                    return false;
+        var iter = self.values.iterator();
+        while (iter.next()) |entry| {
+            const expected_idx = entry.key_ptr.*;
+            const expected_val = entry.value_ptr.getValue();
+
+            var matched = false;
+            for (quote.pcr_values.items) |pcr_val| {
+                if (pcr_val.index == expected_idx) {
+                    const actual_val = pcr_val.getValue();
+                    if (actual_val.len != expected_val.len) return false;
+                    if (!std.mem.eql(u8, expected_val, actual_val)) return false;
+                    matched = true;
+                    break;
                 }
             }
+            if (!matched) return false;
         }
         return true;
     }
@@ -233,10 +276,14 @@ test "attestation challenge-response" {
     var quote = try generateQuote(testing.allocator, &challenge.nonce, indices);
     defer quote.deinit();
 
-    // Verify attestation
-    const public_key = "fake_public_key";
-    const valid = try verifyAttestation(testing.allocator, &challenge, &quote, public_key);
+    // Verify attestation with real AIK public key
+    const public_key = try getAikPublicKey();
+    const valid = try verifyAttestation(testing.allocator, &challenge, &quote, &public_key);
     try testing.expect(valid);
+
+    // Wrong key must fail
+    const bad_key: [32]u8 = @splat(0xAA);
+    try testing.expect(!try verifyAttestation(testing.allocator, &challenge, &quote, &bad_key));
 }
 
 test "expected pcrs" {

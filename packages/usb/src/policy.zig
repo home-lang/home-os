@@ -137,7 +137,12 @@ pub const PolicyEngine = struct {
         for (self.ports.items) |*port| {
             if (port.number == port_number) {
                 port.status = .disabled;
-                port.connected_device = null;
+                if (port.connected_device) |old_dev| {
+                    if (self.class_device_count.getPtr(old_dev.device_class)) |cnt| {
+                        if (cnt.* > 0) cnt.* -= 1;
+                    }
+                    port.connected_device = null;
+                }
                 return;
             }
         }
@@ -161,6 +166,10 @@ pub const PolicyEngine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        return self.checkDevicePolicyLocked(device);
+    }
+
+    fn checkDevicePolicyLocked(self: *PolicyEngine, device: *const usb.DeviceID) PolicyAction {
         // Get policy for this device class
         const policy = self.class_policies.get(device.device_class) orelse {
             // No specific policy, use default based on enforcement level
@@ -186,16 +195,41 @@ pub const PolicyEngine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        // Enforce port state if ports are registered
+        var target_port: ?*Port = null;
+        if (self.ports.items.len > 0) {
+            for (self.ports.items) |*port| {
+                if (port.number == port_number) {
+                    target_port = port;
+                    break;
+                }
+            }
+            const port = target_port orelse return error.PortNotFound;
+            if (port.status == .disabled) {
+                return error.PortDisabled;
+            }
+        }
+
+        // Enforce device policy (deny if disallowed in enforcing/paranoid modes)
+        if (self.enforcement != .permissive) {
+            if (self.checkDevicePolicyLocked(device) == .deny) {
+                return error.PolicyDenied;
+            }
+        }
+
+        // Prepare new count before mutating occupied port so OOM leaves state coherent
         const count = self.class_device_count.get(device.device_class) orelse 0;
         try self.class_device_count.put(device.device_class, count + 1);
 
-        // Update port
-        for (self.ports.items) |*port| {
-            if (port.number == port_number) {
-                port.connected_device = device.*;
-                port.connection_count += 1;
-                break;
+        // Update port, releasing any previously connected device's class count
+        if (target_port) |port| {
+            if (port.connected_device) |old_dev| {
+                if (self.class_device_count.getPtr(old_dev.device_class)) |old_cnt| {
+                    if (old_cnt.* > 0) old_cnt.* -= 1;
+                }
             }
+            port.connected_device = device.*;
+            port.connection_count += 1;
         }
     }
 

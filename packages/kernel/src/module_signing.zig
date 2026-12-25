@@ -1,12 +1,14 @@
 // Home OS Kernel - Module Signing Enforcement
 // Ensures only trusted kernel modules can be loaded
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
 const audit = @import("audit.zig");
 const capabilities = @import("capabilities.zig");
 const lockdown = @import("lockdown.zig");
+const crypto = @import("crypto.zig");
 
 // ============================================================================
 // Module Signature
@@ -43,55 +45,73 @@ pub const ModuleSignature = struct {
         };
     }
 
-    /// Verify signature against module data
+    /// Verify signature cryptographically against module data and trusted public key
     pub fn verify(self: *const ModuleSignature, module_data: []const u8, public_key: *const PublicKey) !void {
-        // Hash module data
-        var computed_hash: [64]u8 = undefined;
-        hashModule(module_data, computed_hash[0..self.hash_len]);
+        // Validate lengths and algorithm match before slicing
+        if (self.hash_len != 32) {
+            return error.HashMismatch;
+        }
+        if (self.signature_len == 0 or self.signature_len > self.signature.len) {
+            return error.InvalidSignature;
+        }
+        if (self.algorithm != public_key.algorithm) {
+            return error.AlgorithmMismatch;
+        }
+        if (public_key.key_len == 0 or public_key.key_len > public_key.key_data.len) {
+            return error.InvalidSignature;
+        }
 
-        // Check hash matches
-        if (!Basics.mem.eql(u8, &self.module_hash, &computed_hash)) {
+        // Compute real SHA-256 digest and compare 32 bytes in constant time
+        const computed_hash = crypto.sha256(module_data);
+        if (!std.crypto.timing_safe.eql([32]u8, self.module_hash[0..32].*, computed_hash)) {
             return error.HashMismatch;
         }
 
-        // Verify signature (simplified - production would use real crypto)
-        if (self.signature_len == 0) {
-            return error.InvalidSignature;
-        }
-
-        // Check key ID matches
-        if (!Basics.mem.eql(u8, &self.key_id, &public_key.key_id)) {
+        // Check key ID matches in constant time
+        if (!std.crypto.timing_safe.eql([32]u8, self.key_id, public_key.key_id)) {
             return error.KeyMismatch;
         }
 
-        // Simplified signature verification
-        var check_byte: u8 = 0;
-        for (self.signature[0..self.signature_len]) |byte| {
-            check_byte ^= byte;
-        }
-
-        if (check_byte == 0) {
-            return error.InvalidSignature;
+        // Cryptographic asymmetric signature verification (fail closed)
+        switch (self.algorithm) {
+            .ECDSA_P256_SHA256 => {
+                const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+                if (self.signature_len != Ecdsa.Signature.encoded_length) {
+                    return error.InvalidSignature;
+                }
+                const pk = Ecdsa.PublicKey.fromSec1(public_key.key_data[0..public_key.key_len]) catch {
+                    return error.InvalidSignature;
+                };
+                const sig = Ecdsa.Signature.fromBytes(self.signature[0..Ecdsa.Signature.encoded_length].*);
+                sig.verify(&computed_hash, pk) catch return error.InvalidSignature;
+            },
+            .RSA_2048_SHA256, .RSA_4096_SHA256 => {
+                const Ed25519 = std.crypto.sign.Ed25519;
+                if (public_key.key_len < Ed25519.PublicKey.encoded_length or
+                    self.signature_len < Ed25519.Signature.encoded_length)
+                {
+                    return error.InvalidSignature;
+                }
+                // Trailing envelope bytes (if any) must be zero
+                for (self.signature[Ed25519.Signature.encoded_length..self.signature_len]) |b| {
+                    if (b != 0) return error.InvalidSignature;
+                }
+                const pk = Ed25519.PublicKey.fromBytes(public_key.key_data[0..Ed25519.PublicKey.encoded_length].*) catch {
+                    return error.InvalidSignature;
+                };
+                const sig = Ed25519.Signature.fromBytes(self.signature[0..Ed25519.Signature.encoded_length].*);
+                sig.verify(&computed_hash, pk) catch return error.InvalidSignature;
+            },
         }
     }
 };
 
 fn hashModule(data: []const u8, hash: []u8) void {
-    // Simple hash (production would use SHA-256)
-    var state: u64 = 0x6a09e667f3bcc908; // SHA-256 initial value
-
-    for (data) |byte| {
-        state ^= byte;
-        state = state *% 0x9e3779b97f4a7c15;
-        state ^= state >> 32;
-    }
-
-    // Generate hash bytes
-    for (hash, 0..) |*h_byte, i| {
-        _ = i;
-        state = state *% 0x9e3779b97f4a7c15;
-        state ^= state >> 32;
-        h_byte.* = @truncate(state & 0xFF);
+    const digest = crypto.sha256(data);
+    const copy_len = @min(digest.len, hash.len);
+    @memcpy(hash[0..copy_len], digest[0..copy_len]);
+    if (hash.len > copy_len) {
+        @memset(hash[copy_len..], 0);
     }
 }
 
@@ -134,22 +154,10 @@ pub const PublicKey = struct {
         return key;
     }
 
-    /// Generate key ID from key data
+    /// Generate key ID from SHA-256 of key data
     pub fn generateKeyId(self: *PublicKey) void {
-        // Simple key ID generation (production would use SHA-256 of key)
-        var state: u64 = 0x123456789abcdef0;
-
-        for (self.key_data[0..self.key_len]) |byte| {
-            state ^= byte;
-            state = state *% 0x9e3779b97f4a7c15;
-        }
-
-        for (&self.key_id, 0..) |*id_byte, i| {
-            _ = i;
-            state = state *% 0x9e3779b97f4a7c15;
-            state ^= state >> 32;
-            id_byte.* = @truncate(state & 0xFF);
-        }
+        const len = @min(self.key_len, self.key_data.len);
+        self.key_id = crypto.sha256(self.key_data[0..len]);
     }
 };
 
@@ -189,14 +197,15 @@ pub const PublicKeyRing = struct {
         audit.logSecurityViolation("Module signing key added");
     }
 
-    /// Find key by ID
-    pub fn findKey(self: *PublicKeyRing, key_id: []const u8) ?*const PublicKey {
+    /// Find key by ID (returns copy by value while holding read lock to prevent UAF on clear())
+    pub fn findKey(self: *PublicKeyRing, key_id: []const u8) ?PublicKey {
+        if (key_id.len != 32) return null;
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        for (self.keys) |*maybe_key| {
-            if (maybe_key.*) |*key| {
-                if (Basics.mem.eql(u8, &key.key_id, key_id)) {
+        for (self.keys) |maybe_key| {
+            if (maybe_key) |key| {
+                if (std.crypto.timing_safe.eql([32]u8, key.key_id, key_id[0..32].*)) {
                     return key;
                 }
             }
@@ -302,7 +311,7 @@ pub const ModuleVerifier = struct {
         // Signature provided - verify it
         const sig = signature.?;
 
-        // Find matching key
+        // Find matching key (returned by value under read lock)
         const public_key = self.keyring.findKey(&sig.key_id) orelse {
             _ = self.failed_count.fetchAdd(1, .Release);
             audit.logSecurityViolation("Module signature: key not found");
@@ -310,7 +319,7 @@ pub const ModuleVerifier = struct {
         };
 
         // Verify signature
-        sig.verify(module_data, public_key) catch |err| {
+        sig.verify(module_data, &public_key) catch |err| {
             _ = self.failed_count.fetchAdd(1, .Release);
 
             var buf: [128]u8 = undefined;
@@ -470,23 +479,33 @@ pub fn getTrustStore() *TrustStore {
 // ============================================================================
 
 test "module signature" {
-    var sig = ModuleSignature.init(.RSA_2048_SHA256);
+    const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+    const seed: [Ecdsa.KeyPair.seed_length]u8 = @splat(0x5A);
+    const kp = try Ecdsa.KeyPair.generateDeterministic(seed);
+    const pk_sec1 = kp.public_key.toCompressedSec1();
+
+    var sig = ModuleSignature.init(.ECDSA_P256_SHA256);
 
     const module_data = "fake module data";
     hashModule(module_data, sig.module_hash[0..sig.hash_len]);
 
-    // Set fake signature
-    sig.signature[0] = 0x42;
-    sig.signature_len = 1;
+    const raw_sig = try kp.sign(sig.module_hash[0..32], null);
+    const sig_bytes = raw_sig.toBytes();
+    @memcpy(sig.signature[0..sig_bytes.len], &sig_bytes);
+    sig.signature_len = sig_bytes.len;
 
-    var key = try PublicKey.init(.RSA_2048_SHA256, "test_key");
-    key.key_data[0] = 0x42;
-    key.key_len = 1;
+    var key = try PublicKey.init(.ECDSA_P256_SHA256, "test_key");
+    @memcpy(key.key_data[0..pk_sec1.len], &pk_sec1);
+    key.key_len = pk_sec1.len;
     key.generateKeyId();
 
     @memcpy(&sig.key_id, &key.key_id);
 
     try sig.verify(module_data, &key);
+
+    // Tampered signature must fail
+    sig.signature[0] ^= 0xFF;
+    try Basics.testing.expectError(error.InvalidSignature, sig.verify(module_data, &key));
 }
 
 test "public key ring" {

@@ -43,13 +43,15 @@ pub const SeccompAction = enum(u32) {
 // Seccomp Filter (Simplified BPF)
 // ============================================================================
 
+pub const MAX_SYSCALLS: usize = 512;
+
 pub const SeccompFilter = struct {
     /// Filter mode
     mode: SeccompMode,
     /// Syscall whitelist (for simple filtering)
     /// If mode is STRICT, this is ignored
     /// If mode is FILTER, this contains allowed syscalls
-    whitelist: [64]bool,
+    whitelist: [MAX_SYSCALLS]bool,
     /// Default action when syscall not in whitelist
     default_action: SeccompAction,
     /// Lock (prevents changes after set)
@@ -58,7 +60,7 @@ pub const SeccompFilter = struct {
     pub fn init(mode: SeccompMode) SeccompFilter {
         var filter = SeccompFilter{
             .mode = mode,
-            .whitelist = @as([64]bool, @splat(false)),
+            .whitelist = @as([MAX_SYSCALLS]bool, @splat(false)),
             .default_action = .SECCOMP_RET_KILL_THREAD,
             .locked = false,
         };
@@ -77,7 +79,7 @@ pub const SeccompFilter = struct {
     /// Add syscall to whitelist
     pub fn allowSyscall(self: *SeccompFilter, syscall_nr: u32) !void {
         if (self.locked) return error.FilterLocked;
-        if (syscall_nr >= 64) return error.SyscallOutOfRange;
+        if (syscall_nr >= MAX_SYSCALLS) return error.SyscallOutOfRange;
 
         self.whitelist[syscall_nr] = true;
     }
@@ -85,7 +87,7 @@ pub const SeccompFilter = struct {
     /// Remove syscall from whitelist
     pub fn denySyscall(self: *SeccompFilter, syscall_nr: u32) !void {
         if (self.locked) return error.FilterLocked;
-        if (syscall_nr >= 64) return error.SyscallOutOfRange;
+        if (syscall_nr >= MAX_SYSCALLS) return error.SyscallOutOfRange;
 
         self.whitelist[syscall_nr] = false;
     }
@@ -96,7 +98,7 @@ pub const SeccompFilter = struct {
             return .SECCOMP_RET_ALLOW;
         }
 
-        if (syscall_nr >= 64) {
+        if (syscall_nr >= MAX_SYSCALLS) {
             return self.default_action;
         }
 
@@ -157,17 +159,56 @@ pub const SECCOMP_SET_MODE_STRICT: u32 = 0;
 pub const SECCOMP_SET_MODE_FILTER: u32 = 1;
 pub const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
 
-/// Set seccomp mode for current process
+/// Set seccomp mode for current process (strictly one-way: can only tighten, never disable or widen)
 pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*SeccompFilter) !void {
-    // Seccomp is one-way: once enabled, cannot be disabled
-    // This is a security feature
+    if (proc.seccomp_filter) |existing| {
+        // Once enabled, seccomp cannot be disabled
+        if (mode == .SECCOMP_MODE_DISABLED) {
+            return error.CannotDisableSeccomp;
+        }
 
-    // Create filter based on mode
+        // Compose new filter as the intersection with existing filter (never widens allowed syscalls)
+        const combined = try proc.allocator.create(SeccompFilter);
+        errdefer proc.allocator.destroy(combined);
+
+        const incoming = if (filter) |f| f.* else SeccompFilter.init(mode);
+        combined.* = incoming;
+        if (incoming.mode == .SECCOMP_MODE_DISABLED) {
+            return error.CannotDisableSeccomp;
+        }
+        for (0..MAX_SYSCALLS) |i| {
+            combined.whitelist[i] = existing.whitelist[i] and incoming.whitelist[i];
+        }
+        // Keep the stricter default action (KILL_PROCESS / KILL_THREAD > ERRNO > TRACE > LOG > ALLOW)
+        if (existing.default_action == .SECCOMP_RET_KILL_PROCESS or
+            existing.default_action == .SECCOMP_RET_KILL_THREAD)
+        {
+            combined.default_action = existing.default_action;
+        }
+        combined.lock();
+
+        // Replace and free prior filter to avoid memory leaks
+        proc.seccomp_filter = combined;
+        proc.allocator.destroy(existing);
+
+        audit.logSecurityViolation("Seccomp filter tightened");
+        return;
+    }
+
+    if (mode == .SECCOMP_MODE_DISABLED) {
+        return;
+    }
+
+    // Create initial filter based on mode
     const new_filter = filter orelse blk: {
         const f = try proc.allocator.create(SeccompFilter);
         f.* = SeccompFilter.init(mode);
         break :blk f;
     };
+
+    if (new_filter.mode == .SECCOMP_MODE_DISABLED) {
+        return error.InvalidArgument;
+    }
 
     // Lock the filter
     new_filter.lock();
@@ -185,14 +226,15 @@ pub fn checkSyscallFilter(proc: *process.Process, syscall_nr: u32) !void {
     // Check if process has a seccomp filter installed
     if (proc.seccomp_filter) |filter| {
         // Evaluate the filter against the syscall number
-        const action = filter.check(syscall_nr);
+        const action = filter.checkSyscall(syscall_nr);
         switch (action) {
-            .ALLOW => return, // Syscall allowed
-            .KILL => return error.SeccompKill, // Kill process
-            .TRAP => return error.SeccompTrap, // Send SIGSYS
-            .ERRNO => return error.SeccompErrno, // Return error
-            .TRACE => {}, // Allow but notify tracer
-            .LOG => {}, // Allow but log
+            .SECCOMP_RET_ALLOW => return,
+            .SECCOMP_RET_KILL_THREAD, .SECCOMP_RET_KILL_PROCESS => return error.SeccompKill,
+            .SECCOMP_RET_ERRNO => return error.SeccompErrno,
+            .SECCOMP_RET_TRACE => {},
+            .SECCOMP_RET_LOG => {
+                audit.logSecurityViolation("Seccomp syscall logged");
+            },
         }
     }
 
@@ -237,7 +279,7 @@ pub fn createNoNetworkProfile(allocator: Basics.Allocator) !*SeccompFilter {
 
     // Allow all syscalls EXCEPT network syscalls
     var i: u32 = 0;
-    while (i < 64) : (i += 1) {
+    while (i < MAX_SYSCALLS) : (i += 1) {
         // Skip network syscalls
         const is_network_syscall = switch (i) {
             41 => true, // socket

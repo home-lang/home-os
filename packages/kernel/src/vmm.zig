@@ -134,11 +134,20 @@ pub const Vmm = struct {
     }
 
     fn handleCow(self: *Vmm, vma: *Vma, fault_addr: u64) !void {
-        _ = vma;
+        // Enforce W^X: never create a writable + executable page on CoW
+        if (vma.flags.execute) {
+            return error.WriteAndExecuteNotAllowed;
+        }
+
         const page_addr = memory.alignDown(fault_addr);
 
         // Allocate new frame
         const new_frame = try memory.allocateFrame();
+        errdefer {
+            if (@hasDecl(memory, "freeFrame")) {
+                memory.freeFrame(new_frame);
+            }
+        }
 
         // Copy old page data to new frame
         const old_frame = try self.page_mapper.getPhysicalAddress(page_addr);
@@ -146,14 +155,24 @@ pub const Vmm = struct {
         const dst: [*]u8 = @ptrFromInt(new_frame);
         @memcpy(dst[0..memory.PAGE_SIZE], src[0..memory.PAGE_SIZE]);
 
-        // Remap page as writable
+        // Remap page as writable, preserving NX (!vma.flags.execute)
         const flags = paging.PageFlags{
             .present = true,
             .writable = true,
             .user = true,
-            .no_execute = false,
+            .no_execute = !vma.flags.execute,
         };
         try self.page_mapper.mapPage(page_addr, new_frame, flags);
+
+        // Invalidate TLB across CPUs so stale RO mapping is evicted
+        paging.tlbShootdownAll(page_addr);
+
+        // Release old frame reference
+        if (vma.refcount.load(.Acquire) > 1) {
+            _ = vma.refcount.fetchSub(1, .AcqRel);
+        } else if (@hasDecl(memory, "freeFrame")) {
+            memory.freeFrame(old_frame);
+        }
     }
 
     fn findVma(self: *Vmm, addr: u64) ?*Vma {
@@ -192,8 +211,8 @@ pub fn validateUserPointer(addr: usize, len: usize, write: bool) !void {
         return error.InvalidAddress;
     }
 
-    // Check for overflow
-    if (addr > USER_SPACE_END - len) {
+    // Check for length/address overflow without underflowing USER_SPACE_END - len
+    if (len > USER_SPACE_END or addr > USER_SPACE_END - len) {
         return error.InvalidAddress;
     }
 
@@ -246,12 +265,12 @@ pub fn copyToUser(dst_addr: usize, src: []const u8) !void {
 
 /// Safely read a null-terminated string from user space
 pub fn copyStringFromUser(allocator: Basics.Allocator, src_addr: usize, max_len: usize) ![]u8 {
+    if (max_len == 0) return error.StringTooLong;
     try validateUserPointer(src_addr, max_len, false);
 
-    const src: [*:0]const u8 = @ptrFromInt(src_addr);
-    const len = Basics.mem.len(src);
-
-    if (len > max_len) return error.StringTooLong;
+    // Search strictly within validated [0..max_len) window
+    const src: [*]const u8 = @ptrFromInt(src_addr);
+    const len = Basics.mem.indexOfScalar(u8, src[0..max_len], 0) orelse return error.StringTooLong;
 
     const result = try allocator.alloc(u8, len);
     @memcpy(result, src[0..len]);

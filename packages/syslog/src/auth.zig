@@ -37,83 +37,115 @@ pub const AuthKey = struct {
     }
 };
 
-/// Authenticated log message
+/// Authenticated log message (owns a deep copy of message.message)
 pub const AuthenticatedLog = struct {
     message: syslog.LogMessage,
     hmac: [32]u8,
     key_id: [16]u8,
     sequence: u64,
+    previous_hash: [32]u8 = @splat(0),
 
     pub fn deinit(self: *AuthenticatedLog) void {
         self.message.deinit();
     }
 };
 
-/// Authenticate log message with HMAC-SHA256
+fn computeLogHmac(
+    message: *const syslog.LogMessage,
+    key: *const AuthKey,
+    sequence: u64,
+    previous_hash: *const [32]u8,
+) [32]u8 {
+    var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(&key.key_data);
+
+    // Bind chain predecessor hash
+    mac.update(previous_hash);
+
+    // Fixed-size fields (explicit little-endian)
+    mac.update(&[_]u8{@intFromEnum(message.facility)});
+    mac.update(&[_]u8{@intFromEnum(message.severity)});
+    var ts_buf: [8]u8 = undefined;
+    std.mem.writeInt(i64, &ts_buf, message.timestamp, .little);
+    mac.update(&ts_buf);
+
+    // Length-prefixed variable-length fields prevent boundary ambiguity
+    const hostname = message.getHostname();
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(hostname.len), .little);
+    mac.update(&len_buf);
+    mac.update(hostname);
+
+    const app_name = message.getAppName();
+    std.mem.writeInt(u32, &len_buf, @intCast(app_name.len), .little);
+    mac.update(&len_buf);
+    mac.update(app_name);
+
+    var pid_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &pid_buf, message.process_id, .little);
+    mac.update(&pid_buf);
+
+    std.mem.writeInt(u32, &len_buf, @intCast(message.message.len), .little);
+    mac.update(&len_buf);
+    mac.update(message.message);
+
+    var seq_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &seq_buf, sequence, .little);
+    mac.update(&seq_buf);
+
+    var out: [32]u8 = undefined;
+    mac.final(&out);
+    return out;
+}
+
+fn cloneLogMessage(message: *const syslog.LogMessage) !syslog.LogMessage {
+    var copy = message.*;
+    copy.message = try message.allocator.dupe(u8, message.message);
+    return copy;
+}
+
+/// Authenticate log message with RFC 2104 HMAC-SHA256
 pub fn authenticateLog(
     message: *const syslog.LogMessage,
     key: *const AuthKey,
     sequence: u64,
 ) !AuthenticatedLog {
-    var hmac: [32]u8 = undefined;
+    const zero_prev: [32]u8 = @splat(0);
+    return authenticateLogChained(message, key, sequence, &zero_prev);
+}
 
-    // Compute HMAC over message fields
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-
-    // Include key data
-    hasher.update(&key.key_data);
-
-    // Include message fields
-    hasher.update(&[_]u8{@intFromEnum(message.facility)});
-    hasher.update(&[_]u8{@intFromEnum(message.severity)});
-    hasher.update(&std.mem.toBytes(message.timestamp));
-    hasher.update(message.getHostname());
-    hasher.update(message.getAppName());
-    hasher.update(&std.mem.toBytes(message.process_id));
-    hasher.update(message.message);
-    hasher.update(&std.mem.toBytes(sequence));
-
-    hasher.final(&hmac);
+fn authenticateLogChained(
+    message: *const syslog.LogMessage,
+    key: *const AuthKey,
+    sequence: u64,
+    previous_hash: *const [32]u8,
+) !AuthenticatedLog {
+    const owned_msg = try cloneLogMessage(message);
+    const hmac = computeLogHmac(&owned_msg, key, sequence, previous_hash);
 
     return .{
-        .message = message.*,
+        .message = owned_msg,
         .hmac = hmac,
         .key_id = key.key_id,
         .sequence = sequence,
+        .previous_hash = previous_hash.*,
     };
 }
 
-/// Verify log message authentication
+/// Verify log message authentication in constant time
 pub fn verifyLog(
     auth_log: *const AuthenticatedLog,
     key: *const AuthKey,
 ) !bool {
     // Verify key ID matches
-    if (!std.mem.eql(u8, &auth_log.key_id, &key.key_id)) {
+    if (!std.crypto.timing_safe.eql([16]u8, auth_log.key_id, key.key_id)) {
         return error.KeyMismatch;
     }
 
-    // Recompute HMAC
-    var computed_hmac: [32]u8 = undefined;
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-
-    hasher.update(&key.key_data);
-    hasher.update(&[_]u8{@intFromEnum(auth_log.message.facility)});
-    hasher.update(&[_]u8{@intFromEnum(auth_log.message.severity)});
-    hasher.update(&std.mem.toBytes(auth_log.message.timestamp));
-    hasher.update(auth_log.message.getHostname());
-    hasher.update(auth_log.message.getAppName());
-    hasher.update(&std.mem.toBytes(auth_log.message.process_id));
-    hasher.update(auth_log.message.message);
-    hasher.update(&std.mem.toBytes(auth_log.sequence));
-
-    hasher.final(&computed_hmac);
-
-    // Compare HMACs
-    return std.mem.eql(u8, &auth_log.hmac, &computed_hmac);
+    const computed_hmac = computeLogHmac(&auth_log.message, key, auth_log.sequence, &auth_log.previous_hash);
+    return std.crypto.timing_safe.eql([32]u8, auth_log.hmac, computed_hmac);
 }
 
-/// Log chain for detecting tampering
+/// Log chain for detecting tampering and truncation
 pub const LogChain = struct {
     previous_hash: [32]u8,
     sequence: u64,
@@ -132,10 +164,10 @@ pub const LogChain = struct {
         message: *const syslog.LogMessage,
         key: *const AuthKey,
     ) !AuthenticatedLog {
-        // Authenticate log
-        var auth_log = try authenticateLog(message, key, self.sequence);
+        // Bind self.previous_hash into the entry's HMAC
+        const auth_log = try authenticateLogChained(message, key, self.sequence, &self.previous_hash);
 
-        // Compute chain hash (hash of previous hash + current log)
+        // Advance chain hash (SHA-256 of previous_hash || auth_log.hmac)
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update(&self.previous_hash);
         hasher.update(&auth_log.hmac);
@@ -147,25 +179,32 @@ pub const LogChain = struct {
     }
 
     pub fn verifyChain(
-        _: *const LogChain,
+        self: *const LogChain,
         logs: []const AuthenticatedLog,
         key: *const AuthKey,
     ) !bool {
+        if (logs.len != self.sequence) {
+            return false;
+        }
+
         var expected_hash: [32]u8 = @splat(0);
         var expected_seq: u64 = 0;
 
         for (logs) |*log| {
-            // Verify sequence
+            // Verify sequence and predecessor chain binding
             if (log.sequence != expected_seq) {
                 return false;
             }
+            if (!std.crypto.timing_safe.eql([32]u8, log.previous_hash, expected_hash)) {
+                return false;
+            }
 
-            // Verify authentication
+            // Verify HMAC authentication
             if (!try verifyLog(log, key)) {
                 return false;
             }
 
-            // Update chain hash
+            // Advance expected chain hash
             var hasher = std.crypto.hash.sha2.Sha256.init(.{});
             hasher.update(&expected_hash);
             hasher.update(&log.hmac);
@@ -174,7 +213,9 @@ pub const LogChain = struct {
             expected_seq += 1;
         }
 
-        return true;
+        // Verify final head hash and length match the chain state (detects truncation)
+        return expected_seq == self.sequence and
+            std.crypto.timing_safe.eql([32]u8, expected_hash, self.previous_hash);
     }
 };
 
@@ -211,6 +252,7 @@ test "log authentication" {
     defer message.deinit();
 
     var auth_log = try authenticateLog(&message, &key, 0);
+    defer auth_log.deinit();
 
     // Verify
     const valid = try verifyLog(&auth_log, &key);
@@ -252,14 +294,20 @@ test "log chain" {
     );
     defer msg2.deinit();
 
-    const auth1 = try chain.addLog(&msg1, &key);
-    const auth2 = try chain.addLog(&msg2, &key);
+    var auth1 = try chain.addLog(&msg1, &key);
+    defer auth1.deinit();
+    var auth2 = try chain.addLog(&msg2, &key);
+    defer auth2.deinit();
 
     try testing.expectEqual(@as(u64, 0), auth1.sequence);
     try testing.expectEqual(@as(u64, 1), auth2.sequence);
 
-    // Verify chain
+    // Verify full chain
     const logs = [_]AuthenticatedLog{ auth1, auth2 };
     const valid = try chain.verifyChain(&logs, &key);
     try testing.expect(valid);
+
+    // Truncated chain must fail verification
+    const truncated = [_]AuthenticatedLog{auth1};
+    try testing.expect(!try chain.verifyChain(&truncated, &key));
 }

@@ -432,8 +432,12 @@ pub fn canEnterNamespace(target_ns_id: u32) bool {
 // Namespace File Info (for /proc/[pid]/ns/ files)
 // ============================================================================
 
+pub const NAMESPACE_FILE_MAGIC: u64 = 0x4E53_4649_4C45_3031;
+
 /// Information stored in namespace file descriptors for setns()
 pub const NamespaceFileInfo = struct {
+    /// Magic tag identifying a genuine namespace file descriptor private_data
+    magic: u64 = NAMESPACE_FILE_MAGIC,
     /// PID namespace reference (if applicable)
     pid_ns: ?*PidNamespace = null,
     /// Mount namespace reference (if applicable)

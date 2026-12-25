@@ -111,12 +111,17 @@ pub const Domain = struct {
         size: usize,
         access: AccessFlags,
     ) !void {
+        if (size == 0) return error.InvalidSize;
+        const size_u64: u64 = @intCast(size);
+        const end_iova = std.math.add(u64, iova, size_u64) catch return error.AddressOverflow;
+        _ = std.math.add(u64, paddr, size_u64) catch return error.AddressOverflow;
+
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // Validate geometry
+        // Validate geometry (overflow-safe)
         if (self.geometry.force_aperture) {
-            if (!self.geometry.contains(iova) or !self.geometry.contains(iova + size - 1)) {
+            if (!self.geometry.contains(iova) or !self.geometry.contains(end_iova - 1)) {
                 return error.OutsideAperture;
             }
         }
@@ -199,14 +204,16 @@ pub const Mapping = struct {
     access: AccessFlags,
 
     pub fn contains(self: Mapping, addr: u64) bool {
-        return addr >= self.iova and addr < (self.iova + self.size);
+        if (addr < self.iova) return false;
+        return (addr - self.iova) < @as(u64, @intCast(self.size));
     }
 
     pub fn overlaps(self: Mapping, iova: u64, size: usize) bool {
-        const end1 = self.iova + self.size;
-        const end2 = iova + size;
+        if (self.size == 0 or size == 0) return false;
+        const end1 = std.math.add(u64, self.iova, @as(u64, @intCast(self.size))) catch std.math.maxInt(u64);
+        const end2 = std.math.add(u64, iova, @as(u64, @intCast(size))) catch std.math.maxInt(u64);
 
-        return !(end1 <= iova or self.iova >= end2);
+        return self.iova < end2 and iova < end1;
     }
 };
 
@@ -239,13 +246,28 @@ pub const DomainAllocator = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const id = self.next_id;
-        self.next_id +%= 1; // Wrap around on overflow
+        // Probe IDs 1..65535 (skipping reserved ID 0) for an unused domain ID
+        var candidate: u16 = if (self.next_id == 0) 1 else self.next_id;
+        var found = false;
+        var attempts: usize = 0;
+        while (attempts < std.math.maxInt(u16)) : (attempts += 1) {
+            if (candidate != 0 and !self.domains.contains(candidate)) {
+                found = true;
+                break;
+            }
+            candidate = if (candidate == std.math.maxInt(u16)) 1 else candidate + 1;
+        }
+        if (!found) {
+            return error.NoFreeDomains;
+        }
 
         const domain = try self.allocator.create(Domain);
-        domain.* = Domain.init(self.allocator, id, domain_type);
+        errdefer self.allocator.destroy(domain);
+        domain.* = Domain.init(self.allocator, candidate, domain_type);
+        errdefer domain.deinit();
 
-        try self.domains.put(id, domain);
+        try self.domains.put(candidate, domain);
+        self.next_id = if (candidate == std.math.maxInt(u16)) 1 else candidate + 1;
 
         return domain;
     }

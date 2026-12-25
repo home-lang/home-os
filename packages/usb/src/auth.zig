@@ -36,9 +36,10 @@ pub const AuthRule = struct {
         rule.allowed = allowed;
         rule.created_at = created_at;
 
+        const reason_len = @min(reason.len, rule.reason.len);
         @memset(&rule.reason, 0);
-        @memcpy(rule.reason[0..reason.len], reason);
-        rule.reason_len = reason.len;
+        @memcpy(rule.reason[0..reason_len], reason[0..reason_len]);
+        rule.reason_len = reason_len;
 
         return rule;
     }

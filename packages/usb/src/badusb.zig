@@ -31,9 +31,10 @@ pub const DetectionResult = struct {
         result.attack_type = attack_type;
         result.confidence = confidence;
 
+        const reason_len = @min(reason.len, result.reason.len);
         @memset(&result.reason, 0);
-        @memcpy(result.reason[0..reason.len], reason);
-        result.reason_len = reason.len;
+        @memcpy(result.reason[0..reason_len], reason[0..reason_len]);
+        result.reason_len = reason_len;
 
         return result;
     }

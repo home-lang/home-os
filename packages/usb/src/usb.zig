@@ -59,17 +59,20 @@ pub const DeviceID = struct {
         dev.product_id = product_id;
         dev.device_class = device_class;
 
+        const serial_len = @min(serial.len, dev.serial.len);
         @memset(&dev.serial, 0);
-        @memcpy(dev.serial[0..serial.len], serial);
-        dev.serial_len = serial.len;
+        @memcpy(dev.serial[0..serial_len], serial[0..serial_len]);
+        dev.serial_len = serial_len;
 
+        const mfg_len = @min(manufacturer.len, dev.manufacturer.len);
         @memset(&dev.manufacturer, 0);
-        @memcpy(dev.manufacturer[0..manufacturer.len], manufacturer);
-        dev.manufacturer_len = manufacturer.len;
+        @memcpy(dev.manufacturer[0..mfg_len], manufacturer[0..mfg_len]);
+        dev.manufacturer_len = mfg_len;
 
+        const prod_len = @min(product.len, dev.product.len);
         @memset(&dev.product, 0);
-        @memcpy(dev.product[0..product.len], product);
-        dev.product_len = product.len;
+        @memcpy(dev.product[0..prod_len], product[0..prod_len]);
+        dev.product_len = prod_len;
 
         return dev;
     }

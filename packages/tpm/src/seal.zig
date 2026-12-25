@@ -2,6 +2,19 @@
 
 const std = @import("std");
 const pcr = @import("pcr.zig");
+const compat = @import("compat.zig");
+
+/// Internal TPM-held Storage Root Key (SRK) - never exported in SealedData
+var storage_root_key: [32]u8 = @splat(0);
+var srk_initialized: bool = false;
+
+fn getStorageRootKey() ![32]u8 {
+    if (!srk_initialized) {
+        try compat.randomSecure(&storage_root_key);
+        srk_initialized = true;
+    }
+    return storage_root_key;
+}
 
 /// Sealed data structure
 pub const SealedData = struct {
@@ -9,9 +22,13 @@ pub const SealedData = struct {
     pcr_selection: pcr.PcrSelection,
     /// Expected PCR values
     expected_pcrs: std.ArrayList(pcr.PcrValue),
-    /// Encrypted data
+    /// AEAD-encrypted ciphertext (encrypted under TPM-held SRK)
     data: []u8,
-    /// Authorization policy digest
+    /// AEAD nonce
+    nonce: [12]u8,
+    /// AEAD authentication tag
+    auth_tag: [16]u8,
+    /// Authorization policy digest (bound as AAD, never used as encryption key)
     policy_digest: [32]u8,
     /// Allocator
     allocator: std.mem.Allocator,
@@ -21,6 +38,8 @@ pub const SealedData = struct {
             .pcr_selection = pcr.PcrSelection.init(),
             .expected_pcrs = std.ArrayList(pcr.PcrValue).empty,
             .data = &[_]u8{},
+            .nonce = @splat(0),
+            .auth_tag = @splat(0),
             .policy_digest = @splat(0),
             .allocator = allocator,
         };
@@ -39,11 +58,28 @@ pub const SealedData = struct {
     }
 };
 
-/// Seal data to TPM PCRs
-pub fn seal(
+fn computePcrPolicyDigest(expected_pcrs: []const pcr.PcrValue, auth_value: ?[]const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    for (expected_pcrs) |pcr_val| {
+        hasher.update(pcr_val.getValue());
+    }
+    hasher.final(&digest);
+
+    if (auth_value) |auth| {
+        var auth_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        auth_hasher.update(&digest);
+        auth_hasher.update(auth);
+        auth_hasher.final(&digest);
+    }
+    return digest;
+}
+
+fn sealInternal(
     allocator: std.mem.Allocator,
     data: []const u8,
     pcr_indices: []const pcr.PcrIndex,
+    auth_value: ?[]const u8,
 ) !SealedData {
     var sealed = SealedData.init(allocator);
     errdefer sealed.deinit();
@@ -54,29 +90,39 @@ pub fn seal(
         try sealed.addExpectedPcr(pcr_value);
     }
 
-    // Compute policy digest (SHA-256 of PCR values)
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    for (sealed.expected_pcrs.items) |pcr_val| {
-        hasher.update(pcr_val.getValue());
-    }
-    hasher.final(&sealed.policy_digest);
+    // Compute policy digest bound to PCR state (and optional auth value)
+    sealed.policy_digest = computePcrPolicyDigest(sealed.expected_pcrs.items, auth_value);
 
-    // Encrypt data (simplified - real TPM uses AES with storage key)
+    // Encrypt with AES-256-GCM under the TPM-held storage root key, binding policy_digest as AAD
+    const srk = try getStorageRootKey();
+    try compat.randomSecure(&sealed.nonce);
+
     sealed.data = try allocator.alloc(u8, data.len);
-    @memcpy(sealed.data, data);
-
-    // XOR with policy digest for simple encryption
-    for (sealed.data, 0..) |*byte, i| {
-        byte.* ^= sealed.policy_digest[i % 32];
-    }
+    std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(
+        sealed.data,
+        &sealed.auth_tag,
+        data,
+        &sealed.policy_digest,
+        sealed.nonce,
+        srk,
+    );
 
     return sealed;
 }
 
-/// Unseal data (only if PCRs match)
-pub fn unseal(
+/// Seal data to TPM PCRs
+pub fn seal(
+    allocator: std.mem.Allocator,
+    data: []const u8,
+    pcr_indices: []const pcr.PcrIndex,
+) !SealedData {
+    return sealInternal(allocator, data, pcr_indices, null);
+}
+
+fn unsealInternal(
     allocator: std.mem.Allocator,
     sealed: *const SealedData,
+    expected_policy: [32]u8,
 ) ![]u8 {
     // Read current PCR values
     const indices = try sealed.pcr_selection.getSelectedIndices(allocator);
@@ -86,7 +132,6 @@ pub fn unseal(
     for (indices) |index| {
         const current = try pcr.readPcr(allocator, index);
 
-        // Find expected value for this PCR
         var found = false;
         for (sealed.expected_pcrs.items) |expected| {
             if (expected.index == index) {
@@ -103,16 +148,34 @@ pub fn unseal(
         }
     }
 
-    // PCRs match - decrypt data
-    const unsealed = try allocator.alloc(u8, sealed.data.len);
-    @memcpy(unsealed, sealed.data);
-
-    // XOR with policy digest to decrypt
-    for (unsealed, 0..) |*byte, i| {
-        byte.* ^= sealed.policy_digest[i % 32];
+    if (!std.crypto.timing_safe.eql([32]u8, expected_policy, sealed.policy_digest)) {
+        return error.AuthorizationFailed;
     }
 
+    // Decrypt using TPM-held storage key and verify AEAD tag + policy AAD
+    const srk = try getStorageRootKey();
+    const unsealed = try allocator.alloc(u8, sealed.data.len);
+    errdefer allocator.free(unsealed);
+
+    std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(
+        unsealed,
+        sealed.data,
+        sealed.auth_tag,
+        &expected_policy,
+        sealed.nonce,
+        srk,
+    ) catch return error.AuthenticationFailed;
+
     return unsealed;
+}
+
+/// Unseal data (only if PCRs match)
+pub fn unseal(
+    allocator: std.mem.Allocator,
+    sealed: *const SealedData,
+) ![]u8 {
+    const policy = computePcrPolicyDigest(sealed.expected_pcrs.items, null);
+    return unsealInternal(allocator, sealed, policy);
 }
 
 /// Seal data with authorization
@@ -122,24 +185,7 @@ pub fn sealWithAuth(
     pcr_indices: []const pcr.PcrIndex,
     auth_value: []const u8,
 ) !SealedData {
-    var sealed = try seal(allocator, data, pcr_indices);
-    errdefer sealed.deinit();
-
-    // Mix auth value into policy digest
-    const old_policy = sealed.policy_digest;
-    var new_policy: [32]u8 = undefined;
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&old_policy);
-    hasher.update(auth_value);
-    hasher.final(&new_policy);
-
-    // Remove the old policy stream and apply the authorized policy stream.
-    for (sealed.data, 0..) |*byte, i| {
-        byte.* ^= old_policy[i % 32] ^ new_policy[i % 32];
-    }
-    sealed.policy_digest = new_policy;
-
-    return sealed;
+    return sealInternal(allocator, data, pcr_indices, auth_value);
 }
 
 /// Unseal data with authorization
@@ -148,28 +194,8 @@ pub fn unsealWithAuth(
     sealed: *const SealedData,
     auth_value: []const u8,
 ) ![]u8 {
-    // Verify auth value by recomputing policy
-    var policy_check: [32]u8 = undefined;
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-
-    // Hash PCR values
-    for (sealed.expected_pcrs.items) |pcr_val| {
-        hasher.update(pcr_val.getValue());
-    }
-    hasher.final(&policy_check);
-
-    // Mix with auth value
-    hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&policy_check);
-    hasher.update(auth_value);
-    hasher.final(&policy_check);
-
-    if (!std.mem.eql(u8, &policy_check, &sealed.policy_digest)) {
-        return error.AuthorizationFailed;
-    }
-
-    // Auth verified - unseal
-    return unseal(allocator, sealed);
+    const policy_check = computePcrPolicyDigest(sealed.expected_pcrs.items, auth_value);
+    return unsealInternal(allocator, sealed, policy_check);
 }
 
 test "seal and unseal" {
