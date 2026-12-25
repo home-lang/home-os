@@ -71,6 +71,8 @@ var tok_count: u32 = 0
 
 var arena: [2048]u8 = undefined
 var arena_used: u32 = 0
+var nested_arenas: [8][2048]u8 = undefined
+var pipe_seq: u32 = 0
 
 var var_names: [1536]u8 = undefined    // DEN_MAX_VARS * DEN_VAR_NAME_MAX
 var var_values: [6144]u8 = undefined   // DEN_MAX_VARS * DEN_VAR_VALUE_MAX
@@ -195,7 +197,9 @@ fn den_put_u64(value: u64) {
 fn den_put_i64(value: i64) {
   if value < 0 {
     den_putc(45)
-    den_put_u64(@as(u64, @bitCast(0 - value)))
+    // Negate via (value + 1) so i64::MIN (-9223372036854775808) does not overflow.
+    let mag: u64 = @as(u64, @bitCast(0 - (value + 1))) + 1
+    den_put_u64(mag)
     return
   }
   den_put_u64(@as(u64, @bitCast(value)))
@@ -570,9 +574,11 @@ fn expand_dollar(src: u64, len: u32, at: u32): u32 {
 
   if c == 123 {   // ${NAME}
     i = i + 1
+    var closed: u32 = 0
     while i < len {
       var b: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
       if b == 125 {
+        closed = 1
         i = i + 1
         break
       }
@@ -582,6 +588,18 @@ fn expand_dollar(src: u64, len: u32, at: u32): u32 {
         n = ni + 1
       }
       i = i + 1
+    }
+    if closed == 0 {
+      // Unclosed `${`: emit literal bytes rather than expanding an unterminated name.
+      arena_putc(36)
+      arena_putc(123)
+      var ui: u32 = 0
+      while ui < n {
+        let uix: u32 = ui
+        if uix < name.len { arena_putc(name[uix]) }
+        ui = ui + 1
+      }
+      return i
     }
     let nul_i: u32 = n
     if nul_i < name.len {
@@ -2153,7 +2171,11 @@ fn run_simple(from: u32, to: u32): u32 {
         return 2
       }
       redirect_out = 1
-      if k == TOK_REDIR_APP { redirect_append = 1 }
+      if k == TOK_REDIR_APP {
+        redirect_append = 1
+      } else {
+        redirect_append = 0
+      }
       redirect_target = nxt
       i = i + 2
       continue
@@ -2229,6 +2251,8 @@ fn run_simple(from: u32, to: u32): u32 {
       den_puts("den: alias expands to nothing: ")
       den_puts(arg_addr(0))
       den_putc(10)
+      tok_count = entry_tok_count
+      arena_used = entry_arena
       return 1
     }
 
@@ -2259,7 +2283,11 @@ fn run_simple(from: u32, to: u32): u32 {
     // consulting the alias table again, so `alias ls='ls -l'` cannot loop.
   }
 
-  // Set up redirection.
+  // Set up redirection (saving outer redirect state so nested calls restore cleanly).
+  var prev_out_fd: u32 = out_fd
+  var prev_out_active: u32 = out_fd_active
+  var prev_stdin_fd: u32 = stdin_fd
+
   if redirect_out == 1 {
     var full: [256]u8 = undefined
     resolve_path(tok_addr(redirect_target), @intFromPtr(&full), 256)
@@ -2269,6 +2297,8 @@ fn run_simple(from: u32, to: u32): u32 {
       den_puts("den: cannot open for writing: ")
       den_puts(tok_addr(redirect_target))
       den_putc(10)
+      tok_count = entry_tok_count
+      arena_used = entry_arena
       return 1
     }
     if redirect_append == 1 {
@@ -2278,6 +2308,7 @@ fn run_simple(from: u32, to: u32): u32 {
       // whatever the old, longer file still had past the end of it.
       filesystem.vfs_ftruncate(fd, 0)
     }
+    den_flush()
     out_fd = fd
     out_fd_active = 1
     out_used = 0
@@ -2298,8 +2329,8 @@ fn run_simple(from: u32, to: u32): u32 {
       if redirect_out == 1 {
         den_flush()
         filesystem.vfs_close(out_fd)
-        out_fd_active = 0
-        out_fd = 0
+        out_fd_active = prev_out_active
+        out_fd = prev_out_fd
       }
       tok_count = entry_tok_count
       arena_used = entry_arena
@@ -2337,14 +2368,14 @@ fn run_simple(from: u32, to: u32): u32 {
 
   if in_fd != 0 {
     filesystem.vfs_close(in_fd)
-    stdin_fd = 0
+    stdin_fd = prev_stdin_fd
   }
 
   if redirect_out == 1 {
     den_flush()
     filesystem.vfs_close(out_fd)
-    out_fd_active = 0
-    out_fd = 0
+    out_fd_active = prev_out_active
+    out_fd = prev_out_fd
   }
 
   tok_count = entry_tok_count
@@ -2694,12 +2725,16 @@ fn run_pipeline(from: u32, to: u32): u32 {
         let task: u32 = spawn_stage(starts[ki], ends[ki], prev_read, wfd[ki])
         if task == 0 {
           // The ends this shell still holds have to go, or the stages already
-          // started would wait on a writer that will never exist.
+          // started would wait on a writer that will never exist and read ends
+          // would leak descriptors.
           var c: u32 = ki
           while c < n - 1 {
             let ci: u32 = c
             if ci < wfd.len {
               filesystem.vfs_close(wfd[ci])
+            }
+            if ci < rfd.len {
+              filesystem.vfs_close(rfd[ci])
             }
             c = c + 1
           }
@@ -2748,11 +2783,40 @@ fn stage_is_builtin(from: u32, to: u32): u32 {
   return 0
 }
 
+fn build_pipe_path(buf: u64, depth: u32, seq: u32, suffix: u8) {
+  // "/den.pipe.D.S.a" (max 24 bytes)
+  let pfx: u64 = @intFromPtr("/den.pipe.")
+  var pos: u32 = 0
+  while pos < 10 {
+    @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = unsafe { @as(*u8, @ptrFromInt(pfx + @as(u64, pos))).* }
+    pos = pos + 1
+  }
+  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = @as(u8, 48 + @as(u8, @truncate(depth % 10)))
+  pos = pos + 1
+  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = 46
+  pos = pos + 1
+  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = @as(u8, 48 + @as(u8, @truncate((seq / 10) % 10)))
+  pos = pos + 1
+  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = @as(u8, 48 + @as(u8, @truncate(seq % 10)))
+  pos = pos + 1
+  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = 46
+  pos = pos + 1
+  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = suffix
+  pos = pos + 1
+  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = 0
+}
+
 fn run_pipeline_staged(from: u32, to: u32): u32 {
-  // Two holding files, used alternately: a stage reads one and writes the
-  // other, so neither is ever open for both at once.
-  let hold_a: u64 = @intFromPtr("/den.pipe.a")
-  let hold_b: u64 = @intFromPtr("/den.pipe.b")
+  // Two unique holding files per pipeline invocation so nested pipelines
+  // (e.g. inside `eval` or `source`) never overwrite each other.
+  var hold_a_buf: [24]u8 = [0; 24]
+  var hold_b_buf: [24]u8 = [0; 24]
+  let seq: u32 = pipe_seq
+  pipe_seq = (pipe_seq + 1) % 100
+  build_pipe_path(@intFromPtr(&hold_a_buf), nest_depth, seq, 97)
+  build_pipe_path(@intFromPtr(&hold_b_buf), nest_depth, seq, 98)
+  let hold_a: u64 = @intFromPtr(&hold_a_buf)
+  let hold_b: u64 = @intFromPtr(&hold_b_buf)
 
   var in_path: u64 = 0
   var status: u32 = 0
@@ -2985,6 +3049,7 @@ fn den_run_nested(src: u64, len: u32): u32 {
     den_puts("den: too deeply nested\n")
     return 2
   }
+  let slot_depth: u32 = nest_depth
   nest_depth = nest_depth + 1
 
   var saved_kind: [64]u32 = [0; 64]
@@ -2994,6 +3059,16 @@ fn den_run_nested(src: u64, len: u32): u32 {
   var saved_count: u32 = tok_count
   var saved_arena: u32 = arena_used
   var saved_argc: u32 = argc
+  if slot_depth < nested_arenas.len {
+    var ai: u32 = 0
+    while ai < saved_arena and ai < DEN_ARENA {
+      let aidx: u32 = ai
+      if aidx < arena.len {
+        nested_arenas[slot_depth][aidx] = arena[aidx]
+      }
+      ai = ai + 1
+    }
+  }
   var i: u32 = 0
   while i < saved_count {
     let idx: u32 = i
@@ -3028,6 +3103,16 @@ fn den_run_nested(src: u64, len: u32): u32 {
   tok_count = saved_count
   arena_used = saved_arena
   argc = saved_argc
+  if slot_depth < nested_arenas.len {
+    var ar: u32 = 0
+    while ar < saved_arena and ar < DEN_ARENA {
+      let aidx: u32 = ar
+      if aidx < arena.len {
+        arena[aidx] = nested_arenas[slot_depth][aidx]
+      }
+      ar = ar + 1
+    }
+  }
   var r: u32 = 0
   while r < saved_count {
     let idx: u32 = r
@@ -3201,7 +3286,16 @@ fn let_term(): i64 {
         let_bad = 1
         return 0
       }
-      if cstr_eq(op, "/") == 1 { acc = acc / rhs } else { acc = acc % rhs }
+      // Guard x86_64 #DE on INT64_MIN / -1 and INT64_MIN % -1.
+      if acc == (-9223372036854775807 - 1) and rhs == -1 {
+        if cstr_eq(op, "/") == 1 {
+          acc = -9223372036854775807 - 1
+        } else {
+          acc = 0
+        }
+      } else {
+        if cstr_eq(op, "/") == 1 { acc = acc / rhs } else { acc = acc % rhs }
+      }
     }
     let_pos = lp + 2
   }
