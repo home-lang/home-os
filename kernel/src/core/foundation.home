@@ -617,18 +617,32 @@ export fn irq_restore(flags: u64) {
   arch_restore_interrupts(flags)
 }
 
-var preempt_depth: u32 = 0
+var preempt_depth: [256]u32 = [0; 256]
 
 export fn preempt_disable() {
-  preempt_depth = preempt_depth + 1
+  let cpu: u32 = get_cpu_id() & 255
+  if cpu < preempt_depth.len {
+    preempt_depth[cpu] = preempt_depth[cpu] + 1
+  }
   barrier_full()
 }
 
 export fn preempt_enable() {
   barrier_full()
-  if preempt_depth > 0 {
-    preempt_depth = preempt_depth - 1
+  let cpu: u32 = get_cpu_id() & 255
+  if cpu < preempt_depth.len {
+    if preempt_depth[cpu] > 0 {
+      preempt_depth[cpu] = preempt_depth[cpu] - 1
+    }
   }
+}
+
+export fn preempt_count(): u32 {
+  let cpu: u32 = get_cpu_id() & 255
+  if cpu < preempt_depth.len {
+    return preempt_depth[cpu]
+  }
+  return 0
 }
 
 // Acknowledge an interrupt at the PIC. IRQs 8-15 are on the slave, which
@@ -664,13 +678,7 @@ export fn atomic_fetch_add_u32(addr: u64, value: u32): u32 {
 }
 
 export fn atomic_sub_u32(addr: u64, value: u32): u32 {
-  let flags: u64 = irq_save()
-  barrier_full()
-  let old: u32 = unsafe { @as(*volatile u32, @ptrFromInt(addr)).* }
-  unsafe { @as(*volatile u32, @ptrFromInt(addr)).* = old - value }
-  barrier_full()
-  irq_restore(flags)
-  return old
+  return arch_atomic_add32(addr, 0 -% value)
 }
 
 export fn atomic_swap_u32(addr: u64, value: u32): u32 {
@@ -678,13 +686,7 @@ export fn atomic_swap_u32(addr: u64, value: u32): u32 {
 }
 
 export fn atomic_sub_u64(addr: u64, value: u64): u64 {
-  let flags: u64 = irq_save()
-  barrier_full()
-  let old: u64 = unsafe { @as(*volatile u64, @ptrFromInt(addr)).* }
-  unsafe { @as(*volatile u64, @ptrFromInt(addr)).* = old - value }
-  barrier_full()
-  irq_restore(flags)
-  return old
+  return arch_atomic_add64(addr, 0 -% value)
 }
 
 export fn atomic_load_u64(addr: u64): u64 {
@@ -701,21 +703,47 @@ export fn atomic_store_u64(addr: u64, value: u64) {
 }
 
 export fn atomic_load_u32(addr: u64): u32 {
-  barrier_full()
-  let v: u32 = unsafe { @as(*volatile u32, @ptrFromInt(addr)).* }
-  barrier_full()
-  return v
+  return arch_atomic_load32(addr)
 }
 
 export fn atomic_store_u32(addr: u64, value: u32) {
-  barrier_full()
-  unsafe { @as(*volatile u32, @ptrFromInt(addr)).* = value }
-  barrier_full()
+  arch_atomic_store32(addr, value)
 }
 
-// Architecture-neutral IRQ-guarded 64-bit compare-and-swap.
+// Hardware 64-bit compare-and-swap (lock cmpxchgq on x86_64, ldaxr/stlxr on aarch64).
 // Returns 1 if *addr == expected (and stores desired), 0 otherwise.
 export fn atomic_cas_u64(addr: u64, expected: u64, desired: u64): u32 {
+  if @targetIs("x86_64") {
+    var ok: u8 = 0
+    asm volatile (
+      "lock cmpxchgq %[des], (%[ptr])\nsete %[ok]"
+      : [ok] "=q" (ok)
+      : [ptr] "r" (addr), "{rax}" (expected), [des] "r" (desired)
+      : "memory", "cc", "rax"
+    )
+    return @as(u32, ok)
+  }
+  if @targetIs("aarch64") {
+    var old: u64 = 0
+    var status: u32 = 1
+    asm volatile (
+      "1: ldaxr %[old], [%[ptr]]\n"
+      "   cmp %[old], %[exp]\n"
+      "   b.ne 2f\n"
+      "   stlxr %w[st], %[des], [%[ptr]]\n"
+      "   cbnz %w[st], 1b\n"
+      "   mov %w[st], #0\n"
+      "   b 3f\n"
+      "2: clrex\n"
+      "   mov %w[st], #1\n"
+      "3:"
+      : [old] "=&r" (old), [st] "=&r" (status)
+      : [ptr] "r" (addr), [exp] "r" (expected), [des] "r" (desired)
+      : "memory", "cc"
+    )
+    if status == 0 { return 1 }
+    return 0
+  }
   let flags: u64 = irq_save()
   barrier_full()
   let cur: u64 = unsafe { @as(*volatile u64, @ptrFromInt(addr)).* }
@@ -730,17 +758,9 @@ export fn atomic_cas_u64(addr: u64, expected: u64, desired: u64): u32 {
 }
 
 export fn atomic_cas_u32(addr: u64, expected: u32, desired: u32): u32 {
-  let flags: u64 = irq_save()
-  barrier_full()
-  let cur: u32 = unsafe { @as(*volatile u32, @ptrFromInt(addr)).* }
-  var swapped: u32 = 0
-  if cur == expected {
-    unsafe { @as(*volatile u32, @ptrFromInt(addr)).* = desired }
-    swapped = 1
-  }
-  barrier_full()
-  irq_restore(flags)
-  return swapped
+  let prev: u32 = arch_atomic_cmpxchg32(addr, expected, desired)
+  if prev == expected { return 1 }
+  return 0
 }
 
 // Full barrier. mfence orders loads and stores against each other; the
@@ -1309,9 +1329,11 @@ struct GDTEntry {
 // Bytes, written at explicit offsets, are the only layout the instruction
 // accepts. The IDT pointer in arch/x86_64/interrupts.home is built the same
 // way for the same reason.
-// Seven slots: null, kernel code, kernel data, user code, user data, and a
-// TSS descriptor, which is sixteen bytes in long mode and so occupies two.
-var gdt: [7]GDTEntry = undefined
+// Eight slots: null, kernel code (0x08), kernel data (0x10), user code
+// (0x18, for iretq / compat), user data (0x20, for iretq & SYSRET SS),
+// user 64-bit code (0x28, for SYSRET CS = STAR[63:48] + 16), and a 16-byte
+// 64-bit TSS descriptor occupying slots 6 and 7 (0x30).
+var gdt: [8]GDTEntry = undefined
 var gdtr: [16]u8 = undefined
 
 // The 64-bit TSS. Only rsp0 is used: it is the stack the CPU switches to when
@@ -1368,7 +1390,8 @@ export const KERNEL_CODE_SEL: u16 = 0x08
 export const KERNEL_DATA_SEL: u16 = 0x10
 export const USER_CODE_SEL: u16 = 0x18
 export const USER_DATA_SEL: u16 = 0x20
-export const TSS_SEL: u16 = 0x28
+export const USER_CODE64_SEL: u16 = 0x28
+export const TSS_SEL: u16 = 0x30
 
 // Long-mode GDT.
 //
@@ -1390,7 +1413,7 @@ export const TSS_SEL: u16 = 0x28
 // In long mode a code segment's base and limit are ignored; only the access
 // byte and the L bit carry meaning. Granularity 0xA0 is G=1, D/B=0, L=1.
 export fn gdt_init() {
-  if gdt.len < 7 or gdtr.len < 10 { return }
+  if gdt.len < 8 or gdtr.len < 10 { return }
 
   // Null descriptor
   gdt[0].limit_low = 0
@@ -1424,7 +1447,7 @@ export fn gdt_init() {
   gdt[3].granularity = 0xA0
   gdt[3].base_high = 0
 
-  // User data — selector 0x20
+  // User data — selector 0x20 (RPL 3 -> 0x23; also SYSRET SS = STAR[63:48] + 8)
   gdt[4].limit_low = 0
   gdt[4].base_low = 0
   gdt[4].base_middle = 0
@@ -1432,29 +1455,37 @@ export fn gdt_init() {
   gdt[4].granularity = 0
   gdt[4].base_high = 0
 
-  // The TSS descriptor, slots 5 and 6.
+  // User 64-bit code — selector 0x28 (RPL 3 -> 0x2B; SYSRET CS = STAR[63:48] + 16)
+  gdt[5].limit_low = 0
+  gdt[5].base_low = 0
+  gdt[5].base_middle = 0
+  gdt[5].access = 0xFA      // present, DPL 3, code, execute/read
+  gdt[5].granularity = 0xA0 // L=1 (64-bit), D/B=0
+  gdt[5].base_high = 0
+
+  // The TSS descriptor, slots 6 and 7 (selector 0x30).
   //
   // Long mode widens it to sixteen bytes: the usual eight, then the upper 32
   // bits of the base and a reserved word. Type 0x9 is an available 64-bit TSS.
   var tss_base: u64 = @intFromPtr(&tss)
   var tss_limit: u64 = 103   // sizeof(TSS) - 1
 
-  gdt[5].limit_low = @as(u16, tss_limit & 0xFFFF)
-  gdt[5].base_low = @as(u16, tss_base & 0xFFFF)
-  gdt[5].base_middle = @as(u8, (tss_base >> 16) & 0xFF)
-  gdt[5].access = 0x89       // present, DPL 0, available 64-bit TSS
-  gdt[5].granularity = @as(u8, (tss_limit >> 16) & 0x0F)
-  gdt[5].base_high = @as(u8, (tss_base >> 24) & 0xFF)
+  gdt[6].limit_low = @as(u16, tss_limit & 0xFFFF)
+  gdt[6].base_low = @as(u16, tss_base & 0xFFFF)
+  gdt[6].base_middle = @as(u8, (tss_base >> 16) & 0xFF)
+  gdt[6].access = 0x89       // present, DPL 0, available 64-bit TSS
+  gdt[6].granularity = @as(u8, (tss_limit >> 16) & 0x0F)
+  gdt[6].base_high = @as(u8, (tss_base >> 24) & 0xFF)
 
-  // Slot 6 is not a descriptor: it holds base[63:32] and a reserved word.
-  gdt[6].limit_low = @as(u16, (tss_base >> 32) & 0xFFFF)
-  gdt[6].base_low = @as(u16, (tss_base >> 48) & 0xFFFF)
-  gdt[6].base_middle = 0
-  gdt[6].access = 0
-  gdt[6].granularity = 0
-  gdt[6].base_high = 0
+  // Slot 7 is not a descriptor: it holds base[63:32] and a reserved word.
+  gdt[7].limit_low = @as(u16, (tss_base >> 32) & 0xFFFF)
+  gdt[7].base_low = @as(u16, (tss_base >> 48) & 0xFFFF)
+  gdt[7].base_middle = 0
+  gdt[7].access = 0
+  gdt[7].granularity = 0
+  gdt[7].base_high = 0
 
-  var limit: u64 = (@sizeOf(GDTEntry) * 7) - 1
+  var limit: u64 = (@sizeOf(GDTEntry) * 8) - 1
   var base: u64 = @intFromPtr(&gdt)
 
   gdtr[0] = @as(u8, limit & 0xFF)
@@ -1532,11 +1563,15 @@ fn tss_init() {
 
 export fn foundation_init() {
   serial_init()
-  vga_clear()
-  gdt_init()
-  
+  if @targetIs("x86_64") {
+    vga_clear()
+    gdt_init()
+  }
+
   serial_write_string("[Foundation] Initialized\n")
-  vga_write_string("Foundation OK\n")
+  if @targetIs("x86_64") {
+    vga_write_string("Foundation OK\n")
+  }
 }
 
 // ============================================================================

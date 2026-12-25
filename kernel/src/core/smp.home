@@ -2,8 +2,10 @@
 // Provides scalable multi-processor support with lock-free per-CPU scheduling
 
 // Import dependencies
+import "foundation.home" as foundation
 import "memory.home" as memory
 import "process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "../arch/x86_64/apic.home" as apic
 
 // Constants
@@ -53,6 +55,7 @@ struct PriorityQueue {
 struct alignas(64) CPURunQueue {
   cpu_id: u32
   state: u32  // CPU_STATE_*
+  lock: spinlock.Spinlock  // IRQ-safe lock protecting priority_queues and counters
   current_task: u64  // Pointer to currently running task
   idle_task: u64  // Pointer to idle task
 
@@ -144,23 +147,33 @@ fn atomic_fetch_add(ptr: u64, value: u64): u64 {
   return result
 }
 
-// Get current CPU ID (from APIC ID)
+// Get current CPU ID (clamped to valid range [0, MAX_CPUS))
 fn smp_current_cpu(): u32 {
-  return apic.apic_get_id()
+  let id: u32 = apic.apic_get_id()
+  if id >= MAX_CPUS { return 0 }
+  return id
 }
 
 // Get current CPU's run queue
 fn smp_current_runqueue(): *CPURunQueue {
   var cpu_id: u32 = smp_current_cpu()
-  return @ptrFromInt(@ptrFromInt(@addrOf(smp_state.run_queues)) + (cpu_id * @sizeOf(CPURunQueue)))
+  if cpu_id >= MAX_CPUS { cpu_id = 0 }
+  return @ptrFromInt(@intFromPtr(&smp_state.run_queues) + (@as(u64, cpu_id) * @sizeOf(CPURunQueue)))
 }
 
 // Initialize SMP system
 export fn smp_init(num_cpus: u32) {
-  smp_state.num_cpus = num_cpus
+  var clamped: u32 = num_cpus
+  if clamped == 0 { clamped = 1 }
+  if clamped > MAX_CPUS { clamped = MAX_CPUS }
+  smp_state.num_cpus = clamped
   smp_state.boot_cpu = smp_current_cpu()
   smp_state.online_cpus = 1
-  smp_state.cpu_bitmap = @as(u64, 1) << smp_state.boot_cpu
+  if smp_state.boot_cpu < 64 {
+    smp_state.cpu_bitmap = @as(u64, 1) << smp_state.boot_cpu
+  } else {
+    smp_state.cpu_bitmap = 0
+  }
   smp_state.total_tasks = 0
   smp_state.context_switches = 0
   smp_state.load_balance_count = 0
@@ -169,9 +182,10 @@ export fn smp_init(num_cpus: u32) {
   // Initialize all CPU run queues
   var i: u32 = 0
   while i < MAX_CPUS {
-    var rq: *CPURunQueue = @ptrFromInt(@ptrFromInt(@addrOf(smp_state.run_queues)) + (i * @sizeOf(CPURunQueue)))
+    var rq: *CPURunQueue = @ptrFromInt(@intFromPtr(&smp_state.run_queues) + (@as(u64, i) * @sizeOf(CPURunQueue)))
     rq.cpu_id = i
     rq.state = CPU_STATE_OFFLINE
+    spinlock.spinlock_init(&rq.lock)
     rq.current_task = 0
     rq.idle_task = 0
     rq.total_tasks = 0
@@ -197,19 +211,22 @@ export fn smp_init(num_cpus: u32) {
   }
 
   // Mark boot CPU as online
-  var boot_rq: *CPURunQueue = @ptrFromInt(@ptrFromInt(@addrOf(smp_state.run_queues)) + (smp_state.boot_cpu * @sizeOf(CPURunQueue)))
+  var boot_rq: *CPURunQueue = @ptrFromInt(@intFromPtr(&smp_state.run_queues) + (@as(u64, smp_state.boot_cpu) * @sizeOf(CPURunQueue)))
   boot_rq.state = CPU_STATE_ONLINE
 
   smp_state.initialized = 1
 }
 
-// Bring a CPU online
+// Default physical trampoline page (0x8000 -> vector 0x08) for AP startup
+const AP_TRAMPOLINE_PAGE: u32 = 0x08
+
+// Bring a CPU online using the Intel MP INIT-SIPI-SIPI sequence
 export fn smp_bring_cpu_online(cpu_id: u32): u32 {
-  if cpu_id >= smp_state.num_cpus {
+  if cpu_id >= smp_state.num_cpus or cpu_id >= MAX_CPUS {
     return 1  // Invalid CPU ID
   }
 
-  var rq: *CPURunQueue = @ptrFromInt(@ptrFromInt(@addrOf(smp_state.run_queues)) + (cpu_id * @sizeOf(CPURunQueue)))
+  var rq: *CPURunQueue = @ptrFromInt(@intFromPtr(&smp_state.run_queues) + (@as(u64, cpu_id) * @sizeOf(CPURunQueue)))
 
   if rq.state != CPU_STATE_OFFLINE {
     return 2  // CPU already online or booting
@@ -217,8 +234,22 @@ export fn smp_bring_cpu_online(cpu_id: u32): u32 {
 
   rq.state = CPU_STATE_BOOTING
 
-  // Send INIT-SIPI-SIPI sequence via APIC
+  // Send INIT IPI, wait, then two SIPI IPIs per Intel SDM Vol. 3A §8.4.4.1
   apic.apic_send_init_ipi(cpu_id)
+  var d: u32 = 0
+  while d < 100000 {
+    foundation.cpu_pause()
+    d = d + 1
+  }
+  apic.apic_send_startup_ipi(cpu_id, AP_TRAMPOLINE_PAGE)
+  d = 0
+  while d < 20000 {
+    foundation.cpu_pause()
+    d = d + 1
+  }
+  if rq.state == CPU_STATE_BOOTING {
+    apic.apic_send_startup_ipi(cpu_id, AP_TRAMPOLINE_PAGE)
+  }
 
   // CPU will call smp_cpu_online() when it's ready
   return 0
@@ -227,99 +258,91 @@ export fn smp_bring_cpu_online(cpu_id: u32): u32 {
 // Called by AP (Application Processor) when it comes online
 export fn smp_cpu_online() {
   var cpu_id: u32 = smp_current_cpu()
+  if cpu_id >= MAX_CPUS { return }
   var rq: *CPURunQueue = smp_current_runqueue()
 
   rq.state = CPU_STATE_ONLINE
 
   // Update global state atomically
-  atomic_fetch_add(@ptrFromInt(@addrOf(smp_state.online_cpus)), 1)
+  foundation.atomic_add_u32(@intFromPtr(&smp_state.online_cpus), 1)
 
-  var old_bitmap: u64 = smp_state.cpu_bitmap
   if cpu_id < 64 {
-    smp_state.cpu_bitmap = old_bitmap | (@as(u64, 1) << cpu_id)
+    let bit: u64 = @as(u64, 1) << cpu_id
+    let bmp_addr: u64 = @intFromPtr(&smp_state.cpu_bitmap)
+    loop {
+      let old_bitmap: u64 = foundation.atomic_load_u64(bmp_addr)
+      if (old_bitmap & bit) != 0 { break }
+      if foundation.atomic_cas_u64(bmp_addr, old_bitmap, old_bitmap | bit) == 1 {
+        break
+      }
+      foundation.cpu_pause()
+    }
   }
 }
 
-// Add task to run queue (lock-free)
+// Add task to run queue (protected by per-CPU IRQ-safe spinlock)
 export fn smp_enqueue_task(task_ptr: u64, cpu_id: u32) {
+  if task_ptr == 0 or cpu_id >= MAX_CPUS { return }
   var task: *Task = @ptrFromInt(task_ptr)
-  var rq: *CPURunQueue = @ptrFromInt(@ptrFromInt(@addrOf(smp_state.run_queues)) + (cpu_id * @sizeOf(CPURunQueue)))
+  var rq: *CPURunQueue = @ptrFromInt(@intFromPtr(&smp_state.run_queues) + (@as(u64, cpu_id) * @sizeOf(CPURunQueue)))
 
   var priority: u32 = task.priority
   if priority >= RUNQUEUE_PRIORITY_LEVELS {
     priority = RUNQUEUE_PRIORITY_LEVELS - 1
   }
 
-  var pq: *PriorityQueue = @ptrFromInt(@ptrFromInt(@addrOf(rq.priority_queues)) + (priority * @sizeOf(PriorityQueue)))
+  spinlock.spinlock_acquire_irq(&rq.lock)
+  var pq: *PriorityQueue = @ptrFromInt(@intFromPtr(&rq.priority_queues) + (@as(u64, priority) * @sizeOf(PriorityQueue)))
 
-  // Mark task as runnable
+  // Mark task as runnable and append under lock
   task.state = TASK_STATE_RUNNABLE
   task.next = 0
 
-  // Lock-free enqueue using CAS
-  loop {
-    var tail: u64 = atomic_load(@ptrFromInt(@addrOf(pq.tail)))
-
-    if tail == 0 {
-      // Queue is empty - try to set both head and tail
-      if atomic_compare_exchange(@ptrFromInt(@addrOf(pq.head)), 0, task_ptr) == 1 {
-        atomic_store(@ptrFromInt(@addrOf(pq.tail)), task_ptr)
-        pq.count = pq.count + 1
-        rq.total_tasks = rq.total_tasks + 1
-        return
-      }
-    } else {
-      // Queue has tasks - append to tail
-      var tail_task: *Task = @ptrFromInt(tail)
-      if atomic_compare_exchange(@ptrFromInt(@addrOf(tail_task.next)), 0, task_ptr) == 1 {
-        atomic_store(@ptrFromInt(@addrOf(pq.tail)), task_ptr)
-        pq.count = pq.count + 1
-        rq.total_tasks = rq.total_tasks + 1
-        return
-      }
-    }
+  if pq.tail == 0 {
+    pq.head = task_ptr
+    pq.tail = task_ptr
+  } else {
+    var tail_task: *Task = @ptrFromInt(pq.tail)
+    tail_task.next = task_ptr
+    pq.tail = task_ptr
   }
+  pq.count = pq.count + 1
+  rq.total_tasks = rq.total_tasks + 1
+  spinlock.spinlock_release_irq(&rq.lock)
 }
 
-// Remove task from run queue (lock-free)
+// Remove task from run queue (protected by per-CPU IRQ-safe spinlock)
 export fn smp_dequeue_task(cpu_id: u32): u64 {
-  var rq: *CPURunQueue = @ptrFromInt(@ptrFromInt(@addrOf(smp_state.run_queues)) + (cpu_id * @sizeOf(CPURunQueue)))
+  if cpu_id >= MAX_CPUS { return 0 }
+  var rq: *CPURunQueue = @ptrFromInt(@intFromPtr(&smp_state.run_queues) + (@as(u64, cpu_id) * @sizeOf(CPURunQueue)))
+
+  spinlock.spinlock_acquire_irq(&rq.lock)
 
   // Find highest priority non-empty queue
   var prio: u32 = 0
   while prio < RUNQUEUE_PRIORITY_LEVELS {
-    var pq: *PriorityQueue = @ptrFromInt(@ptrFromInt(@addrOf(rq.priority_queues)) + (prio * @sizeOf(PriorityQueue)))
+    var pq: *PriorityQueue = @ptrFromInt(@intFromPtr(&rq.priority_queues) + (@as(u64, prio) * @sizeOf(PriorityQueue)))
 
-    if pq.count > 0 {
-      // Try to dequeue from this priority level
-      loop {
-        var head: u64 = atomic_load(@ptrFromInt(@addrOf(pq.head)))
-
-        if head == 0 {
-          break  // Queue became empty - try next priority
-        }
-
-        var head_task: *Task = @ptrFromInt(head)
-        var next: u64 = atomic_load(@ptrFromInt(@addrOf(head_task.next)))
-
-        if atomic_compare_exchange(@ptrFromInt(@addrOf(pq.head)), head, next) == 1 {
-          // Successfully dequeued
-          if next == 0 {
-            // Queue is now empty
-            atomic_store(@ptrFromInt(@addrOf(pq.tail)), 0)
-          }
-
-          pq.count = pq.count - 1
-          rq.total_tasks = rq.total_tasks - 1
-          head_task.state = TASK_STATE_RUNNING
-          return head
-        }
+    if pq.head != 0 {
+      let head: u64 = pq.head
+      var head_task: *Task = @ptrFromInt(head)
+      let next: u64 = head_task.next
+      pq.head = next
+      if next == 0 {
+        pq.tail = 0
       }
+      head_task.next = 0
+      if pq.count > 0 { pq.count = pq.count - 1 }
+      if rq.total_tasks > 0 { rq.total_tasks = rq.total_tasks - 1 }
+      head_task.state = TASK_STATE_RUNNING
+      spinlock.spinlock_release_irq(&rq.lock)
+      return head
     }
 
     prio = prio + 1
   }
 
+  spinlock.spinlock_release_irq(&rq.lock)
   return 0  // No runnable tasks
 }
 

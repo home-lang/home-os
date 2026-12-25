@@ -49,6 +49,7 @@ const SYS_MKNOD: u64 = 21
 const SYS_MKDIR: u64 = 14
 const SYS_RMDIR: u64 = 15
 const SYS_STAT: u64 = 29
+const SYS_FSTAT: u64 = 30
 const SYS_LSTAT: u64 = 31
 const SYS_UNLINK: u64 = 32
 const SYS_LINK: u64 = 33
@@ -60,10 +61,18 @@ const SYS_TRUNCATE: u64 = 42
 const SYS_CHDIR: u64 = 44
 const SYS_GETCWD: u64 = 46
 const SYS_GETDENTS: u64 = 47
-const SYS_NANOSLEEP: u64 = 62
+const SYS_GETTIMEOFDAY: u64 = 59
 const SYS_CLOCK_GETTIME: u64 = 60
+const SYS_CLOCK_GETRES: u64 = 61
+const SYS_NANOSLEEP: u64 = 62
 const SYS_CHMOD: u64 = 38
 const SYS_CHOWN: u64 = 39
+const SYS_PIPE: u64 = 95
+const SYS_PIPE2: u64 = 96
+const SYS_UNAME: u64 = 101
+const SYS_GETRLIMIT: u64 = 102
+const SYS_SYSINFO: u64 = 104
+const SYS_IO_URING_SETUP: u64 = 425
 
 // Where a user program's standard input and output go.
 //
@@ -248,7 +257,9 @@ fn do_signal(sig: u64, handler: u64, trampoline: u64): u64 {
   let idx: u32 = task * MAX_SIGNALS + @as(u32, sig)
   if idx >= task_sig_handler.len { return 0xFFFFFFFFFFFFFFFF }
   task_sig_handler[idx] = handler
-  task_trampoline[task] = trampoline
+  if handler != 0 {
+    task_trampoline[task] = trampoline
+  }
   return 0
 }
 
@@ -332,18 +343,21 @@ fn deliver_signals(frame: u64, result: u64): u32 {
   }
 
   // The handler's return address goes on the task's own stack. Validate
-  // user_rsp and handler/trampoline strictly before writing from ring 0;
-  // an invalid user stack terminates the task with SIGSEGV (11).
+  // user_rsp (including PAGE_USER | PAGE_WRITE), handler, and trampoline
+  // strictly before writing from ring 0; an invalid user stack or handler
+  // terminates the task with SIGSEGV (11).
   var user_rsp: u64 = unsafe { @as(*u64, @ptrFromInt(frame + 13 * 8)).* }
+  let tramp: u64 = task_trampoline[task]
   if user_rsp < USER_ADDR_MIN + 8 or user_rsp > USER_ADDR_MAX or
-     user_range_ok(user_rsp - 8, 8) == 0 or
-     handler < USER_ADDR_MIN or handler >= USER_ADDR_MAX {
+     user_range_writable(user_rsp - 8, 8) == 0 or
+     handler < USER_ADDR_MIN or handler >= USER_ADDR_MAX or
+     tramp < USER_ADDR_MIN or tramp >= USER_ADDR_MAX {
     task_state[task] = TASK_DONE
     task_exit[task] = 128 + 11
     return 1
   }
   user_rsp = user_rsp - 8
-  @as(*u64, @ptrFromInt(user_rsp)).* = task_trampoline[task]
+  @as(*u64, @ptrFromInt(user_rsp)).* = tramp
 
   @as(*u64, @ptrFromInt(frame + 6 * 8)).* = @as(u64, found_sig) // rdi: the signal
   @as(*u64, @ptrFromInt(frame + 10 * 8)).* = handler            // rip
@@ -518,18 +532,20 @@ const USER_ADDR_MAX: u64 = 0x0000_0000_5000_0000
 // tables for a very long time before failing.
 const USER_XFER_MAX: u64 = 0x0010_0000
 
-fn user_page_mapped(page: u64): u32 {
-  if current_space != 0 {
-    if memory.vmm_space_physical(current_space, page) != 0 { return 1 }
-    return 0
-  }
-  if memory.vmm_get_kernel_physical(page) != 0 { return 1 }
-  return 0
+fn user_page_mapped_mode(page: u64, require_write: u32): u32 {
+  let space: u64 = if current_space != 0 { current_space } else { memory.vmm_kernel_space() }
+  if space == 0 { return 0 }
+  return memory.vmm_space_check_page(space, page, require_write)
 }
 
-// Whether every page of [addr, addr + len) is mapped. Checked a page at a
-// time rather than at the ends: a buffer may span an unmapped hole.
-fn user_range_ok(addr: u64, len: u64): u32 {
+fn user_page_mapped(page: u64): u32 {
+  return user_page_mapped_mode(page, 0)
+}
+
+// Whether every page of [addr, addr + len) is mapped as user-accessible
+// (and writable when require_write != 0). Checked a page at a time rather
+// than at the ends: a buffer may span an unmapped hole.
+fn user_range_ok_mode(addr: u64, len: u64, require_write: u32): u32 {
   if len == 0 { return 1 }
   if len > USER_XFER_MAX { return 0 }
   if addr < USER_ADDR_MIN { return 0 }
@@ -542,10 +558,18 @@ fn user_range_ok(addr: u64, len: u64): u32 {
 
   var page: u64 = addr & 0xFFFF_FFFF_FFFF_F000
   while page < end {
-    if user_page_mapped(page) == 0 { return 0 }
+    if user_page_mapped_mode(page, require_write) == 0 { return 0 }
     page = page + 4096
   }
   return 1
+}
+
+fn user_range_ok(addr: u64, len: u64): u32 {
+  return user_range_ok_mode(addr, len, 0)
+}
+
+fn user_range_writable(addr: u64, len: u64): u32 {
+  return user_range_ok_mode(addr, len, 1)
 }
 
 // Whether `addr` points at a NUL-terminated string that stays inside mapped
@@ -751,7 +775,25 @@ fn do_seccomp(list: u64, count: u64): u64 {
 }
 
 fn do_fork(frame: u64): u64 {
-  let slot: u32 = child_count
+  // Reuse any unused or already-reaped child slot before expanding child_count.
+  var found_slot: u32 = MAX_CHILDREN
+  var s: u32 = 0
+  while s < MAX_CHILDREN {
+    let si: u32 = s
+    let t: u32 = si + 1
+    if si < child_live.len and t < MAX_TASKS and t < task_state.len {
+      if task_state[t] == TASK_UNUSED {
+        found_slot = si
+        break
+      }
+      if task_state[t] == TASK_DONE and child_live[si] == 0 {
+        found_slot = si
+        break
+      }
+    }
+    s = s + 1
+  }
+  let slot: u32 = found_slot
   let task: u32 = slot + 1
   let parent: u32 = current_task
   if slot >= MAX_CHILDREN or slot >= child_frame.len or slot >= child_space.len or slot >= child_exit.len or slot >= child_live.len {
@@ -803,7 +845,7 @@ fn do_fork(frame: u64): u64 {
   child_space[slot] = space
   child_exit[slot] = 0
   child_live[slot] = 1
-  child_count = slot + 1
+  if child_count <= slot { child_count = slot + 1 }
 
   // The child becomes a task the scheduler can run rather than something
   // deferred until its parent waits. Its kernel stack is primed so that
@@ -856,9 +898,11 @@ fn do_fork(frame: u64): u64 {
 // waited never ran its child at all. The child is runnable from the moment it
 // is forked; wait is what a parent does when it has nothing else to do.
 fn do_wait(pid: u64): u64 {
-  if pid == 0 or pid > @as(u64, child_count) { return 0xFFFFFFFFFFFFFFFF }
+  if pid == 0 or pid > @as(u64, MAX_CHILDREN) { return 0xFFFFFFFFFFFFFFFF }
   let task: u32 = @as(u32, pid)
-  if task == 0 or task >= MAX_TASKS or task >= task_state.len or task >= task_exit.len { return 0xFFFFFFFFFFFFFFFF }
+  if task == 0 or task >= MAX_TASKS or task >= task_state.len or task >= task_exit.len or task >= task_parent.len { return 0xFFFFFFFFFFFFFFFF }
+  if task_state[task] == TASK_UNUSED { return 0xFFFFFFFFFFFFFFFF }
+  if task_parent[task] != current_task { return 0xFFFFFFFFFFFFFFFF }
 
   while task_state[task] != TASK_DONE {
     // Nothing else runnable and the child unfinished means it can never
@@ -870,12 +914,18 @@ fn do_wait(pid: u64): u64 {
     scheduler_yield()
   }
 
+  let status: u64 = task_exit[task]
   let cslot: u32 = task - 1
   if cslot < child_space.len {
     memory.vmm_destroy_user_space(child_space[cslot])
     child_space[cslot] = 0
   }
-  return task_exit[task]
+  if cslot < child_live.len {
+    child_live[cslot] = 0
+  }
+  task_state[task] = TASK_UNUSED
+  task_parent[task] = 0
+  return status
 }
 
 // Every syscall leaves through here, which is the only place a pending signal
@@ -995,12 +1045,19 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
   // This is the one place ring 3 enters the kernel, which makes it the trust
   // boundary and the right place for the check. Kernel-internal callers of
   // syscall_handler are not crossing one and are not slowed by it.
-  if nr == SYS_WRITE or nr == SYS_READ {
+  if nr == SYS_WRITE {
     if user_range_ok(a2, a3) == 0 {
-      // The address and length are printed because a refused buffer is a bug
-      // in the program that passed it, and "EFAULT" alone says nothing about
-      // which buffer or how far out of range it was.
-      foundation.serial_write_string("[User] EFAULT: write/read buffer ")
+      foundation.serial_write_string("[User] EFAULT: write buffer ")
+      foundation.serial_write_ptr(a2)
+      foundation.serial_write_string(" len ")
+      foundation.serial_write_u64(a3)
+      foundation.serial_write_string("\n")
+      return USER_EFAULT
+    }
+  }
+  if nr == SYS_READ {
+    if user_range_writable(a2, a3) == 0 {
+      foundation.serial_write_string("[User] EFAULT: read buffer ")
       foundation.serial_write_ptr(a2)
       foundation.serial_write_string(" len ")
       foundation.serial_write_u64(a3)
@@ -1027,11 +1084,9 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     }
   }
 
-  // stat and its variants write a structure back through arg2. The size is
-  // not known here, so a page is required to be there — which is what the
-  // structure lives in, and is enough to stop a wild pointer.
-  if nr == SYS_STAT or nr == SYS_LSTAT {
-    if user_range_ok(a2, 88) == 0 {
+  // stat, fstat, and lstat write a structure back through arg2.
+  if nr == SYS_STAT or nr == SYS_LSTAT or nr == SYS_FSTAT {
+    if user_range_writable(a2, 88) == 0 {
       foundation.serial_write_string("[User] EFAULT: stat buffer ")
       foundation.serial_write_ptr(a2)
       foundation.serial_write_string("\n")
@@ -1040,13 +1095,10 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
   }
 
   // getdents and readlink write as far as the *caller's* stated length, so
-  // that length is what has to be mapped — checking a fixed eight bytes would
-  // have let a program name a buffer one page long and a count reaching past
-  // it, and the kernel would have written the difference. The syscall caps
-  // getdents at 256 entries, so this multiply cannot run away.
+  // that length is what has to be mapped and writable.
   if nr == SYS_GETDENTS {
     if a3 > 256 { return USER_EFAULT }
-    if user_range_ok(a2, a3 * 280) == 0 {
+    if user_range_writable(a2, a3 * 280) == 0 {
       foundation.serial_write_string("[User] EFAULT: getdents buffer ")
       foundation.serial_write_ptr(a2)
       foundation.serial_write_string("\n")
@@ -1056,7 +1108,7 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
 
   if nr == SYS_READLINK {
     if a3 == 0 or a3 > 4096 { return USER_EFAULT }
-    if user_range_ok(a2, a3) == 0 {
+    if user_range_writable(a2, a3) == 0 {
       foundation.serial_write_string("[User] EFAULT: readlink buffer ")
       foundation.serial_write_ptr(a2)
       foundation.serial_write_string("\n")
@@ -1064,12 +1116,10 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     }
   }
 
-  // getcwd writes its answer through the *first* argument, so it is a buffer
-  // where every call above has a path — putting it in the list beside them
-  // would run a string scan over memory that holds no string yet.
+  // getcwd writes its answer through the *first* argument.
   if nr == SYS_GETCWD {
     if a2 == 0 or a2 > 4096 { return USER_EFAULT }
-    if user_range_ok(a1, a2) == 0 {
+    if user_range_writable(a1, a2) == 0 {
       foundation.serial_write_string("[User] EFAULT: getcwd buffer ")
       foundation.serial_write_ptr(a1)
       foundation.serial_write_string("\n")
@@ -1077,9 +1127,9 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     }
   }
 
-  // clock_gettime writes two u64s through arg2.
-  if nr == SYS_CLOCK_GETTIME {
-    if user_range_ok(a2, 16) == 0 {
+  // clock_gettime and clock_getres write two u64s through arg2.
+  if nr == SYS_CLOCK_GETTIME or nr == SYS_CLOCK_GETRES {
+    if user_range_writable(a2, 16) == 0 {
       foundation.serial_write_string("[User] EFAULT: clock buffer ")
       foundation.serial_write_ptr(a2)
       foundation.serial_write_string("\n")
@@ -1087,9 +1137,28 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     }
   }
 
-  // nanosleep reads two u64s through arg1. arg2 is where what is left of the
-  // sleep would be written, and 0 there means the caller does not want it —
-  // which is why it is checked only when it is not 0.
+  // Validate output buffers for the remaining fallthrough syscalls into sys/syscall.home.
+  if nr == SYS_GETTIMEOFDAY {
+    if a1 != 0 and user_range_writable(a1, 16) == 0 { return USER_EFAULT }
+    if a2 != 0 and user_range_writable(a2, 8) == 0 { return USER_EFAULT }
+  }
+  if nr == SYS_PIPE or nr == SYS_PIPE2 {
+    if user_range_writable(a1, 8) == 0 { return USER_EFAULT }
+  }
+  if nr == SYS_UNAME {
+    if user_range_writable(a1, 390) == 0 { return USER_EFAULT }
+  }
+  if nr == SYS_GETRLIMIT {
+    if user_range_writable(a2, 16) == 0 { return USER_EFAULT }
+  }
+  if nr == SYS_SYSINFO {
+    if user_range_writable(a1, 112) == 0 { return USER_EFAULT }
+  }
+  if nr == SYS_IO_URING_SETUP {
+    if a2 == 0 or user_range_writable(a2, 120) == 0 { return USER_EFAULT }
+  }
+
+  // nanosleep reads two u64s through arg1 and optionally writes remaining time to arg2.
   if nr == SYS_NANOSLEEP {
     if user_range_ok(a1, 16) == 0 {
       foundation.serial_write_string("[User] EFAULT: nanosleep request ")
@@ -1098,7 +1167,7 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
       return USER_EFAULT
     }
     if a2 != 0 {
-      if user_range_ok(a2, 16) == 0 { return USER_EFAULT }
+      if user_range_writable(a2, 16) == 0 { return USER_EFAULT }
     }
   }
 
@@ -1658,7 +1727,7 @@ var preemptions: u64 = 0
 // why the pipe waits and do_wait check for nothing else runnable rather than
 // spinning on the assumption that someone will interrupt them.
 export fn preempt_from_irq(cs: u64): u32 {
-  if cs != USER_CS { return 0 }
+  if (cs & 3) != 3 { return 0 }
   let me: u32 = current_task
   if me >= MAX_TASKS or me >= task_state.len { return 0 }
 
@@ -1694,6 +1763,47 @@ export fn preemption_count(): u64 {
 // something that imports both.
 export fn install_preemption(): u64 {
   return @intFromPtr(&preempt_from_irq)
+}
+
+// Terminate the currently running ring-3 task after a CPU exception (e.g. #PF,
+// #GP, #UD, #DE) instead of halting the kernel.
+export fn terminate_faulting_task(vector: u64) {
+  var sig: u64 = 11  // SIGSEGV default
+  if vector == 0 or vector == 16 or vector == 19 {
+    sig = 8  // SIGFPE (#DE, #MF, #XM)
+  } else if vector == 6 {
+    sig = 4  // SIGILL (#UD)
+  } else if vector == 1 or vector == 3 {
+    sig = 5  // SIGTRAP (#DB, #BP)
+  } else if vector == 7 {
+    sig = 4  // SIGILL (#NM)
+  } else if vector == 17 {
+    sig = 7  // SIGBUS (#AC)
+  }
+
+  let cur: u32 = current_task
+  if cur < MAX_TASKS and cur < task_state.len and cur < task_exit.len {
+    task_state[cur] = TASK_DONE
+    task_exit[cur] = 128 + sig
+    user_exit_code = 128 + sig
+  }
+  release_task_pipe_ends(cur)
+  if cur != 0 {
+    let next: u32 = next_runnable(cur)
+    if next != cur and next < task_state.len and next < task_kstack_top.len and next < task_cr3.len and next < task_kernel_rsp.len {
+      task_state[next] = TASK_RUNNING
+      current_task = next
+      foundation.tss_set_rsp0(task_kstack_top[next])
+      current_space = task_cr3[next]
+      unsafe { process_switch(@intFromPtr(&task_kernel_rsp) + @as(u64, cur * 8),
+                              task_kernel_rsp[next], task_cr3[next]) }
+    }
+  }
+  unsafe { return_to_kernel() }
+}
+
+export fn install_user_fault_handler(): u64 {
+  return @intFromPtr(&terminate_faulting_task)
 }
 
 // Give a runnable task a turn, from the shell. Returns 1 if one ran.
