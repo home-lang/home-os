@@ -42,6 +42,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 
 total=0
 ok=0
+verified=0
 failed=""
 
 while IFS= read -r rel; do
@@ -49,7 +50,13 @@ while IFS= read -r rel; do
     total=$((total + 1))
     check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1 || true)"
     check_errs="$(printf '%s\n' "$check_out" | grep -cE '^error:|^[^[:space:]].*:[0-9]+:[0-9]+: error:' || true)"
-    if [ "${check_errs:-0}" -eq 0 ] &&
+    ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null || true)"
+    ver_ok=0
+    if printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
+        ver_ok=1
+        verified=$((verified + 1))
+    fi
+    if [ "${check_errs:-0}" -eq 0 ] && [ "$ver_ok" -eq 1 ] &&
        "$HOME_COMPILER" build "$rel" --kernel -o "$tmpdir/out.s" >"$tmpdir/out.log" 2>&1 &&
        [ -s "$tmpdir/out.s" ] &&
        ! grep -qE '# (ERROR|unsupported)' "$tmpdir/out.s" &&
@@ -62,7 +69,7 @@ while IFS= read -r rel; do
     fi
 done < <(find userland -name '*.home' | sort)
 
-echo "check-userland: $ok/$total userland .home files typecheck and reach codegen"
+echo "check-userland: $ok/$total userland .home files typecheck, verify (RFC 0002: $verified/$total), and reach codegen"
 if [ "$ok" -lt "$total" ]; then
     printf '%s' "$failed" >&2
     exit 1
