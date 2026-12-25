@@ -502,25 +502,56 @@ fn read_mac_address(iwl: *IwlDevice): bool {
 // Queue Management
 // ============================================
 
+fn iwl_free_queues(iwl: *IwlDevice): void {
+    var i: u32 = 0
+    while i < NUM_TX_QUEUES {
+        let txq = &iwl.txq[i]
+        if txq.tfds != null {
+            dma.free_coherent(txq.tfds, TFD_QUEUE_SIZE_MAX * @sizeOf(IwlTfd), txq.tfds_dma)
+            txq.tfds = null
+        }
+        if txq.cmd != null {
+            dma.free_coherent(txq.cmd, TFD_TX_CMD_SLOTS * @sizeOf(IwlTxCmd), txq.cmd_dma)
+            txq.cmd = null
+        }
+        txq.active = false
+        i = i + 1
+    }
+    i = 0
+    while i < RX_QUEUE_SIZE {
+        if iwl.rxq.rb[i] != null {
+            dma.free_coherent(iwl.rxq.rb[i], RX_BUFFER_SIZE, iwl.rxq.rb_dma[i])
+            iwl.rxq.rb[i] = null
+        }
+        i = i + 1
+    }
+    if iwl.rxq.bd != null {
+        dma.free_coherent(iwl.rxq.bd, RX_QUEUE_SIZE * 8, iwl.rxq.bd_dma)
+        iwl.rxq.bd = null
+    }
+}
+
 fn iwl_alloc_queues(iwl: *IwlDevice): bool {
-    // Allocate TX queues
+    // Allocate TX queues (free prior coherent allocations on OOM)
     var i: u32 = 0
     while i < NUM_TX_QUEUES {
         let txq = &iwl.txq[i]
 
         txq.tfds = dma.alloc_coherent(TFD_QUEUE_SIZE_MAX * @sizeOf(IwlTfd), &txq.tfds_dma)
         if txq.tfds == null {
+            iwl_free_queues(iwl)
             return false
         }
 
         txq.cmd = dma.alloc_coherent(TFD_TX_CMD_SLOTS * @sizeOf(IwlTxCmd), &txq.cmd_dma)
         if txq.cmd == null {
+            iwl_free_queues(iwl)
             return false
         }
 
         txq.write_ptr = 0
         txq.read_ptr = 0
-        txq.active = false
+        txq.active = true
 
         i = i + 1
     }
@@ -528,6 +559,7 @@ fn iwl_alloc_queues(iwl: *IwlDevice): bool {
     // Allocate RX queue
     iwl.rxq.bd = dma.alloc_coherent(RX_QUEUE_SIZE * 8, &iwl.rxq.bd_dma)
     if iwl.rxq.bd == null {
+        iwl_free_queues(iwl)
         return false
     }
 
@@ -536,6 +568,7 @@ fn iwl_alloc_queues(iwl: *IwlDevice): bool {
     while i < RX_QUEUE_SIZE {
         iwl.rxq.rb[i] = dma.alloc_coherent(RX_BUFFER_SIZE, &iwl.rxq.rb_dma[i])
         if iwl.rxq.rb[i] == null {
+            iwl_free_queues(iwl)
             return false
         }
 
@@ -576,10 +609,14 @@ fn iwl_irq_handler(ctx: *void): void {
         }
     }
 
-    // Hardware error
+    // Hardware error: mark firmware dead and mask further IRQs instead of
+    // executing a 250 ms busy-wait hardware reset inside interrupt context.
     if (inta & CSR_INT_BIT_HW_ERR) != 0 {
-        basics.print("[IWLWIFI] Hardware error\n")
-        iwl_hw_init(iwl)
+        basics.print("[IWLWIFI] Hardware error — disabling device until reset\n")
+        iwl.fw_loaded = false
+        iwl.associated = false
+        write32(iwl, CSR_INT_MASK, 0)
+        return
     }
 
     // RX
@@ -818,7 +855,11 @@ fn iwl_start_xmit(netif: *net.NetworkInterface, skb: *net.SkBuff): i32 {
         return -1
     }
 
-    // Build TX descriptor
+    // Build TX descriptor: TB0 = IwlTxCmd header, TB1 = packet payload (skb.data).
+    // Never size TB0 to cmd.len (which would DMA adjacent kernel memory over WiFi!).
+    if skb.data == null or skb.len == 0 {
+        return -1
+    }
     let tfd = &txq.tfds[txq.write_ptr]
     let cmd = &txq.cmd[txq.write_ptr]
 
@@ -828,10 +869,22 @@ fn iwl_start_xmit(netif: *net.NetworkInterface, skb: *net.SkBuff): i32 {
     cmd.sta_id = 0
     cmd.life_time = 0xFFFFFFFF
 
-    // Set up TFD
-    tfd.tb_num = 1
-    tfd.tbs[0].lo = (txq.cmd_dma + txq.write_ptr as u64 * @sizeOf(IwlTxCmd)) as u32
-    tfd.tbs[0].hi_n_len = ((txq.cmd_dma >> 32) as u32) | (cmd.len as u32 << 20)
+    // Set up TFD with separate command header TB and skb payload DMA TB
+    let cmd_addr: u64 = txq.cmd_dma + txq.write_ptr as u64 * @sizeOf(IwlTxCmd)
+    let cmd_hdr_len: u32 = @sizeOf(IwlTxCmd) as u32
+    let data_dma: u64 = dma.map_single(skb.data, skb.len as u32, dma.DMA_TO_DEVICE)
+    if data_dma == 0 {
+        iwl.tx_errors = iwl.tx_errors + 1
+        return -1
+    }
+    tfd.tb_num = 2
+    tfd.tbs[0].lo = cmd_addr as u32
+    tfd.tbs[0].hi_n_len = ((cmd_addr >> 32) as u32 & 0xF) | (cmd_hdr_len << 4)
+    tfd.tbs[1].lo = data_dma as u32
+    tfd.tbs[1].hi_n_len = ((data_dma >> 32) as u32 & 0xF) | ((skb.len as u32) << 4)
+
+    // Ensure TX queue is marked active so iwl_tx_complete reaps completions
+    txq.active = true
 
     // Advance write pointer
     txq.write_ptr = next_ptr

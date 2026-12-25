@@ -153,9 +153,12 @@ var audio_playing: u32 = 0
 // AC97 state
 var ac97_nambar: u16 = 0
 var ac97_nabmbar: u16 = 0
+var ac97_bdl_phys: u64 = 0
 var ac97_buffer_descriptors: [32]AC97BufferDescriptor = undefined
 var ac97_buffers: [32]u64 = undefined
 var ac97_current_buffer: u32 = 0
+var hda_bdl_phys: u64 = 0
+var hda_current_buffer: u32 = 0
 
 // HDA state
 var hda_base: u64 = 0
@@ -334,6 +337,11 @@ fn ac97_set_volume_internal(volume: u8) {
 }
 
 fn ac97_init_buffers(): u32 {
+  // Allocate a page-aligned physical page for the AC97 Buffer Descriptor List (BDL)
+  ac97_bdl_phys = memory.pmm_alloc_pages(1)
+  if ac97_bdl_phys == 0 { return 1 }
+  memory.memset(ac97_bdl_phys, 0, 4096)
+
   // Allocate page-aligned DMA buffers.
   var i: u32 = 0
   while i < MAX_BUFFERS {
@@ -344,10 +352,17 @@ fn ac97_init_buffers(): u32 {
         if buf == 0 { return 1 }
         ac97_buffers[idx] = buf
 
-        // Setup buffer descriptor
+        // Setup buffer descriptor:
+        // Low 16 bits = sample count (BUFFER_SIZE / 2), High 16 bits = flags (0x8000 = IOC).
         ac97_buffer_descriptors[idx].buffer_addr = @as(u32, buf & 0xFFFFFFFF)
-        ac97_buffer_descriptors[idx].buffer_len = (BUFFER_SIZE / 2) | 0x8000  // IOC flag
-        ac97_buffer_descriptors[idx].reserved = 0
+        ac97_buffer_descriptors[idx].buffer_len = @as(u16, BUFFER_SIZE / 2)
+        ac97_buffer_descriptors[idx].reserved = 0x8000  // IOC flag in flags word
+
+        // Mirror into the page-aligned physical BDL page
+        let bdl_ent: *AC97BufferDescriptor = @ptrFromInt(ac97_bdl_phys + @as(u64, idx) * 8)
+        bdl_ent.buffer_addr = ac97_buffer_descriptors[idx].buffer_addr
+        bdl_ent.buffer_len = ac97_buffer_descriptors[idx].buffer_len
+        bdl_ent.reserved = ac97_buffer_descriptors[idx].reserved
 
         // Clear buffer
         var j: u32 = 0
@@ -363,9 +378,9 @@ fn ac97_init_buffers(): u32 {
     i = i + 1
   }
 
-  // Set buffer descriptor base address
-  var bd_addr: u64 = @intFromPtr(&ac97_buffer_descriptors[0])
-  ac97_bus_write32(AC97_PO_BDBAR, @as(u32, bd_addr & 0xFFFFFFFF))
+  foundation.memory_barrier()
+  // Set buffer descriptor base address to the page-aligned physical BDL
+  ac97_bus_write32(AC97_PO_BDBAR, @as(u32, ac97_bdl_phys & 0xFFFFFFFF))
   return 0
 }
 
@@ -563,6 +578,11 @@ fn hda_init_stream(): u32 {
   // Use first output stream
   hda_stream_base = hda_base + 0x80 + (@as(u64, num_input_streams) * 0x20)
 
+  // Allocate a 128-byte/page-aligned physical page for the HDA BDL
+  hda_bdl_phys = memory.pmm_alloc_pages(1)
+  if hda_bdl_phys == 0 { return 1 }
+  memory.memset(hda_bdl_phys, 0, 4096)
+
   var i: u32 = 0
   while i < MAX_BUFFERS {
     let idx: u32 = i
@@ -576,6 +596,11 @@ fn hda_init_stream(): u32 {
         hda_buffer_descriptors[idx].address = buf
         hda_buffer_descriptors[idx].length = BUFFER_SIZE
         hda_buffer_descriptors[idx].ioc = 1
+
+        let bdl_ent: *HDABufferDescriptor = @ptrFromInt(hda_bdl_phys + @as(u64, idx) * 16)
+        bdl_ent.address = buf
+        bdl_ent.length = BUFFER_SIZE
+        bdl_ent.ioc = 1
       }
     } else {
       break
@@ -584,9 +609,10 @@ fn hda_init_stream(): u32 {
     i = i + 1
   }
 
-  // Setup stream descriptor
-  mmio_write32(hda_stream_base + HDA_SD_BDLPL, @intFromPtr(&hda_buffer_descriptors[0]) & 0xFFFFFFFF)
-  mmio_write32(hda_stream_base + HDA_SD_BDLPU, @intFromPtr(&hda_buffer_descriptors[0]) >> 32)
+  foundation.memory_barrier()
+  // Setup stream descriptor with page-aligned physical BDL address
+  mmio_write32(hda_stream_base + HDA_SD_BDLPL, @as(u32, hda_bdl_phys & 0xFFFFFFFF))
+  mmio_write32(hda_stream_base + HDA_SD_BDLPU, @as(u32, hda_bdl_phys >> 32))
 
   // Set buffer length
   mmio_write32(hda_stream_base + HDA_SD_CBL, BUFFER_SIZE * MAX_BUFFERS)
@@ -712,6 +738,8 @@ export fn audio_init_hda(base_addr: u64): u32 {
 export fn audio_play(samples: u64, count: u32): u32 {
   if audio_initialized == 0 or samples == 0 or count == 0 { return 1 }
 
+  let flags: u64 = foundation.irq_save()
+
   // Copy samples to ring buffer
   var i: u32 = 0
   while i < count {
@@ -724,7 +752,7 @@ export fn audio_play(samples: u64, count: u32): u32 {
     i = i + 1
   }
 
-  // If we have hardware, transfer to hardware buffers
+  // If we have hardware, transfer to the next hardware DMA buffer slot
   if audio_type == AUDIO_TYPE_AC97 {
     let buf_idx: u32 = ac97_current_buffer & (MAX_BUFFERS - 1)
     if buf_idx < ac97_buffers.len {
@@ -743,8 +771,9 @@ export fn audio_play(samples: u64, count: u32): u32 {
       }
     }
   } else if audio_type == AUDIO_TYPE_HDA {
-    if hda_buffers.len > 0 {
-      var buf_ptr: u64 = hda_buffers[0]
+    let buf_idx: u32 = hda_current_buffer & (MAX_BUFFERS - 1)
+    if buf_idx < hda_buffers.len {
+      var buf_ptr: u64 = hda_buffers[buf_idx]
       if buf_ptr != 0 {
         i = 0
         while i < count and i < (BUFFER_SIZE / 2) {
@@ -755,10 +784,12 @@ export fn audio_play(samples: u64, count: u32): u32 {
           i = i + 1
         }
         ring_read_pos = (ring_read_pos + i) & RING_BUFFER_MASK
+        hda_current_buffer = (buf_idx + 1) & (MAX_BUFFERS - 1)
       }
     }
   }
 
+  foundation.irq_restore(flags)
   return 0
 }
 
