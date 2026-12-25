@@ -125,6 +125,7 @@ export function runAudit(repoRoot: string): AuditReport {
       "gate:parse",
       "gate:typecheck",
       "gate:corpus",
+      "gate:libc",
       "gate:userland",
       "gate:verify",
       "gate:verify-all",
@@ -318,6 +319,23 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Legacy Rust '#[repr(...)]' attribute (use 'packed struct') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
+      const isLibcOrInstaller =
+        kf.startsWith(path.join(repoRoot, "libs", "libc") + path.sep) ||
+        kf.startsWith(path.join(repoRoot, "installer") + path.sep);
+      if (isLibcOrInstaller && !trimmed.startsWith("//")) {
+        if (/@va_(?:start|arg|end|list)\b/.test(codeOnly) || /export\s+fn\s+[a-zA-Z0-9_]+\s*\([^)]*,\s*\.\.\.\s*\)/.test(codeOnly)) {
+          issues.push({
+            code: "LEGACY_C_VARARGS",
+            message: `Legacy C variadic syntax (use typed VaList) in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+          });
+        }
+        if (/@intToPtr\s*\(/.test(codeOnly)) {
+          issues.push({
+            code: "LEGACY_INT_TO_PTR",
+            message: `Legacy '@intToPtr' builtin (use '@ptrFromInt') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+          });
+        }
+      }
     }
   }
 
@@ -340,6 +358,7 @@ export function runAudit(repoRoot: string): AuditReport {
     "scripts/typecheck.sh",
     "scripts/stub-check.sh",
     "scripts/check-userland.sh",
+    "scripts/check-libc.sh",
     "scripts/verify-kernel.sh",
     "scripts/check-kernel-corpus.sh",
   ]) {
