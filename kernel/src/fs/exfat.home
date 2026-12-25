@@ -217,15 +217,19 @@ export fn exfat_mount(device_id: u32, partition_offset: u64): i32 {
         return -1
     }
 
-    // Parse boot sector. Shift fields come from disk; exFAT caps
-    // bytes_per_sector_shift at 12 (4096-byte sectors) and
-    // sectors_per_cluster_shift at 25 - bytes_per_sector_shift, i.e.
-    // cluster <= 32 MiB. Anything larger is either a corrupt volume
-    // or an attacker-crafted image driving an undefined shift.
-    if boot_sector.bytes_per_sector_shift > 12 or boot_sector.bytes_per_sector_shift < 9 {
+    // Parse boot sector. Our sector I/O and FAT buffers are 512 bytes, so
+    // require bytes_per_sector_shift == 9 (512B sectors) and cap cluster size
+    // at 32 MiB (sectors_per_cluster_shift <= 16).
+    if boot_sector.bytes_per_sector_shift != 9 {
         return -1
     }
-    if boot_sector.sectors_per_cluster_shift > 25 - boot_sector.bytes_per_sector_shift {
+    if boot_sector.sectors_per_cluster_shift > 16 {
+        return -1
+    }
+    if boot_sector.cluster_count == 0 or boot_sector.cluster_count > 0x3FFFFFF0 {
+        return -1
+    }
+    if boot_sector.root_directory_cluster < 2 or boot_sector.root_directory_cluster >= boot_sector.cluster_count + 2 {
         return -1
     }
     volume.bytes_per_sector = 1 << boot_sector.bytes_per_sector_shift
@@ -367,13 +371,16 @@ fn write_cluster(cluster: u32, buffer: *const u8): i32 {
 // ============================================
 
 fn get_fat_entry(cluster: u32): u32 {
-    if cluster < 2 or cluster >= volume.cluster_count + 2 {
+    if cluster < 2 or cluster >= volume.cluster_count + 2 or volume.bytes_per_sector == 0 {
         return 0xFFFFFFFF
     }
 
-    let fat_offset = cluster * 4
-    let fat_sector = volume.fat_offset as u64 + (fat_offset / volume.bytes_per_sector) as u64
-    let entry_offset = fat_offset % volume.bytes_per_sector
+    let fat_offset: u64 = (cluster as u64) * 4
+    let fat_sector: u64 = volume.fat_offset as u64 + (fat_offset / volume.bytes_per_sector as u64)
+    let entry_offset: u32 = (fat_offset % volume.bytes_per_sector as u64) as u32
+    if entry_offset > 508 {
+        return 0xFFFFFFFF
+    }
 
     var sector_data: [512]u8
     if read_sector(fat_sector, &sector_data as *u8) != 0 {
@@ -385,13 +392,16 @@ fn get_fat_entry(cluster: u32): u32 {
 }
 
 fn set_fat_entry(cluster: u32, value: u32): i32 {
-    if cluster < 2 or cluster >= volume.cluster_count + 2 {
+    if cluster < 2 or cluster >= volume.cluster_count + 2 or volume.bytes_per_sector == 0 {
         return -1
     }
 
-    let fat_offset = cluster * 4
-    let fat_sector = volume.fat_offset as u64 + (fat_offset / volume.bytes_per_sector) as u64
-    let entry_offset = fat_offset % volume.bytes_per_sector
+    let fat_offset: u64 = (cluster as u64) * 4
+    let fat_sector: u64 = volume.fat_offset as u64 + (fat_offset / volume.bytes_per_sector as u64)
+    let entry_offset: u32 = (fat_offset % volume.bytes_per_sector as u64) as u32
+    if entry_offset > 508 {
+        return -1
+    }
 
     var sector_data: [512]u8
     if read_sector(fat_sector, &sector_data as *u8) != 0 {
@@ -421,44 +431,59 @@ fn get_next_cluster(cluster: u32): u32 {
 // ============================================
 
 fn load_bitmap(): i32 {
-    if volume.bitmap_cluster == 0 {
+    if volume.bitmap_cluster == 0 or volume.bytes_per_cluster == 0 {
         return -1
     }
 
     let bitmap_bytes = (volume.cluster_count + 7) / 8
     volume.bitmap_data = memory.kmalloc(bitmap_bytes as u64) as *u8
-
     if volume.bitmap_data == null {
         return -1
     }
 
-    // Read bitmap clusters
+    // Read each cluster into a full-cluster scratch buffer and copy only
+    // `bytes_to_read` so the tail cluster never overflows `volume.bitmap_data`.
+    let tmp_cluster = memory.kmalloc(volume.bytes_per_cluster as u64) as *u8
+    if tmp_cluster == null {
+        memory.kfree(volume.bitmap_data as u64)
+        volume.bitmap_data = null
+        return -1
+    }
+
     var cluster = volume.bitmap_cluster
     var offset: u32 = 0
+    var chain_limit: u32 = 65536
 
-    while cluster != 0 and offset < bitmap_bytes {
+    while cluster != 0 and offset < bitmap_bytes and chain_limit > 0 {
+        chain_limit = chain_limit - 1
         let bytes_to_read = if volume.bytes_per_cluster < bitmap_bytes - offset {
             volume.bytes_per_cluster
         } else {
             bitmap_bytes - offset
         }
 
-        let dst_bmp: *u8 = unsafe { volume.bitmap_data + offset }
-        if read_cluster(cluster, dst_bmp) != 0 {
+        if read_cluster(cluster, tmp_cluster) != 0 {
+            memory.kfree(tmp_cluster as u64)
             memory.kfree(volume.bitmap_data as u64)
             volume.bitmap_data = null
             return -1
         }
 
-        offset = offset + volume.bytes_per_cluster
-        cluster = get_next_cluster(cluster)
+        let dst_bmp: *u8 = unsafe { volume.bitmap_data + offset }
+        memory.memcpy(dst_bmp, tmp_cluster, bytes_to_read as u64)
+
+        offset = offset + bytes_to_read
+        let next = get_next_cluster(cluster)
+        if next == cluster { break }
+        cluster = next
     }
 
+    memory.kfree(tmp_cluster as u64)
     return 0
 }
 
 fn is_cluster_allocated(cluster: u32): bool {
-    if cluster < 2 or cluster >= volume.cluster_count + 2 {
+    if volume.bitmap_data == null or cluster < 2 or cluster >= volume.cluster_count + 2 {
         return true  // Invalid cluster is "allocated"
     }
 
@@ -582,15 +607,17 @@ fn find_entry_in_directory(dir_cluster: u32, name: *const u8, entry: *DirEntry):
     }
 
     var cluster = dir_cluster
+    var chain_limit: u32 = 65536
 
-    while cluster != 0 {
+    while cluster != 0 and chain_limit > 0 {
+        chain_limit = chain_limit - 1
         if read_cluster(cluster, cluster_buffer) != 0 {
             memory.kfree(cluster_buffer as u64)
             return -1
         }
 
         var offset: u32 = 0
-        while offset < volume.bytes_per_cluster {
+        while offset + 32 <= volume.bytes_per_cluster {
             let entry_type = cluster_buffer[offset]
 
             if entry_type == ENTRY_TYPE_END {
@@ -601,9 +628,9 @@ fn find_entry_in_directory(dir_cluster: u32, name: *const u8, entry: *DirEntry):
             if entry_type == ENTRY_TYPE_FILE {
                 let file_entry = unsafe { (cluster_buffer + offset) as *ExfatFileEntry }
 
-                // Read secondary entries
+                // Read secondary entries (bounded against cluster_buffer end)
                 let secondary_count: u8 = file_entry.secondary_count
-                if secondary_count >= 2 {
+                if secondary_count >= 2 and offset + 64 <= volume.bytes_per_cluster {
                     // Stream extension entry
                     let stream_entry = unsafe { (cluster_buffer + offset + 32) as *ExfatStreamEntry }
 
@@ -614,8 +641,12 @@ fn find_entry_in_directory(dir_cluster: u32, name: *const u8, entry: *DirEntry):
                     var name_offset: u32 = 0
                     var name_entry_idx: u8 = 0
 
-                    while name_entry_idx < secondary_count - 1 {
-                        let name_entry = unsafe { (cluster_buffer + offset + 64 + name_entry_idx as u32 * 32) as *ExfatNameEntry }
+                    while name_entry_idx < secondary_count - 1 and name_entry_idx < 17 {
+                        let name_off: u32 = offset + 64 + (name_entry_idx as u32) * 32
+                        if name_off + 32 > volume.bytes_per_cluster {
+                            break
+                        }
+                        let name_entry = unsafe { (cluster_buffer + name_off) as *ExfatNameEntry }
 
                         if name_entry.entry_type == ENTRY_TYPE_NAME {
                             // Convert UTF-16LE to ASCII (simplified)
@@ -652,14 +683,20 @@ fn find_entry_in_directory(dir_cluster: u32, name: *const u8, entry: *DirEntry):
                 }
 
                 // Skip all secondary entries
-                offset = offset + (1 + file_entry.secondary_count as u32) * 32
+                let skip_bytes: u32 = (1 + file_entry.secondary_count as u32) * 32
+                if skip_bytes > volume.bytes_per_cluster - offset {
+                    break
+                }
+                offset = offset + skip_bytes
                 continue
             }
 
             offset = offset + 32
         }
 
-        cluster = get_next_cluster(cluster)
+        let next = get_next_cluster(cluster)
+        if next == cluster { break }
+        cluster = next
     }
 
     memory.kfree(cluster_buffer as u64)
@@ -705,7 +742,7 @@ fn find_free_file_handle(): i32 {
 }
 
 export fn exfat_open(path: *const u8): i32 {
-    if not volume.initialized {
+    if not volume.initialized or path == null {
         return -1
     }
 
@@ -714,10 +751,15 @@ export fn exfat_open(path: *const u8): i32 {
         return -1
     }
 
-    // Parse path and find file
+    // Parse path and find file (bounded copy to prevent stack overflow)
     var current_cluster = volume.root_cluster
     var path_copy: [512]u8
-    memory.strcpy(&path_copy as *u8, path)
+    var pi: u32 = 0
+    while pi < 511 and path[pi] != 0 {
+        path_copy[pi] = path[pi]
+        pi = pi + 1
+    }
+    path_copy[pi] = 0
 
     var component = &path_copy as *u8
     if component[0] == '/' {
@@ -725,6 +767,11 @@ export fn exfat_open(path: *const u8): i32 {
     }
 
     var entry: DirEntry
+    memory.memset(&entry as *u8, 0, @sizeOf(DirEntry))
+    entry.cluster = volume.root_cluster
+    entry.attributes = ATTR_DIRECTORY
+    entry.name[0] = '/'
+    entry.name[1] = 0
 
     while component[0] != 0 {
         // Find next path separator
@@ -779,7 +826,7 @@ export fn exfat_close(handle: i32): i32 {
 }
 
 export fn exfat_read(handle: i32, buffer: *u8, size: u32): i32 {
-    if handle < 0 or handle >= MAX_OPEN_FILES as i32 {
+    if buffer == null or volume.bytes_per_cluster == 0 or handle < 0 or handle >= MAX_OPEN_FILES as i32 {
         return -1
     }
 
@@ -788,10 +835,15 @@ export fn exfat_read(handle: i32, buffer: *u8, size: u32): i32 {
         return -1
     }
 
-    // Calculate actual bytes to read
+    if file.offset >= file.size {
+        return 0
+    }
+
+    // Calculate actual bytes to read without u64 underflow or overflow
     var bytes_to_read = size
-    if file.offset + bytes_to_read as u64 > file.size {
-        bytes_to_read = (file.size - file.offset) as u32
+    let remaining: u64 = file.size - file.offset
+    if (bytes_to_read as u64) > remaining {
+        bytes_to_read = remaining as u32
     }
 
     if bytes_to_read == 0 {
@@ -851,7 +903,7 @@ export fn exfat_read(handle: i32, buffer: *u8, size: u32): i32 {
 }
 
 export fn exfat_write(handle: i32, buffer: *const u8, size: u32): i32 {
-    if handle < 0 or handle >= MAX_OPEN_FILES as i32 {
+    if buffer == null or volume.bytes_per_cluster == 0 or handle < 0 or handle >= MAX_OPEN_FILES as i32 {
         return -1
     }
 
@@ -1037,7 +1089,7 @@ export fn exfat_opendir(path: *const u8): i32 {
 }
 
 export fn exfat_readdir(handle: i32, name: *u8, max_len: u32): i32 {
-    if handle < 0 or handle >= MAX_OPEN_FILES as i32 {
+    if name == null or max_len == 0 or volume.bytes_per_cluster == 0 or handle < 0 or handle >= MAX_OPEN_FILES as i32 {
         return -1
     }
 
