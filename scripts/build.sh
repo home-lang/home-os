@@ -239,7 +239,20 @@ make_iso() {
         exit 1
     fi
     log_info "Using: $grub"
-    "$grub" -o "$BUILD_DIR/home-os.iso" "$ISO_DIR" 2>&1 | grep -v "warning:" || true
+    local iso_log
+    iso_log="$(mktemp)"
+    if ! "$grub" -o "$BUILD_DIR/home-os.iso" "$ISO_DIR" >"$iso_log" 2>&1; then
+        grep -v "warning:" "$iso_log" >&2 || cat "$iso_log" >&2
+        rm -f "$iso_log"
+        log_error "grub-mkrescue failed to create ISO"
+        exit 1
+    fi
+    grep -v "warning:" "$iso_log" || true
+    rm -f "$iso_log"
+    if [ ! -s "$BUILD_DIR/home-os.iso" ]; then
+        log_error "ISO file was not created or is empty: $BUILD_DIR/home-os.iso"
+        exit 1
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -704,14 +717,28 @@ EOF
 console=serial0,115200 console=tty1 root=/dev/mmcblk0p2 rootfstype=ext4 elevator=noop fsck.repair=yes rootwait quiet init=/sbin/init
 EOF
 
+    local kernel_elf=""
     if [ -f "$PROJECT_BUILD_DIR/$target/home-kernel.elf" ]; then
-        log_info "Copying kernel..."
-        cp "$PROJECT_BUILD_DIR/$target/home-kernel.elf" "$image_dir/boot/home-kernel.img"
+        kernel_elf="$PROJECT_BUILD_DIR/$target/home-kernel.elf"
     elif [ -f "$PROJECT_BUILD_DIR/arm64/home-kernel.elf" ]; then
-        cp "$PROJECT_BUILD_DIR/arm64/home-kernel.elf" "$image_dir/boot/home-kernel.img"
+        kernel_elf="$PROJECT_BUILD_DIR/arm64/home-kernel.elf"
     else
-        log_warn "Kernel not found, creating placeholder"
-        touch "$image_dir/boot/home-kernel.img"
+        log_error "Kernel ELF not found in $PROJECT_BUILD_DIR/$target or $PROJECT_BUILD_DIR/arm64; build the kernel first."
+        exit 1
+    fi
+
+    log_info "Converting kernel ELF to flat binary image..."
+    if command -v aarch64-linux-gnu-objcopy >/dev/null 2>&1; then
+        aarch64-linux-gnu-objcopy -O binary "$kernel_elf" "$image_dir/boot/home-kernel.img"
+    elif command -v llvm-objcopy >/dev/null 2>&1; then
+        llvm-objcopy -O binary "$kernel_elf" "$image_dir/boot/home-kernel.img"
+    elif command -v objcopy >/dev/null 2>&1; then
+        objcopy -O binary "$kernel_elf" "$image_dir/boot/home-kernel.img"
+    elif command -v zig >/dev/null 2>&1; then
+        zig objcopy -O binary "$kernel_elf" "$image_dir/boot/home-kernel.img"
+    else
+        log_error "No objcopy tool found to convert $kernel_elf to flat binary"
+        exit 1
     fi
 
     if [ -f "$PROJECT_BUILD_DIR/initramfs.img" ]; then
@@ -779,26 +806,61 @@ EOF
 
     local image_file="$PROJECT_BUILD_DIR/home-os-${target}.img"
 
-    if command -v dd >/dev/null 2>&1 && command -v mkfs.vfat >/dev/null 2>&1; then
-        log_info "Creating disk image..."
-        local image_bytes
+    if command -v dd >/dev/null 2>&1 \
+        && command -v sfdisk >/dev/null 2>&1 \
+        && command -v mkfs.vfat >/dev/null 2>&1 \
+        && command -v mcopy >/dev/null 2>&1 \
+        && command -v mke2fs >/dev/null 2>&1; then
+        log_info "Creating partitioned FAT32 + ext4 disk image..."
+        local image_mb boot_mb root_mb
         case "$image_size" in
-            *G) image_bytes=$(( ${image_size%G} * 1024 * 1024 * 1024 )) ;;
-            *M) image_bytes=$(( ${image_size%M} * 1024 * 1024 )) ;;
-            *)  image_bytes=$(( 2 * 1024 * 1024 * 1024 )) ;;
+            *G) image_mb=$(( ${image_size%G} * 1024 )) ;;
+            *M) image_mb=${image_size%M} ;;
+            *)  image_mb=2048 ;;
         esac
+        case "$boot_size" in
+            *G) boot_mb=$(( ${boot_size%G} * 1024 )) ;;
+            *M) boot_mb=${boot_size%M} ;;
+            *)  boot_mb=256 ;;
+        esac
+        local start_mb=4
+        root_mb=$(( image_mb - boot_mb - start_mb ))
+        if [ "$root_mb" -lt 64 ]; then
+            log_error "Image size ($image_size) too small for boot partition ($boot_size)"
+            exit 1
+        fi
 
-        dd if=/dev/zero of="$image_file" bs=1 count=0 seek=$image_bytes 2>/dev/null
-        log_success "Created disk image: $image_file"
+        local boot_img="$image_dir/boot.fat32"
+        local root_img="$image_dir/root.ext4"
+
+        dd if=/dev/zero of="$boot_img" bs=1M count="$boot_mb" status=none
+        mkfs.vfat -F 32 -n HOMEBOOT "$boot_img" >/dev/null
+        mcopy -s -i "$boot_img" "$image_dir/boot/"* ::/
+
+        dd if=/dev/zero of="$root_img" bs=1M count="$root_mb" status=none
+        mke2fs -q -t ext4 -L HOMEROOT -d "$image_dir/root" "$root_img"
+
+        dd if=/dev/zero of="$image_file" bs=1M count="$image_mb" status=none
+        sfdisk --quiet "$image_file" <<SFEOF
+label: dos
+unit: sectors
+start=$(( start_mb * 2048 )), size=$(( boot_mb * 2048 )), type=c, bootable
+start=$(( (start_mb + boot_mb) * 2048 )), size=$(( root_mb * 2048 )), type=83
+SFEOF
+        dd if="$boot_img" of="$image_file" bs=1M seek="$start_mb" conv=notrunc status=none
+        dd if="$root_img" of="$image_file" bs=1M seek=$(( start_mb + boot_mb )) conv=notrunc status=none
+        rm -f "$boot_img" "$root_img"
+
+        log_success "Created partitioned disk image: $image_file"
         log_info "Image size: $image_size"
         echo ""
         log_info "To write to SD card:"
-        echo "  sudo dd if=$image_file of=/dev/sdX bs=4M status=progress"
+        echo "  sudo dd if=$image_file of=/dev/sdX bs=4M status=progress conv=fsync"
         echo ""
         log_warn "Replace /dev/sdX with your actual SD card device!"
     else
-        log_warn "Disk image tools not available"
-        log_info "Created boot and root filesystem trees in $image_dir"
+        log_warn "Partitioned disk image tools (sfdisk, mkfs.vfat, mcopy, mke2fs) not available; skipping raw .img generation"
+        log_info "Use the boot/root tarballs below to populate a FAT32 + ext4 SD card."
     fi
 
     log_info "Creating filesystem tarballs..."
@@ -1499,11 +1561,16 @@ INITEOF
     chmod +x "$build_dir/init"
 
     log_info "Adding utilities..."
-    cat > "$build_dir/bin/sh" <<'SHEOF'
-#!/bin/true
-# Placeholder - real shell would be linked here
-exec /bin/busybox sh "$@"
-SHEOF
+    if [ -x "$PROJECT_BUILD_DIR/userland/bin/sh" ]; then
+        cp "$PROJECT_BUILD_DIR/userland/bin/sh" "$build_dir/bin/sh"
+    elif command -v busybox >/dev/null 2>&1; then
+        cp "$(command -v busybox)" "$build_dir/bin/busybox"
+        chmod +x "$build_dir/bin/busybox"
+        ln -sf busybox "$build_dir/bin/sh"
+    else
+        log_error "No shell binary found (expected $PROJECT_BUILD_DIR/userland/bin/sh or busybox in PATH)"
+        exit 1
+    fi
 
     cat > "$build_dir/sbin/switch_root" <<'SREOF'
 #!/bin/sh
@@ -1519,7 +1586,7 @@ mount --move /sys "$NEWROOT/sys" 2>/dev/null || true
 exec chroot "$NEWROOT" "$INIT"
 SREOF
 
-    chmod +x "$build_dir/bin/sh" "$build_dir/sbin/switch_root"
+    chmod +x "$build_dir/sbin/switch_root"
 
     if [ "$include_modules" = true ]; then
         log_info "Including kernel modules..."
@@ -1715,11 +1782,41 @@ cmd_unified() {
 
     unified_load_profile() {
         local profile_name="$1"
+        if [[ ! "$profile_name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            log_error "Invalid profile name '$profile_name': only [A-Za-z0-9._-] allowed"
+            exit 1
+        fi
         local profile_file="$profile_dir/${profile_name}.config"
         if [ -f "$profile_file" ]; then
             log_info "Loading profile: $profile_name"
-            # shellcheck disable=SC1090
-            . "$profile_file"
+            # Parse KEY=VALUE safely without executing arbitrary shell code via '.'
+            local raw_line key val
+            while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+                raw_line="${raw_line%$'\r'}"
+                case "$raw_line" in
+                    ""|\#*) continue ;;
+                esac
+                if [[ "$raw_line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]]; then
+                    key="${BASH_REMATCH[1]}"
+                    val="${BASH_REMATCH[2]}"
+                    # Strip optional matching single/double quotes
+                    if [[ "$val" =~ ^\"([^\"]*)\"$ ]]; then
+                        val="${BASH_REMATCH[1]}"
+                    elif [[ "$val" =~ ^\'([^\']*)\'$ ]]; then
+                        val="${BASH_REMATCH[1]}"
+                    fi
+                    # Reject shell metacharacters / command substitution
+                    if [[ "$val" =~ [\$\`\;\&\|\<\>] ]]; then
+                        log_error "Unsafe value for $key in $profile_file"
+                        exit 1
+                    fi
+                    case "$key" in
+                        PROFILE|PROFILE_DESCRIPTION|TARGET_ARCH|OPTIMIZE|TARGET_KERNEL_MB|TARGET_SYSTEM_MB|TARGET_RAM_MB|TARGET_BOOT_MS|FEATURE_*)
+                            printf -v "$key" '%s' "$val"
+                            ;;
+                    esac
+                fi
+            done < "$profile_file"
             log_success "Profile loaded: $profile_name"
             [ -n "${PROFILE_DESCRIPTION:-}" ] && echo "  Description: $PROFILE_DESCRIPTION"
             [ -n "${TARGET_KERNEL_MB:-}"   ] && echo "  Target kernel: ${TARGET_KERNEL_MB}MB"

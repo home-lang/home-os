@@ -74,14 +74,12 @@ if [[ "$CONFIRM" != "yes" ]]; then
     exit 0
 fi
 
-# Step 6: Download setup tool if not present
-SETUP_TOOL="../home-os-setup"
-if [[ ! -f "$SETUP_TOOL" ]]; then
-    echo ""
-    echo "Downloading setup tool..."
-    curl -LO https://raw.githubusercontent.com/home-os/home-os/main/tools/home-os-setup
-    chmod +x home-os-setup
-    SETUP_TOOL="./home-os-setup"
+# Step 6: Locate bundled setup tool relative to this script (never curl|exec as root)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SETUP_TOOL="${SCRIPT_DIR}/../home-os-setup"
+if [[ ! -x "$SETUP_TOOL" ]]; then
+    echo "Error: setup tool not found or not executable at $SETUP_TOOL" >&2
+    exit 1
 fi
 
 # Step 7: Clone to NVMe
@@ -91,21 +89,21 @@ echo "-----------------------"
 echo "This will take 10-30 minutes depending on SD card size..."
 echo ""
 
-$SETUP_TOOL clone-to-nvme -s "$SOURCE" -t "$TARGET"
+"$SETUP_TOOL" clone-to-nvme -s "$SOURCE" -t "$TARGET"
 
 # Step 8: Configure NVMe boot
 echo ""
 echo "Step 5: Configuring NVMe boot settings"
 echo "---------------------------------------"
 
-$SETUP_TOOL configure -d "$TARGET" --uart --pcie
+"$SETUP_TOOL" configure -d "$TARGET" --uart --pcie
 
 # Step 9: Verify
 echo ""
 echo "Step 6: Verifying installation"
 echo "-------------------------------"
 
-$SETUP_TOOL verify "$TARGET"
+"$SETUP_TOOL" verify "$TARGET"
 
 # Step 10: Done
 echo ""

@@ -21,13 +21,25 @@ ITERATIONS=8
 KEEP=0
 while [ $# -gt 0 ]; do
     case "$1" in
-        --iterations) ITERATIONS="$2"; shift 2 ;;
+        --iterations)
+            if [ $# -lt 2 ]; then
+                echo "error: --iterations requires a positive integer argument" >&2
+                exit 2
+            fi
+            ITERATIONS="$2"
+            shift 2
+            ;;
         --iterations=*) ITERATIONS="${1#*=}"; shift ;;
         --keep) KEEP=1; shift ;;
         -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ ! "$ITERATIONS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "error: --iterations must be a positive integer (got '$ITERATIONS')" >&2
+    exit 2
+fi
 
 # Resolved the way every other gate resolves it. This one alone demanded the
 # variable be set, so running the gates in a row worked for six of them and
@@ -53,8 +65,16 @@ fi
 command -v "$QEMU" >/dev/null 2>&1 || { echo "error: qemu-system-x86_64 not found" >&2; exit 2; }
 
 workdir="$(mktemp -d)"
-cleanup() { [ "$KEEP" = 1 ] || rm -rf "$workdir"; }
-trap cleanup EXIT
+ACTIVE_QEMU_PID=""
+cleanup() {
+    if [ -n "$ACTIVE_QEMU_PID" ]; then
+        kill -9 "$ACTIVE_QEMU_PID" 2>/dev/null || true
+        wait "$ACTIVE_QEMU_PID" 2>/dev/null || true
+        ACTIVE_QEMU_PID=""
+    fi
+    [ "$KEEP" = 1 ] || rm -rf "$workdir"
+}
+trap cleanup EXIT INT TERM
 
 # The kernel is the boot gate's, built the same way. Reusing its build keeps
 # the two gates testing the same image rather than two that drifted apart.
@@ -92,6 +112,7 @@ run_qemu() {
         -drive file="$fsdisk",format=raw,if=ide,index=1,cache=writethrough \
         -serial stdio -display none -no-reboot -m 256M >"$log" 2>&1 &
     local pid=$!
+    ACTIVE_QEMU_PID="$pid"
     sleep "$seconds"
     kill -9 "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
@@ -101,6 +122,7 @@ run_qemu() {
         sleep 0.1
         settle=$((settle + 1))
     done
+    ACTIVE_QEMU_PID=""
 }
 
 failures=0
@@ -164,6 +186,10 @@ done
 echo ""
 if [ "$failures" -ne 0 ]; then
     echo "CRASH GATE BROKEN: $failures of $ITERATIONS iterations left the volume unusable." >&2
+    exit 1
+fi
+if [ "$committed_any" -eq 0 ]; then
+    echo "CRASH GATE BROKEN: no iteration observed a committed transaction." >&2
     exit 1
 fi
 echo "crash-gate: $ITERATIONS/$ITERATIONS iterations mounted a consistent volume."

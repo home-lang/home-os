@@ -87,11 +87,13 @@ count_unsafe_patterns() {
     local count=0
 
     for pattern in "${UNSAFE_PATTERNS[@]}"; do
-        local matches=$(grep -c "$pattern" "$file" 2>/dev/null || echo 0)
+        local matches
+        matches=$(grep -c "$pattern" "$file" 2>/dev/null) || true
+        matches=${matches:-0}
         count=$((count + matches))
     done
 
-    echo $count
+    echo "$count"
 }
 
 # Check if file uses safety wrappers
@@ -250,6 +252,19 @@ print_usage() {
     echo "  $0 --check kernel/src/pmm.home"
 }
 
+list_high_priority() {
+    echo -e "${BLUE}High Priority Files for Migration:${NC}"
+    echo ""
+    for hp in "${HIGH_PRIORITY_FILES[@]}"; do
+        local file="$PROJECT_ROOT/$hp"
+        if [[ -f "$file" ]]; then
+            local count
+            count=$(count_unsafe_patterns "$file")
+            echo "$hp: $count unsafe patterns"
+        fi
+    done
+}
+
 # Main
 case "${1:-}" in
     --report)
@@ -263,15 +278,7 @@ case "${1:-}" in
         check_file "$2"
         ;;
     --high)
-        echo -e "${BLUE}High Priority Files for Migration:${NC}"
-        echo ""
-        for hp in "${HIGH_PRIORITY_FILES[@]}"; do
-            local file="$PROJECT_ROOT/$hp"
-            if [[ -f "$file" ]]; then
-                local count=$(count_unsafe_patterns "$file")
-                echo "$hp: $count unsafe patterns"
-            fi
-        done
+        list_high_priority
         ;;
     --help|"")
         print_usage

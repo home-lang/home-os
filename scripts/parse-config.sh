@@ -11,21 +11,27 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 
-# Parse configuration file
+# Parse configuration file (last value wins, strip CR/tab/space)
 parse_config() {
     local key="$1"
-    grep "^${key}=" "$CONFIG_FILE" 2>/dev/null | cut -d'=' -f2 | tr -d ' '
+    grep "^${key}=" "$CONFIG_FILE" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | tr -d ' \t\r'
 }
 
 # Generate Home compiler defines
 generate_defines() {
-    echo "# Auto-generated build defines"
-    echo "# From: $CONFIG_FILE"
+    echo "// Auto-generated build defines"
+    echo "// From: $CONFIG_FILE"
     echo ""
 
-    # Profile
-    local profile=$(parse_config "PROFILE")
-    echo "const BUILD_PROFILE: []const u8 = \"${profile:-desktop}\";"
+    # Profile (validate identifier characters before emitting code)
+    local profile
+    profile=$(parse_config "PROFILE")
+    profile="${profile:-desktop}"
+    if [[ ! "$profile" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        echo "Error: invalid PROFILE value: $profile" >&2
+        exit 1
+    fi
+    echo "const BUILD_PROFILE: []const u8 = \"${profile}\";"
 
     # Target architecture
     local arch=$(parse_config "TARGET_ARCH")
@@ -85,10 +91,17 @@ generate_defines() {
 
     echo ""
     echo "// Build Settings"
-    local target_ram=$(parse_config "TARGET_RAM_MB")
-    local target_boot=$(parse_config "TARGET_BOOT_MS")
-    echo "const TARGET_RAM_MB: u32 = ${target_ram:-256};"
-    echo "const TARGET_BOOT_MS: u32 = ${target_boot:-3000};"
+    local target_ram target_boot
+    target_ram=$(parse_config "TARGET_RAM_MB")
+    target_boot=$(parse_config "TARGET_BOOT_MS")
+    target_ram="${target_ram:-256}"
+    target_boot="${target_boot:-3000}"
+    if [[ ! "$target_ram" =~ ^[0-9]+$ ]] || [[ ! "$target_boot" =~ ^[0-9]+$ ]]; then
+        echo "Error: TARGET_RAM_MB and TARGET_BOOT_MS must be unsigned integers" >&2
+        exit 1
+    fi
+    echo "const TARGET_RAM_MB: u32 = ${target_ram};"
+    echo "const TARGET_BOOT_MS: u32 = ${target_boot};"
 }
 
 # Generate summary

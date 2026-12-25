@@ -4,7 +4,7 @@
 # Automates the installation and configuration of HomeOS on Raspberry Pi 5
 #
 
-set -e
+set -euo pipefail
 
 VERSION="1.0.0"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -103,6 +103,7 @@ Flash Options:
   -d, --device DEVICE       Target device (e.g., /dev/sdb, /dev/mmcblk0)
   -i, --image PATH          Custom image file path
   -u, --url URL             Custom image download URL
+  -c, --checksum-url URL    Custom SHA-256 checksum URL
   --no-verify               Skip checksum verification
   --auto-configure          Automatically configure boot settings after flash
 
@@ -168,11 +169,29 @@ confirm_device() {
 unmount_device() {
     local device=$1
     info "Unmounting any mounted partitions on $device..."
-    
-    # Unmount all partitions
+
+    local mount_target
+    local part
     for part in "${device}"*; do
-        if mountpoint -q "$part" 2>/dev/null; then
-            umount "$part" || true
+        [[ -b "$part" ]] || continue
+        if command -v findmnt >/dev/null 2>&1; then
+            while IFS= read -r mount_target; do
+                [[ -n "$mount_target" ]] || continue
+                info "Unmounting $part ($mount_target)..."
+                if ! umount "$mount_target"; then
+                    error "Failed to unmount $mount_target (from $part); aborting to prevent corruption"
+                    return 1
+                fi
+            done < <(findmnt -rn -o TARGET "$part" 2>/dev/null || true)
+        else
+            while IFS= read -r mount_target; do
+                [[ -n "$mount_target" ]] || continue
+                info "Unmounting $part ($mount_target)..."
+                if ! umount "$mount_target"; then
+                    error "Failed to unmount $mount_target (from $part); aborting to prevent corruption"
+                    return 1
+                fi
+            done < <(lsblk -rn -o MOUNTPOINT "$part" 2>/dev/null | grep -v '^$' || true)
         fi
     done
 }
@@ -183,7 +202,7 @@ download_image() {
     
     log "Downloading HomeOS image from $url..."
     
-    if ! curl -L --progress-bar -o "$output" "$url"; then
+    if ! curl --fail --proto '=https' --tlsv1.2 -L --progress-bar -o "$output" "$url"; then
         error "Failed to download image"
         return 1
     fi
@@ -194,13 +213,27 @@ download_image() {
 verify_checksum() {
     local image=$1
     local checksum_file=$2
-    local img_dir
-    img_dir="$(dirname "$image")"
 
     log "Verifying image checksum..."
 
-    if ! (cd "$img_dir" && sha256sum -c "$checksum_file" &>/dev/null); then
-        error "Checksum verification failed!"
+    local expected actual
+    expected="$(awk 'NR==1 { print $1 }' "$checksum_file" | tr 'A-F' 'a-f')"
+    if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+        error "Invalid SHA-256 checksum file format"
+        return 1
+    fi
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$image" | awk '{ print $1 }' | tr 'A-F' 'a-f')"
+    elif command -v shasum >/dev/null 2>&1; then
+        actual="$(shasum -a 256 "$image" | awk '{ print $1 }' | tr 'A-F' 'a-f')"
+    else
+        error "Neither sha256sum nor shasum found"
+        return 1
+    fi
+
+    if [[ "$actual" != "$expected" ]]; then
+        error "Checksum verification failed! (expected $expected, got $actual)"
         return 1
     fi
 
@@ -343,6 +376,14 @@ clone_to_nvme() {
         error "Source or target device does not exist"
         return 1
     fi
+
+    local real_src real_dst
+    real_src="$(readlink -f "$source")"
+    real_dst="$(readlink -f "$target")"
+    if [[ "$real_src" == "$real_dst" ]]; then
+        error "Source and target refer to the same block device ($real_src); refusing to overwrite"
+        return 1
+    fi
     
     info "Cloning $source to $target..."
     warn "This will destroy all data on $target"
@@ -352,6 +393,9 @@ clone_to_nvme() {
         error "Operation cancelled"
         return 1
     fi
+
+    # Unmount target partitions before raw overwrite
+    unmount_device "$target" || return 1
     
     log "Cloning in progress (this may take 10-30 minutes)..."
     
@@ -362,6 +406,32 @@ clone_to_nvme() {
     fi
     
     sync
+
+    # Update cmdline.txt on the cloned NVMe boot partition to point root= to the NVMe root partition
+    local boot_part="${target}1"
+    local root_part="${target}2"
+    if [[ "$target" =~ mmcblk ]] || [[ "$target" =~ nvme ]]; then
+        boot_part="${target}p1"
+        root_part="${target}p2"
+    fi
+    if command -v partprobe >/dev/null 2>&1; then
+        partprobe "$target" 2>/dev/null || true
+    fi
+    sleep 2
+    if [[ -b "$boot_part" ]]; then
+        local boot_mount
+        boot_mount="$(mktemp -d)"
+        if mount "$boot_part" "$boot_mount"; then
+            if [[ -f "$boot_mount/cmdline.txt" ]]; then
+                sed -i.bak -E "s|root=[^ ]+|root=${root_part}|g" "$boot_mount/cmdline.txt"
+                rm -f "$boot_mount/cmdline.txt.bak"
+                sync
+            fi
+            umount "$boot_mount"
+        fi
+        rmdir "$boot_mount"
+    fi
+
     success "Clone completed successfully"
     info "You can now configure your Pi to boot from NVMe"
 }
@@ -430,6 +500,7 @@ cmd_flash() {
     local device=""
     local image_path=""
     local image_url="$IMAGE_URL"
+    local checksum_url=""
     local verify=true
     local auto_config=false
     
@@ -445,6 +516,10 @@ cmd_flash() {
                 ;;
             -u|--url)
                 image_url="$2"
+                shift 2
+                ;;
+            -c|--checksum-url)
+                checksum_url="$2"
                 shift 2
                 ;;
             --no-verify)
@@ -470,7 +545,7 @@ cmd_flash() {
     
     check_root
     confirm_device "$device" || return 1
-    unmount_device "$device"
+    unmount_device "$device" || return 1
     
     # Download or use local image
     local image_file
@@ -490,11 +565,18 @@ cmd_flash() {
         mkdir -p "$WORK_DIR"
         local compressed="${WORK_DIR}/home-os-rpi5.img.xz"
         local checksum="${WORK_DIR}/home-os-rpi5.img.xz.sha256"
+        if [[ -z "$checksum_url" ]]; then
+            if [[ "$image_url" == "$IMAGE_URL" ]]; then
+                checksum_url="$CHECKSUM_URL"
+            else
+                checksum_url="${image_url}.sha256"
+            fi
+        fi
         
         download_image "$image_url" "$compressed" || return 1
         
         if [[ "$verify" == true ]]; then
-            download_image "$CHECKSUM_URL" "$checksum" || return 1
+            download_image "$checksum_url" "$checksum" || return 1
             verify_checksum "$compressed" "$checksum" || return 1
         fi
         
@@ -578,13 +660,14 @@ cmd_configure() {
 }
 
 cmd_verify() {
-    local device="$1"
+    local device="${1:-}"
     
     if [[ -z "$device" ]]; then
         error "Device not specified"
         return 1
     fi
     
+    check_root
     verify_installation "$device"
 }
 

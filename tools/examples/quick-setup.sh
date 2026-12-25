@@ -45,14 +45,12 @@ if [[ "$CONFIRM" != "yes" ]]; then
     exit 0
 fi
 
-# Step 4: Download setup tool if not present
-SETUP_TOOL="./home-os-setup"
-if [[ ! -f "$SETUP_TOOL" ]]; then
-    echo ""
-    echo "Step 3: Downloading setup tool"
-    echo "-------------------------------"
-    curl -LO https://raw.githubusercontent.com/home-os/home-os/main/tools/home-os-setup
-    chmod +x home-os-setup
+# Step 4: Locate bundled setup tool relative to this script (never curl|exec as root)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SETUP_TOOL="${SCRIPT_DIR}/../home-os-setup"
+if [[ ! -x "$SETUP_TOOL" ]]; then
+    echo "Error: setup tool not found or not executable at $SETUP_TOOL" >&2
+    exit 1
 fi
 
 # Step 5: Flash and configure
@@ -62,7 +60,7 @@ echo "-----------------------------------"
 echo "This will take several minutes..."
 echo ""
 
-$SETUP_TOOL flash -d "$DEVICE" --auto-configure
+"$SETUP_TOOL" flash -d "$DEVICE" --auto-configure
 
 # Step 6: Done
 echo ""

@@ -65,30 +65,56 @@ workdir="$(mktemp -d)"
 cleanup() { [ "$KEEP" = 1 ] || rm -rf "$workdir"; }
 trap cleanup EXIT
 
+shopt -s nullglob
+
 cd "$REPO_ROOT"
+total=0
 compiled=0
+compile_failed=0
 while IFS= read -r rel; do
     [ -z "$rel" ] && continue
+    total=$((total + 1))
     base="$(echo "$rel" | sed 's|/|_|g; s|\.home$||')"
     if "$HOME_COMPILER" build "$rel" --kernel -o "$workdir/$base.s" >/dev/null 2>&1 \
        && [ -s "$workdir/$base.s" ] \
        && "$ZIG" cc -c -x assembler -target x86_64-freestanding \
             "$workdir/$base.s" -o "$workdir/$base.o" >/dev/null 2>&1; then
         compiled=$((compiled + 1))
+    else
+        echo "error: failed to compile/assemble Appendix A file: $rel" >&2
+        compile_failed=$((compile_failed + 1))
     fi
 done <<< "$files"
 
+if [ "$compile_failed" -gt 0 ] || [ "$compiled" -lt "$total" ]; then
+    echo "RATCHET BROKEN: only $compiled/$total Appendix A files compiled ($compile_failed failed)." >&2
+    exit 1
+fi
+
+objs=("$workdir"/*.o)
+if [ "${#objs[@]}" -eq 0 ]; then
+    echo "error: no object files produced in $workdir" >&2
+    exit 1
+fi
+
 log="$workdir/link.log"
+link_rc=0
 "$ZIG" build-exe "$REPO_ROOT/kernel/src/boot.s" "$REPO_ROOT/kernel/src/idt_stubs.s" \
-    "$REPO_ROOT/kernel/src/arch/x86_64/s3.s" "$workdir"/*.o \
+    "$REPO_ROOT/kernel/src/arch/x86_64/s3.s" "${objs[@]}" \
     -target x86_64-freestanding -O ReleaseSafe \
     -T "$REPO_ROOT/kernel/linker.ld" \
-    --name mvk-all -femit-bin="$workdir/mvk-all.elf" > "$log" 2>&1
+    --name mvk-all -femit-bin="$workdir/mvk-all.elf" > "$log" 2>&1 || link_rc=$?
 
 dups="$(grep -oE 'duplicate symbol: [^ ]+' "$log" 2>/dev/null | sort -u | wc -l | tr -d ' ')"
 undef="$(grep -oE 'undefined symbol: [^ ]+' "$log" 2>/dev/null | sort -u | wc -l | tr -d ' ')"
 
-echo "mvk-links: $compiled objects; $dups duplicate symbol(s), $undef undefined symbol(s)"
+if [ "$link_rc" -ne 0 ] && [ "$dups" -eq 0 ] && [ "$undef" -eq 0 ]; then
+    echo "error: zig build-exe failed (rc=$link_rc) without symbol diagnostics:" >&2
+    cat "$log" >&2
+    exit 1
+fi
+
+echo "mvk-links: $compiled/$total objects; $dups duplicate symbol(s), $undef undefined symbol(s)"
 
 if [ "$LIST" = 1 ]; then
     grep -oE 'duplicate symbol: [^ ]+' "$log" 2>/dev/null | sort -u
