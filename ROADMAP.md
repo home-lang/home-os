@@ -7,4 +7,4 @@ kernel to desktop — with the explicit goal of beating Omarchy on every axis.
 **The full plan — phases, verifiable gates, feature-parity matrix, and risks — lives in
 [`docs/MASTER_PLAN.md`](docs/MASTER_PLAN.md).**
 
-Current phase: **Phase 0 — Truth & Toolchain** (see § 5 of the plan).
+Current phase: **Phases 0–3 gates green; advancing into Phase 4 (Craft GUI foundation) and Raspberry Pi 5 hardware bring-up** (see § 4–5 of the plan and [`IMPLEMENTATION_STATUS.md`](IMPLEMENTATION_STATUS.md)).

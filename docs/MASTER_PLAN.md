@@ -553,20 +553,13 @@ out until its 26 type-checker diagnostics are resolved (it returns with
 **Timer (1)**
 - `kernel/src/time/clocksource.home`
 
-**Import closure — added because MVK files call into them (12)**
+**Import closure — added because MVK files call into them**
 
 These were referenced by files already in the set and were not listed, which is how the set came to have 188 unresolved symbols at its first whole-set link. Each compiles and typechecks clean; they were added once that was true, not before.
 
 - `kernel/src/security/ptr_safety.home`
 - `kernel/src/security/capabilities.home`
-- `kernel/src/security/audit.home`
-- `kernel/src/core/vfs_permissions.home`
 - `kernel/src/mm/memcg.home`
-- `kernel/src/perf/boot_opt.home`
-- `kernel/src/perf/async_io.home`
-- `kernel/src/drivers/timer.home`
-- `kernel/src/drivers/ata.home`
-- `kernel/src/drivers/nvme.home`
 - `kernel/src/net/udp.home`
 - `kernel/src/net/dns.home`
 - `kernel/src/net/mdns.home`
@@ -602,18 +595,12 @@ These were referenced by files already in the set and were not listed, which is 
 - `kernel/src/fs/homefs.home`
 - `kernel/src/drivers/usb.home`
 
-**Link script**
+**Assembly & Link script**
+- `kernel/src/arch/x86_64/s3.s`
 - `kernel/linker.ld`
 
-Total: **74 source files + 1 linker script.**
+Total: **92 unique `.home` files + assembly boot/trap/S3 stubs + 1 linker script.**
 
-**Deliberately excluded — networking.** `net/socket.home`, `net/tcp.home`, and `net/udp.home` were in this list only because `main.home` imported them, and the simplification this section already recommended — shrink the entry's imports — was taken. `tcp` and `udp` were imported and never used; `socket` was used once, in an IRQ branch for interrupts a kernel with no NIC driver cannot receive. Servicing it dragged `drivers/e1000` in behind it. They return with the Phase 2 `net-echo` gate.
+**Deliberately excluded — libraries.** `kernel/src/integration.home`, which initializes the package manager (`lib/pantry_lib.home`), the den shell (`console/den.home`), and the Craft GUI toolkit (`lib/craft_lib.home`). Those are Phase 4+ integration concerns.
 
-**Deliberately excluded — libraries.** `kernel/src/integration.home`, which initializes the package manager (`lib/pantry_lib.home`), the den shell (`console/den.home`), and the Craft GUI toolkit (`lib/craft_lib.home`). Those are Phase 3 and Phase 4 concerns. It was in this list until the set was first linked, where it contributed 61 of 188 unresolved symbols — a *minimum* viable kernel does not reach into the package manager or the GUI toolkit. The call to it was removed from `main.home` in the same change.
-
-**Known gaps:** this list was described as having none. That was wrong, and per-file compilation could not show it — linking the set together did. Two problems surfaced (see [#41](https://github.com/home-lang/home-os/issues/41)):
-
-1. **The set is not import-closed.** It imports modules it does not contain — `drivers/ata`, `drivers/nvme`, `drivers/e1000`, `mm/memcg`, `mm/swap`, `net/dhcp`, `net/dns`, `block_io/scheduler`, `perf/async_io`. Each needs a decision: add it, or cut the call.
-2. **Some imports resolve to functions that were never written.** `core/foundation.home` is called for `atomic_add_u64`, `cpu_halt`, `cpu_reboot`, `get_ticks`, and `get_lapic_id`, and defines none of them.
-
-The `mvk-links` ratchet tracks the remaining count so this cannot drift back. Two serial implementations exist (`kernel/src/serial.home` and `kernel/src/drivers/serial.home`); MVK bring-up should consolidate on one and delete or fold in the other, noted here so the duplication is not silently carried forward.
+The `mvk-links` ratchet tracks remaining unresolved symbols (currently `0`). Two serial implementations exist (`kernel/src/serial.home` and `kernel/src/drivers/serial.home`); MVK bring-up should consolidate on one and delete or fold in the other, noted here so the duplication is not silently carried forward.

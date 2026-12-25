@@ -89,11 +89,11 @@ build report success without producing a kernel.
 
 The canonical plan is [docs/MASTER_PLAN.md](docs/MASTER_PLAN.md). Phases:
 
-- **Phase 0 (now)** — Truth & Toolchain: parse 100%, honest builds/docs, MVK boots in QEMU under CI
-- Phase 1 — Kernel bring-up to interactive serial shell
-- Phase 2 — Storage + networking + console subsystems
-- Phase 3 — Userspace & POSIX solidity
-- Phase 4 — Craft GUI foundation
+- Phase 0 — Truth & Toolchain: parse 100%, honest builds/docs, MVK boots in QEMU under CI (**green**)
+- Phase 1 — Kernel bring-up to interactive serial shell (**green**)
+- Phase 2 — Storage + networking + console subsystems (**green**)
+- Phase 3 — Userspace & POSIX solidity (**green**)
+- **Phase 4 (in progress)** — Craft GUI foundation
 - Phase 5 — Desktop experience parity (**v1.0**)
 - Phase 6+ — Beyond Omarchy; hardware waves
 
