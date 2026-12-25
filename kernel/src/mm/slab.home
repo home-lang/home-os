@@ -227,6 +227,9 @@ fn depot_get_empty(slab: *Slab): *Magazine {
   return mag
 }
 
+var slab_table_lock: spinlock.Spinlock = undefined
+var slab_table_lock_init: u32 = 0
+
 // Create a slab for objects of given size
 export fn slab_create(object_size: u32, flags: u32): u32 {
   if slab_initialized == 0 {
@@ -234,14 +237,21 @@ export fn slab_create(object_size: u32, flags: u32): u32 {
     return 0xFFFFFFFF
   }
 
-  let idx: u32 = slab_count
-  if idx >= slabs.len {
-    foundation.serial_write_string("[Slab] Maximum slabs reached\n")
+  if object_size < 8 or object_size > SLAB_SIZE {
+    foundation.serial_write_string("[Slab] Invalid object size (must be 8..SLAB_SIZE)\n")
     return 0xFFFFFFFF
   }
 
-  if object_size < 8 or object_size > SLAB_SIZE {
-    foundation.serial_write_string("[Slab] Invalid object size (must be 8..SLAB_SIZE)\n")
+  if slab_table_lock_init == 0 {
+    spinlock.spinlock_init(&slab_table_lock)
+    slab_table_lock_init = 1
+  }
+  spinlock.spinlock_acquire_irq(&slab_table_lock)
+
+  let idx: u32 = slab_count
+  if idx >= slabs.len {
+    spinlock.spinlock_release_irq(&slab_table_lock)
+    foundation.serial_write_string("[Slab] Maximum slabs reached\n")
     return 0xFFFFFFFF
   }
 
@@ -259,6 +269,7 @@ export fn slab_create(object_size: u32, flags: u32): u32 {
   slab.memory = memory.kmalloc(SLAB_SIZE)
 
   if slab.memory == 0 {
+    spinlock.spinlock_release_irq(&slab_table_lock)
     foundation.serial_write_string("[Slab] Failed to allocate slab memory\n")
     return 0xFFFFFFFF
   }
@@ -315,6 +326,7 @@ export fn slab_create(object_size: u32, flags: u32): u32 {
 
   let id: u32 = slab_count
   slab_count = slab_count + 1
+  spinlock.spinlock_release_irq(&slab_table_lock)
 
   return id
 }
@@ -375,14 +387,18 @@ fn magazine_empty_to_slab(mag: *Magazine, slab: *Slab) {
   }
 }
 
-// Allocate object from slab
+// Allocate object from slab (per-CPU magazines guarded by irq_save/irq_restore)
 export fn slab_alloc(slab_id: u32): u64 {
   if slab_initialized == 0 { return 0 }
   if slab_id >= slab_count or slab_id >= slabs.len { return 0 }
 
+  let irq_flags: u64 = foundation.irq_save()
   let slab: *Slab = &slabs[slab_id]
   let cpu: u32 = get_cpu_id()
-  if cpu >= MAX_CPUS { return 0 }
+  if cpu >= MAX_CPUS {
+    foundation.irq_restore(irq_flags)
+    return 0
+  }
   let cache: *CpuCache = &slab.cpu_caches[cpu]
 
   // stats are read by other CPUs (slab_print_stats); use
@@ -395,6 +411,7 @@ export fn slab_alloc(slab_id: u32): u64 {
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
+      foundation.irq_restore(irq_flags)
       return obj
     }
   }
@@ -409,6 +426,7 @@ export fn slab_alloc(slab_id: u32): u64 {
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
+      foundation.irq_restore(irq_flags)
       return obj
     }
   }
@@ -428,6 +446,7 @@ export fn slab_alloc(slab_id: u32): u64 {
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
+      foundation.irq_restore(irq_flags)
       return obj
     }
   }
@@ -439,6 +458,7 @@ export fn slab_alloc(slab_id: u32): u64 {
   // with. Avoid creating a magazine just to throw it away — that was
   // a slow leak on every OOM-path allocation.
   if slab.free_count == 0 {
+    foundation.irq_restore(irq_flags)
     return 0
   }
 
@@ -453,7 +473,9 @@ export fn slab_alloc(slab_id: u32): u64 {
     magazine_fill_from_slab(cache.loaded_mag, slab)
 
     if cache.loaded_mag.count > 0 {
-      return magazine_pop(cache.loaded_mag)
+      let res: u64 = magazine_pop(cache.loaded_mag)
+      foundation.irq_restore(irq_flags)
+      return res
     }
 
     // Magazine created but slab produced nothing: return it to the
@@ -463,10 +485,12 @@ export fn slab_alloc(slab_id: u32): u64 {
   }
 
   // Direct allocation as last resort
-  return slab_alloc_from_freelist(slab)
+  let direct: u64 = slab_alloc_from_freelist(slab)
+  foundation.irq_restore(irq_flags)
+  return direct
 }
 
-// Free object back to slab
+// Free object back to slab (per-CPU magazines guarded by irq_save/irq_restore)
 export fn slab_free(slab_id: u32, obj: u64) {
   if slab_initialized == 0 { return }
   if slab_id >= slab_count or slab_id >= slabs.len { return }
@@ -486,9 +510,11 @@ export fn slab_free(slab_id: u32, obj: u64) {
     return
   }
 
+  let irq_flags: u64 = foundation.irq_save()
   let cpu: u32 = get_cpu_id()
   if cpu >= MAX_CPUS {
     slab_free_to_freelist(slab, obj)
+    foundation.irq_restore(irq_flags)
     return
   }
   let cache: *CpuCache = &slab.cpu_caches[cpu]
@@ -499,6 +525,7 @@ export fn slab_free(slab_id: u32, obj: u64) {
   // Try to add to loaded magazine
   if cache.loaded_mag != 0 && cache.loaded_mag.count < MAGAZINE_SIZE {
     magazine_push(cache.loaded_mag, obj)
+    foundation.irq_restore(irq_flags)
     return
   }
 
@@ -510,6 +537,7 @@ export fn slab_free(slab_id: u32, obj: u64) {
     cache.magazine_exchanges = cache.magazine_exchanges + 1
 
     magazine_push(cache.loaded_mag, obj)
+    foundation.irq_restore(irq_flags)
     return
   }
 
@@ -527,12 +555,14 @@ export fn slab_free(slab_id: u32, obj: u64) {
 
     if cache.loaded_mag != 0 {
       magazine_push(cache.loaded_mag, obj)
+      foundation.irq_restore(irq_flags)
       return
     }
   }
 
   // Fallback: free directly to slab
   slab_free_to_freelist(slab, obj)
+  foundation.irq_restore(irq_flags)
 }
 
 // Print slab statistics

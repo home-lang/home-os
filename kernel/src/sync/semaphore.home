@@ -46,13 +46,28 @@ export struct RWSemaphore {
     writer_queue: SemWaitQueue
 }
 
-// Wait entry pool
+// Wait entry pool (zero-initialized and protected by sem_pool_lock)
 const MAX_SEM_WAITERS: u32 = 128
 var sem_wait_entries: [MAX_SEM_WAITERS]SemWaitEntry = undefined
-var sem_wait_used: [MAX_SEM_WAITERS]u32 = undefined
+var sem_wait_used: [MAX_SEM_WAITERS]u32 = [0; MAX_SEM_WAITERS]
+var sem_pool_lock: spinlock.Spinlock = undefined
+var sem_pool_lock_state: u32 = 0
+
+fn ensure_sem_pool_lock() {
+    if spinlock.atomic_cmpxchg_u32(&sem_pool_lock_state, 0, 1) == 0 {
+        spinlock.spinlock_init(&sem_pool_lock)
+        spinlock.atomic_store_u32(&sem_pool_lock_state, 2)
+        return
+    }
+    while sem_pool_lock_state != 2 {
+        foundation.cpu_pause()
+    }
+}
 
 // Allocate wait entry
 fn alloc_sem_entry(): *SemWaitEntry {
+    ensure_sem_pool_lock()
+    spinlock.spinlock_acquire_irq(&sem_pool_lock)
     var i: u32 = 0
     while i < MAX_SEM_WAITERS {
         let idx: u32 = i
@@ -65,27 +80,33 @@ fn alloc_sem_entry(): *SemWaitEntry {
                 entry.prev = null
                 entry.woken = 0
                 entry.requested = 1
+                spinlock.spinlock_release_irq(&sem_pool_lock)
                 return entry
             }
         }
         i = i + 1
     }
+    spinlock.spinlock_release_irq(&sem_pool_lock)
     return null
 }
 
-// Free wait entry
+// Free wait entry (called ONLY by the waiter that owns the entry)
 fn free_sem_entry(entry: *SemWaitEntry) {
+    ensure_sem_pool_lock()
+    spinlock.spinlock_acquire_irq(&sem_pool_lock)
     var i: u32 = 0
     while i < MAX_SEM_WAITERS {
         let idx: u32 = i
         if idx < sem_wait_entries.len and idx < sem_wait_used.len {
             if &sem_wait_entries[idx] == entry {
                 sem_wait_used[idx] = 0
+                spinlock.spinlock_release_irq(&sem_pool_lock)
                 return
             }
         }
         i = i + 1
     }
+    spinlock.spinlock_release_irq(&sem_pool_lock)
 }
 
 // Initialize wait queue
@@ -114,9 +135,23 @@ fn semqueue_add(wq: *SemWaitQueue, entry: *SemWaitEntry) {
     spinlock.spinlock_release(&wq.lock)
 }
 
-// Remove from wait queue
+// Remove from wait queue (only if still present to prevent double-unlink / count underflow)
 fn semqueue_remove(wq: *SemWaitQueue, entry: *SemWaitEntry) {
     spinlock.spinlock_acquire(&wq.lock)
+
+    var cur: *SemWaitEntry = wq.head
+    var found: u32 = 0
+    while cur != null {
+        if cur == entry {
+            found = 1
+            break
+        }
+        cur = cur.next
+    }
+    if found == 0 {
+        spinlock.spinlock_release(&wq.lock)
+        return
+    }
 
     if entry.prev != null {
         entry.prev.next = entry.next
@@ -130,12 +165,14 @@ fn semqueue_remove(wq: *SemWaitQueue, entry: *SemWaitEntry) {
         wq.tail = entry.prev
     }
 
-    wq.count = wq.count - 1
+    entry.next = null
+    entry.prev = null
+    if wq.count > 0 { wq.count = wq.count - 1 }
 
     spinlock.spinlock_release(&wq.lock)
 }
 
-// Wake waiters that can be satisfied
+// Wake waiters that can be satisfied (never frees entry; the woken waiter frees it)
 fn semqueue_wake_eligible(wq: *SemWaitQueue, sem: *Semaphore): u32 {
     spinlock.spinlock_acquire(&wq.lock)
 
@@ -143,6 +180,7 @@ fn semqueue_wake_eligible(wq: *SemWaitQueue, sem: *Semaphore): u32 {
     var entry: *SemWaitEntry = wq.head
 
     while entry != null {
+        var next: *SemWaitEntry = entry.next
         // Check if this waiter can be satisfied
         if sem.count >= @intCast(entry.requested, i32) {
             // Remove from queue
@@ -157,22 +195,19 @@ fn semqueue_wake_eligible(wq: *SemWaitQueue, sem: *Semaphore): u32 {
             } else {
                 wq.tail = entry.prev
             }
-            wq.count = wq.count - 1
+            entry.next = null
+            entry.prev = null
+            if wq.count > 0 { wq.count = wq.count - 1 }
 
             // Consume permits
             sem.count = sem.count - @intCast(entry.requested, i32)
 
-            // Wake the process
+            // Wake the process (waiter owns and frees entry after observing woken == 1)
             entry.woken = 1
             scheduler.wake_process(entry.pid)
-
-            var next: *SemWaitEntry = entry.next
-            free_sem_entry(entry)
-            entry = next
             woken = woken + 1
-        } else {
-            entry = entry.next
         }
+        entry = next
     }
 
     spinlock.spinlock_release(&wq.lock)
@@ -266,11 +301,13 @@ export fn semaphore_wait(sem: *Semaphore) {
             continue
         }
 
-        // Block until woken
+        // Block until woken, then free our own wait entry
         while entry.woken == 0 {
             scheduler.block_current()
         }
 
+        semqueue_remove(&sem.waiters, entry)
+        free_sem_entry(entry)
         return
     }
 }
@@ -311,6 +348,8 @@ export fn semaphore_wait_n(sem: *Semaphore, n: u32) {
             scheduler.block_current()
         }
 
+        semqueue_remove(&sem.waiters, entry)
+        free_sem_entry(entry)
         return
     }
 }
@@ -420,6 +459,8 @@ export fn semaphore_wait_timeout(sem: *Semaphore, timeout_ms: u32): u32 {
         scheduler.block_current_timeout(1)
     }
 
+    semqueue_remove(&sem.waiters, entry)
+    free_sem_entry(entry)
     return 1
 }
 
@@ -467,6 +508,9 @@ export fn binary_semaphore_wait(sem: *BinarySemaphore) {
         while entry.woken == 0 and sem.locked != 0 {
             scheduler.block_current()
         }
+
+        semqueue_remove(&sem.waiters, entry)
+        free_sem_entry(entry)
     }
 }
 
@@ -474,7 +518,7 @@ export fn binary_semaphore_wait(sem: *BinarySemaphore) {
 export fn binary_semaphore_post(sem: *BinarySemaphore) {
     spinlock.atomic_store_u32(&sem.locked, 0)
 
-    // Wake one waiter
+    // Wake one waiter (waiter frees its own entry after waking)
     if sem.waiters.count > 0 {
         spinlock.spinlock_acquire(&sem.waiters.lock)
 
@@ -486,11 +530,12 @@ export fn binary_semaphore_post(sem: *BinarySemaphore) {
             } else {
                 sem.waiters.tail = null
             }
-            sem.waiters.count = sem.waiters.count - 1
+            entry.next = null
+            entry.prev = null
+            if sem.waiters.count > 0 { sem.waiters.count = sem.waiters.count - 1 }
 
             entry.woken = 1
             scheduler.wake_process(entry.pid)
-            free_sem_entry(entry)
         }
 
         spinlock.spinlock_release(&sem.waiters.lock)
@@ -568,7 +613,7 @@ export fn rwsemaphore_read_unlock(sem: *RWSemaphore) {
     _ = spinlock.atomic_fetch_sub_u32(&sem.active_readers, 1)
     var old_count: i32 = spinlock.atomic_fetch_sub_i32(&sem.count, 1)
 
-    // If we were last reader and writers waiting
+    // If we were last reader and writers waiting (waiter frees its own entry)
     if old_count == 1 and sem.writer_queue.count > 0 {
         spinlock.spinlock_acquire(&sem.writer_queue.lock)
 
@@ -580,11 +625,12 @@ export fn rwsemaphore_read_unlock(sem: *RWSemaphore) {
             } else {
                 sem.writer_queue.tail = null
             }
-            sem.writer_queue.count = sem.writer_queue.count - 1
+            entry.next = null
+            entry.prev = null
+            if sem.writer_queue.count > 0 { sem.writer_queue.count = sem.writer_queue.count - 1 }
 
             entry.woken = 1
             scheduler.wake_process(entry.pid)
-            free_sem_entry(entry)
         }
 
         spinlock.spinlock_release(&sem.writer_queue.lock)
@@ -634,6 +680,9 @@ export fn rwsemaphore_write_lock(sem: *RWSemaphore) {
         while entry.woken == 0 and sem.count != 0 {
             scheduler.block_current()
         }
+
+        semqueue_remove(&sem.writer_queue, entry)
+        free_sem_entry(entry)
     }
 }
 
@@ -642,7 +691,7 @@ export fn rwsemaphore_write_unlock(sem: *RWSemaphore) {
     sem.writer_pid = 0
     spinlock.atomic_store_i32(&sem.count, 0)
 
-    // Wake waiting readers first, then writers
+    // Wake waiting readers first, then writers (waiters free their own entries)
     if sem.reader_queue.count > 0 {
         spinlock.spinlock_acquire(&sem.reader_queue.lock)
 
@@ -654,11 +703,12 @@ export fn rwsemaphore_write_unlock(sem: *RWSemaphore) {
             } else {
                 sem.reader_queue.tail = null
             }
-            sem.reader_queue.count = sem.reader_queue.count - 1
+            entry.next = null
+            entry.prev = null
+            if sem.reader_queue.count > 0 { sem.reader_queue.count = sem.reader_queue.count - 1 }
 
             entry.woken = 1
             scheduler.wake_process(entry.pid)
-            free_sem_entry(entry)
         }
 
         spinlock.spinlock_release(&sem.reader_queue.lock)
@@ -673,11 +723,12 @@ export fn rwsemaphore_write_unlock(sem: *RWSemaphore) {
             } else {
                 sem.writer_queue.tail = null
             }
-            sem.writer_queue.count = sem.writer_queue.count - 1
+            entry.next = null
+            entry.prev = null
+            if sem.writer_queue.count > 0 { sem.writer_queue.count = sem.writer_queue.count - 1 }
 
             entry.woken = 1
             scheduler.wake_process(entry.pid)
-            free_sem_entry(entry)
         }
 
         spinlock.spinlock_release(&sem.writer_queue.lock)
@@ -700,7 +751,7 @@ export fn rwsemaphore_downgrade(sem: *RWSemaphore) {
     spinlock.atomic_store_i32(&sem.count, 1)
     _ = spinlock.atomic_fetch_add_u32(&sem.active_readers, 1)
 
-    // Wake waiting readers
+    // Wake waiting readers (waiters free their own entries)
     if sem.reader_queue.count > 0 {
         spinlock.spinlock_acquire(&sem.reader_queue.lock)
 
@@ -712,11 +763,12 @@ export fn rwsemaphore_downgrade(sem: *RWSemaphore) {
             } else {
                 sem.reader_queue.tail = null
             }
-            sem.reader_queue.count = sem.reader_queue.count - 1
+            entry.next = null
+            entry.prev = null
+            if sem.reader_queue.count > 0 { sem.reader_queue.count = sem.reader_queue.count - 1 }
 
             entry.woken = 1
             scheduler.wake_process(entry.pid)
-            free_sem_entry(entry)
         }
 
         spinlock.spinlock_release(&sem.reader_queue.lock)

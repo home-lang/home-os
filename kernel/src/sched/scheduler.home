@@ -239,8 +239,8 @@ fn hash_insert(cpu: u32, pid: u32, slot: u32) {
   }
 }
 
-// Remove a PID from the hash. Uses tombstone (0xFFFFFFFE) so probe runs
-// keep working for unrelated keys until rehashing.
+// Remove a PID from the hash using backward-shift deletion so the table never
+// accumulates permanent tombstones across long-running workloads.
 fn hash_remove(cpu: u32, pid: u32) {
   if cpu >= cpu_rq.len { return }
   var h: u32 = pid_hash(pid)
@@ -249,7 +249,28 @@ fn hash_remove(cpu: u32, pid: u32) {
     var slot: u32 = cpu_rq[cpu].pid_hash[h]
     if slot == 0xFFFFFFFF { return }
     if slot != 0xFFFFFFFE and slot < MAX_PROCESSES and cpu_rq[cpu].rq[slot].pid == pid {
-      cpu_rq[cpu].pid_hash[h] = 0xFFFFFFFE
+      // Backward-shift subsequent entries in the same linear-probing cluster.
+      var hole: u32 = h
+      var cur: u32 = (hole + 1) & RQ_HASH_MASK
+      var shifts: u32 = 0
+      while shifts < RQ_HASH_SIZE {
+        let cur_slot: u32 = cpu_rq[cpu].pid_hash[cur]
+        if cur_slot == 0xFFFFFFFF {
+          break
+        }
+        if cur_slot < MAX_PROCESSES {
+          let home: u32 = pid_hash(cpu_rq[cpu].rq[cur_slot].pid)
+          let dist_cur: u32 = (cur + RQ_HASH_SIZE - home) & RQ_HASH_MASK
+          let dist_hole: u32 = (hole + RQ_HASH_SIZE - home) & RQ_HASH_MASK
+          if dist_hole < dist_cur {
+            cpu_rq[cpu].pid_hash[hole] = cur_slot
+            hole = cur
+          }
+        }
+        cur = (cur + 1) & RQ_HASH_MASK
+        shifts = shifts + 1
+      }
+      cpu_rq[cpu].pid_hash[hole] = 0xFFFFFFFF
       return
     }
     h = (h + 1) & RQ_HASH_MASK
@@ -294,13 +315,13 @@ export fn scheduler_enqueue(pid: u32, cpu_arg: u32) {
   if prio_v >= 40 { prio_v = 39 }
   let prio: u32 = prio_v
 
-  spinlock.spinlock_acquire(&cpu_rq[cpu].lock)
+  spinlock.spinlock_acquire_irq(&cpu_rq[cpu].lock)
 
   var slot: u32 = find_rq_entry(cpu, pid)
   if slot == 0xFFFFFFFF {
     slot = find_free_rq_slot(cpu)
     if slot == 0xFFFFFFFF {
-      spinlock.spinlock_release(&cpu_rq[cpu].lock)
+      spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
       foundation.serial_write_string("[Scheduler] Run queue full!\n")
       return
     }
@@ -308,7 +329,7 @@ export fn scheduler_enqueue(pid: u32, cpu_arg: u32) {
   }
 
   if slot >= MAX_PROCESSES {
-    spinlock.spinlock_release(&cpu_rq[cpu].lock)
+    spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
     return
   }
 
@@ -331,7 +352,7 @@ export fn scheduler_enqueue(pid: u32, cpu_arg: u32) {
     }
   }
 
-  spinlock.spinlock_release(&cpu_rq[cpu].lock)
+  spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
 }
 
 export fn scheduler_dequeue(pid: u32, cpu_arg: u32) {
@@ -340,11 +361,11 @@ export fn scheduler_dequeue(pid: u32, cpu_arg: u32) {
   let cpu: u32 = cpu_v
   if cpu >= cpu_rq.len { return }
 
-  spinlock.spinlock_acquire(&cpu_rq[cpu].lock)
+  spinlock.spinlock_acquire_irq(&cpu_rq[cpu].lock)
 
   var slot: u32 = find_rq_entry(cpu, pid)
   if slot == 0xFFFFFFFF or slot >= MAX_PROCESSES {
-    spinlock.spinlock_release(&cpu_rq[cpu].lock)
+    spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
     return
   }
 
@@ -362,12 +383,13 @@ export fn scheduler_dequeue(pid: u32, cpu_arg: u32) {
     }
   }
 
+  // Remove from hash BEFORE clearing rq[slot].pid so hash_remove matches pid.
+  hash_remove(cpu, pid)
   cpu_rq[cpu].rq[slot].on_rq = 0
   cpu_rq[cpu].rq[slot].pid = 0
-  hash_remove(cpu, pid)
   free_rq_slot(cpu, slot)
 
-  spinlock.spinlock_release(&cpu_rq[cpu].lock)
+  spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
 }
 
 // ============================================================================
@@ -446,16 +468,19 @@ export fn scheduler_tick() {
   let cpu: u32 = cpu_v
   if cpu >= cpu_rq.len or cpu >= need_resched.len { return }
 
+  spinlock.spinlock_acquire_irq(&cpu_rq[cpu].lock)
+
   // Update CPU clock (100 Hz = 10ms = 10_000_000 ns)
   let tick_ns: u64 = 10_000_000
   cpu_rq[cpu].clock = cpu_rq[cpu].clock + tick_ns
+  let cur_pid: u32 = cpu_rq[cpu].current
 
   // Update current task's vruntime
-  if cpu_rq[cpu].current != 0 {
+  if cur_pid != 0 {
     update_curr_vruntime(cpu, tick_ns)
 
     // Decrement time slice for RR tasks
-    var slot: u32 = find_rq_entry(cpu, cpu_rq[cpu].current)
+    var slot: u32 = find_rq_entry(cpu, cur_pid)
     if slot != 0xFFFFFFFF and slot < MAX_PROCESSES {
       if cpu_rq[cpu].rq[slot].sched_class == SCHED_RR {
         if cpu_rq[cpu].rq[slot].time_slice > 0 {
@@ -470,7 +495,7 @@ export fn scheduler_tick() {
 
       // Check if we should preempt (CFS: if another task has lower vruntime)
       var next: u32 = pick_next_task_cfs(cpu)
-      if next != 0 and next != cpu_rq[cpu].current {
+      if next != 0 and next != cur_pid {
         var next_slot: u32 = find_rq_entry(cpu, next)
         if next_slot != 0xFFFFFFFF and next_slot < MAX_PROCESSES {
           if cpu_rq[cpu].rq[next_slot].vruntime + MIN_GRANULARITY_NS < cpu_rq[cpu].rq[slot].vruntime {
@@ -484,8 +509,10 @@ export fn scheduler_tick() {
     cpu_rq[cpu].idle_time = cpu_rq[cpu].idle_time + tick_ns
   }
 
-  // Update accounting
-  process.process_tick(cpu_rq[cpu].current)
+  spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
+
+  // Update accounting outside runqueue lock
+  process.process_tick(cur_pid)
 }
 
 // ============================================================================
@@ -498,18 +525,22 @@ export fn schedule() {
   let cpu: u32 = cpu_v
   if cpu >= cpu_rq.len or cpu >= need_resched.len { return }
 
+  spinlock.spinlock_acquire_irq(&cpu_rq[cpu].lock)
+
   var prev: u32 = cpu_rq[cpu].current
   var next: u32 = pick_next_task_cfs(cpu)
 
   if next == 0 {
     // No runnable task, run idle
     cpu_rq[cpu].current = 0
+    spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
     return
   }
 
   if next == prev {
     // Same task, no context switch needed
     need_resched[cpu] = 0
+    spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
     return
   }
 
@@ -523,11 +554,12 @@ export fn schedule() {
   process.process_set_state(next, 2)  // RUNNING
   cpu_rq[cpu].current = next
   need_resched[cpu] = 0
-
-  // Deliver pending signals before returning to userspace
-  signal.signal_deliver(next)
-
   scheduling_decisions = scheduling_decisions + 1
+
+  spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
+
+  // Deliver pending signals outside runqueue lock before returning to userspace
+  signal.signal_deliver(next)
 }
 
 export fn schedule_if_needed() {

@@ -13,6 +13,9 @@
 // - Truncate support for resizing
 
 import "../drivers/serial.home" as serial
+import "../core/memory.home" as memory
+import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 
 // ============================================================================
 // Constants
@@ -287,32 +290,63 @@ fn alloc_handle() u32 {
 }
 
 // ============================================================================
-// Memory Allocation (Placeholder)
+// Memory Allocation (PMM-backed, zeroed on allocation)
 // ============================================================================
 
-var shm_next_addr: u64 = 0x100000000
 var shm_monotonic_time: u64 = 0
+var shm_posix_lock: spinlock.Spinlock = undefined
+var shm_posix_lock_init: u32 = 0
+
+fn ensure_shm_posix_lock() void {
+    if (shm_posix_lock_init == 0) {
+        spinlock.spinlock_init(&shm_posix_lock)
+        shm_posix_lock_init = 1
+    }
+}
 
 fn allocate_shm_memory(size: u64) u64 {
-    if (size == 0) { return 0 }
-    // Round up to page size (4KB) safely
+    if (size == 0 or size > MAX_SIZE) { return 0 }
     var page_size: u64 = 4096
     if (size > 0xFFFFFFFFFFFFF000) { return 0 }
     var pages: u64 = (size + page_size - 1) / page_size
     var alloc_size: u64 = pages * page_size
 
-    var addr: u64 = shm_next_addr
-    shm_next_addr += alloc_size
+    var addr: u64 = memory.pmm_alloc_pages(pages)
+    if (addr == 0) { return 0 }
+    // Zero newly allocated pages to prevent cross-process data leaks.
+    memory.memset(addr, 0, alloc_size)
     total_bytes_allocated += alloc_size
 
     return addr
 }
 
 fn free_shm_memory(addr: u64, size: u64) void {
-    _ = addr
+    if (addr == 0 or size == 0) { return }
+    var page_size: u64 = 4096
+    var pages: u64 = (size + page_size - 1) / page_size
+    memory.pmm_free_pages(addr, pages)
     if (total_bytes_allocated >= size) {
         total_bytes_allocated -= size
+    } else {
+        total_bytes_allocated = 0
     }
+}
+
+fn check_shm_perms(obj_idx: u32, flags: u32, caller_uid: u32) bool {
+    if (caller_uid == 0) { return true }
+    var obj_mode: u32 = shm_objects[obj_idx].mode
+    var is_owner: bool = (shm_objects[obj_idx].owner_uid == caller_uid)
+    var want_write: bool = ((flags & O_WRONLY) != 0 or (flags & O_RDWR) != 0)
+    var want_read: bool = ((flags & O_WRONLY) == 0)
+    if (is_owner) {
+        if (want_read and (obj_mode & S_IRUSR) == 0) { return false }
+        if (want_write and (obj_mode & S_IWUSR) == 0) { return false }
+        return true
+    }
+    // Non-owner falls back to other permission bits (0o004 read, 0o002 write).
+    if (want_read and (obj_mode & 0o004) == 0) { return false }
+    if (want_write and (obj_mode & 0o002) == 0) { return false }
+    return true
 }
 
 fn get_current_time() u64 {
@@ -339,18 +373,23 @@ export fn shm_open(name: [*]const u8, name_len: u32, flags: u32, mode: u32) i32 
         return EINVAL
     }
 
+    ensure_shm_posix_lock()
+    spinlock.spinlock_acquire(&shm_posix_lock)
+
     var obj_idx: u32 = find_object(name, name_len)
     var creating: bool = false
 
     if (obj_idx == 0xFFFFFFFF) {
         // Object doesn't exist
         if ((flags & O_CREAT) == 0) {
+            spinlock.spinlock_release(&shm_posix_lock)
             return ENOENT
         }
 
         // Create new object
         obj_idx = alloc_object()
         if (obj_idx == 0xFFFFFFFF) {
+            spinlock.spinlock_release(&shm_posix_lock)
             return ENOMEM
         }
 
@@ -358,18 +397,27 @@ export fn shm_open(name: [*]const u8, name_len: u32, flags: u32, mode: u32) i32 
     } else {
         // Object exists
         if ((flags & O_CREAT) != 0 and (flags & O_EXCL) != 0) {
+            spinlock.spinlock_release(&shm_posix_lock)
             return EEXIST
         }
 
         // Check if unlinked
         if (shm_objects[obj_idx].state == SHM_UNLINKED) {
+            spinlock.spinlock_release(&shm_posix_lock)
             return ENOENT
+        }
+
+        // Enforce owner / mode permission bits
+        if (!check_shm_perms(obj_idx, flags, 0)) {
+            spinlock.spinlock_release(&shm_posix_lock)
+            return EACCES
         }
     }
 
     // Allocate handle
     var handle: u32 = alloc_handle()
     if (handle == 0xFFFFFFFF) {
+        spinlock.spinlock_release(&shm_posix_lock)
         return EMFILE
     }
 
@@ -381,7 +429,7 @@ export fn shm_open(name: [*]const u8, name_len: u32, flags: u32, mode: u32) i32 
         shm_objects[obj_idx].allocated_size = 0
         shm_objects[obj_idx].address = 0
         shm_objects[obj_idx].physical = 0
-        shm_objects[obj_idx].owner_uid = 0  // Would get from current process
+        shm_objects[obj_idx].owner_uid = 0
         shm_objects[obj_idx].owner_gid = 0
         shm_objects[obj_idx].mode = mode
         shm_objects[obj_idx].ref_count = 0
@@ -404,9 +452,11 @@ export fn shm_open(name: [*]const u8, name_len: u32, flags: u32, mode: u32) i32 
     }
 
     if (obj_idx >= MAX_SHM_OBJECTS or obj_idx >= shm_objects.len) {
+        spinlock.spinlock_release(&shm_posix_lock)
         return EINVAL
     }
     if (!creating and shm_objects[obj_idx].ref_count == 0xFFFFFFFF) {
+        spinlock.spinlock_release(&shm_posix_lock)
         return EMFILE
     }
 
@@ -414,7 +464,7 @@ export fn shm_open(name: [*]const u8, name_len: u32, flags: u32, mode: u32) i32 
     handles[handle].object_id = obj_idx
     handles[handle].flags = flags
     handles[handle].offset = 0
-    handles[handle].pid = 0  // Would get from current process
+    handles[handle].pid = process.sys_getpid()
     handles[handle].valid = true
 
     shm_objects[obj_idx].ref_count += 1
@@ -433,6 +483,7 @@ export fn shm_open(name: [*]const u8, name_len: u32, flags: u32, mode: u32) i32 
         shm_objects[obj_idx].mtime = get_current_time()
     }
 
+    spinlock.spinlock_release(&shm_posix_lock)
     return @as(i32, @intCast(handle))
 }
 

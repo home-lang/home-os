@@ -2,6 +2,7 @@
 // Efficient power-of-two memory allocation with coalescing
 
 import "../core/foundation.home" as foundation
+import "../sync/spinlock.home" as spinlock
 
 // Buddy allocator configuration
 const PAGE_SIZE: u64 = 4096
@@ -46,6 +47,15 @@ struct ZoneStats {
   high_watermark: u64
 }
 
+// Out-of-band per-page metadata flags stored in allocator.page_states[]:
+//   0x00        = allocated
+//   0x40        = interior page of a free block
+//   0x80 | ord  = head page of a free block at order `ord`
+const PAGE_META_ALLOCATED: u8 = 0x00
+const PAGE_META_FREE_TAIL: u8 = 0x40
+const PAGE_META_FREE_HEAD: u8 = 0x80
+const PAGE_META_ORDER_MASK: u8 = 0x0F
+
 // Buddy allocator state
 struct BuddyAllocator {
   // Free lists for each order (0 to MAX_ORDER)
@@ -54,14 +64,16 @@ struct BuddyAllocator {
   free_count: [u32; 12]
   // Zone statistics
   zones: [ZoneStats; 4]
-  // Total memory managed
+  // Total memory managed (excluding out-of-band metadata pages)
   total_memory: u64
-  // Base physical address
+  // Base physical address of managed pages
   base_addr: u64
   // Number of pages managed
   num_pages: u64
-  // Page state bitmap (2 bits per page)
+  // Out-of-band page state array (1 byte per managed page)
   page_states: *u8
+  // IRQ-safe spinlock serialising all allocator operations
+  lock: spinlock.Spinlock
   // Initialized flag
   initialized: u32
 }
@@ -86,9 +98,34 @@ export fn buddy_init(base: u64, size: u64): i32 {
   foundation.serial_write_u64(size / 1048576)
   foundation.serial_write_string(" MB\n")
 
-  allocator.base_addr = base
-  allocator.total_memory = size
-  allocator.num_pages = size / 4096
+  // Carve out-of-band per-page state metadata from the front of the region so
+  // coalescing and double-free checks never trust in-band block contents.
+  if base == 0 or size < PAGE_SIZE * 2 {
+    foundation.serial_write_string("[BUDDY] Error: invalid base or region too small\n")
+    return -1
+  }
+  var raw_pages: u64 = size >> 12
+  var meta_pages: u64 = (raw_pages + PAGE_SIZE - 1) >> 12
+  if meta_pages >= raw_pages {
+    foundation.serial_write_string("[BUDDY] Error: region too small\n")
+    return -1
+  }
+  var meta_bytes: u64 = meta_pages << 12
+  var managed_base: u64 = base + meta_bytes
+  var managed_size: u64 = size - meta_bytes
+
+  spinlock.spinlock_init(&allocator.lock)
+  allocator.page_states = @ptrFromInt(base)
+  allocator.base_addr = managed_base
+  allocator.total_memory = managed_size
+  allocator.num_pages = managed_size >> 12
+
+  // Zero out-of-band metadata (starts as allocated until added to free lists)
+  var mp: u64 = 0
+  while mp < allocator.num_pages {
+    unsafe { @as(*u8, @ptrFromInt(base + mp)).* = PAGE_META_ALLOCATED }
+    mp = mp + 1
+  }
 
   // Initialize free lists to null
   var i: u32 = 0
@@ -110,9 +147,9 @@ export fn buddy_init(base: u64, size: u64): i32 {
     i = i + 1
   }
 
-  // Add all pages as free blocks at the highest order possible
-  var addr: u64 = base
-  var remaining: u64 = size
+  // Add all managed pages as free blocks at the highest order possible
+  var addr: u64 = managed_base
+  var remaining: u64 = managed_size
 
   while remaining >= PAGE_SIZE {
     // Find largest order that fits
@@ -159,11 +196,45 @@ export fn buddy_init(base: u64, size: u64): i32 {
 // Free List Management
 // ============================================================================
 
+fn page_index_of(addr: u64): u64 {
+  return (addr - allocator.base_addr) >> PAGE_SHIFT
+}
+
+fn mark_block_free_meta(addr: u64, order: u32) {
+  if allocator.page_states == 0 { return }
+  var start_idx: u64 = page_index_of(addr)
+  var count: u64 = @as(u64, 1) << order
+  var meta_base: u64 = @intFromPtr(allocator.page_states)
+  if start_idx < allocator.num_pages {
+    unsafe { @as(*u8, @ptrFromInt(meta_base + start_idx)).* = PAGE_META_FREE_HEAD | @as(u8, order & PAGE_META_ORDER_MASK) }
+  }
+  var k: u64 = 1
+  while k < count and start_idx + k < allocator.num_pages {
+    unsafe { @as(*u8, @ptrFromInt(meta_base + start_idx + k)).* = PAGE_META_FREE_TAIL }
+    k = k + 1
+  }
+}
+
+fn mark_block_allocated_meta(addr: u64, order: u32) {
+  if allocator.page_states == 0 { return }
+  var start_idx: u64 = page_index_of(addr)
+  var count: u64 = @as(u64, 1) << order
+  var meta_base: u64 = @intFromPtr(allocator.page_states)
+  var k: u64 = 0
+  while k < count and start_idx + k < allocator.num_pages {
+    unsafe { @as(*u8, @ptrFromInt(meta_base + start_idx + k)).* = PAGE_META_ALLOCATED }
+    k = k + 1
+  }
+}
+
 fn add_to_free_list(addr: u64, order: u32) {
   var block: *FreeBlock = @ptrFromInt(addr)
   block.order = order
   block.zone = get_zone_for_addr(addr)
   block.magic = FREE_BLOCK_MAGIC
+
+  // Record free state out-of-band before exposing on free list
+  mark_block_free_meta(addr, order)
 
   // Add to front of list
   block.next = allocator.free_lists[order]
@@ -184,6 +255,7 @@ fn add_to_free_list(addr: u64, order: u32) {
 
 fn remove_from_free_list(block: *FreeBlock) {
   var order: u32 = block.order
+  var block_addr: u64 = @intFromPtr(block)
 
   if block.prev != 0 {
     block.prev.next = block.next
@@ -197,8 +269,8 @@ fn remove_from_free_list(block: *FreeBlock) {
 
   allocator.free_count[order] = allocator.free_count[order] - 1
 
-  // Clear the magic so the header can no longer be mistaken for a free
-  // block by find_free_block() on a subsequent coalesce attempt.
+  // Clear both out-of-band metadata and in-band magic
+  mark_block_allocated_meta(block_addr, order)
   block.magic = 0
 
   // Update zone stats
@@ -236,12 +308,15 @@ export fn buddy_alloc(order: u32): u64 {
     return 0
   }
 
+  spinlock.spinlock_acquire_irq(&allocator.lock)
+
   // Find a free block at this order or higher
   var current_order: u32 = order
   while current_order <= MAX_ORDER {
     if allocator.free_lists[current_order] != 0 {
       // Found a free block
       var block: *FreeBlock = allocator.free_lists[current_order]
+      var block_addr: u64 = @intFromPtr(block)
       remove_from_free_list(block)
 
       // Split if necessary
@@ -249,20 +324,23 @@ export fn buddy_alloc(order: u32): u64 {
         current_order = current_order - 1
 
         // Split block: add second half to free list
-        var buddy_addr: u64 = @ptrFromInt(block) + (PAGE_SIZE << current_order)
+        var buddy_addr: u64 = block_addr + (PAGE_SIZE << current_order)
         add_to_free_list(buddy_addr, current_order)
       }
 
       // Update zone stats
-      var zone: u32 = get_zone_for_addr(@ptrFromInt(block))
+      var zone: u32 = get_zone_for_addr(block_addr)
       var num_pages: u64 = 1 << order
       allocator.zones[zone].allocated_pages =
         allocator.zones[zone].allocated_pages + num_pages
 
-      return @ptrFromInt(block)
+      spinlock.spinlock_release_irq(&allocator.lock)
+      return block_addr
     }
     current_order = current_order + 1
   }
+
+  spinlock.spinlock_release_irq(&allocator.lock)
 
   // No free block found
   foundation.serial_write_string("[BUDDY] Error: out of memory for order ")
@@ -328,6 +406,26 @@ export fn buddy_free(addr: u64, order: u32) {
     return
   }
 
+  spinlock.spinlock_acquire_irq(&allocator.lock)
+
+  // Double-free check via out-of-band page_states metadata: every page in
+  // [addr, addr + alignment) must currently be marked PAGE_META_ALLOCATED.
+  if allocator.page_states != 0 {
+    var start_idx: u64 = page_index_of(addr)
+    var count: u64 = @as(u64, 1) << order
+    var meta_base: u64 = @intFromPtr(allocator.page_states)
+    var chk: u64 = 0
+    while chk < count and start_idx + chk < allocator.num_pages {
+      let st: u8 = unsafe { @as(*u8, @ptrFromInt(meta_base + start_idx + chk)).* }
+      if st != PAGE_META_ALLOCATED {
+        spinlock.spinlock_release_irq(&allocator.lock)
+        foundation.serial_write_string("[BUDDY] Error: double-free detected\n")
+        return
+      }
+      chk = chk + 1
+    }
+  }
+
   // Try to coalesce with buddy
   var current_addr: u64 = addr
   var current_order: u32 = order
@@ -386,6 +484,7 @@ export fn buddy_free(addr: u64, order: u32) {
 
   // Add coalesced block to free list
   add_to_free_list(current_addr, current_order)
+  spinlock.spinlock_release_irq(&allocator.lock)
 }
 
 // Free a single page
@@ -393,9 +492,8 @@ export fn buddy_free_page(addr: u64) {
   buddy_free(addr, 0)
 }
 
-// Find a free block at a given address/order in O(1) by inspecting
-// the header magic in place. Previously this walked the entire free
-// list, making coalescing O(free_blocks_at_order).
+// Find a free block at a given address/order in O(1) using out-of-band
+// page_states metadata (immune to in-band magic spoofing by allocated payloads).
 fn find_free_block(addr: u64, order: u32): *FreeBlock {
   if addr < allocator.base_addr {
     return 0
@@ -403,10 +501,19 @@ fn find_free_block(addr: u64, order: u32): *FreeBlock {
   if addr >= allocator.base_addr + allocator.total_memory {
     return 0
   }
-  var block: *FreeBlock = @ptrFromInt(addr)
-  if block.magic != FREE_BLOCK_MAGIC {
+  if allocator.page_states == 0 {
     return 0
   }
+  var idx: u64 = page_index_of(addr)
+  if idx >= allocator.num_pages {
+    return 0
+  }
+  var meta_base: u64 = @intFromPtr(allocator.page_states)
+  let st: u8 = unsafe { @as(*u8, @ptrFromInt(meta_base + idx)).* }
+  if st != (PAGE_META_FREE_HEAD | @as(u8, order & PAGE_META_ORDER_MASK)) {
+    return 0
+  }
+  var block: *FreeBlock = @ptrFromInt(addr)
   if block.order != order {
     return 0
   }
@@ -499,6 +606,8 @@ export fn buddy_alloc_zone(order: u32, zone: u32): u64 {
     return 0
   }
 
+  spinlock.spinlock_acquire_irq(&allocator.lock)
+
   // Find a free block in the specified zone
   var current_order: u32 = order
   while current_order <= MAX_ORDER {
@@ -506,13 +615,14 @@ export fn buddy_alloc_zone(order: u32, zone: u32): u64 {
 
     while block != 0 {
       if block.zone == zone {
+        var block_addr: u64 = @intFromPtr(block)
         remove_from_free_list(block)
 
         // Split if necessary
         var split_order: u32 = current_order
         while split_order > order {
           split_order = split_order - 1
-          var buddy_addr: u64 = @ptrFromInt(block) + (PAGE_SIZE << split_order)
+          var buddy_addr: u64 = block_addr + (PAGE_SIZE << split_order)
           add_to_free_list(buddy_addr, split_order)
         }
 
@@ -520,7 +630,8 @@ export fn buddy_alloc_zone(order: u32, zone: u32): u64 {
         allocator.zones[zone].allocated_pages =
           allocator.zones[zone].allocated_pages + num_pages
 
-        return @ptrFromInt(block)
+        spinlock.spinlock_release_irq(&allocator.lock)
+        return block_addr
       }
       block = block.next
     }
@@ -528,6 +639,7 @@ export fn buddy_alloc_zone(order: u32, zone: u32): u64 {
     current_order = current_order + 1
   }
 
+  spinlock.spinlock_release_irq(&allocator.lock)
   return 0
 }
 
@@ -585,36 +697,43 @@ export fn buddy_compact(): u32 {
   // This is a simplified version - a real implementation would
   // also migrate allocated pages
 
+  spinlock.spinlock_acquire_irq(&allocator.lock)
+
   var order: u32 = 0
   while order < MAX_ORDER {
     var block: *FreeBlock = allocator.free_lists[order]
 
     while block != 0 {
       var next: *FreeBlock = block.next
+      var block_addr: u64 = @intFromPtr(block)
 
-      // Calculate buddy
+      // Calculate buddy relative to allocator.base_addr
       var block_size: u64 = PAGE_SIZE << order
-      var buddy_addr: u64 = @ptrFromInt(block) ^ block_size
+      var rel: u64 = block_addr - allocator.base_addr
+      var buddy_rel: u64 = rel ^ block_size
+      if buddy_rel < allocator.total_memory {
+        var buddy_addr: u64 = allocator.base_addr + buddy_rel
 
-      // Check if buddy is also free
-      var buddy: *FreeBlock = find_free_block(buddy_addr, order)
+        // Check if buddy is also free
+        var buddy: *FreeBlock = find_free_block(buddy_addr, order)
 
-      if buddy != 0 {
-        // `next` may equal `buddy`; re-read before we invalidate it.
-        if next == buddy { next = buddy.next }
+        if buddy != 0 {
+          // `next` may equal `buddy`; re-read before we invalidate it.
+          if next == buddy { next = buddy.next }
 
-        // Remove both blocks
-        remove_from_free_list(block)
-        remove_from_free_list(buddy)
+          // Remove both blocks
+          remove_from_free_list(block)
+          remove_from_free_list(buddy)
 
-        // Add coalesced block
-        var lower_addr: u64 = if @ptrFromInt(block) < buddy_addr {
-          @ptrFromInt(block)
-        } else {
-          buddy_addr
+          // Add coalesced block
+          var lower_addr: u64 = if block_addr < buddy_addr {
+            block_addr
+          } else {
+            buddy_addr
+          }
+          add_to_free_list(lower_addr, order + 1)
+          moved = moved + 1
         }
-        add_to_free_list(lower_addr, order + 1)
-        moved = moved + 1
       }
 
       block = next
@@ -622,6 +741,8 @@ export fn buddy_compact(): u32 {
 
     order = order + 1
   }
+
+  spinlock.spinlock_release_irq(&allocator.lock)
 
   foundation.serial_write_string("[BUDDY] Compaction complete: ")
   foundation.serial_write_u64(moved)

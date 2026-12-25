@@ -61,12 +61,16 @@ const MAX_WAITERS: u32 = 64
 var wait_entries: [MAX_WAITERS]WaitQueueEntry = undefined
 var wait_entry_used: [MAX_WAITERS]u32 = [0; MAX_WAITERS]
 var wait_pool_lock: spinlock.Spinlock = undefined
-var wait_pool_lock_init: u32 = 0
+var wait_pool_lock_state: u32 = 0  // 0 = uninit, 1 = initializing, 2 = ready
 
 fn ensure_wait_pool_lock() {
-    if wait_pool_lock_init == 0 {
+    if spinlock.atomic_cmpxchg_u32(&wait_pool_lock_state, 0, 1) == 0 {
         spinlock.spinlock_init(&wait_pool_lock)
-        wait_pool_lock_init = 1
+        spinlock.atomic_store_u32(&wait_pool_lock_state, 2)
+        return
+    }
+    while wait_pool_lock_state != 2 {
+        foundation.cpu_pause()
     }
 }
 
@@ -324,12 +328,8 @@ export fn mutex_lock(mutex: *Mutex) {
         }
     }
 
-    // Slow path - need to wait
-    mutex.state = MUTEX_CONTENDED
-
-    // Add ourselves to wait queue; if pool is temporarily full, spin-yield
-    // until either the mutex is acquired or a wait entry frees up (never
-    // return success while another thread holds the lock!).
+    // Slow path - add ourselves to wait queue first, then publish CONTENDED
+    // and re-check UNLOCKED so a concurrent unlock can never cause a lost wakeup.
     var entry: *WaitQueueEntry = alloc_wait_entry()
     while entry == null {
         var retry_old: u32 = spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_UNLOCKED, MUTEX_LOCKED)
@@ -347,6 +347,18 @@ export fn mutex_lock(mutex: *Mutex) {
     entry.woken = 0
 
     waitqueue_add(&mutex.waiters, entry)
+    // Transition LOCKED -> CONTENDED; if mutex became UNLOCKED while we were
+    // enqueuing, try to grab it directly and unlink our entry.
+    var prev_state: u32 = spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_LOCKED, MUTEX_CONTENDED)
+    if prev_state == MUTEX_UNLOCKED {
+        if spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_UNLOCKED, MUTEX_CONTENDED) == MUTEX_UNLOCKED {
+            waitqueue_remove(&mutex.waiters, entry)
+            free_wait_entry(entry)
+            mutex.owner = current_pid
+            mutex.acquired_at = foundation.get_ticks()
+            return
+        }
+    }
 
     // Priority inheritance
     if (mutex.flags & MUTEX_FLAG_PI) != 0 {
@@ -459,7 +471,16 @@ export fn mutex_lock_timeout(mutex: *Mutex, timeout_ms: u32): u32 {
     entry.woken = 0
 
     waitqueue_add(&mutex.waiters, entry)
-    mutex.state = MUTEX_CONTENDED
+    var prev_st: u32 = spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_LOCKED, MUTEX_CONTENDED)
+    if prev_st == MUTEX_UNLOCKED {
+        if spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_UNLOCKED, MUTEX_CONTENDED) == MUTEX_UNLOCKED {
+            waitqueue_remove(&mutex.waiters, entry)
+            free_wait_entry(entry)
+            mutex.owner = current_pid
+            mutex.acquired_at = foundation.get_ticks()
+            return 1
+        }
+    }
 
     // Wait with timeout
     var deadline: u64 = foundation.get_ticks() + @intCast(timeout_ms, u64) * 1000
@@ -539,6 +560,8 @@ export fn rwmutex_read_lock(rw: *RWMutex) {
                 scheduler.block_current()
             }
 
+            // Always unlink before freeing so we never leave a dangling node in reader_queue.
+            waitqueue_remove(&rw.reader_queue, entry)
             free_wait_entry(entry)
             continue
         }
