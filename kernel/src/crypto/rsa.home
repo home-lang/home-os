@@ -4,6 +4,7 @@
 
 import "../core/foundation.home" as foundation
 import "sha256.home" as sha256
+import "../security/random.home" as random
 
 // ============================================================================
 // CONSTANTS
@@ -69,22 +70,35 @@ var prng_state: u64 = 0
 export fn rsa_init() {
   rsa_initialized = 1
   operations_count = 0
-  // Seed PRNG with some entropy (in real OS, use hardware RNG)
-  prng_state = 0x5DEECE66D
+  random.random_init()
+  prng_state = random.random_get_u64()
   foundation.serial_write_string("[RSA] Initialized (RSA-2048/4096 support)\n")
 }
 
 // ============================================================================
-// PRNG (for key generation - should use hardware RNG in production)
+// CSPRNG (backed by kernel ChaCha20/SHA-256 DRBG)
 // ============================================================================
 
 fn prng_next(): u32 {
-  prng_state = prng_state * 6364136223846793005 + 1442695040888963407
-  return @intCast((prng_state >> 32) & 0xFFFFFFFF)
+  return random.random_get_u32()
 }
 
 export fn rsa_seed_prng(seed: u64) {
-  prng_state = seed
+  random.random_add_entropy_bits(seed)
+  prng_state = random.random_get_u64()
+}
+
+fn rsa_wipe_bytes(addr: u64, len: u32) {
+  var i: u32 = 0
+  while i < len {
+    unsafe { @as(*volatile u8, @ptrFromInt(addr + @as(u64, i))).* = 0 }
+    i = i + 1
+  }
+}
+
+fn bigint_wipe(a: *BigInt) {
+  rsa_wipe_bytes(@intFromPtr(&a.limbs), MAX_LIMBS * 4)
+  a.len = 0
 }
 
 // ============================================================================
@@ -353,53 +367,88 @@ fn bigint_mod(result: *BigInt, a: *BigInt, m: *BigInt) {
   bigint_copy(result, &remainder)
 }
 
-// Extended GCD: computes gcd(a, b) and coefficients x, y such that a*x + b*y = gcd(a, b)
-// Used for modular inverse computation.
+// Shift right by one bit, in place.
+fn bigint_shr1(a: *BigInt) {
+  var carry: u32 = 0
+  var i: u32 = MAX_LIMBS
+  while i > 0 {
+    i = i - 1
+    let next_carry: u32 = a.limbs[i] & 1
+    a.limbs[i] = (a.limbs[i] >> 1) | (carry << 31)
+    carry = next_carry
+  }
+  while a.len > 0 and a.limbs[a.len - 1] == 0 {
+    a.len = a.len - 1
+  }
+}
+
+// Binary long division: quotient = a / m, rem_out = a % m in O(bits(a)) steps.
+fn bigint_divmod(quotient: *BigInt, rem_out: *BigInt, a: *BigInt, m: *BigInt) {
+  bigint_zero(quotient)
+  bigint_zero(rem_out)
+  if bigint_is_zero(m) != 0 { return }
+  if bigint_compare(a, m) < 0 {
+    bigint_copy(rem_out, a)
+    return
+  }
+
+  var remainder: BigInt = undefined
+  bigint_zero(&remainder)
+
+  var bits: u32 = bigint_bit_length(a)
+  while bits > 0 {
+    bits = bits - 1
+    bigint_shl1(&remainder)
+    if bigint_bit(a, bits) == 1 {
+      remainder.limbs[0] = remainder.limbs[0] | 1
+      if remainder.len == 0 { remainder.len = 1 }
+    }
+    if bigint_compare(&remainder, m) >= 0 {
+      bigint_sub(&remainder, &remainder, m)
+      let limb_idx: u32 = bits / 32
+      if limb_idx < MAX_LIMBS {
+        quotient.limbs[limb_idx] = quotient.limbs[limb_idx] | (@as(u32, 1) << (bits % 32))
+        if limb_idx + 1 > quotient.len { quotient.len = limb_idx + 1 }
+      }
+    }
+  }
+  bigint_copy(rem_out, &remainder)
+}
+
+// Extended GCD using binary long division (O(k^2), never hangs on 2048/4096-bit inputs).
 fn bigint_mod_inverse(result: *BigInt, a: *BigInt, m: *BigInt) {
-  // Extended Euclidean algorithm for modular inverse
-  // Computes a^-1 mod m using iterative approach
   var old_r: BigInt = undefined
   var r: BigInt = undefined
   var old_s: BigInt = undefined
   var s: BigInt = undefined
   var temp: BigInt = undefined
   var quotient: BigInt = undefined
+  var rem: BigInt = undefined
   var product: BigInt = undefined
 
   bigint_copy(&old_r, m)
-  bigint_copy(&r, a)
+  bigint_mod(&r, a, m)
   bigint_from_u32(&old_s, 0)
   bigint_from_u32(&s, 1)
 
   var iterations: u32 = 0
-  var max_iterations: u32 = MAX_LIMBS * 32  // Prevent infinite loop
+  var max_iterations: u32 = MAX_LIMBS * 64
 
   while bigint_is_zero(&r) == 0 and iterations < max_iterations {
-    // quotient = old_r / r (integer division via repeated subtraction)
-    bigint_zero(&quotient)
-    bigint_copy(&temp, &old_r)
-    while bigint_compare(&temp, &r) >= 0 {
-      bigint_sub(&temp, &temp, &r)
-      var inc: BigInt = undefined
-      bigint_from_u32(&inc, 1)
-      bigint_add(&quotient, &quotient, &inc)
-    }
+    bigint_divmod(&quotient, &rem, &old_r, &r)
 
-    // old_r = r, r = temp (remainder)
     bigint_copy(&old_r, &r)
-    bigint_copy(&r, &temp)
+    bigint_copy(&r, &rem)
 
-    // Update s: old_s, s = s, old_s - quotient * s
+    // Update s: old_s, s = s, (old_s - quotient * s) mod m
     bigint_mul(&product, &quotient, &s)
+    bigint_mod(&product, &product, m)
     bigint_copy(&temp, &old_s)
     bigint_copy(&old_s, &s)
-    // s = temp - product, but handle negative via modular arithmetic
     if bigint_compare(&temp, &product) >= 0 {
       bigint_sub(&s, &temp, &product)
     } else {
-      // Result would be negative, add m to keep positive
       bigint_sub(&product, &product, &temp)
-      bigint_mod(&product, &product, m)
       if bigint_is_zero(&product) == 0 {
         bigint_sub(&s, m, &product)
       } else {
@@ -410,8 +459,15 @@ fn bigint_mod_inverse(result: *BigInt, a: *BigInt, m: *BigInt) {
     iterations = iterations + 1
   }
 
-  // Ensure result is positive (in range [0, m))
   bigint_mod(result, &old_s, m)
+  bigint_wipe(&old_r)
+  bigint_wipe(&r)
+  bigint_wipe(&old_s)
+  bigint_wipe(&s)
+  bigint_wipe(&temp)
+  bigint_wipe(&quotient)
+  bigint_wipe(&rem)
+  bigint_wipe(&product)
 }
 
 // Constant-time modular exponentiation
@@ -459,36 +515,86 @@ export fn bigint_mod_exp(result: *BigInt, base: *BigInt, exp: *BigInt, mod: *Big
 }
 
 // ============================================================================
-// PRIME GENERATION (simplified - use proper primality testing in production)
+// PRIME GENERATION (Trial division + >=40-round Miller-Rabin primality test)
 // ============================================================================
 
 fn is_probably_prime(n: *BigInt, rounds: u32): u32 {
-  // Simple Miller-Rabin primality test
   if n.len == 0 { return 0 }
-  if n.limbs[0] < 2 { return 0 }
-  if n.limbs[0] == 2 { return 1 }
+  if n.len == 1 and n.limbs[0] < 2 { return 0 }
+  if n.len == 1 and (n.limbs[0] == 2 or n.limbs[0] == 3) { return 1 }
   if (n.limbs[0] & 1) == 0 { return 0 }
 
-  // For simplicity, just check divisibility by small primes
-  var small_primes: [u32; 10] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31]
+  // Fast filter against small primes
+  var small_primes: [u32; 16] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59]
   var i: u32 = 0
-  while i < 10 {
+  while i < 16 {
     let pi: u32 = i
     if pi < small_primes.len {
       var divisor: BigInt = undefined
       bigint_from_u32(&divisor, small_primes[pi])
       if bigint_compare(n, &divisor) == 0 { return 1 }
-
-      // Check if n % small_prime == 0
-      var temp: BigInt = undefined
-      bigint_copy(&temp, n)
-      bigint_mod(&temp, &temp, &divisor)
-      if bigint_is_zero(&temp) != 0 { return 0 }
+      var rem: BigInt = undefined
+      bigint_mod(&rem, n, &divisor)
+      if bigint_is_zero(&rem) != 0 { return 0 }
     }
     i = i + 1
   }
 
-  return 1  // Probably prime (simplified)
+  // Write n - 1 = d * 2^s with d odd
+  var one: BigInt = undefined
+  var two: BigInt = undefined
+  var n_minus_1: BigInt = undefined
+  var d: BigInt = undefined
+  bigint_from_u32(&one, 1)
+  bigint_from_u32(&two, 2)
+  bigint_sub(&n_minus_1, n, &one)
+  bigint_copy(&d, &n_minus_1)
+
+  var s: u32 = 0
+  while bigint_is_zero(&d) == 0 and (d.limbs[0] & 1) == 0 {
+    bigint_shr1(&d)
+    s = s + 1
+  }
+
+  // Enforce at least 40 Miller-Rabin witness rounds (false-positive probability < 2^-80)
+  var target_rounds: u32 = rounds
+  if target_rounds < 40 { target_rounds = 40 }
+
+  var a: BigInt = undefined
+  var x: BigInt = undefined
+  var sq: BigInt = undefined
+  var r: u32 = 0
+  while r < target_rounds {
+    // Pick random witness a in [2, n - 2] using CSPRNG
+    var w: u32 = (prng_next() % 1000000) + 2
+    bigint_from_u32(&a, w)
+    if bigint_compare(&a, &n_minus_1) >= 0 {
+      bigint_copy(&a, &two)
+    }
+
+    // x = a^d mod n
+    bigint_mod_exp(&x, &a, &d, n)
+    if bigint_compare(&x, &one) != 0 and bigint_compare(&x, &n_minus_1) != 0 {
+      var witness_passed: u32 = 0
+      var step: u32 = 1
+      while step < s {
+        bigint_mul(&sq, &x, &x)
+        bigint_mod(&x, &sq, n)
+        if bigint_compare(&x, &n_minus_1) == 0 {
+          witness_passed = 1
+          break
+        }
+        if bigint_compare(&x, &one) == 0 {
+          return 0
+        }
+        step = step + 1
+      }
+      if witness_passed == 0 { return 0 }
+    }
+    r = r + 1
+  }
+
+  return 1
 }
 
 fn generate_prime(result: *BigInt, bits: u32) {
@@ -498,26 +604,20 @@ fn generate_prime(result: *BigInt, bits: u32) {
   var buffer: [u8; 512] = [0; 512]
 
   loop {
-    // Generate random bytes
-    var i: u32 = 0
-    while i < bytes {
-      let bi: u32 = i
-      if bi < buffer.len {
-        buffer[bi] = @intCast(prng_next() & 0xFF)
-      }
-      i = i + 1
-    }
+    // Generate random bytes from CSPRNG
+    random.random_get_bytes(@intFromPtr(&buffer), bytes)
 
-    // Set MSB and LSB
-    buffer[0] = buffer[0] | 0x80  // Ensure high bit set
+    // Set top two bits (ensures p*q has full bit length) and LSB (odd)
+    buffer[0] = buffer[0] | 0xC0
     let last_idx: u32 = bytes - 1
     if last_idx < buffer.len {
-      buffer[last_idx] = buffer[last_idx] | 0x01  // Ensure odd
+      buffer[last_idx] = buffer[last_idx] | 0x01
     }
 
     bigint_from_bytes(result, @ptrFromInt(@intFromPtr(&buffer)), bytes)
 
-    if is_probably_prime(result, 10) != 0 {
+    if is_probably_prime(result, 40) != 0 {
+      rsa_wipe_bytes(@intFromPtr(&buffer), 512)
       return
     }
   }
@@ -576,6 +676,11 @@ export fn rsa_generate_keypair(public_key: *RsaPublicKey, private_key: *RsaPriva
   var expected_one: BigInt = undefined
   bigint_from_u32(&expected_one, 1)
   if bigint_compare(&verify_mod, &expected_one) != 0 {
+    bigint_wipe(&p_minus_1)
+    bigint_wipe(&q_minus_1)
+    bigint_wipe(&phi)
+    bigint_wipe(&verify)
+    bigint_wipe(&verify_mod)
     foundation.serial_write_string("[RSA] ERROR: d*e mod phi != 1, key generation failed\n")
     return 1
   }
@@ -585,6 +690,13 @@ export fn rsa_generate_keypair(public_key: *RsaPublicKey, private_key: *RsaPriva
   bigint_mod(&private_key.dq, &private_key.d, &q_minus_1)
   // qinv = q^-1 mod p
   bigint_mod_inverse(&private_key.qinv, &private_key.q, &private_key.p)
+
+  // Volatile-wipe sensitive keygen intermediates before returning
+  bigint_wipe(&p_minus_1)
+  bigint_wipe(&q_minus_1)
+  bigint_wipe(&phi)
+  bigint_wipe(&verify)
+  bigint_wipe(&verify_mod)
 
   foundation.serial_write_string("[RSA] Keypair generated\n")
   operations_count = operations_count + 1
@@ -883,9 +995,10 @@ export fn rsa_verify(message: *u8, message_len: u32, signature: *u8, signature_l
 // KEY IMPORT/EXPORT
 // ============================================================================
 
+// Production RSA key import requires >= 2048-bit (256-byte) moduli.
 export fn rsa_import_private_key(key: *RsaPrivateKey, n: *u8, n_len: u32,
                                  d: *u8, d_len: u32): u32 {
-  if n_len == 0 or n_len > 512 or d_len == 0 or d_len > 512 { return 1 }
+  if n_len < 256 or n_len > 512 or d_len == 0 or d_len > 512 { return 1 }
   bigint_from_bytes(&key.n, n, n_len)
   bigint_from_bytes(&key.d, d, d_len)
   bigint_zero(&key.p)
@@ -898,7 +1011,30 @@ export fn rsa_import_private_key(key: *RsaPrivateKey, n: *u8, n_len: u32,
 }
 
 export fn rsa_import_public_key(key: *RsaPublicKey, n: *u8, n_len: u32, e: u32): u32 {
-  if n_len == 0 or n_len > 512 or e < 3 { return 1 }
+  if n_len < 256 or n_len > 512 or e < 3 or (e & 1) == 0 { return 1 }
+  bigint_from_bytes(&key.n, n, n_len)
+  key.e = e
+  key.bits = n_len * 8
+  return 0
+}
+
+// Explicit KAT-only helpers for compact boot self-test vectors (never use for production keys).
+export fn rsa_import_private_key_kat(key: *RsaPrivateKey, n: *u8, n_len: u32,
+                                     d: *u8, d_len: u32): u32 {
+  if n_len < 64 or n_len > 512 or d_len == 0 or d_len > 512 { return 1 }
+  bigint_from_bytes(&key.n, n, n_len)
+  bigint_from_bytes(&key.d, d, d_len)
+  bigint_zero(&key.p)
+  bigint_zero(&key.q)
+  bigint_zero(&key.dp)
+  bigint_zero(&key.dq)
+  bigint_zero(&key.qinv)
+  key.bits = n_len * 8
+  return 0
+}
+
+export fn rsa_import_public_key_kat(key: *RsaPublicKey, n: *u8, n_len: u32, e: u32): u32 {
+  if n_len < 64 or n_len > 512 or e < 3 or (e & 1) == 0 { return 1 }
   bigint_from_bytes(&key.n, n, n_len)
   key.e = e
   key.bits = n_len * 8

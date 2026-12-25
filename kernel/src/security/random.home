@@ -1,38 +1,85 @@
-// home-os Kernel - Secure Random Number Generator
-// Cryptographically secure random numbers for ASLR and other security features
+// home-os Kernel - Cryptographically Secure Random Number Generator (CSPRNG)
+// ChaCha20 + SHA-256 DRBG seeded from hardware entropy (RDRAND/RDSEED/RNDR)
+// and IRQ/timer jitter, protected by an IRQ-safe spinlock.
 
 import "../core/foundation.home" as foundation
 import "../drivers/timer.home" as timer
+import "../crypto/sha256.home" as sha256
+import "../crypto/chacha20.home" as chacha20
+import "../sync/spinlock.home" as spinlock
 
-// Random state
-var random_state: [u64; 4] = [0; 4]
+// DRBG state (ChaCha20 key + 32-bit block counter + 12-byte nonce)
+var drbg_key: [u8; 32] = [0; 32]
+var drbg_nonce: [u8; 12] = [0; 12]
+var drbg_counter: u32 = 1
+var drbg_reseed_count: u64 = 0
 var random_initialized: u32 = 0
 var random_counter: u64 = 0
 
-// Entropy pool
+// Entropy pool (all 256 bytes hashed on every reseed)
 const ENTROPY_POOL_SIZE: u32 = 256
 var entropy_pool: [u8; 256] = [0; 256]
 var entropy_index: u32 = 0
+var entropy_bits_collected: u32 = 0
 
-// Mix additional entropy into the state by re-reading timers multiple
-// times and hashing (via a mixing function) — this makes each re-seed
-// highly unpredictable even if an attacker can read some individual
-// timer values.
-fn mix_entropy_word(): u64 {
-  // Gather from multiple independent timer samples with small delays
-  // between reads so we capture timing jitter, cache-miss variability,
-  // and any CPU-speculative-execution noise available.
-  var accum: u64 = 0
+// IRQ-safe spinlock serialising all CSPRNG state
+var random_lock: spinlock.Spinlock = undefined
+var random_lock_init: u32 = 0
+
+fn ensure_random_lock() {
+  if random_lock_init == 0 {
+    spinlock.spinlock_init(&random_lock)
+    random_lock_init = 1
+  }
+}
+
+// Attempt hardware RNG read via RDRAND/RDSEED on x86_64. Returns 1 on success.
+fn try_hw_rng_u64(out: *u64): u32 {
+  if @targetIs("x86_64") {
+    // Check CPUID leaf 1 ECX bit 30 (RDRAND)
+    var ecx1: u32 = 0
+    asm volatile ("cpuid"
+      : "={ecx}" (ecx1)
+      : "{eax}" (@as(u32, 1))
+      : "eax", "ebx", "edx"
+    )
+    if (ecx1 & (@as(u32, 1) << 30)) != 0 {
+      var tries: u32 = 0
+      while tries < 10 {
+        var val: u64 = 0
+        var ok: u8 = 0
+        asm volatile (
+          "rdrand %[v]\nsetc %[ok]"
+          : [v] "=r" (val), [ok] "=q" (ok)
+          :
+          : "cc"
+        )
+        if ok != 0 {
+          unsafe { out.* = val }
+          return 1
+        }
+        tries = tries + 1
+      }
+    }
+  }
+  return 0
+}
+
+// Gather jitter + hardware RNG word for seeding/rekeying.
+fn mix_entropy_word(hw_bits_out: *u32): u64 {
+  var hw_val: u64 = 0
+  if try_hw_rng_u64(&hw_val) == 1 {
+    unsafe { hw_bits_out.* = hw_bits_out.* + 64 }
+  }
+  var accum: u64 = hw_val
   var j: u32 = 0
   while j < 16 {
-    // Alternate between tick and TSC sources
     var sample: u64 = 0
     if (j & 1) == 0 {
       sample = timer.timer_get_ticks()
     } else {
       sample = foundation.cpu_read_tsc()
     }
-    // Non-linear mixing (splitmix64-like)
     var mixed: u64 = sample ^ (accum + 0x9E3779B97F4A7C15)
     mixed = (mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9
     mixed = (mixed ^ (mixed >> 27)) * 0x94D049BB133111EB
@@ -43,90 +90,168 @@ fn mix_entropy_word(): u64 {
   return accum
 }
 
+// Hash the entire 256-byte entropy pool + current DRBG key + counter with
+// SHA-256 to derive a fresh 256-bit ChaCha20 key (caller must hold random_lock).
+fn drbg_rekey_locked() {
+  var ctx: sha256.Sha256Context = undefined
+  sha256.sha256_ctx_init(&ctx)
+  sha256.sha256_update(&ctx, @ptrFromInt(@intFromPtr(&drbg_key)), 32)
+  sha256.sha256_update(&ctx, @ptrFromInt(@intFromPtr(&entropy_pool)), ENTROPY_POOL_SIZE)
+  var ctr_bytes: [u8; 8] = [0; 8]
+  var c: u64 = drbg_reseed_count
+  var i: u32 = 0
+  while i < 8 {
+    let idx: u32 = i
+    if idx < ctr_bytes.len {
+      ctr_bytes[idx] = @truncate((c >> (idx * 8)) & 0xFF, u8)
+    }
+    i = i + 1
+  }
+  sha256.sha256_update(&ctx, @ptrFromInt(@intFromPtr(&ctr_bytes)), 8)
+
+  var new_key: [u8; 32] = [0; 32]
+  sha256.sha256_final(&ctx, @ptrFromInt(@intFromPtr(&new_key)))
+
+  i = 0
+  while i < 32 {
+    let idx: u32 = i
+    if idx < drbg_key.len and idx < new_key.len {
+      drbg_key[idx] = new_key[idx]
+      new_key[idx] = 0
+    }
+    i = i + 1
+  }
+
+  // Derive fresh 12-byte nonce from SHA-256(new_key || reseed_count)
+  drbg_reseed_count = drbg_reseed_count + 1
+  sha256.sha256_ctx_init(&ctx)
+  sha256.sha256_update(&ctx, @ptrFromInt(@intFromPtr(&drbg_key)), 32)
+  var ndigest: [u8; 32] = [0; 32]
+  sha256.sha256_final(&ctx, @ptrFromInt(@intFromPtr(&ndigest)))
+  i = 0
+  while i < 12 {
+    let idx: u32 = i
+    if idx < drbg_nonce.len and idx < ndigest.len {
+      drbg_nonce[idx] = ndigest[idx]
+    }
+    i = i + 1
+  }
+  drbg_counter = 1
+}
+
+// Generate up to 32 bytes of ChaCha20 keystream with fast-key-erasure
+// (backtracking resistance: first 32 bytes of the 64-byte block replace
+// drbg_key; upper 32 bytes are returned to caller). Caller holds random_lock.
+fn drbg_generate_block_locked(out32: u64) {
+  var zeros: [u8; 64] = [0; 64]
+  var block: [u8; 64] = [0; 64]
+  chacha20.chacha20_xor(
+    @intFromPtr(&drbg_key),
+    drbg_counter,
+    @intFromPtr(&drbg_nonce),
+    @intFromPtr(&zeros),
+    64,
+    @intFromPtr(&block)
+  )
+  drbg_counter = drbg_counter + 1
+  if drbg_counter == 0 {
+    drbg_rekey_locked()
+  }
+
+  // Fast key erasure: replace drbg_key with block[0..32]
+  var i: u32 = 0
+  while i < 32 {
+    let idx: u32 = i
+    if idx < drbg_key.len and idx < block.len {
+      drbg_key[idx] = block[idx]
+      block[idx] = 0
+    }
+    i = i + 1
+  }
+  // Copy output block[32..64] and wipe stack copy
+  i = 0
+  while i < 32 {
+    let idx: u32 = i
+    let src_idx: u32 = 32 + idx
+    if src_idx < block.len {
+      unsafe { @as(*u8, @ptrFromInt(out32 + @as(u64, idx))).* = block[src_idx] }
+      block[src_idx] = 0
+    }
+    i = i + 1
+  }
+}
+
 export fn random_init() {
-  if random_initialized == 1 { return }
+  ensure_random_lock()
+  spinlock.spinlock_acquire_irq(&random_lock)
+  if random_initialized == 1 {
+    spinlock.spinlock_release_irq(&random_lock)
+    return
+  }
 
-  // Seed from multiple hashed timer samples. A single timer read is
-  // user-observable and predictable; mixing 16 samples through a
-  // non-linear hash keeps the full entropy well above what can be
-  // reconstructed externally.
-  if 3 < random_state.len {
-    random_state[0] = mix_entropy_word()
-    random_state[1] = mix_entropy_word() ^ 0xDEADBEEFCAFEBABE
-    random_state[2] = mix_entropy_word() ^ 0x0123456789ABCDEF
-    random_state[3] = mix_entropy_word() ^ 0xA5A5A5A5A5A5A5A5
-
-    // Additional mixing: run the generator forward a few times to
-    // diffuse the initial seed across all state words.
-    var warmup: u32 = 0
-    while warmup < 32 {
-      var t: u64 = random_state[3]
-      var s: u64 = random_state[0]
-      random_state[3] = random_state[2]
-      random_state[2] = random_state[1]
-      random_state[1] = s
-      t = t ^ (t << 11)
-      t = t ^ (t >> 8)
-      random_state[0] = t ^ s ^ (s >> 19)
-      warmup = warmup + 1
-    }
-
-    // Initialize entropy pool from all 4 state words
-    var i: u32 = 0
-    while i < ENTROPY_POOL_SIZE {
-      let idx: u32 = i
-      var word_idx: u32 = (idx >> 3) & 3
-      var bit_shift: u32 = (idx & 7) * 8
-      if idx < entropy_pool.len and word_idx < random_state.len {
-        entropy_pool[idx] = @truncate((random_state[word_idx] >> bit_shift), u8)
+  var hw_bits: u32 = 0
+  var w: u32 = 0
+  while w < 32 {
+    var word: u64 = mix_entropy_word(&hw_bits)
+    var b: u32 = 0
+    while b < 8 {
+      let pidx: u32 = (w * 8 + b) & 255
+      if pidx < entropy_pool.len {
+        entropy_pool[pidx] = entropy_pool[pidx] ^ @truncate((word >> (b * 8)) & 0xFF, u8)
       }
-      i = i + 1
+      b = b + 1
     }
+    w = w + 1
   }
 
+  // Conservative entropy accounting: count hardware RNG bits + 1 bit per jitter word.
+  var est: u32 = hw_bits + 32
+  if est > 256 { est = 256 }
+  entropy_bits_collected = est
+
+  drbg_rekey_locked()
   random_initialized = 1
-  foundation.serial_write_string("[Random] Initialized with hashed entropy mixing\n")
+  spinlock.spinlock_release_irq(&random_lock)
+  foundation.serial_write_string("[Random] ChaCha20/SHA-256 CSPRNG initialized\n")
 }
 
-// Add new entropy to the running state. Call from interrupt handlers
-// or anywhere else that observes unpredictable timing events.
-// Fold a single word of entropy straight into the generator state. The
-// buffer form below mixes into the pool instead; these coexisted under one
-// name with incompatible signatures, which the assembler rejected as a
-// duplicate symbol.
+// Fold a single word of entropy into the pool and rekey the DRBG.
 export fn random_add_entropy_bits(bits: u64) {
-  // Fold new bits into multiple state words to ensure they affect future output.
-  if 2 < random_state.len {
-    random_state[0] = random_state[0] ^ bits
-    random_state[2] = random_state[2] ^ (bits * 0x9E3779B97F4A7C15)
+  if random_initialized == 0 { random_init() }
+  ensure_random_lock()
+  spinlock.spinlock_acquire_irq(&random_lock)
+  var b: u32 = 0
+  while b < 8 {
+    let idx: u32 = entropy_index & 255
+    if idx < entropy_pool.len {
+      entropy_pool[idx] = entropy_pool[idx] ^ @truncate((bits >> (b * 8)) & 0xFF, u8)
+    }
+    entropy_index = (idx + 1) & 255
+    b = b + 1
   }
-  // Force a state rotation so the new entropy actually mixes in.
-  var _discard: u64 = random_get_u64()
+  if entropy_bits_collected < 256 {
+    entropy_bits_collected = entropy_bits_collected + 4
+    if entropy_bits_collected > 256 { entropy_bits_collected = 256 }
+  }
+  drbg_rekey_locked()
+  spinlock.spinlock_release_irq(&random_lock)
 }
 
-// XorShift256** algorithm — rotates all 4 state words.
 export fn random_get_u64(): u64 {
   if random_initialized == 0 { random_init() }
-
-  var result: u64 = 0
-  if 3 < random_state.len {
-    var t: u64 = random_state[3]
-    var s: u64 = random_state[0]
-    random_state[3] = random_state[2]
-    random_state[2] = random_state[1]
-    random_state[1] = s
-
-    t = t ^ (t << 11)
-    t = t ^ (t >> 8)
-    random_state[0] = t ^ s ^ (s >> 19)
-
-    result = random_state[0] * 0xBEA225F9EB34556D + random_state[1]
+  var buf: [u8; 8] = [0; 8]
+  random_get_bytes(@intFromPtr(&buf), 8)
+  var val: u64 = 0
+  var i: u32 = 0
+  while i < 8 {
+    let idx: u32 = i
+    if idx < buf.len {
+      val = val | (@as(u64, buf[idx]) << (idx * 8))
+      buf[idx] = 0
+    }
+    i = i + 1
   }
-
-  random_counter = random_counter + 1
-  result = result ^ random_counter
-
-  return result
+  return val
 }
 
 export fn random_get_u32(): u32 {
@@ -135,41 +260,50 @@ export fn random_get_u32(): u32 {
 
 export fn random_get_range(min: u64, max: u64): u64 {
   if max <= min { return min }
-  
   let range: u64 = max - min
   if range == 0 { return min }
   var random: u64 = random_get_u64()
-  
   return min + (random % range)
 }
 
 export fn random_get_bytes(buffer: u64, size: u32) {
   if buffer == 0 or size == 0 { return }
-  var i: u32 = 0
-  while i < size {
-    if i + 8 <= size {
-      // Write 8 bytes at once
-      var random: u64 = random_get_u64()
-      @as(*u64, @ptrFromInt(buffer + i)).* = random
-      i = i + 8
-    } else {
-      // Write remaining bytes
-      var random: u64 = random_get_u64()
-      var j: u32 = 0
-      while i < size {
-        @as(*u8, @ptrFromInt(buffer + i)).* = @truncate(random >> (j * 8), u8)
-        i = i + 1
-        j = j + 1
+  if random_initialized == 0 { random_init() }
+  ensure_random_lock()
+  spinlock.spinlock_acquire_irq(&random_lock)
+
+  var chunk: [u8; 32] = [0; 32]
+  var pos: u32 = 0
+  while pos < size {
+    drbg_generate_block_locked(@intFromPtr(&chunk))
+    var n: u32 = size - pos
+    if n > 32 { n = 32 }
+    var j: u32 = 0
+    while j < n {
+      let ji: u32 = j
+      if ji < chunk.len {
+        unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos + ji))).* = chunk[ji] }
+        chunk[ji] = 0
       }
+      j = j + 1
     }
+    pos = pos + n
+    random_counter = random_counter + 1
   }
+
+  spinlock.spinlock_release_irq(&random_lock)
 }
 
-// Add entropy to the pool
+// Add arbitrary entropy bytes into the full 256-byte pool and hash all 256 bytes into DRBG key.
 export fn random_add_entropy(data: u64, size: u32) {
+  if data == 0 or size == 0 { return }
+  if random_initialized == 0 { random_init() }
+  ensure_random_lock()
+  spinlock.spinlock_acquire_irq(&random_lock)
+
   var i: u32 = 0
   while i < size {
-    var byte: u8 = unsafe { @as(*u8, @ptrFromInt(data + i)).* }
+    var byte: u8 = unsafe { @as(*u8, @ptrFromInt(data + @as(u64, i))).* }
     let idx: u32 = entropy_index & 255
     if idx < entropy_pool.len {
       entropy_pool[idx] = entropy_pool[idx] ^ byte
@@ -177,35 +311,36 @@ export fn random_add_entropy(data: u64, size: u32) {
     entropy_index = (idx + 1) & 255
     i = i + 1
   }
-  
-  // Mix entropy into state
-  if 3 < random_state.len {
-    let pool_base: u64 = @intFromPtr(&entropy_pool)
-    random_state[0] = random_state[0] ^ unsafe { @as(*u64, @ptrFromInt(pool_base)).* }
-    random_state[1] = random_state[1] ^ unsafe { @as(*u64, @ptrFromInt(pool_base + 64)).* }
-    random_state[2] = random_state[2] ^ unsafe { @as(*u64, @ptrFromInt(pool_base + 128)).* }
-    random_state[3] = random_state[3] ^ unsafe { @as(*u64, @ptrFromInt(pool_base + 192)).* }
+
+  // Credit 1 bit per byte of external input up to pool capacity.
+  if entropy_bits_collected < 256 {
+    let add_bits: u32 = if size > 256 { 256 } else { size }
+    if 256 - entropy_bits_collected < add_bits {
+      entropy_bits_collected = 256
+    } else {
+      entropy_bits_collected = entropy_bits_collected + add_bits
+    }
   }
+
+  drbg_rekey_locked()
+  spinlock.spinlock_release_irq(&random_lock)
 }
 
-// Collect entropy from various sources
+// Collect entropy from hardware RNG, timer, and cycle counter.
 export fn random_collect_entropy() {
-  // Timer entropy
+  var hw: u64 = 0
+  if try_hw_rng_u64(&hw) == 1 {
+    random_add_entropy(@intFromPtr(&hw), 8)
+  }
   var timer_val: u64 = timer.timer_get_ticks()
   random_add_entropy(@intFromPtr(&timer_val), 8)
-
-  // CPU cycle counter entropy
   var tsc: u64 = foundation.cpu_read_tsc()
   random_add_entropy(@intFromPtr(&tsc), 8)
-  
-  // Mix counter
-  random_counter = random_counter + 1
 }
 
-// Get entropy estimate (in bits)
+// Get actual estimated entropy bits collected (0..256).
 export fn random_get_entropy_bits(): u32 {
-  // Simplified entropy estimate
-  return 256  // Full entropy pool
+  return entropy_bits_collected
 }
 
 export fn random_is_initialized(): u32 {

@@ -203,10 +203,61 @@ fn build_mac_input(aad: u64, aad_len: u32, ct: u64, ct_len: u32, buf: u64): u32 
   return pos
 }
 
-// Scratch for the MAC input. A kernel AEAD call is not reentrant against
-// itself; this is sized for the largest message the callers below use.
-const MAC_SCRATCH_SIZE: u32 = 1024
-var mac_scratch: [u8; 1024] = undefined
+fn wipe_bytes(addr: u64, len: u32) {
+  var i: u32 = 0
+  while i < len {
+    unsafe { @as(*volatile u8, @ptrFromInt(addr + @as(u64, i))).* = 0 }
+    i = i + 1
+  }
+}
+
+// Compute RFC 8439 §2.8 AEAD Poly1305 tag via streaming (reentrant, zero global scratch,
+// supports arbitrary-length AAD and ciphertext).
+fn compute_aead_tag(
+  poly_key: u64,
+  aad: u64,
+  aad_len: u32,
+  ct: u64,
+  ct_len: u32,
+  tag_out: u64
+) {
+  var st: poly1305.Poly1305State = undefined
+  var zeros: [u8; 16] = [0; 16]
+  var lens: [u8; 16] = [0; 16]
+
+  poly1305.poly1305_init(&st, poly_key)
+  if aad_len > 0 and aad != 0 {
+    poly1305.poly1305_update(&st, aad, aad_len)
+    let aad_rem: u32 = aad_len & 15
+    if aad_rem != 0 {
+      poly1305.poly1305_update(&st, @intFromPtr(&zeros), 16 - aad_rem)
+    }
+  }
+  if ct_len > 0 and ct != 0 {
+    poly1305.poly1305_update(&st, ct, ct_len)
+    let ct_rem: u32 = ct_len & 15
+    if ct_rem != 0 {
+      poly1305.poly1305_update(&st, @intFromPtr(&zeros), 16 - ct_rem)
+    }
+  }
+
+  var va: u64 = @as(u64, aad_len)
+  var vc: u64 = @as(u64, ct_len)
+  var i: u32 = 0
+  while i < 8 {
+    let idx: u32 = i
+    if idx < lens.len {
+      lens[idx] = @as(u8, (va >> (idx * 8)) & 0xFF)
+    }
+    let idx2: u32 = 8 + idx
+    if idx2 < lens.len {
+      lens[idx2] = @as(u8, (vc >> (idx * 8)) & 0xFF)
+    }
+    i = i + 1
+  }
+  poly1305.poly1305_update(&st, @intFromPtr(&lens), 16)
+  poly1305.poly1305_final(&st, tag_out)
+}
 
 // Returns 0 on success, non-zero on failure.
 export fn chacha20_poly1305_encrypt(
@@ -219,19 +270,18 @@ export fn chacha20_poly1305_encrypt(
   ciphertext: u64,
   tag: u64
 ): u32 {
-  // Refuse rather than truncate, and guard u32 addition against wraparound.
-  if aad_len > MAC_SCRATCH_SIZE or plaintext_len > MAC_SCRATCH_SIZE or aad_len + plaintext_len + 48 > MAC_SCRATCH_SIZE {
-    return 1
-  }
+  if key == 0 or nonce == 0 or tag == 0 { return 1 }
+  if plaintext_len > 0 and (plaintext == 0 or ciphertext == 0) { return 1 }
 
   // Counter starts at 1; block zero produced the Poly1305 key.
-  chacha20_xor(key, 1, nonce, plaintext, plaintext_len, ciphertext)
+  if plaintext_len > 0 {
+    chacha20_xor(key, 1, nonce, plaintext, plaintext_len, ciphertext)
+  }
 
-  var poly_key: [u8; 32] = undefined
+  var poly_key: [u8; 32] = [0; 32]
   derive_poly_key(key, nonce, @intFromPtr(&poly_key))
-
-  let n: u32 = build_mac_input(aad, aad_len, ciphertext, plaintext_len, @intFromPtr(&mac_scratch))
-  poly1305.poly1305_mac(tag, @intFromPtr(&poly_key), @intFromPtr(&mac_scratch), n)
+  compute_aead_tag(@intFromPtr(&poly_key), aad, aad_len, ciphertext, plaintext_len, tag)
+  wipe_bytes(@intFromPtr(&poly_key), 32)
   return 0
 }
 
@@ -246,24 +296,25 @@ export fn chacha20_poly1305_decrypt(
   tag: u64,
   plaintext: u64
 ): u32 {
-  if aad_len > MAC_SCRATCH_SIZE or ciphertext_len > MAC_SCRATCH_SIZE or aad_len + ciphertext_len + 48 > MAC_SCRATCH_SIZE {
-    return 1
-  }
+  if key == 0 or nonce == 0 or tag == 0 { return 1 }
+  if ciphertext_len > 0 and (ciphertext == 0 or plaintext == 0) { return 1 }
 
-  var poly_key: [u8; 32] = undefined
+  var poly_key: [u8; 32] = [0; 32]
   derive_poly_key(key, nonce, @intFromPtr(&poly_key))
 
-  let n: u32 = build_mac_input(aad, aad_len, ciphertext, ciphertext_len, @intFromPtr(&mac_scratch))
-  var expected: [u8; 16] = undefined
-  poly1305.poly1305_mac(@intFromPtr(&expected), @intFromPtr(&poly_key), @intFromPtr(&mac_scratch), n)
+  var expected: [u8; 16] = [0; 16]
+  compute_aead_tag(@intFromPtr(&poly_key), aad, aad_len, ciphertext, ciphertext_len, @intFromPtr(&expected))
+  wipe_bytes(@intFromPtr(&poly_key), 32)
 
-  // Verify before decrypting. Writing plaintext first and checking after
-  // hands unauthenticated bytes to the caller for the length of the call,
-  // which is the whole failure mode AEAD exists to prevent.
-  if poly1305.poly1305_verify(tag, @intFromPtr(&expected)) != 0 {
+  // Verify before decrypting.
+  let diff: u32 = poly1305.poly1305_verify(tag, @intFromPtr(&expected))
+  wipe_bytes(@intFromPtr(&expected), 16)
+  if diff != 0 {
     return 1
   }
 
-  chacha20_xor(key, 1, nonce, ciphertext, ciphertext_len, plaintext)
+  if ciphertext_len > 0 {
+    chacha20_xor(key, 1, nonce, ciphertext, ciphertext_len, plaintext)
+  }
   return 0
 }
