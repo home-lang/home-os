@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/filesystem.home" as filesystem
+import "../security/random.home" as random
 import "udp.home" as udp
 
 // DNS speaks over an ordinary UDP socket. This module used to call a
@@ -32,13 +33,17 @@ fn dns_query_server(server: u32, query: u64, query_len: u32): u32 {
   return 1
 }
 
-fn dns_read_reply(buffer: u64, max_len: u32): u32 {
+fn dns_read_reply(expected_server: u32, buffer: u64, max_len: u32): u32 {
   if dns_sock < 0 { return 0 }
   var from_ip: u32 = 0
   var from_port: u16 = 0
   let got: i32 = udp.udp_recvfrom(dns_sock, @ptrFromInt(buffer), max_len,
                                   &from_ip, &from_port)
   if got < 0 { return 0 }
+  // Verify reply came from the queried DNS server on port 53 (anti-spoofing).
+  if from_port != DNS_PORT or (expected_server != 0 and from_ip != expected_server) {
+    return 0
+  }
   return @as(u32, got)
 }
 
@@ -81,9 +86,11 @@ struct DnsHeader {
   arcount: u16   // Additional count
 }
 
-// DNS cache entry
+// DNS cache entry (stores full hostname to prevent 32-bit hash-collision poisoning)
 struct DnsCacheEntry {
   hostname_hash: u32,
+  hostname: [u8; 256],
+  hostname_len: u32,
   ip_address: u32,
   ttl: u32,
   timestamp: u32,
@@ -143,13 +150,8 @@ var dns_current_server: u32 = 0
 var dns_prng_state: u32 = 0xDEADBEEF
 
 fn dns_prng_next(): u32 {
-  // xorshift32 — fine for 0x20 case-bit randomization (not crypto).
-  var x: u32 = dns_prng_state
-  x = x ^ (x << 13)
-  x = x ^ (x >> 17)
-  x = x ^ (x << 5)
-  dns_prng_state = x
-  return x
+  // Use kernel CSPRNG for 0x20 case-bit and TXID randomization.
+  return random.random_get_u32()
 }
 
 fn dns_prng_seed(ts: u64) {
@@ -649,7 +651,26 @@ fn dns_hash_hostname(hostname: u64): u32 {
   return hash
 }
 
-// Check cache for hostname
+fn dns_hostname_eq(entry_idx: u32, hostname: u64): u32 {
+  if entry_idx >= dns_cache.len or hostname == 0 { return 0 }
+  var i: u32 = 0
+  let elen: u32 = dns_cache[entry_idx].hostname_len
+  while i < elen and i < 255 {
+    let idx: u32 = i
+    if idx >= dns_cache[entry_idx].hostname.len { return 0 }
+    var a: u8 = dns_cache[entry_idx].hostname[idx]
+    var b: u8 = unsafe { @as(*u8, @ptrFromInt(hostname + @as(u64, idx))).* }
+    if b == 0 { return 0 }
+    if a >= 'A' and a <= 'Z' { a = a + 32 }
+    if b >= 'A' and b <= 'Z' { b = b + 32 }
+    if a != b { return 0 }
+    i = i + 1
+  }
+  if unsafe { @as(*u8, @ptrFromInt(hostname + @as(u64, i))).* } != 0 { return 0 }
+  return 1
+}
+
+// Check cache for hostname (verifying exact hostname match, not hash alone)
 fn dns_cache_lookup(hostname: u64): u32 {
   var hash: u32 = dns_hash_hostname(hostname)
 
@@ -658,7 +679,7 @@ fn dns_cache_lookup(hostname: u64): u32 {
     let idx: u32 = i
     if idx < dns_cache.len {
       if dns_cache[idx].valid == 1 {
-        if dns_cache[idx].hostname_hash == hash {
+        if dns_cache[idx].hostname_hash == hash and dns_hostname_eq(idx, hostname) == 1 {
           // Check TTL
           if dns_current_time < dns_cache[idx].timestamp + dns_cache[idx].ttl {
             foundation.serial_write_string("[DNS] Cache hit for hash ")
@@ -680,6 +701,7 @@ fn dns_cache_lookup(hostname: u64): u32 {
 
 // Add entry to cache
 fn dns_cache_add(hostname: u64, ip: u32, ttl: u32) {
+  if hostname == 0 { return }
   var hash: u32 = dns_hash_hostname(hostname)
 
   // Find empty slot or oldest entry
@@ -704,6 +726,18 @@ fn dns_cache_add(hostname: u64, ip: u32, ttl: u32) {
 
   let s: u32 = slot
   if s < dns_cache.len {
+    var k: u32 = 0
+    while k < 255 {
+      let ki: u32 = k
+      let ch: u8 = unsafe { @as(*u8, @ptrFromInt(hostname + @as(u64, ki))).* }
+      if ki < dns_cache[s].hostname.len {
+        dns_cache[s].hostname[ki] = ch
+      }
+      if ch == 0 { break }
+      k = k + 1
+    }
+    if k < dns_cache[s].hostname.len { dns_cache[s].hostname[k] = 0 }
+    dns_cache[s].hostname_len = k
     dns_cache[s].hostname_hash = hash
     dns_cache[s].ip_address = ip
     dns_cache[s].ttl = ttl
@@ -772,15 +806,17 @@ fn dns_encode_hostname(hostname: u64, buffer: u64): u32 {
   // Null terminator
   @as(*u8, @ptrFromInt(dst)).* = 0
 
-  return total_len + 2  // Include length bytes and null terminator
+  // Return exact number of encoded bytes actually written (including trailing 0).
+  return @truncate(dst - buffer, u32) + 1
 }
 
 // Build DNS query packet
 fn dns_build_query(hostname: u64, query_type: u16, buffer: u64): u32 {
   var offset: u32 = 0
 
-  // DNS header (12 bytes)
-  dns_query_id = dns_query_id + 1
+  // DNS header (12 bytes): unpredictable 16-bit TXID from CSPRNG
+  dns_query_id = @truncate(random.random_get_u32() & 0xFFFF, u16)
+  if dns_query_id == 0 { dns_query_id = 1 }
 
   // ID (2 bytes)
   @as(*u8, @ptrFromInt(buffer + offset)).* = (dns_query_id >> 8 & 0xFF)
@@ -1042,9 +1078,9 @@ export fn dns_resolve(hostname: u64): u32 {
     // Send query via UDP
     dns_query_server(dns_server, @intFromPtr(&query), query_len)
 
-    // Wait for response (simplified - real implementation needs timeout)
+    // Wait for response from the queried server (port 53 + matching IP)
     var response: [u8; 512]
-    var response_len: u32 = dns_read_reply(@intFromPtr(&response), 512)
+    var response_len: u32 = dns_read_reply(dns_server, @intFromPtr(&response), 512)
 
     if response_len > 0 {
       var ip: u32 = dns_parse_response(@intFromPtr(&response), response_len, dns_query_id, @intFromPtr(&query), query_len)
@@ -1063,7 +1099,7 @@ export fn dns_resolve(hostname: u64): u32 {
   dns_query_server(dns_server_alt, @intFromPtr(&query), query_len)
 
   var alt_response: [u8; 512]
-  var alt_response_len: u32 = dns_read_reply(@intFromPtr(&alt_response), 512)
+  var alt_response_len: u32 = dns_read_reply(dns_server_alt, @intFromPtr(&alt_response), 512)
 
   if alt_response_len > 0 {
     var ip: u32 = dns_parse_response(@intFromPtr(&alt_response), alt_response_len, dns_query_id, @intFromPtr(&query), query_len)
@@ -1086,7 +1122,7 @@ export fn dns_resolve_ipv6(hostname: u64, result: u64): u32 {
   dns_query_server(dns_server, @intFromPtr(&query), query_len)
 
   var response: [u8; 512]
-  var response_len: u32 = dns_read_reply(@intFromPtr(&response), 512)
+  var response_len: u32 = dns_read_reply(dns_server, @intFromPtr(&response), 512)
 
   // Parse response (would need to handle 16-byte IPv6 addresses)
   // For now, return 0 to indicate not implemented

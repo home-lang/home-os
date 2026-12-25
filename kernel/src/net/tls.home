@@ -5,6 +5,7 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../crypto/aes.home" as aes
+import "../crypto/chacha20.home" as chacha20
 import "../crypto/rsa.home" as rsa
 import "../crypto/sha256.home" as sha256
 import "../security/audit.home" as audit
@@ -274,16 +275,18 @@ export fn tls_connect(host: u64, port: u16): u32 {
   if conn_idx == 0xFFFFFFFF {
     foundation.serial_write_string("[TLS] No free connection slots\n")
     tls_stats.handshakes_failed = tls_stats.handshakes_failed + 1
-    audit.audit_log_security(0, 0, TLS_AUDIT_HANDSHAKE_FAILED, 0x01)  // reason: no slots
+    audit.audit_log_security_code(0, 0, TLS_AUDIT_HANDSHAKE_FAILED, 0x01)  // reason: no slots
     return 0xFFFFFFFF
   }
 
   // Connect via TCP
   var socket_fd: u32 = tcp.tcp_connect(host, port)
   if socket_fd == 0xFFFFFFFF {
+    // Release reserved connection slot so failed connects never leak slots.
+    tls_connections[conn_idx].state = TLS_STATE_IDLE
     foundation.serial_write_string("[TLS] TCP connection failed\n")
     tls_stats.handshakes_failed = tls_stats.handshakes_failed + 1
-    audit.audit_log_security(0, 0, TLS_AUDIT_HANDSHAKE_FAILED, 0x02)  // reason: TCP failed
+    audit.audit_log_security_code(0, 0, TLS_AUDIT_HANDSHAKE_FAILED, 0x02)  // reason: TCP failed
     return 0xFFFFFFFF
   }
 
@@ -453,105 +456,133 @@ fn tls_send_client_hello(conn_idx: u32): u32 {
 // ENCRYPTION/DECRYPTION
 // ============================================================================
 
-fn tls_encrypt_record(conn_idx: u32, data: u64, data_len: u32, output: u64): u32 {
-  // TLS record encryption with PKCS#7-style block padding so that the
-  // final block is never padded with uninitialized stack memory.
-  // Padding length is (16 - (data_len % 16)); a full padding block is
-  // added even when data_len is already a multiple of 16, matching the
-  // TLS 1.2 block-cipher record format.
-  var plaintext: *u8 = @ptrFromInt(data)
-  var ciphertext: *u8 = @ptrFromInt(output)
-
-  // Compute padded length — always a positive multiple of 16
-  var pad_len: u32 = 16 - (data_len % 16)
-  var padded_len: u32 = data_len + pad_len
-
-  // Guard against buffer overflow in the encrypted output region.
-  // Our caller provides a 16389-byte buffer (MAX_RECORD_SIZE + 5), so
-  // limit the padded payload accordingly.
-  if padded_len > 16384 {
-    return 0
-  }
-
-  // Build padded plaintext in a stack buffer so padding bytes are
-  // deterministic (PKCS#7: each padding byte stores pad_len - 1 per TLS 1.2).
-  if data == 0 and data_len > 0 { return 0 }
-  var padded: [u8; 16384] = undefined
+// Build 12-byte RFC 7905 TLS AEAD nonce (static IV XOR 64-bit big-endian seq)
+// and 13-byte TLS AAD (seq_num[8] || type[1] || version[2] || length[2]).
+fn tls_build_aead_params(iv_ptr: u64, seq: u64, rec_type: u8, payload_len: u32, nonce_out: u64, aad_out: u64) {
   var i: u32 = 0
-  while i < data_len {
-    padded[i] = unsafe { @as(*u8, @ptrFromInt(data + @as(u64, i))).* }
+  while i < 12 {
+    var iv_b: u8 = 0
+    if iv_ptr != 0 {
+      iv_b = unsafe { @as(*u8, @ptrFromInt(iv_ptr + @as(u64, i))).* }
+    }
+    var seq_b: u8 = 0
+    if i >= 4 {
+      let shift: u32 = (11 - i) * 8
+      seq_b = @truncate((seq >> shift) & 0xFF, u8)
+    }
+    unsafe { @as(*u8, @ptrFromInt(nonce_out + @as(u64, i))).* = iv_b ^ seq_b }
     i = i + 1
   }
-  // Fill padding: all bytes = pad_len - 1 (TLS 1.2 convention)
-  var pad_byte: u8 = @intCast((pad_len - 1) & 0xFF)
-  while i < padded_len {
-    padded[i] = pad_byte
-    i = i + 1
+  var s: u32 = 0
+  while s < 8 {
+    let shift: u32 = (7 - s) * 8
+    unsafe { @as(*u8, @ptrFromInt(aad_out + @as(u64, s))).* = @truncate((seq >> shift) & 0xFF, u8) }
+    s = s + 1
   }
+  unsafe {
+    @as(*u8, @ptrFromInt(aad_out + 8)).* = rec_type
+    @as(*u8, @ptrFromInt(aad_out + 9)).* = @truncate((TLS_VERSION_1_2 >> 8) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(aad_out + 10)).* = @truncate(TLS_VERSION_1_2 & 0xFF, u8)
+    @as(*u8, @ptrFromInt(aad_out + 11)).* = @truncate((payload_len >> 8) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(aad_out + 12)).* = @truncate(payload_len & 0xFF, u8)
+  }
+}
+
+fn tls_encrypt_record(conn_idx: u32, data: u64, data_len: u32, output: u64): u32 {
+  // Authenticated ChaCha20-Poly1305 AEAD TLS record encryption (replaces unauthenticated AES-ECB).
+  if output == 0 { return 0 }
+  if data == 0 and data_len > 0 { return 0 }
+  if data_len > 16384 - 16 { return 0 }
+
+  let wire_len: u32 = data_len + 16  // ciphertext + 16-byte Poly1305 tag
+  var ciphertext: *u8 = @ptrFromInt(output)
 
   // TLS record header
   ciphertext[0] = TLS_RECORD_APPLICATION_DATA
   ciphertext[1] = (TLS_VERSION_1_2 >> 8)
   ciphertext[2] = (TLS_VERSION_1_2 & 0xFF)
+  ciphertext[3] = @truncate((wire_len >> 8) & 0xFF, u8)
+  ciphertext[4] = @truncate(wire_len & 0xFF, u8)
 
-  // Encrypt each 16-byte block using properly initialized AesContext
-  var aes_ctx: aes.AesContext = undefined
-  if aes.aes_set_key(&aes_ctx, @ptrFromInt(@intFromPtr(&tls_connections[conn_idx].keys.client_write_key[0])), 32) != 0 {
+  var nonce: [u8; 12] = [0; 12]
+  var aad: [u8; 13] = [0; 13]
+  tls_build_aead_params(
+    @intFromPtr(&tls_connections[conn_idx].keys.client_write_iv[0]),
+    tls_connections[conn_idx].send_seq,
+    TLS_RECORD_APPLICATION_DATA,
+    data_len,
+    @intFromPtr(&nonce),
+    @intFromPtr(&aad)
+  )
+
+  if chacha20.chacha20_poly1305_encrypt(
+    @intFromPtr(&tls_connections[conn_idx].keys.client_write_key[0]),
+    @intFromPtr(&nonce),
+    @intFromPtr(&aad),
+    13,
+    data,
+    data_len,
+    output + 5,
+    output + 5 + @as(u64, data_len)
+  ) != 0 {
     return 0
   }
-  i = 0
-  while i < padded_len {
-    aes.aes_encrypt_block(&aes_ctx, @ptrFromInt(@intFromPtr(&padded[0]) + @as(u64, i)), @ptrFromInt(output + 5 + @as(u64, i)))
-    i = i + 16
-  }
 
-  // Encrypted length in record header
-  ciphertext[3] = @intCast((padded_len >> 8) & 0xFF)
-  ciphertext[4] = @intCast(padded_len & 0xFF)
-
-  tls_stats.bytes_encrypted = tls_stats.bytes_encrypted + padded_len
+  tls_stats.bytes_encrypted = tls_stats.bytes_encrypted + wire_len
   tls_connections[conn_idx].send_seq = tls_connections[conn_idx].send_seq + 1
-
-  return padded_len + 5  // Header + encrypted (padded) data
+  return wire_len + 5
 }
 
 fn tls_decrypt_record(conn_idx: u32, data: u64, data_len: u32, output: u64, max_output: u32): u32 {
   var ciphertext: *u8 = @ptrFromInt(data)
 
-  // Need at least a 5-byte TLS record header before we can read the
-  // length fields safely.
-  if data_len < 5 or output == 0 {
+  // Need 5-byte TLS record header + 16-byte Poly1305 tag minimum.
+  if data_len < 21 or output == 0 {
     return 0
   }
 
-  // Verify record type
   if ciphertext[0] != TLS_RECORD_APPLICATION_DATA {
     foundation.serial_write_string("[TLS] Invalid record type\n")
     return 0
   }
 
-  // Extract encrypted length. Reject records whose wire length claims
-  // more data than received, exceeds caller buffer, or is not block-aligned.
-  var encrypted_len: u32 = (@as(u32, ciphertext[3]) << 8) | @as(u32, ciphertext[4])
-  if encrypted_len == 0 or encrypted_len > data_len - 5 or encrypted_len > max_output or (encrypted_len % 16) != 0 {
+  var wire_len: u32 = (@as(u32, ciphertext[3]) << 8) | @as(u32, ciphertext[4])
+  if wire_len < 16 or wire_len > data_len - 5 {
+    return 0
+  }
+  let plain_len: u32 = wire_len - 16
+  if plain_len > max_output {
     return 0
   }
 
-  // Decrypt with properly initialized AesContext
-  var aes_ctx: aes.AesContext = undefined
-  if aes.aes_set_key(&aes_ctx, @ptrFromInt(@intFromPtr(&tls_connections[conn_idx].keys.server_write_key[0])), 32) != 0 {
+  var nonce: [u8; 12] = [0; 12]
+  var aad: [u8; 13] = [0; 13]
+  tls_build_aead_params(
+    @intFromPtr(&tls_connections[conn_idx].keys.server_write_iv[0]),
+    tls_connections[conn_idx].recv_seq,
+    TLS_RECORD_APPLICATION_DATA,
+    plain_len,
+    @intFromPtr(&nonce),
+    @intFromPtr(&aad)
+  )
+
+  if chacha20.chacha20_poly1305_decrypt(
+    @intFromPtr(&tls_connections[conn_idx].keys.server_write_key[0]),
+    @intFromPtr(&nonce),
+    @intFromPtr(&aad),
+    13,
+    data + 5,
+    plain_len,
+    data + 5 + @as(u64, plain_len),
+    output
+  ) != 0 {
+    foundation.serial_write_string("[TLS] AEAD tag verification failed\n")
     return 0
   }
-  var i: u32 = 0
-  while i < encrypted_len {
-    aes.aes_decrypt_block(&aes_ctx, @ptrFromInt(data + 5 + @as(u64, i)), @ptrFromInt(output + @as(u64, i)))
-    i = i + 16
-  }
 
-  tls_stats.bytes_decrypted = tls_stats.bytes_decrypted + encrypted_len
+  tls_stats.bytes_decrypted = tls_stats.bytes_decrypted + plain_len
   tls_connections[conn_idx].recv_seq = tls_connections[conn_idx].recv_seq + 1
-
-  return encrypted_len
+  return plain_len
 }
 
 // ============================================================================
@@ -632,10 +663,10 @@ fn tls_send_alert(conn_idx: u32, level: u8, description: u8): u32 {
   tcp.tcp_send(tls_connections[conn_idx].socket_fd, @ptrFromInt(buffer), 7)
   tls_stats.alerts_sent = tls_stats.alerts_sent + 1
 
-  // Audit log fatal alerts (important security events)
+  // Audit log fatal alerts (numeric alert code, never dereferenced as string)
   if level == TLS_ALERT_FATAL {
-    audit.audit_log_security(0, 0, TLS_AUDIT_ALERT_SENT,
-                             (@as(u64, level) << 8) | @as(u64, description))
+    audit.audit_log_security_code(0, 0, TLS_AUDIT_ALERT_SENT,
+                                  (@as(u64, level) << 8) | @as(u64, description))
   }
 
   return 0
@@ -655,12 +686,17 @@ export fn tls_send(connection_id: u32, data: u64, length: u32): u32 {
     return 0
   }
 
-  // Encrypt data
-  var encrypted_buffer: [u8; 16389] = undefined  // MAX_RECORD_SIZE + 5
-  var encrypted_len: u32 = tls_encrypt_record(connection_id, data, length, @ptrFromInt(encrypted_buffer))
+  // Heap-allocate record scratch buffer to avoid 16 KiB kernel stack frames.
+  let encrypted_buffer: u64 = memory.kmalloc(16389)
+  if encrypted_buffer == 0 { return 0 }
+  var encrypted_len: u32 = tls_encrypt_record(connection_id, data, length, encrypted_buffer)
+  if encrypted_len == 0 {
+    memory.kfree(encrypted_buffer)
+    return 0
+  }
 
-  // Send encrypted data
-  var sent: u32 = tcp.tcp_send(tls_connections[connection_id].socket_fd, @ptrFromInt(encrypted_buffer), encrypted_len)
+  var sent: u32 = tcp.tcp_send(tls_connections[connection_id].socket_fd, encrypted_buffer, encrypted_len)
+  memory.kfree(encrypted_buffer)
 
   return if sent == encrypted_len then length else 0
 }
@@ -674,51 +710,33 @@ export fn tls_receive(connection_id: u32, buffer: u64, max_length: u32): u32 {
     return 0
   }
 
-  // Receive encrypted record
-  var encrypted_buffer: [u8; 16389] = undefined
-  var received: u32 = tcp.tcp_receive(tls_connections[connection_id].socket_fd, @ptrFromInt(encrypted_buffer), 16389)
+  let encrypted_buffer: u64 = memory.kmalloc(16389)
+  if encrypted_buffer == 0 { return 0 }
+  var received: u32 = tcp.tcp_receive(tls_connections[connection_id].socket_fd, encrypted_buffer, 16389)
 
   if received == 0 {
+    memory.kfree(encrypted_buffer)
     return 0
   }
 
-  // Decrypt data
-  var decrypted_len: u32 = tls_decrypt_record(connection_id, @ptrFromInt(encrypted_buffer), received, buffer, max_length)
+  var decrypted_len: u32 = tls_decrypt_record(connection_id, encrypted_buffer, received, buffer, max_length)
+  memory.kfree(encrypted_buffer)
 
   return decrypted_len
 }
 
+// STUB(S17): TLS ServerHello / X.509 Certificate / KeyExchange / Finished verification
+// Fail closed rather than fabricating a local random master_secret and marking
+// an unauthenticated peer connection as TLS_STATE_CONNECTED.
 export fn tls_complete_handshake(connection_id: u32): u32 {
   if connection_id >= MAX_TLS_CONNECTIONS {
     return 1
   }
-
-  // Simplified handshake completion
-  // In production: receive ServerHello, Certificate, ServerKeyExchange, ServerHelloDone
-  // Then send ClientKeyExchange, ChangeCipherSpec, Finished
-  // And receive ChangeCipherSpec, Finished
-
-  foundation.serial_write_string("[TLS] Completing handshake (simplified)...\n")
-
-  // Generate master secret (simplified)
-  tls_fill_random(@ptrFromInt(tls_connections[connection_id].session.master_secret), 48)
-
-  // Derive encryption keys
-  tls_derive_keys(connection_id)
-
-  // Mark connection as established
-  tls_connections[connection_id].state = TLS_STATE_CONNECTED
-
-  tls_stats.connections_established = tls_stats.connections_established + 1
-  tls_stats.handshakes_completed = tls_stats.handshakes_completed + 1
-
-  // Audit log successful handshake (security milestone)
-  audit.audit_log_security(0, 0, TLS_AUDIT_HANDSHAKE_COMPLETE,
-                           (@as(u64, connection_id) << 32) | @as(u64, tls_connections[connection_id].cipher_suite))
-
-  foundation.serial_write_string("[TLS] Handshake complete! Connection secured.\n")
-
-  return 0
+  tls_stats.handshakes_failed = tls_stats.handshakes_failed + 1
+  audit.audit_log_security_code(0, 0, TLS_AUDIT_HANDSHAKE_FAILED,
+                                (@as(u64, connection_id) << 32) | 0x03)
+  foundation.serial_write_string("[TLS] Handshake refused: peer certificate/key-exchange verification not yet wired\n")
+  return 1
 }
 
 // ============================================================================

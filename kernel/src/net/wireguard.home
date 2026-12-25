@@ -2,6 +2,7 @@
 // Modern, secure VPN implementation
 
 import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
 import "../crypto/chacha20.home" as chacha20
 import "../crypto/poly1305.home" as poly1305
 import "../crypto/curve25519.home" as curve25519
@@ -147,12 +148,12 @@ export fn wireguard_create_interface(name: u64, listen_port: u16): u32 {
   wg_interfaces[id].next_index = 1
 
   // Generate private key
-  wireguard_generate_private_key(@ptrFromInt(wg_interfaces[id].private_key))
+  wireguard_generate_private_key(@intFromPtr(&wg_interfaces[id].private_key))
 
   // Derive public key
   curve25519.curve25519_base(
-    @ptrFromInt(wg_interfaces[id].public_key),
-    @ptrFromInt(wg_interfaces[id].private_key)
+    @intFromPtr(&wg_interfaces[id].public_key),
+    @intFromPtr(&wg_interfaces[id].private_key)
   )
 
   // Create UDP socket
@@ -315,34 +316,77 @@ export fn wireguard_remove_peer(iface_id: u32, peer_id: u32) {
 // HANDSHAKE
 // ============================================================================
 
+fn wg_is_all_zero32(buf: u64): u32 {
+  var acc: u8 = 0
+  var i: u32 = 0
+  while i < 32 {
+    acc = acc | unsafe { @as(*u8, @ptrFromInt(buf + @as(u64, i))).* }
+    i = i + 1
+  }
+  if acc == 0 { return 1 }
+  return 0
+}
+
+// Mix DH shared secret into chaining_key using BLAKE2s KDF, yielding a 32-byte AEAD key.
+fn wg_mix_dh(chaining_key: u64, priv_key: u64, pub_key: u64, aead_key_out: u64): u32 {
+  var shared: [u8; 32] = [0; 32]
+  curve25519.curve25519(@intFromPtr(&shared), priv_key, pub_key)
+  if wg_is_all_zero32(@intFromPtr(&shared)) == 1 {
+    return 0  // Low-order point rejected
+  }
+  // KDF1: temp = HMAC/BLAKE2s(ck, shared); ck' = BLAKE2s(temp, 0x01); k = BLAKE2s(temp, ck' || 0x02)
+  var temp: [u8; 32] = [0; 32]
+  blake2s.blake2s_keyed(@intFromPtr(&temp), chaining_key, @intFromPtr(&shared), 32)
+  var one: [u8; 1] = [1]
+  blake2s.blake2s_keyed(chaining_key, @intFromPtr(&temp), @intFromPtr(&one), 1)
+  if aead_key_out != 0 {
+    var k2_in: [u8; 33] = [0; 33]
+    var i: u32 = 0
+    while i < 32 {
+      k2_in[i] = unsafe { @as(*u8, @ptrFromInt(chaining_key + @as(u64, i))).* }
+      i = i + 1
+    }
+    k2_in[32] = 2
+    blake2s.blake2s_keyed(aead_key_out, @intFromPtr(&temp), @intFromPtr(&k2_in), 33)
+  }
+  var wi: u32 = 0
+  while wi < 32 {
+    unsafe { @as(*volatile u8, @ptrFromInt(@intFromPtr(&shared) + @as(u64, wi))).* = 0 }
+    unsafe { @as(*volatile u8, @ptrFromInt(@intFromPtr(&temp) + @as(u64, wi))).* = 0 }
+    wi = wi + 1
+  }
+  return 1
+}
+
+fn wg_mix_hash(hash_ptr: u64, data: u64, len: u32) {
+  var tmp: [u8; 96] = [0; 96]
+  if len > 64 { return }
+  var i: u32 = 0
+  while i < 32 {
+    tmp[i] = unsafe { @as(*u8, @ptrFromInt(hash_ptr + @as(u64, i))).* }
+    i = i + 1
+  }
+  i = 0
+  while i < len {
+    tmp[32 + i] = unsafe { @as(*u8, @ptrFromInt(data + @as(u64, i))).* }
+    i = i + 1
+  }
+  blake2s.blake2s(hash_ptr, @intFromPtr(&tmp), 32 + len)
+}
+
 fn wireguard_initiate_handshake(iface_id: u32, peer_id: u32): u32 {
   if iface_id >= wg_interface_count { return 0 }
   if peer_id >= wg_interfaces[iface_id].peer_count { return 0 }
 
-  var iface: u64 = @ptrFromInt(wg_interfaces[iface_id])
-  var peer: u64 = @ptrFromInt(wg_interfaces[iface_id].peers[peer_id])
-
-  // Initialize handshake state
+  // Initialize Noise_IKpsk2 handshake state
   wireguard_handshake_init(iface_id, peer_id)
 
-  // Build handshake initiation message (zero-initialized to prevent stack leak over UDP)
-  var message: [u8; 148] = undefined
-  var z: u32 = 0
-  while z < 148 {
-    message[z] = 0
-    z = z + 1
-  }
+  var message: [u8; 148] = [0; 148]
   var pos: u32 = 0
 
-  // Message type
   message[pos] = WG_MSG_HANDSHAKE_INITIATION
   pos = pos + 1
-
-  // Reserved zeros
-  message[pos] = 0
-  message[pos + 1] = 0
-  message[pos + 2] = 0
-  pos = pos + 3
+  pos = pos + 3  // Reserved zeros
 
   // Sender index
   var sender_idx: u32 = wg_interfaces[iface_id].peers[peer_id].sender_index
@@ -352,62 +396,89 @@ fn wireguard_initiate_handshake(iface_id: u32, peer_id: u32): u32 {
   message[pos + 3] = (sender_idx >> 24) & 0xFF
   pos = pos + 4
 
-  // Generate ephemeral keypair
-  wireguard_generate_private_key(@ptrFromInt(wg_interfaces[iface_id].peers[peer_id].handshake.ephemeral_private))
-  curve25519.curve25519_base(
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].handshake.ephemeral_public),
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].handshake.ephemeral_private)
-  )
+  // Generate ephemeral keypair (e)
+  let e_priv: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.ephemeral_private)
+  let e_pub: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.ephemeral_public)
+  let ck: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.chaining_key)
+  let h_ptr: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.hash)
+  let s_priv: u64 = @intFromPtr(&wg_interfaces[iface_id].private_key)
+  let s_pub: u64 = @intFromPtr(&wg_interfaces[iface_id].public_key)
+  let r_pub: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].public_key)
 
-  // Unencrypted ephemeral (32 bytes)
+  wireguard_generate_private_key(e_priv)
+  curve25519.curve25519_base(e_pub, e_priv)
+
+  // Unencrypted ephemeral (32 bytes) + MixHash(e_pub) + MixKey(e_pub)
   var i: u32 = 0
   while i < 32 {
     message[pos + i] = wg_interfaces[iface_id].peers[peer_id].handshake.ephemeral_public[i]
     i = i + 1
   }
+  wg_mix_hash(h_ptr, e_pub, 32)
   pos = pos + 32
 
-  // Encrypted static (32 + 16 bytes)
-  // ... (AEAD encryption of our public key)
+  // es = DH(e_priv, r_pub), AEAD-encrypt our static public key (32 + 16 bytes)
+  var key1: [u8; 32] = [0; 32]
+  var zero_nonce: [u8; 12] = [0; 12]
+  if wg_mix_dh(ck, e_priv, r_pub, @intFromPtr(&key1)) == 0 { return 0 }
+  if chacha20.chacha20_poly1305_encrypt(
+    @intFromPtr(&key1), @intFromPtr(&zero_nonce),
+    h_ptr, 32,
+    s_pub, 32,
+    @intFromPtr(&message) + @as(u64, pos),
+    @intFromPtr(&message) + @as(u64, pos + 32)
+  ) != 0 { return 0 }
+  wg_mix_hash(h_ptr, @intFromPtr(&message) + @as(u64, pos), 48)
   pos = pos + 48
 
-  // Encrypted timestamp (12 + 16 bytes)
-  // ... (AEAD encryption of TAI64N timestamp)
+  // ss = DH(s_priv, r_pub), AEAD-encrypt TAI64N timestamp (12 + 16 bytes)
+  var key2: [u8; 32] = [0; 32]
+  if wg_mix_dh(ck, s_priv, r_pub, @intFromPtr(&key2)) == 0 { return 0 }
+  var tai64n: [u8; 12] = [0; 12]
+  let ticks: u64 = foundation.get_tick_count()
+  tai64n[4] = @truncate((ticks >> 24) & 0xFF, u8)
+  tai64n[5] = @truncate((ticks >> 16) & 0xFF, u8)
+  tai64n[6] = @truncate((ticks >> 8) & 0xFF, u8)
+  tai64n[7] = @truncate(ticks & 0xFF, u8)
+  if chacha20.chacha20_poly1305_encrypt(
+    @intFromPtr(&key2), @intFromPtr(&zero_nonce),
+    h_ptr, 32,
+    @intFromPtr(&tai64n), 12,
+    @intFromPtr(&message) + @as(u64, pos),
+    @intFromPtr(&message) + @as(u64, pos + 12)
+  ) != 0 { return 0 }
+  wg_mix_hash(h_ptr, @intFromPtr(&message) + @as(u64, pos), 28)
   pos = pos + 28
 
-  // MAC1 (16 bytes)
-  // ... (keyed BLAKE2s)
-  pos = pos + 16
+  // MAC1 (16-byte keyed BLAKE2s over message[0..116]); MAC2 left zero when no cookie
+  var mac1_full: [u8; 32] = [0; 32]
+  blake2s.blake2s_keyed(@intFromPtr(&mac1_full), r_pub, @intFromPtr(&message), pos)
+  i = 0
+  while i < 16 {
+    message[pos + i] = mac1_full[i]
+    i = i + 1
+  }
+  pos = pos + 32
 
-  // MAC2 (16 bytes - only if under load)
-  // ... (keyed BLAKE2s with cookie)
-  pos = pos + 16
-
-  // Send message
   udp.udp_socket_sendto(
     wg_interfaces[iface_id].socket_fd,
-    @ptrFromInt(message),
+    @intFromPtr(&message),
     pos,
     wg_interfaces[iface_id].peers[peer_id].endpoint_ip,
     wg_interfaces[iface_id].peers[peer_id].endpoint_port
   )
 
   wg_interfaces[iface_id].peers[peer_id].last_sent = foundation.get_tick_count()
-
   foundation.serial_write_string("[WireGuard] Handshake initiation sent\n")
-
   return 1
 }
 
 fn wireguard_handshake_init(iface_id: u32, peer_id: u32) {
-  // Initialize Noise protocol state
+  let h_ptr: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.hash)
+  let ck_ptr: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.chaining_key)
 
   // Hash = HASH(CONSTRUCTION)
-  blake2s.blake2s(
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].handshake.hash),
-    @ptrFromInt(WG_CONSTRUCTION),
-    37
-  )
+  blake2s.blake2s(h_ptr, @intFromPtr(&WG_CONSTRUCTION), 37)
 
   // Chaining_Key = HASH(CONSTRUCTION)
   var i: u32 = 0
@@ -418,89 +489,73 @@ fn wireguard_handshake_init(iface_id: u32, peer_id: u32) {
   }
 
   // Hash = HASH(Hash || IDENTIFIER)
-  var temp: [u8; 66] = undefined
-  i = 0
-  while i < 32 {
-    temp[i] = wg_interfaces[iface_id].peers[peer_id].handshake.hash[i]
-    i = i + 1
-  }
-  i = 0
-  while i < 34 {
-    temp[32 + i] = WG_IDENTIFIER[i]
-    i = i + 1
-  }
-  blake2s.blake2s(
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].handshake.hash),
-    @ptrFromInt(temp),
-    66
-  )
-
+  wg_mix_hash(h_ptr, @intFromPtr(&WG_IDENTIFIER), 34)
   // Hash = HASH(Hash || S_pub_r)
-  i = 0
-  while i < 32 {
-    temp[i] = wg_interfaces[iface_id].peers[peer_id].handshake.hash[i]
-    i = i + 1
-  }
-  i = 0
-  while i < 32 {
-    temp[32 + i] = wg_interfaces[iface_id].peers[peer_id].public_key[i]
-    i = i + 1
-  }
-  blake2s.blake2s(
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].handshake.hash),
-    @ptrFromInt(temp),
-    64
-  )
+  wg_mix_hash(h_ptr, @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].public_key), 32)
 }
 
 fn wireguard_process_handshake_response(iface_id: u32, message: u64, length: u32) {
   if length < 92 { return }
 
-  // Parse response
   var sender_index: u32 = unsafe { @as(*volatile u32, @ptrFromInt(message + 4)).* }
   var receiver_index: u32 = unsafe { @as(*volatile u32, @ptrFromInt(message + 8)).* }
 
-  // Find peer by receiver_index
   var peer_id: u32 = wireguard_find_peer_by_index(iface_id, receiver_index)
   if peer_id == 0xFFFFFFFF { return }
 
+  let re_pub: u64 = message + 12   // 32-byte responder ephemeral public key
+  let enc_empty: u64 = message + 44 // 16-byte AEAD tag over empty plaintext
+  let e_priv: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.ephemeral_private)
+  let s_priv: u64 = @intFromPtr(&wg_interfaces[iface_id].private_key)
+  let ck: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.chaining_key)
+  let h_ptr: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.hash)
+
+  // MixHash(re_pub), ee = DH(e_priv, re_pub), se = DH(s_priv, re_pub)
+  wg_mix_hash(h_ptr, re_pub, 32)
+  if wg_mix_dh(ck, e_priv, re_pub, 0) == 0 { return }
+  var tau_key: [u8; 32] = [0; 32]
+  if wg_mix_dh(ck, s_priv, re_pub, @intFromPtr(&tau_key)) == 0 { return }
+
+  // Authenticate the empty AEAD payload in the response before deriving keys.
+  var zero_nonce: [u8; 12] = [0; 12]
+  if chacha20.chacha20_poly1305_decrypt(
+    @intFromPtr(&tau_key), @intFromPtr(&zero_nonce),
+    h_ptr, 32,
+    enc_empty, 0,
+    enc_empty,
+    enc_empty
+  ) != 0 {
+    foundation.serial_write_string("[WireGuard] Handshake response AEAD authentication failed\n")
+    return
+  }
+
   wg_interfaces[iface_id].peers[peer_id].receiver_index = sender_index
-
-  // Process encrypted ephemeral
-  // ... (decrypt and verify)
-
-  // Derive session keys
   wireguard_derive_keys(iface_id, peer_id)
 
   wg_interfaces[iface_id].peers[peer_id].last_handshake = foundation.get_tick_count()
   wg_interfaces[iface_id].peers[peer_id].last_received = foundation.get_tick_count()
-
   foundation.serial_write_string("[WireGuard] Handshake complete\n")
 }
 
 fn wireguard_derive_keys(iface_id: u32, peer_id: u32) {
-  // Derive sending and receiving keys from handshake state
-  // Using HKDF with the chaining key
+  let ck: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].handshake.chaining_key)
+  let send_k: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].sending_key)
+  let recv_k: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].receiving_key)
 
-  var temp: [u8; 64] = undefined
+  var temp: [u8; 32] = [0; 32]
+  var zero_in: [u8; 1] = [0]
+  blake2s.blake2s_keyed(@intFromPtr(&temp), ck, @intFromPtr(&zero_in), 0)
+  var one: [u8; 1] = [1]
+  blake2s.blake2s_keyed(send_k, @intFromPtr(&temp), @intFromPtr(&one), 1)
+  var k2_in: [u8; 33] = [0; 33]
+  var i: u32 = 0
+  while i < 32 {
+    k2_in[i] = wg_interfaces[iface_id].peers[peer_id].sending_key[i]
+    i = i + 1
+  }
+  k2_in[32] = 2
+  blake2s.blake2s_keyed(recv_k, @intFromPtr(&temp), @intFromPtr(&k2_in), 33)
 
-  // Derive sending key
-  blake2s.blake2s_keyed(
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].sending_key),
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].handshake.chaining_key),
-    @ptrFromInt("sending"),
-    7
-  )
-
-  // Derive receiving key
-  blake2s.blake2s_keyed(
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].receiving_key),
-    @ptrFromInt(wg_interfaces[iface_id].peers[peer_id].handshake.chaining_key),
-    @ptrFromInt("receiving"),
-    9
-  )
-
-  // Reset nonces
   wg_interfaces[iface_id].peers[peer_id].sending_nonce = 0
   wg_interfaces[iface_id].peers[peer_id].receiving_nonce = 0
 }
@@ -541,46 +596,46 @@ export fn wireguard_send(iface_id: u32, data: u64, length: u32, dest_ip: u32): u
     return 0  // Data will be queued and sent after handshake
   }
 
-  // Build transport data message
-  var message: [u8; 65536] = undefined
+  // Heap-allocate transport packet buffer instead of 64 KiB on kernel stack.
+  let message_buf: u64 = memory.kmalloc(65536)
+  if message_buf == 0 { return 0 }
   var pos: u32 = 0
 
-  // Message type
-  message[pos] = WG_MSG_TRANSPORT_DATA
-  pos = pos + 1
+  unsafe {
+    @as(*u8, @ptrFromInt(message_buf + 0)).* = WG_MSG_TRANSPORT_DATA
+    @as(*u8, @ptrFromInt(message_buf + 1)).* = 0
+    @as(*u8, @ptrFromInt(message_buf + 2)).* = 0
+    @as(*u8, @ptrFromInt(message_buf + 3)).* = 0
+  }
+  pos = 4
 
-  // Reserved zeros
-  message[pos] = 0
-  message[pos + 1] = 0
-  message[pos + 2] = 0
-  pos = pos + 3
-
-  // Receiver index
   var recv_idx: u32 = wg_interfaces[iface_id].peers[peer_id].receiver_index
-  message[pos] = recv_idx & 0xFF
-  message[pos + 1] = (recv_idx >> 8) & 0xFF
-  message[pos + 2] = (recv_idx >> 16) & 0xFF
-  message[pos + 3] = (recv_idx >> 24) & 0xFF
-  pos = pos + 4
-
-  // Counter (nonce)
-  message[pos] = nonce & 0xFF
-  message[pos + 1] = (nonce >> 8) & 0xFF
-  message[pos + 2] = (nonce >> 16) & 0xFF
-  message[pos + 3] = (nonce >> 24) & 0xFF
-  message[pos + 4] = (nonce >> 32) & 0xFF
-  message[pos + 5] = (nonce >> 40) & 0xFF
-  message[pos + 6] = (nonce >> 48) & 0xFF
-  message[pos + 7] = (nonce >> 56) & 0xFF
-  pos = pos + 8
+  unsafe {
+    @as(*u8, @ptrFromInt(message_buf + 4)).* = @truncate(recv_idx & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 5)).* = @truncate((recv_idx >> 8) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 6)).* = @truncate((recv_idx >> 16) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 7)).* = @truncate((recv_idx >> 24) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 8)).* = @truncate(nonce & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 9)).* = @truncate((nonce >> 8) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 10)).* = @truncate((nonce >> 16) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 11)).* = @truncate((nonce >> 24) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 12)).* = @truncate((nonce >> 32) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 13)).* = @truncate((nonce >> 40) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 14)).* = @truncate((nonce >> 48) & 0xFF, u8)
+    @as(*u8, @ptrFromInt(message_buf + 15)).* = @truncate((nonce >> 56) & 0xFF, u8)
+  }
+  pos = 16
 
   // Encrypt data with ChaCha20-Poly1305
   var encrypted_len: u32 = wireguard_encrypt(
     iface_id, peer_id,
-    @intFromPtr(&message) + @as(u64, pos),
+    message_buf + @as(u64, pos),
     data, length
   )
-  if encrypted_len == 0 { return 0 }
+  if encrypted_len == 0 {
+    memory.kfree(message_buf)
+    return 0
+  }
   pos = pos + encrypted_len
 
   // Increment nonce only after successful encryption
@@ -589,11 +644,12 @@ export fn wireguard_send(iface_id: u32, data: u64, length: u32, dest_ip: u32): u
   // Send
   udp.udp_socket_sendto(
     wg_interfaces[iface_id].socket_fd,
-    @intFromPtr(&message),
+    message_buf,
     pos,
     wg_interfaces[iface_id].peers[peer_id].endpoint_ip,
     wg_interfaces[iface_id].peers[peer_id].endpoint_port
   )
+  memory.kfree(message_buf)
 
   wg_interfaces[iface_id].peers[peer_id].tx_bytes =
     wg_interfaces[iface_id].peers[peer_id].tx_bytes + length
@@ -606,33 +662,37 @@ export fn wireguard_recv(iface_id: u32, buffer: u64, max_len: u32): u32 {
   if iface_id >= wg_interface_count { return 0 }
   if buffer == 0 and max_len > 0 { return 0 }
 
-  // Receive UDP packet
-  var packet: [u8; 65536] = undefined
+  // Heap-allocate UDP receive buffer instead of 64 KiB on kernel stack.
+  let packet_buf: u64 = memory.kmalloc(65536)
+  if packet_buf == 0 { return 0 }
   var src_ip: u32 = 0
   var src_port: u16 = 0
   var received: u32 = udp.udp_socket_recvfrom(
     wg_interfaces[iface_id].socket_fd,
-    @intFromPtr(&packet),
+    packet_buf,
     65536,
     @intFromPtr(&src_ip),
     @intFromPtr(&src_port)
   )
 
-  if received == 0 or received > 65536 { return 0 }
-
-  var msg_type: u8 = packet[0]
-
-  if msg_type == WG_MSG_HANDSHAKE_INITIATION {
-    wireguard_process_handshake_initiation(iface_id, @intFromPtr(&packet), received, src_ip, src_port)
+  if received == 0 or received > 65536 {
+    memory.kfree(packet_buf)
     return 0
-  } else if msg_type == WG_MSG_HANDSHAKE_RESPONSE {
-    wireguard_process_handshake_response(iface_id, @intFromPtr(&packet), received)
-    return 0
-  } else if msg_type == WG_MSG_TRANSPORT_DATA {
-    return wireguard_process_transport_data(iface_id, @intFromPtr(&packet), received, buffer, max_len)
   }
 
-  return 0
+  var msg_type: u8 = unsafe { @as(*u8, @ptrFromInt(packet_buf)).* }
+  var result: u32 = 0
+
+  if msg_type == WG_MSG_HANDSHAKE_INITIATION {
+    wireguard_process_handshake_initiation(iface_id, packet_buf, received, src_ip, src_port)
+  } else if msg_type == WG_MSG_HANDSHAKE_RESPONSE {
+    wireguard_process_handshake_response(iface_id, packet_buf, received)
+  } else if msg_type == WG_MSG_TRANSPORT_DATA {
+    result = wireguard_process_transport_data(iface_id, packet_buf, received, buffer, max_len)
+  }
+
+  memory.kfree(packet_buf)
+  return result
 }
 
 fn wireguard_process_handshake_initiation(iface_id: u32, message: u64, length: u32,

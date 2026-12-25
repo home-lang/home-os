@@ -4,6 +4,8 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../drivers/e1000.home" as e1000
+import "../security/random.home" as random
+import "../crypto/sha256.home" as sha256
 import "arp.home" as arp
 
 // ============================================================================
@@ -187,6 +189,7 @@ struct TcpConnection {
   // Flags
   keepalive_enabled: u32,
   nagle_enabled: u32,
+  accepted: u32,
 
   // Statistics
   bytes_sent: u64,
@@ -258,16 +261,52 @@ fn get_timestamp(): u64 {
   return foundation.get_ticks()
 }
 
+var isn_secret: [u8; 32] = [0; 32]
+var isn_secret_ready: u32 = 0
+
+fn ensure_isn_secret() {
+  if isn_secret_ready == 0 {
+    random.random_get_bytes(@intFromPtr(&isn_secret), 32)
+    isn_secret_ready = 1
+  }
+}
+
+// RFC 6528 keyed-hash ISN: M + F(secret, local_port, remote_ip, remote_port, counter)
 fn generate_isn(): u32 {
-  // RFC 6528: ISN should be unpredictable per-connection.
-  // Mix timestamp with local state for better entropy.
+  ensure_isn_secret()
   var timestamp: u64 = get_timestamp()
-  var k: u32 = @truncate(timestamp & 0xFFFFFFFF, u32)
-  k = k ^ @as(u32, tcp_port_counter)
-  k = k * 2654435761
-  k = k ^ @truncate((timestamp >> 32) & 0xFFFFFFFF, u32)
-  k = k * 2246822519
-  return k
+  var nonce: u32 = random.random_get_u32()
+  var msg: [u8; 48] = [0; 48]
+  var i: u32 = 0
+  while i < 32 {
+    let idx: u32 = i
+    if idx < msg.len and idx < isn_secret.len {
+      msg[idx] = isn_secret[idx]
+    }
+    i = i + 1
+  }
+  msg[32] = @truncate(timestamp & 0xFF, u8)
+  msg[33] = @truncate((timestamp >> 8) & 0xFF, u8)
+  msg[34] = @truncate((timestamp >> 16) & 0xFF, u8)
+  msg[35] = @truncate((timestamp >> 24) & 0xFF, u8)
+  msg[36] = @truncate((timestamp >> 32) & 0xFF, u8)
+  msg[37] = @truncate((timestamp >> 40) & 0xFF, u8)
+  msg[38] = @truncate((timestamp >> 48) & 0xFF, u8)
+  msg[39] = @truncate((timestamp >> 56) & 0xFF, u8)
+  msg[40] = @truncate(tcp_port_counter & 0xFF, u8)
+  msg[41] = @truncate((tcp_port_counter >> 8) & 0xFF, u8)
+  msg[42] = @truncate(nonce & 0xFF, u8)
+  msg[43] = @truncate((nonce >> 8) & 0xFF, u8)
+  msg[44] = @truncate((nonce >> 16) & 0xFF, u8)
+  msg[45] = @truncate((nonce >> 24) & 0xFF, u8)
+
+  var digest: [u8; 32] = [0; 32]
+  sha256.sha256_hash(@ptrFromInt(@intFromPtr(&msg)), 48, @ptrFromInt(@intFromPtr(&digest)))
+  let h: u32 = (@as(u32, digest[0]) << 24) |
+               (@as(u32, digest[1]) << 16) |
+               (@as(u32, digest[2]) << 8) |
+               @as(u32, digest[3])
+  return h + @truncate(timestamp & 0xFFFFFFFF, u32)
 }
 
 // Worst case: every active connection occupies a distinct port. With
@@ -574,28 +613,27 @@ fn free_connection(conn_idx: u32) {
 // PACKET BUILDING AND SENDING
 // ============================================================================
 
-fn build_tcp_packet(conn_idx: u32, flags: u8, data: u64, data_len: u32, packet: u64): u32 {
-  // Bounds-check the connection index and packet pointer up front so malformed
-  // callers can't walk off the end of the connection tables or null buffer.
+fn build_tcp_packet(conn_idx: u32, flags: u8, data: u64, data_len: u32, packet: u64, packet_cap: u32): u32 {
+  // Bounds-check the connection index, packet pointer, and buffer capacity up front.
   if conn_idx >= MAX_TCP_CONNECTIONS or conn_idx >= tcp_connections.len { return 0 }
   if packet == 0 { return 0 }
+  var hdr_tcp_len: u32 = 20
+  if (flags & TCP_SYN) != 0 { hdr_tcp_len = 24 }
+  if data_len > 65535 or 14 + 20 + hdr_tcp_len + data_len > packet_cap { return 0 }
   var offset: u32 = 0
 
   // Ethernet header (14 bytes)
-  // Resolve destination MAC via ARP cache; fall back to broadcast if unknown.
+  // Resolve destination MAC safely by copying under arp_lock; fall back to broadcast if unknown.
   var dst_ip: u32 = tcp_connections[conn_idx].remote_ip
-  var mac_ptr: u64 = arp.arp_lookup(dst_ip)
+  var dst_mac: [u8; 6] = [0xFF; 6]
+  let _ = arp.arp_lookup(dst_ip, @intFromPtr(&dst_mac))
   var i: u32 = 0
-  if mac_ptr != 0 {
-    while i < 6 {
-      tcp_write_u8(packet, offset + i, tcp_read_u8(mac_ptr, i))
-      i = i + 1
+  while i < 6 {
+    let mi: u32 = i
+    if mi < dst_mac.len {
+      tcp_write_u8(packet, offset + mi, dst_mac[mi])
     }
-  } else {
-    while i < 6 {
-      tcp_write_u8(packet, offset + i, 0xFF)
-      i = i + 1
-    }
+    i = i + 1
   }
   offset = offset + 6
 
@@ -756,7 +794,7 @@ fn send_tcp_segment(conn_idx: u32, flags: u8, data: u64, data_len: u32): u32 {
   }
 
   var packet: [u8; 1600] = [0; 1600]
-  var pkt_len: u32 = build_tcp_packet(conn_idx, flags, data, data_len, @ptrFromInt(&packet))
+  var pkt_len: u32 = build_tcp_packet(conn_idx, flags, data, data_len, @ptrFromInt(&packet), 1600)
   if pkt_len == 0 or pkt_len > 1600 { return 1 }
 
   // e1000_send_packet returns 0 on success. This read it as a boolean and
@@ -1251,8 +1289,9 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
 
   tcp_connections[ci].segments_received = tcp_connections[ci].segments_received + 1
 
-  // Parse options if present
-  if data_offset > 20 {
+  // Parse MSS / window-scale options ONLY on SYN segments (RFC 793 / RFC 7323)
+  // so an attacker cannot rewrite snd_mss/snd_scale on established connections.
+  if data_offset > 20 and (flags & TCP_SYN) != 0 {
     parse_tcp_options(ci, tcp_data + 20, data_offset - 20)
   }
 
@@ -1261,16 +1300,44 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
   if scale > 14 { scale = 14 }
   tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
 
-  // Handle RST
+  // State machine
+  var state: u32 = tcp_connections[ci].state
+
+  // RFC 5961 §3.2 RST validation: never blindly tear down a connection on an
+  // arbitrary RST.
   if (flags & TCP_RST) != 0 {
-    tcp_connections[ci].state = TCP_STATE_CLOSED
-    free_connection(ci)
-    tcp_stats.resets_received = tcp_stats.resets_received + 1
+    if state == TCP_STATE_SYN_SENT {
+      // In SYN-SENT, RST is acceptable only if ACK matches our SND.NXT.
+      if (flags & TCP_ACK) == 0 or ack_num != tcp_connections[ci].snd_nxt {
+        return
+      }
+      tcp_connections[ci].state = TCP_STATE_CLOSED
+      free_connection(ci)
+      tcp_stats.resets_received = tcp_stats.resets_received + 1
+      return
+    }
+    // Synchronized states: exact RCV.NXT resets immediately; in-window sends challenge ACK; out-of-window drops.
+    if seq_num == tcp_connections[ci].rcv_nxt {
+      tcp_connections[ci].state = TCP_STATE_CLOSED
+      free_connection(ci)
+      tcp_stats.resets_received = tcp_stats.resets_received + 1
+      return
+    }
+    let wnd_end: u32 = tcp_connections[ci].rcv_nxt + tcp_connections[ci].rcv_wnd
+    if seq_before(tcp_connections[ci].rcv_nxt, seq_num) != 0 and seq_before(seq_num, wnd_end) != 0 {
+      send_tcp_segment(ci, TCP_ACK, 0, 0)
+    }
     return
   }
 
-  // State machine
-  var state: u32 = tcp_connections[ci].state
+  // RFC 5961 §4.2: a SYN in a synchronized state triggers a challenge ACK and is dropped.
+  if (flags & TCP_SYN) != 0 and
+     state != TCP_STATE_LISTEN and
+     state != TCP_STATE_SYN_SENT and
+     state != TCP_STATE_SYN_RECEIVED {
+    send_tcp_segment(ci, TCP_ACK, 0, 0)
+    return
+  }
 
   // A listening socket is never the connection a segment resolves to: an
   // inbound SYN gets a connection of its own above, and every later segment
@@ -1352,9 +1419,8 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       schedule_delayed_ack(ci)
     }
 
-    // Handle FIN — FIN always forces an immediate ACK and flushes any
-    // pending delayed ACK so the peer sees a coherent ack_num.
-    if (flags & TCP_FIN) != 0 {
+    // Handle FIN only when its sequence number matches RCV.NXT (RFC 5961 / RFC 793).
+    if (flags & TCP_FIN) != 0 and (seq_num + data_len) == tcp_connections[ci].rcv_nxt {
       tcp_connections[ci].rcv_nxt = tcp_connections[ci].rcv_nxt + 1
       tcp_connections[ci].delayed_ack_timer = 0
       tcp_connections[ci].delayed_ack_segs = 0
@@ -1366,7 +1432,7 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       process_ack(ci, ack_num)
       tcp_connections[ci].state = TCP_STATE_FIN_WAIT_2
     }
-    if (flags & TCP_FIN) != 0 {
+    if (flags & TCP_FIN) != 0 and seq_num == tcp_connections[ci].rcv_nxt {
       tcp_connections[ci].rcv_nxt = tcp_connections[ci].rcv_nxt + 1
       send_tcp_segment(ci, TCP_ACK, 0, 0)
       if tcp_connections[ci].state == TCP_STATE_FIN_WAIT_2 {
@@ -1377,7 +1443,7 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       }
     }
   } else if state == TCP_STATE_FIN_WAIT_2 {
-    if (flags & TCP_FIN) != 0 {
+    if (flags & TCP_FIN) != 0 and seq_num == tcp_connections[ci].rcv_nxt {
       tcp_connections[ci].rcv_nxt = tcp_connections[ci].rcv_nxt + 1
       send_tcp_segment(ci, TCP_ACK, 0, 0)
       tcp_connections[ci].state = TCP_STATE_TIME_WAIT
@@ -1597,6 +1663,7 @@ export fn tcp_accept(listen_id: u32, out: *TCPConnectionInfo): u32 {
     if idx < tcp_connections.len {
       if idx != listen_id and
          tcp_connections[idx].state == TCP_STATE_ESTABLISHED and
+         tcp_connections[idx].accepted == 0 and
          tcp_connections[idx].local_port == listen_port {
         accepted_idx = idx
         break
@@ -1607,6 +1674,8 @@ export fn tcp_accept(listen_id: u32, out: *TCPConnectionInfo): u32 {
   let ai: u32 = accepted_idx
   if ai >= MAX_TCP_CONNECTIONS or ai >= tcp_connections.len { return 0xFFFFFFFF }
 
+  // Mark accepted so subsequent tcp_accept() calls never return this connection again.
+  tcp_connections[ai].accepted = 1
   out.handle = ai
   out.remote_addr = tcp_connections[ai].remote_ip
   out.remote_port = tcp_connections[ai].remote_port
@@ -1880,25 +1949,35 @@ export fn tcp_get_state(conn_id: u32): u32 {
 }
 
 export fn tcp_poll() {
-  // Process incoming packets
+  // Process incoming packets with full IPv4 header + fragment + checksum validation
+  // and dispatch through tcp_input() so TCP pseudo-header checksum is always checked.
   var packet: [u8; 2048] = [0; 2048]
   var len: u32 = e1000.e1000_receive_packet(@ptrFromInt(&packet), 2048)
 
-  if len >= 34 and len <= 2048 and 29 < packet.len {
+  if len >= 34 and len <= 2048 and 33 < packet.len {
     // Check if IPv4
     if packet[12] == 0x08 and packet[13] == 0x00 {
-      // Check if TCP
-      if packet[23] == IP_PROTO_TCP {
-        var src_ip: u32 = (@as(u32, packet[26]) << 24) |
-                          (@as(u32, packet[27]) << 16) |
-                          (@as(u32, packet[28]) << 8) |
-                          @as(u32, packet[29])
-        var ip_hdr_len: u32 = @as(u32, packet[14] & 0x0F) * 4
-        if ip_hdr_len >= 20 {
-          var tcp_start: u32 = 14 + ip_hdr_len
-          if tcp_start + 20 <= len {
-            var tcp_len: u32 = len - tcp_start
-            handle_tcp_packet(src_ip, @ptrFromInt(&packet) + @as(u64, tcp_start), tcp_len)
+      let version: u8 = packet[14] >> 4
+      let ip_hdr_len: u32 = @as(u32, packet[14] & 0x0F) * 4
+      let ip_total_len: u32 = (@as(u32, packet[16]) << 8) | @as(u32, packet[17])
+      let frag_field: u16 = (@as(u16, packet[20]) << 8) | @as(u16, packet[21])
+      if version == 4 and ip_hdr_len >= 20 and ip_total_len >= ip_hdr_len and
+         14 + ip_total_len <= len and (frag_field & 0x3FFF) == 0 and
+         packet[23] == IP_PROTO_TCP {
+        let ip_base: u64 = @intFromPtr(&packet) + 14
+        if ip_checksum(ip_base, ip_hdr_len) == 0 {
+          var src_ip: u32 = (@as(u32, packet[26]) << 24) |
+                            (@as(u32, packet[27]) << 16) |
+                            (@as(u32, packet[28]) << 8) |
+                            @as(u32, packet[29])
+          var dst_ip: u32 = (@as(u32, packet[30]) << 24) |
+                            (@as(u32, packet[31]) << 16) |
+                            (@as(u32, packet[32]) << 8) |
+                            @as(u32, packet[33])
+          let tcp_start: u32 = 14 + ip_hdr_len
+          let tcp_len: u32 = ip_total_len - ip_hdr_len
+          if tcp_len >= 20 and tcp_start + tcp_len <= len {
+            tcp_input(src_ip, dst_ip, @ptrFromInt(@intFromPtr(&packet) + @as(u64, tcp_start)), tcp_len)
           }
         }
       }
