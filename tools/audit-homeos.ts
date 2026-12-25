@@ -1,0 +1,151 @@
+// HomeOS host repository audit tool written in Sound TypeScript (`home.sound`).
+//
+// Validates:
+//   1. Root `pantry.jsonc` declares required build/gate scripts and registry env.
+//   2. `docs/MASTER_PLAN.md` Appendix A paths all exist on disk.
+//   3. Zero forbidden `.zig` files exist under `kernel/`, `apps/`, `libs/`, `userland/`.
+//   4. Ratchet floor files (`mvk-floor.txt`, `typecheck-floor.txt`, `verify-floor.txt`) parse cleanly.
+//
+// Typecheck strictly with Home Sound Mode:
+//   home tsc --noEmit --home-sound --strict tools/audit-homeos.ts
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+interface AuditIssue {
+  readonly code: string;
+  readonly message: string;
+}
+
+interface AuditReport {
+  readonly ok: boolean;
+  readonly appendixAFiles: number;
+  readonly kernelHomeFiles: number;
+  readonly userlandHomeFiles: number;
+  readonly mvkFloor: number;
+  readonly typecheckFloor: number;
+  readonly verifyFloor: number;
+  readonly issues: readonly AuditIssue[];
+}
+
+function walkHomeFiles(dir: string, suffix: string): string[] {
+  const results: string[] = [];
+  if (!fs.existsSync(dir)) {
+    return results;
+  }
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      for (const child of walkHomeFiles(full, suffix)) {
+        results.push(child);
+      }
+    } else if (entry.name.endsWith(suffix)) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+function readFloor(filePath: string, issues: AuditIssue[]): number {
+  if (!fs.existsSync(filePath)) {
+    issues.push({ code: "FLOOR_MISSING", message: `Missing floor file: ${filePath}` });
+    return 0;
+  }
+  const lines = fs.readFileSync(filePath, "utf8").split("\n");
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.length === 0 || line.startsWith("#")) {
+      continue;
+    }
+    const parsed = Number.parseInt(line, 10);
+    if (Number.isNaN(parsed)) {
+      issues.push({ code: "FLOOR_INVALID", message: `Non-numeric floor in ${filePath}: ${line}` });
+      return 0;
+    }
+    return parsed;
+  }
+  issues.push({ code: "FLOOR_EMPTY", message: `No floor value found in ${filePath}` });
+  return 0;
+}
+
+function parseAppendixA(planPath: string): string[] {
+  const lines = fs.readFileSync(planPath, "utf8").split("\n");
+  let inAppendix = false;
+  const seen = new Set<string>();
+  for (const line of lines) {
+    if (line.startsWith("## Appendix A")) {
+      inAppendix = true;
+    }
+    if (!inAppendix || !line.startsWith("- `kernel/")) {
+      continue;
+    }
+    const endTick = line.indexOf("`", 3);
+    if (endTick > 3) {
+      const rel = line.slice(3, endTick);
+      if (rel.endsWith(".home")) {
+        seen.add(rel);
+      }
+    }
+  }
+  return Array.from(seen).sort();
+}
+
+export function runAudit(repoRoot: string): AuditReport {
+  const issues: AuditIssue[] = [];
+
+  const pantryPath = path.join(repoRoot, "pantry.jsonc");
+  if (!fs.existsSync(pantryPath)) {
+    issues.push({ code: "PANTRY_MISSING", message: "Root pantry.jsonc is missing" });
+  } else {
+    const pantryText = fs.readFileSync(pantryPath, "utf8");
+    for (const key of ["\"qemu.org\"", "\"scripts\"", "\"PANTRY_REGISTRY\""]) {
+      if (!pantryText.includes(key)) {
+        issues.push({ code: "PANTRY_FIELD", message: `pantry.jsonc is missing ${key}` });
+      }
+    }
+  }
+
+  const planPath = path.join(repoRoot, "docs", "MASTER_PLAN.md");
+  const appendixA = fs.existsSync(planPath) ? parseAppendixA(planPath) : [];
+  for (const rel of appendixA) {
+    if (!fs.existsSync(path.join(repoRoot, rel))) {
+      issues.push({ code: "APPENDIX_A_MISSING", message: `Appendix A file missing: ${rel}` });
+    }
+  }
+
+  for (const forbiddenDir of ["kernel", "apps", "libs", "userland"]) {
+    const zigFiles = walkHomeFiles(path.join(repoRoot, forbiddenDir), ".zig");
+    for (const zigFile of zigFiles) {
+      issues.push({
+        code: "NON_HOME_SOURCE",
+        message: `CLAUDE.md policy violation: Zig source under ${forbiddenDir}/: ${path.relative(repoRoot, zigFile)}`,
+      });
+    }
+  }
+
+  const mvkFloor = readFloor(path.join(repoRoot, "scripts", "mvk-floor.txt"), issues);
+  const typecheckFloor = readFloor(path.join(repoRoot, "scripts", "typecheck-floor.txt"), issues);
+  const verifyFloor = readFloor(path.join(repoRoot, "scripts", "verify-floor.txt"), issues);
+
+  const kernelHomeFiles = walkHomeFiles(path.join(repoRoot, "kernel", "src"), ".home").length;
+  const userlandHomeFiles = walkHomeFiles(path.join(repoRoot, "userland", "bin"), ".home").length;
+
+  return {
+    ok: issues.length === 0,
+    appendixAFiles: appendixA.length,
+    kernelHomeFiles,
+    userlandHomeFiles,
+    mvkFloor,
+    typecheckFloor,
+    verifyFloor,
+    issues,
+  };
+}
+
+const repoRoot = process.cwd();
+const report = runAudit(repoRoot);
+process.stdout.write(`${JSON.stringify(report, undefined, 2)}\n`);
+if (!report.ok) {
+  process.exit(1);
+}
