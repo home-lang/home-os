@@ -28,7 +28,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLAN = os.path.join(REPO, "docs", "MASTER_PLAN.md")
 OUT = os.path.join(REPO, "IMPLEMENTATION_STATUS.md")
 
-SOURCE_DIRS = ["kernel", "apps", "libs", "installer"]
+SOURCE_DIRS = ["kernel", "userland", "apps", "libs", "installer"]
 
 
 def find_compiler():
