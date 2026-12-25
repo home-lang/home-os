@@ -28,6 +28,7 @@ interface AuditReport {
   readonly mvkFloor: number;
   readonly typecheckFloor: number;
   readonly verifyFloor: number;
+  readonly verifyAllFloor: number;
   readonly kernelCleanFloor: number;
   readonly issues: readonly AuditIssue[];
 }
@@ -99,6 +100,7 @@ export function runAudit(repoRoot: string): AuditReport {
   const issues: AuditIssue[] = [];
 
   const pantryPath = path.join(repoRoot, "pantry.jsonc");
+  let verifyAllFloor = 0;
   if (!fs.existsSync(pantryPath)) {
     issues.push({ code: "PANTRY_MISSING", message: "Root pantry.jsonc is missing" });
   } else {
@@ -107,6 +109,24 @@ export function runAudit(repoRoot: string): AuditReport {
       if (!pantryText.includes(key)) {
         issues.push({ code: "PANTRY_FIELD", message: `pantry.jsonc is missing ${key}` });
       }
+    }
+    const verifyAllMatch = /"gate:verify-all"\s*:\s*"[^"]*--floor\s+(\d+)/.exec(pantryText);
+    if (verifyAllMatch === null || verifyAllMatch[1] === undefined) {
+      issues.push({ code: "PANTRY_VERIFY_ALL_FLOOR", message: "pantry.jsonc gate:verify-all is missing --floor <N>" });
+    } else {
+      verifyAllFloor = Number.parseInt(verifyAllMatch[1], 10);
+    }
+    const scriptRefRegex = /(?:\.\/)?((?:scripts|tools)\/[a-zA-Z0-9_./-]+\.(?:sh|py|ts))/g;
+    let refMatch = scriptRefRegex.exec(pantryText);
+    while (refMatch !== null) {
+      const refPath = refMatch[1];
+      if (refPath !== undefined && !fs.existsSync(path.join(repoRoot, refPath))) {
+        issues.push({
+          code: "PANTRY_SCRIPT_REF",
+          message: `pantry.jsonc references missing script: ${refPath}`,
+        });
+      }
+      refMatch = scriptRefRegex.exec(pantryText);
     }
   }
 
@@ -186,7 +206,7 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Legacy '@atomic*' builtin (use spinlock.atomic_* / arch_atomic_*) in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
-      if (!trimmed.startsWith("//") && /&\s*!(?:0x[0-9a-fA-F]+|mask|bit)\b/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /&\s*!(?:[A-Z][A-Z0-9_]+|0x[0-9a-fA-F]+|[0-9]+|mask|bit)\b/.test(trimmed)) {
         issues.push({
           code: "BITWISE_NOT_MASK",
           message: `Logical '!' used on bitmask (use bitwise '~') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
@@ -228,6 +248,12 @@ export function runAudit(repoRoot: string): AuditReport {
       message: `verifyFloor (${verifyFloor}) out of range 1..${appendixA.length}`,
     });
   }
+  if (verifyAllFloor < verifyFloor || verifyAllFloor > kernelHomePaths.length) {
+    issues.push({
+      code: "FLOOR_BOUNDS",
+      message: `verifyAllFloor (${verifyAllFloor}) must be within ${verifyFloor}..${kernelHomePaths.length}`,
+    });
+  }
   if (kernelCleanFloor < 1 || kernelCleanFloor > kernelHomePaths.length) {
     issues.push({
       code: "FLOOR_BOUNDS",
@@ -252,6 +278,7 @@ export function runAudit(repoRoot: string): AuditReport {
     mvkFloor,
     typecheckFloor,
     verifyFloor,
+    verifyAllFloor,
     kernelCleanFloor,
     issues,
   };
