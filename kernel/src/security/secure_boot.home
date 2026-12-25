@@ -62,10 +62,16 @@ pub const EFI_SIGNATURE_LIST = packed struct {
     signature_size: u32,         // Size of each signature
 
     pub fn get_signatures(self: *const EFI_SIGNATURE_LIST) []const EFI_SIGNATURE_DATA {
-        const header_size = @sizeOf(EFI_SIGNATURE_LIST) + self.signature_header_size;
-        const sig_count = (self.signature_list_size - header_size) / self.signature_size;
+        const base_hdr: u64 = @sizeOf(EFI_SIGNATURE_LIST);
+        const header_size: u64 = base_hdr + @as(u64, self.signature_header_size);
+        if (self.signature_size < @sizeOf(EFI_SIGNATURE_DATA) or
+            @as(u64, self.signature_list_size) <= header_size)
+        {
+            return &[_]EFI_SIGNATURE_DATA{};
+        }
+        const sig_count: usize = @intCast((@as(u64, self.signature_list_size) - header_size) / @as(u64, self.signature_size));
 
-        const base = @as([*]const u8, @ptrCast(self)) + header_size;
+        const base = unsafe { @as([*]const u8, @ptrCast(self)) + @as(usize, @intCast(header_size)) };
         const sigs = @as([*]const EFI_SIGNATURE_DATA, @ptrCast(@alignCast(base)));
 
         return sigs[0..sig_count];
@@ -78,8 +84,11 @@ pub const EFI_SIGNATURE_DATA = packed struct {
     signature_data: [0]u8,       // Variable length signature data
 
     pub fn get_data(self: *const EFI_SIGNATURE_DATA, size: u32) []const u8 {
-        const owner_size = @sizeOf([16]u8);
-        const data_size = size - owner_size;
+        const owner_size: u32 = @as(u32, @sizeOf([16]u8));
+        if (size <= owner_size) {
+            return &[_]u8{};
+        }
+        const data_size: usize = @as(usize, size - owner_size);
         const ptr = @as([*]const u8, @ptrCast(&self.signature_data));
         return ptr[0..data_size];
     }
@@ -358,8 +367,10 @@ pub fn verify_image(ctx: *SecureBootContext, image: []const u8) VerificationResu
     var hash: [32]u8 = undefined;
     calculate_pe_hash(image, &hash) catch return .VERIFICATION_ERROR;
 
-    // Check forbidden database first
-    if (ctx.dbx.is_forbidden_hash(hash)) {
+    // Check forbidden databases (dbx and mokx) first
+    if (ctx.dbx.is_forbidden_hash(hash) or
+        (ctx.config.allow_mok and ctx.mokx_list.is_forbidden_hash(hash)))
+    {
         ctx.audit_log.log(.IMAGE_FORBIDDEN, "Image hash in forbidden database");
         return .HASH_FORBIDDEN;
     }
@@ -454,6 +465,10 @@ pub fn verify_module(ctx: *SecureBootContext, module: []const u8, name: []const 
 // =============================================================================
 
 fn calculate_pe_hash(image: []const u8, hash: *[32]u8) !void {
+    if (image.len < @sizeOf(DOSHeader)) {
+        return error.InvalidPEFormat;
+    }
+
     var hasher = crypto.sha256_init();
 
     // PE hash excludes certain fields (checksum, certificate table)
@@ -463,8 +478,13 @@ fn calculate_pe_hash(image: []const u8, hash: *[32]u8) !void {
         return error.InvalidPEFormat;
     }
 
-    const pe_offset = dos_header.pe_offset;
-    const pe_header = @as(*const PEHeader, @ptrCast(@alignCast(image.ptr + pe_offset)));
+    const pe_offset: usize = @as(usize, dos_header.pe_offset);
+    if (pe_offset > image.len or image.len - pe_offset < @sizeOf(PEHeader) or
+        image.len - pe_offset < 92)
+    {
+        return error.InvalidPEFormat;
+    }
+    const pe_header = @as(*const PEHeader, @ptrCast(@alignCast(unsafe { image.ptr + pe_offset })));
 
     if (pe_header.signature != 0x00004550) {  // "PE\0\0"
         return error.InvalidPEFormat;
@@ -675,8 +695,8 @@ pub fn enroll_platform_key(ctx: *SecureBootContext, cert: []const u8, owner: [16
 
 /// Enroll a Key Exchange Key
 pub fn enroll_kek(ctx: *SecureBootContext, cert: []const u8, auth_signature: []const u8) !void {
-    // Must be signed by PK
-    if (!ctx.platform_key.verify("KEK update", auth_signature)) {
+    // Must be signed by PK over the certificate being enrolled
+    if (!ctx.platform_key.verify(cert, auth_signature)) {
         return error.AuthenticationFailed;
     }
 
@@ -686,9 +706,13 @@ pub fn enroll_kek(ctx: *SecureBootContext, cert: []const u8, auth_signature: []c
 
 /// Add entry to signature database
 pub fn add_to_db(ctx: *SecureBootContext, entry: SignatureEntry, auth_signature: []const u8) !void {
-    // Must be signed by KEK or PK
-    if (!ctx.kek.verify_any("db update", auth_signature) and
-        !ctx.platform_key.verify("db update", auth_signature))
+    const signed_payload: []const u8 = switch (entry) {
+        .hash => |*h| h[0..],
+        .certificate => |c| c,
+    };
+    // Must be signed by KEK or PK over the entry payload
+    if (!ctx.kek.verify_any(signed_payload, auth_signature) and
+        !ctx.platform_key.verify(signed_payload, auth_signature))
     {
         return error.AuthenticationFailed;
     }
@@ -703,25 +727,27 @@ pub fn add_to_db(ctx: *SecureBootContext, entry: SignatureEntry, auth_signature:
 
 /// Add entry to forbidden database
 pub fn add_to_dbx(ctx: *SecureBootContext, entry: SignatureEntry, auth_signature: []const u8) !void {
-    // Must be signed by KEK or PK
-    if (!ctx.kek.verify_any("dbx update", auth_signature) and
-        !ctx.platform_key.verify("dbx update", auth_signature))
+    const signed_payload: []const u8 = switch (entry) {
+        .hash => |*h| h[0..],
+        .certificate => |c| c,
+    };
+    // Must be signed by KEK or PK over the entry payload
+    if (!ctx.kek.verify_any(signed_payload, auth_signature) and
+        !ctx.platform_key.verify(signed_payload, auth_signature))
     {
         return error.AuthenticationFailed;
     }
 
     switch (entry) {
         .hash => |h| {
-            if (ctx.dbx.sha256_count < 512) {
-                ctx.dbx.sha256_hashes[ctx.dbx.sha256_count] = h;
-                ctx.dbx.sha256_count += 1;
-            }
+            if (ctx.dbx.sha256_count >= 512) return error.DatabaseFull;
+            ctx.dbx.sha256_hashes[ctx.dbx.sha256_count] = h;
+            ctx.dbx.sha256_count += 1;
         },
         .certificate => |c| {
-            if (ctx.dbx.revoked_count < 64) {
-                ctx.dbx.revoked_certs[ctx.dbx.revoked_count] = c;
-                ctx.dbx.revoked_count += 1;
-            }
+            if (ctx.dbx.revoked_count >= 64) return error.DatabaseFull;
+            ctx.dbx.revoked_certs[ctx.dbx.revoked_count] = c;
+            ctx.dbx.revoked_count += 1;
         },
     }
 
