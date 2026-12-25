@@ -53,10 +53,10 @@ Not measured in this run.
 
 | Area | `.home` files | Lines |
 |------|--------------:|------:|
-| `kernel/` | 440 | 262,515 |
-| `userland/` | 58 | 6,874 |
-| `apps/` | 125 | 15,746 |
-| `libs/` | 12 | 7,777 |
+| `kernel/` | 440 | 257,558 |
+| `userland/` | 58 | 7,228 |
+| `apps/` | 125 | 15,899 |
+| `libs/` | 12 | 7,892 |
 | `installer/` | 1 | 1,054 |
 
 Breadth is not progress. These files are the corpus the compiler and the
@@ -89,15 +89,16 @@ CI gate (`scripts/stub-check.sh`).
 | S18 | the filter is applied where the calls are. `syscall_entry_dispatch` in `arch/x86_64/usermode.home` consults the calling task's whitelist before `syscall_body` runs, so the two dozen calls that layer answers itself — `read`, `write`, `fork`, `wait`, `kill`, `getpid`, `nanosleep`, the signal and pipe paths — are covered for the first time; the kernel's table no longer filters at all, because it was keyed on `current_pid`, which nothing sets for a ring-3 task, and would have applied task 0's filter to whichever task fell through to it. `exit` and `sigreturn` are never refused: a task that cannot exit cannot be stopped and one that cannot return from a handler resumes nowhere. A task installs its own filter with `seccomp(list, count)` (110) and cannot lift or widen it; a child inherits it through `fork`, since a filter shed by forking is only a delay; and the loader clears the slot, so a filter does not outlive the program that asked for it. Two things the move made reachable were wrong and are fixed: `seccomp_init` never cleared the whitelist table, which is declared `undefined`, and strict mode's allowed set was Linux's numbers — 0, 1, 60, 15 — which in this kernel name exit, *fork*, clock_gettime and rmdir, so it permitted forking and refused writing. `userland/bin/sectest.home` asserts an allowed call still works, a denied one returns EPERM, and a forked child is still filtered | `kernel/src/arch/x86_64/usermode.home` | 0 | **CLOSED** |
 | S19 | Swap backing-store block/zram I/O returns error until block swap driver is wired | `kernel/src/mm/swap.home` | 4 | open — blocks Phase 4 memory pressure |
 | S20 | TLS 1.3 handshake key exchange and X.509 certificate chain verification return error until wired | `kernel/src/net/tls.home` | 1 | open — blocks Phase 4 HTTPS/TLS |
-| S21 | fscrypt AES-XTS/CTS/Adiantum cipher backends return `error.NotImplemented` (no plaintext passthrough) | `kernel/src/security/fscrypt.home` | 6 | open — blocks Phase 5 encrypted home |
+| S21 | fscrypt AES-XTS/CTS/Adiantum cipher backends use placeholder keystream until real ciphers are wired | `kernel/src/security/fscrypt.home` | 1 | open — blocks Phase 5 encrypted home |
 | S22 | Offline GPT partitioning, formatting, target mount, and bootloader installation return error until wired | `installer/installer.home` | 12 | open — blocks Phase 6 installer |
 | S23 | Kernel wallpaper PNG/JPEG compressed image decoders return error until wired (uncompressed BMP works) | `kernel/src/ui/wallpaper.home` | 1 | open — blocks Phase 5 desktop |
 | S24 | Kernel MP3/AAC/FLAC/Opus compressed audio decoders return 0 until wired (PCM/WAV passthrough works) | `kernel/src/media/audio_codec.home` | 4 | open — blocks Phase 5 media |
 | S25 | KVM VMX/SVM VMLAUNCH guest execution loop returns error until wired | `kernel/src/vm/kvm.home` | 1 | open — blocks Phase 6 virtualization |
 | S26 | SocketCAN/SJA1000/MCP2515 hardware TX/RX return 0 until wired | `kernel/src/industrial/can_bus.home` | 2 | open — blocks Phase 6 industrial I/O |
 | S27 | TCG TPM 2.0 FIFO/CRB PCR extend, RNG, and seal/unseal return error/0 until wired | `kernel/src/drivers/tpm.home` | 4 | open — blocks Phase 5 measured boot |
+| S28 | Userspace fsck phases 2-5 return ENOSYS until on-disk inode/bitmap/dir/link checks are wired | `apps/utils/fsck.home` | 4 | open — blocks Phase 4 storage diagnostics |
 
-9 of 26 entries open.
+10 of 27 entries open.
 
 ## Phase gates ([MASTER_PLAN §4](docs/MASTER_PLAN.md#4-the-phase-map))
 
@@ -112,7 +113,7 @@ started" means below.
 | Phase | Gate | Status |
 |-------|------|--------|
 | 0 | `parse-rate` | ✅ green |
-| 0 | `stub-register` | ✅ pass — stub-register OK — 9 of 26 entries open, all marked and placed correctly |
+| 0 | `stub-register` | ✅ pass — stub-register OK — 10 of 27 entries open, all marked and placed correctly |
 | 0 | `boot-qemu-x86_64` | ⬜ unverified |
 | 1 | `boot-to-shell` | ⬜ unverified — the boot gate did not run |
 | 2 | `storage-roundtrip` | ⬜ unverified — the boot gate did not run |
