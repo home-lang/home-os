@@ -1,673 +1,750 @@
 // home-os Tree-Based RCU Implementation
 // Hierarchical RCU for scalable multi-core systems
 
-const std = @import("std");
-const atomic = @import("../sync/atomic.home");
+import "../sync/spinlock.home" as spinlock
 
 // =============================================================================
 // RCU Configuration
 // =============================================================================
 
-pub const RCU_FANOUT: u32 = 32;           // Children per internal node
-pub const RCU_FANOUT_LEAF: u32 = 16;      // CPUs per leaf node
-pub const MAX_RCU_LEVELS: u32 = 4;        // Maximum tree depth
-pub const RCU_BATCH_SIZE: u32 = 64;       // Callbacks per batch
+export const RCU_FANOUT: u32 = 32           // Children per internal node
+export const RCU_FANOUT_LEAF: u32 = 16      // CPUs per leaf node
+export const MAX_RCU_LEVELS: u32 = 4        // Maximum tree depth
+export const RCU_BATCH_SIZE: u32 = 64       // Callbacks per batch
+const MAX_RCU_NODES: usize = 128
+const MAX_RCU_CPUS: usize = 256
+const MAX_RCU_FLAVORS: usize = 3
 
 // Grace period states
-pub const GP_IDLE: u32 = 0;
-pub const GP_WAIT: u32 = 1;
-pub const GP_CLEANUP: u32 = 2;
+export const GP_IDLE: u32 = 0
+export const GP_WAIT: u32 = 1
+export const GP_CLEANUP: u32 = 2
 
 // RCU flavors
-pub const RCU_FLAVOR_NORMAL: u8 = 0;      // Normal RCU
-pub const RCU_FLAVOR_BH: u8 = 1;          // RCU-bh (bottom half)
-pub const RCU_FLAVOR_SCHED: u8 = 2;       // RCU-sched
+export const RCU_FLAVOR_NORMAL: u8 = 0      // Normal RCU
+export const RCU_FLAVOR_BH: u8 = 1          // RCU-bh (bottom half)
+export const RCU_FLAVOR_SCHED: u8 = 2       // RCU-sched
+
+const INVALID_NODE: u32 = 0xFFFFFFFF
 
 // =============================================================================
 // RCU Node Structure (Tree Hierarchy)
 // =============================================================================
 
-/// RCU tree node - used for hierarchical quiescent state propagation
-pub const RcuNode = struct {
-    // Quiescent state tracking
-    qsmask: atomic.AtomicU64,         // CPUs/children that haven't reported
-    qsmask_init: u64,                  // Initial qsmask for new GP
-    completed: atomic.AtomicU64,       // Last completed grace period
+export struct RcuNode {
+    qsmask: u64,                  // CPUs/children that haven't reported
+    qsmask_init: u64,             // Initial qsmask for new GP
+    completed: u64,               // Last completed grace period
 
-    // Tree structure
-    parent: ?*RcuNode,
+    parent_idx: u32,              // INVALID_NODE for root
     level: u8,
-    grplo: u16,                        // Low CPU number for this group
-    grphi: u16,                        // High CPU number for this group
-    grpnum: u8,                        // This node's position in parent
+    grplo: u16,
+    grphi: u16,
+    grpnum: u8,
 
-    // Children (for internal nodes)
-    children: [RCU_FANOUT]?*RcuNode,
+    children: [u32; 32],
     child_count: u32,
 
-    // Lock for updates
-    lock: atomic.SpinLock,
+    lock: u32,
+    qlen: u64,
+    qlen_last_gp: u64,
+}
 
-    // Statistics
-    qlen: atomic.AtomicU64,            // Callbacks queued
-    qlen_last_gp: u64,                 // Callbacks at last GP end
-
-    pub fn init(level: u8, grplo: u16, grphi: u16) RcuNode {
-        return RcuNode{
-            .qsmask = atomic.AtomicU64.init(0),
-            .qsmask_init = 0,
-            .completed = atomic.AtomicU64.init(0),
-            .parent = null,
-            .level = level,
-            .grplo = grplo,
-            .grphi = grphi,
-            .grpnum = 0,
-            .children = [_]?*RcuNode{null} ** RCU_FANOUT,
-            .child_count = 0,
-            .lock = atomic.SpinLock.init(),
-            .qlen = atomic.AtomicU64.init(0),
-            .qlen_last_gp = 0,
-        };
+fn empty_rcu_node(): RcuNode {
+    return RcuNode {
+        qsmask: 0,
+        qsmask_init: 0,
+        completed: 0,
+        parent_idx: INVALID_NODE,
+        level: 0,
+        grplo: 0,
+        grphi: 0,
+        grpnum: 0,
+        children: [INVALID_NODE; 32],
+        child_count: 0,
+        lock: 0,
+        qlen: 0,
+        qlen_last_gp: 0,
     }
-};
+}
 
 // =============================================================================
-// Per-CPU RCU Data
+// Per-CPU RCU Data & Callbacks
 // =============================================================================
 
-/// RCU callback entry
-pub const RcuCallback = struct {
-    func: *const fn (*anyopaque) void,
-    arg: *anyopaque,
-    next: ?*RcuCallback,
-};
+export type RcuCallbackFn = fn(arg: u64)
 
-/// Callback segment (for batching)
-pub const RcuCbSegment = struct {
-    head: ?*RcuCallback,
-    tail: ?*?*RcuCallback,
+fn noop_rcu_cb(arg: u64) {
+    let _ = arg
+}
+
+export struct RcuCallback {
+    func: RcuCallbackFn,
+    arg: u64,
+    next: u64,   // Pointer to next RcuCallback (0 = null)
+}
+
+struct RcuCbSegment {
+    head: u64,
+    tail: u64,
     len: u64,
-    gp_seq: u64,                       // GP sequence when segment completes
-};
+    gp_seq: u64,
+}
 
-/// Per-CPU RCU data
-pub const RcuData = struct {
-    // CPU identification
+fn empty_cb_segment(): RcuCbSegment {
+    return RcuCbSegment { head: 0, tail: 0, len: 0, gp_seq: 0 }
+}
+
+export struct RcuData {
+    active: bool,
     cpu: u32,
-    grpmask: u64,                      // Mask for this CPU in leaf node
+    grpmask: u64,
 
-    // Callback lists (segmented by grace period)
-    cb_segments: [4]RcuCbSegment,      // DONE, WAIT, NEXT_READY, NEXT
+    // Segmented callback lists: 0=DONE, 1=WAIT, 2=NEXT_READY, 3=NEXT
+    cb_segments: [RcuCbSegment; 4],
     cb_total: u64,
 
-    // Quiescent state tracking
-    passed_quiesce: bool,              // Passed quiescent state this GP?
-    qs_pending: bool,                  // Quiescent state report pending?
-    gp_seq: u64,                       // Current grace period sequence
+    passed_quiesce: bool,
+    qs_pending: bool,
+    gp_seq: u64,
 
-    // Associated node
-    my_node: ?*RcuNode,
+    my_node_idx: u32,
 
-    // Dynticks tracking (for idle detection)
-    dynticks: atomic.AtomicU64,
+    dynticks: u64,
     dynticks_snap: u64,
 
-    // Statistics
-    qs_count: u64,                     // Quiescent states reported
-    cb_invoked: u64,                   // Callbacks invoked
+    qs_count: u64,
+    cb_invoked: u64,
+}
 
-    pub fn init(cpu: u32) RcuData {
-        var data = RcuData{
-            .cpu = cpu,
-            .grpmask = @as(u64, 1) << @intCast(cpu % RCU_FANOUT_LEAF),
-            .cb_segments = undefined,
-            .cb_total = 0,
-            .passed_quiesce = false,
-            .qs_pending = false,
-            .gp_seq = 0,
-            .my_node = null,
-            .dynticks = atomic.AtomicU64.init(1),  // Odd = not idle
-            .dynticks_snap = 0,
-            .qs_count = 0,
-            .cb_invoked = 0,
-        };
-
-        // Initialize callback segments
-        for (&data.cb_segments) |*seg| {
-            seg.head = null;
-            seg.tail = &seg.head;
-            seg.len = 0;
-            seg.gp_seq = 0;
-        }
-
-        return data;
+fn empty_rcu_data(): RcuData {
+    return RcuData {
+        active: false,
+        cpu: 0,
+        grpmask: 0,
+        cb_segments: [empty_cb_segment(); 4],
+        cb_total: 0,
+        passed_quiesce: false,
+        qs_pending: false,
+        gp_seq: 0,
+        my_node_idx: INVALID_NODE,
+        dynticks: 1,
+        dynticks_snap: 0,
+        qs_count: 0,
+        cb_invoked: 0,
     }
-
-    /// Queue a callback
-    pub fn queue_callback(self: *RcuData, cb: *RcuCallback) void {
-        cb.next = null;
-        self.cb_segments[3].tail.?.* = cb;
-        self.cb_segments[3].tail = &cb.next;
-        self.cb_segments[3].len += 1;
-        self.cb_total += 1;
-    }
-
-    /// Report quiescent state
-    pub fn report_qs(self: *RcuData, state: *RcuState) void {
-        if (self.passed_quiesce) return;
-
-        self.passed_quiesce = true;
-        self.qs_count += 1;
-
-        // Report to parent node
-        if (self.my_node) |node| {
-            state.report_qs_to_node(node, self.grpmask);
-        }
-    }
-
-    /// Advance callbacks after grace period
-    pub fn advance_callbacks(self: *RcuData, gp_seq: u64) void {
-        // Move segments forward
-        // DONE <- WAIT <- NEXT_READY <- NEXT
-        if (self.cb_segments[1].gp_seq <= gp_seq) {
-            // WAIT segment is done
-            // Merge into DONE
-            if (self.cb_segments[1].head != null) {
-                self.cb_segments[0].tail.?.* = self.cb_segments[1].head;
-                self.cb_segments[0].tail = self.cb_segments[1].tail;
-                self.cb_segments[0].len += self.cb_segments[1].len;
-            }
-
-            // Shift remaining segments
-            self.cb_segments[1] = self.cb_segments[2];
-            self.cb_segments[2] = self.cb_segments[3];
-            self.cb_segments[3] = RcuCbSegment{
-                .head = null,
-                .tail = &self.cb_segments[3].head,
-                .len = 0,
-                .gp_seq = 0,
-            };
-        }
-    }
-
-    /// Invoke ready callbacks
-    pub fn invoke_callbacks(self: *RcuData) u64 {
-        var invoked: u64 = 0;
-
-        while (self.cb_segments[0].head) |cb| {
-            self.cb_segments[0].head = cb.next;
-            self.cb_segments[0].len -= 1;
-            self.cb_total -= 1;
-
-            // Invoke callback
-            cb.func(cb.arg);
-            invoked += 1;
-
-            // Limit batch size
-            if (invoked >= RCU_BATCH_SIZE) break;
-        }
-
-        if (self.cb_segments[0].head == null) {
-            self.cb_segments[0].tail = &self.cb_segments[0].head;
-        }
-
-        self.cb_invoked += invoked;
-        return invoked;
-    }
-};
+}
 
 // =============================================================================
-// RCU State
+// RCU State (3 flavors: NORMAL, BH, SCHED)
 // =============================================================================
 
-pub const RcuState = struct {
-    // Tree structure
-    root: *RcuNode,
-    nodes: [128]RcuNode,              // Pre-allocated nodes
+struct RcuState {
+    initialized: bool,
+    root_idx: u32,
+    nodes: [RcuNode; MAX_RCU_NODES],
     node_count: u32,
-    level_offsets: [MAX_RCU_LEVELS]u32,
+    level_offsets: [u32; 4],
     num_levels: u32,
 
-    // Grace period state
-    gp_seq: atomic.AtomicU64,         // Current GP sequence
-    gp_state: atomic.AtomicU32,       // GP_IDLE, GP_WAIT, GP_CLEANUP
-    gp_start: u64,                    // GP start timestamp
+    gp_seq: u64,
+    gp_state: u32,
+    gp_start: u64,
 
-    // Configuration
     flavor: u8,
     num_cpus: u32,
 
-    // Per-CPU data pointers
-    per_cpu: [256]*RcuData,
+    per_cpu: [RcuData; MAX_RCU_CPUS],
 
-    // Statistics
     gp_count: u64,
     gp_total_time: u64,
+}
 
-    pub fn init(num_cpus: u32, flavor: u8) !*RcuState {
-        var state = try std.heap.page_allocator.create(RcuState);
-
-        state.flavor = flavor;
-        state.num_cpus = num_cpus;
-        state.node_count = 0;
-        state.gp_seq = atomic.AtomicU64.init(0);
-        state.gp_state = atomic.AtomicU32.init(GP_IDLE);
-        state.gp_start = 0;
-        state.gp_count = 0;
-        state.gp_total_time = 0;
-
-        // Build tree
-        try state.build_tree();
-
-        return state;
+fn empty_rcu_state(): RcuState {
+    return RcuState {
+        initialized: false,
+        root_idx: INVALID_NODE,
+        nodes: [empty_rcu_node(); MAX_RCU_NODES],
+        node_count: 0,
+        level_offsets: [0; 4],
+        num_levels: 0,
+        gp_seq: 0,
+        gp_state: GP_IDLE,
+        gp_start: 0,
+        flavor: RCU_FLAVOR_NORMAL,
+        num_cpus: 0,
+        per_cpu: [empty_rcu_data(); MAX_RCU_CPUS],
+        gp_count: 0,
+        gp_total_time: 0,
     }
+}
 
-    fn build_tree(self: *RcuState) !void {
-        // Calculate tree structure
-        var cpus_per_node: u32 = RCU_FANOUT_LEAF;
-        var nodes_at_level: u32 = (self.num_cpus + RCU_FANOUT_LEAF - 1) / RCU_FANOUT_LEAF;
-        var level: u32 = 0;
+struct RcuGlobal {
+    states: [RcuState; MAX_RCU_FLAVORS],
+    preempt_depth: u32,
+    bh_depth: u32,
+}
 
-        self.level_offsets[0] = 0;
+var RCU: RcuGlobal = RcuGlobal {
+    states: [empty_rcu_state(); MAX_RCU_FLAVORS],
+    preempt_depth: 0,
+    bh_depth: 0,
+}
 
-        while (nodes_at_level > 1 and level < MAX_RCU_LEVELS - 1) {
-            level += 1;
-            self.level_offsets[level] = self.node_count;
+// =============================================================================
+// Low-level Helpers
+// =============================================================================
 
-            var i: u32 = 0;
-            while (i < nodes_at_level) : (i += 1) {
-                if (self.node_count >= 128) break;
+fn get_timestamp(): u64 {
+    var lo: u32 = 0
+    var hi: u32 = 0
+    asm!("rdtsc", out("eax") lo, out("edx") hi)
+    return (@as(u64, hi) << 32) | @as(u64, lo)
+}
 
-                const grplo = i * cpus_per_node;
-                const grphi = @min((i + 1) * cpus_per_node - 1, self.num_cpus - 1);
+fn get_cpu(): u32 {
+    return 0
+}
 
-                self.nodes[self.node_count] = RcuNode.init(
-                    @intCast(level),
-                    @intCast(grplo),
-                    @intCast(grphi),
-                );
-                self.node_count += 1;
-            }
+fn cpu_relax() {
+    asm!("pause")
+}
 
-            cpus_per_node *= RCU_FANOUT;
-            nodes_at_level = (nodes_at_level + RCU_FANOUT - 1) / RCU_FANOUT;
+fn lock_node(f: usize, node_idx: usize) {
+    if f >= MAX_RCU_FLAVORS or node_idx >= MAX_RCU_NODES { return }
+    while spinlock.atomic_cmpxchg_u32(&RCU.states[f].nodes[node_idx].lock, 0, 1) != 0 {
+        cpu_relax()
+    }
+}
+
+fn unlock_node(f: usize, node_idx: usize) {
+    if f >= MAX_RCU_FLAVORS or node_idx >= MAX_RCU_NODES { return }
+    spinlock.atomic_store_u32(&RCU.states[f].nodes[node_idx].lock, 0)
+}
+
+// =============================================================================
+// Tree Construction & Grace Period Management
+// =============================================================================
+
+fn init_rcu_flavor(f: usize, num_cpus: u32, flavor: u8): i32 {
+    if f >= MAX_RCU_FLAVORS { return -1 }
+
+    var clamped_cpus: u32 = num_cpus
+    if clamped_cpus == 0 { clamped_cpus = 1 }
+    if clamped_cpus > @as(u32, MAX_RCU_CPUS) { clamped_cpus = @as(u32, MAX_RCU_CPUS) }
+
+    RCU.states[f] = empty_rcu_state()
+    RCU.states[f].flavor = flavor
+    RCU.states[f].num_cpus = clamped_cpus
+
+    // Always allocate at least one leaf level (fixes single-leaf bug when num_cpus <= 16)
+    var cpus_per_node: u32 = RCU_FANOUT_LEAF
+    var nodes_at_level: u32 = ((clamped_cpus - 1) >> 4) + 1
+    var level: u32 = 0
+
+    while level < MAX_RCU_LEVELS {
+        let lvl_idx: usize = @as(usize, level)
+        if lvl_idx < 4 {
+            RCU.states[f].level_offsets[lvl_idx] = RCU.states[f].node_count
         }
 
-        self.num_levels = level + 1;
-        self.root = &self.nodes[self.level_offsets[level]];
+        var i: u32 = 0
+        while i < nodes_at_level {
+            let slot: usize = @as(usize, RCU.states[f].node_count)
+            if slot >= MAX_RCU_NODES { break }
 
-        // Link tree
-        try self.link_tree();
-    }
+            let grplo: u32 = i * cpus_per_node
+            var grphi: u32 = grplo + cpus_per_node - 1
+            if grphi >= clamped_cpus { grphi = clamped_cpus - 1 }
 
-    fn link_tree(self: *RcuState) !void {
-        // Link children to parents
-        var level: u32 = 0;
-        while (level < self.num_levels - 1) : (level += 1) {
-            const parent_level = level + 1;
-            const start = self.level_offsets[level];
-            const end = if (level + 1 < self.num_levels)
-                self.level_offsets[level + 1]
-            else
-                self.node_count;
+            var node: RcuNode = empty_rcu_node()
+            node.level = @as(u8, level)
+            node.grplo = @as(u16, grplo)
+            node.grphi = @as(u16, grphi)
 
-            var i: u32 = start;
-            while (i < end) : (i += 1) {
-                const parent_idx = self.level_offsets[parent_level] + (i - start) / RCU_FANOUT;
-                if (parent_idx < self.node_count) {
-                    self.nodes[i].parent = &self.nodes[parent_idx];
-                    self.nodes[i].grpnum = @intCast((i - start) % RCU_FANOUT);
-
-                    // Add to parent's children
-                    const child_idx = (i - start) % RCU_FANOUT;
-                    self.nodes[parent_idx].children[child_idx] = &self.nodes[i];
-                    self.nodes[parent_idx].child_count += 1;
+            // Build initial quiescent-state mask for leaf nodes
+            if level == 0 {
+                let group_cpus: u32 = grphi - grplo + 1
+                if group_cpus >= 64 {
+                    node.qsmask_init = 0xFFFFFFFFFFFFFFFF
+                } else {
+                    node.qsmask_init = (@as(u64, 1) << @as(u64, group_cpus)) - 1
                 }
             }
+
+            RCU.states[f].nodes[slot] = node
+            RCU.states[f].node_count = @as(u32, slot + 1)
+            i += 1
         }
+
+        if nodes_at_level <= 1 or level + 1 >= MAX_RCU_LEVELS {
+            break
+        }
+        level += 1
+        cpus_per_node = cpus_per_node * RCU_FANOUT
+        nodes_at_level = ((nodes_at_level - 1) >> 5) + 1
     }
 
-    /// Start a new grace period
-    pub fn start_gp(self: *RcuState) void {
-        if (self.gp_state.load(.Acquire) != GP_IDLE) return;
-
-        self.gp_state.store(GP_WAIT, .Release);
-        _ = self.gp_seq.fetchAdd(1, .AcqRel);
-        self.gp_start = get_timestamp();
-
-        // Initialize quiescent state masks
-        self.init_qs_masks(self.root);
-
-        // Mark all CPUs as needing to report quiescent state
-        var cpu: u32 = 0;
-        while (cpu < self.num_cpus) : (cpu += 1) {
-            self.per_cpu[cpu].passed_quiesce = false;
-            self.per_cpu[cpu].qs_pending = true;
-        }
+    RCU.states[f].num_levels = level + 1
+    let root_lvl: usize = @as(usize, level)
+    if root_lvl < 4 {
+        RCU.states[f].root_idx = RCU.states[f].level_offsets[root_lvl]
     }
 
-    fn init_qs_masks(self: *RcuState, node: *RcuNode) void {
-        node.qsmask.store(node.qsmask_init, .Release);
+    // Link children to parents and populate internal node qsmask_init
+    var max_lvl: u32 = RCU.states[f].num_levels
+    if max_lvl > 4 { max_lvl = 4 }
+    var lvl: u32 = 0
+    while lvl + 1 < max_lvl {
+        let lvl_u: usize = @as(usize, lvl)
+        let parent_lvl_u: usize = lvl_u + 1
+        if lvl_u < 4 and parent_lvl_u < 4 {
+            let start: u32 = RCU.states[f].level_offsets[lvl_u]
+            let end: u32 = RCU.states[f].level_offsets[parent_lvl_u]
+            let parent_base: u32 = RCU.states[f].level_offsets[parent_lvl_u]
 
-        var i: u32 = 0;
-        while (i < node.child_count) : (i += 1) {
-            if (node.children[i]) |child| {
-                self.init_qs_masks(child);
+            var idx: u32 = start
+            while idx < end {
+                let rel: u32 = idx - start
+                let parent_idx: u32 = parent_base + (rel >> 5)
+                let child_slot: u32 = rel & 31
+                let idx_u: usize = @as(usize, idx)
+                let p_u: usize = @as(usize, parent_idx)
+                let cs_u: usize = @as(usize, child_slot)
+
+                if idx_u < MAX_RCU_NODES and p_u < MAX_RCU_NODES and cs_u < 32 {
+                    RCU.states[f].nodes[idx_u].parent_idx = parent_idx
+                    RCU.states[f].nodes[idx_u].grpnum = @as(u8, child_slot)
+                    RCU.states[f].nodes[p_u].children[cs_u] = idx
+                    RCU.states[f].nodes[p_u].child_count += 1
+                    RCU.states[f].nodes[p_u].qsmask_init = RCU.states[f].nodes[p_u].qsmask_init | (@as(u64, 1) << @as(u64, child_slot))
+                }
+                idx += 1
             }
         }
+        lvl += 1
     }
 
-    /// Report quiescent state to a node
-    pub fn report_qs_to_node(self: *RcuState, node: *RcuNode, mask: u64) void {
-        node.lock.lock();
-        defer node.lock.unlock();
+    // Initialize per-CPU structures
+    var c: u32 = 0
+    while c < clamped_cpus {
+        let cu: usize = @as(usize, c)
+        if cu < MAX_RCU_CPUS {
+            var d: RcuData = empty_rcu_data()
+            d.active = true
+            d.cpu = c
+            d.grpmask = @as(u64, 1) << @as(u64, c & 15)
+            let leaf_idx: u32 = c >> 4
+            if leaf_idx < RCU.states[f].node_count {
+                d.my_node_idx = leaf_idx
+            }
+            RCU.states[f].per_cpu[cu] = d
+        }
+        c += 1
+    }
 
-        const old_mask = node.qsmask.fetchAnd(~mask, .AcqRel);
-        const new_mask = old_mask & ~mask;
+    RCU.states[f].initialized = true
+    return 0
+}
 
-        if (new_mask == 0) {
-            // All children have reported
-            node.completed.store(self.gp_seq.load(.Acquire), .Release);
+fn queue_cb_on_cpu(f: usize, cpu: usize, cb_addr: u64) {
+    if f >= MAX_RCU_FLAVORS or cpu >= MAX_RCU_CPUS or cb_addr == 0 { return }
 
-            // Propagate to parent
-            if (node.parent) |parent| {
-                const parent_mask = @as(u64, 1) << node.grpnum;
-                self.report_qs_to_node(parent, parent_mask);
+    unsafe {
+        @as(*RcuCallback, @ptrFromInt(cb_addr)).next = 0
+    }
+
+    let prev_tail: u64 = RCU.states[f].per_cpu[cpu].cb_segments[3].tail
+    if prev_tail == 0 {
+        RCU.states[f].per_cpu[cpu].cb_segments[3].head = cb_addr
+        RCU.states[f].per_cpu[cpu].cb_segments[3].tail = cb_addr
+    } else {
+        unsafe {
+            @as(*RcuCallback, @ptrFromInt(prev_tail)).next = cb_addr
+        }
+        RCU.states[f].per_cpu[cpu].cb_segments[3].tail = cb_addr
+    }
+    RCU.states[f].per_cpu[cpu].cb_segments[3].len += 1
+    RCU.states[f].per_cpu[cpu].cb_total += 1
+}
+
+fn advance_cpu_callbacks(f: usize, cpu: usize, gp_seq: u64) {
+    if f >= MAX_RCU_FLAVORS or cpu >= MAX_RCU_CPUS { return }
+
+    if RCU.states[f].per_cpu[cpu].cb_segments[1].gp_seq <= gp_seq {
+        // Merge WAIT (1) into DONE (0) without self-referential tail pointers
+        let wait_head: u64 = RCU.states[f].per_cpu[cpu].cb_segments[1].head
+        let wait_tail: u64 = RCU.states[f].per_cpu[cpu].cb_segments[1].tail
+        let wait_len: u64 = RCU.states[f].per_cpu[cpu].cb_segments[1].len
+        if wait_head != 0 {
+            let done_tail: u64 = RCU.states[f].per_cpu[cpu].cb_segments[0].tail
+            if done_tail == 0 {
+                RCU.states[f].per_cpu[cpu].cb_segments[0].head = wait_head
             } else {
-                // Root node - GP complete
-                self.end_gp();
+                unsafe {
+                    @as(*RcuCallback, @ptrFromInt(done_tail)).next = wait_head
+                }
             }
+            RCU.states[f].per_cpu[cpu].cb_segments[0].tail = wait_tail
+            RCU.states[f].per_cpu[cpu].cb_segments[0].len += wait_len
         }
+
+        // Shift remaining segments forward
+        RCU.states[f].per_cpu[cpu].cb_segments[1] = RCU.states[f].per_cpu[cpu].cb_segments[2]
+        RCU.states[f].per_cpu[cpu].cb_segments[2] = RCU.states[f].per_cpu[cpu].cb_segments[3]
+        RCU.states[f].per_cpu[cpu].cb_segments[3] = empty_cb_segment()
+    }
+}
+
+fn invoke_cpu_callbacks(f: usize, cpu: usize): u64 {
+    if f >= MAX_RCU_FLAVORS or cpu >= MAX_RCU_CPUS { return 0 }
+
+    var invoked: u64 = 0
+    while invoked < @as(u64, RCU_BATCH_SIZE) {
+        let cb_addr: u64 = RCU.states[f].per_cpu[cpu].cb_segments[0].head
+        if cb_addr == 0 { break }
+        var next_addr: u64 = 0
+        var fn_cb: RcuCallbackFn = noop_rcu_cb
+        var arg_val: u64 = 0
+        unsafe {
+            let cb_ptr: *RcuCallback = @ptrFromInt(cb_addr)
+            next_addr = cb_ptr.next
+            fn_cb = cb_ptr.func
+            arg_val = cb_ptr.arg
+        }
+
+        RCU.states[f].per_cpu[cpu].cb_segments[0].head = next_addr
+        if next_addr == 0 {
+            RCU.states[f].per_cpu[cpu].cb_segments[0].tail = 0
+        }
+        if RCU.states[f].per_cpu[cpu].cb_segments[0].len > 0 {
+            RCU.states[f].per_cpu[cpu].cb_segments[0].len -= 1
+        }
+        if RCU.states[f].per_cpu[cpu].cb_total > 0 {
+            RCU.states[f].per_cpu[cpu].cb_total -= 1
+        }
+
+        fn_cb(arg_val)
+        invoked += 1
     }
 
-    /// End grace period
-    fn end_gp(self: *RcuState) void {
-        self.gp_state.store(GP_CLEANUP, .Release);
+    RCU.states[f].per_cpu[cpu].cb_invoked += invoked
+    return invoked
+}
 
-        const gp_seq = self.gp_seq.load(.Acquire);
-        const elapsed = get_timestamp() - self.gp_start;
+fn start_gp_flavor(f: usize) {
+    if f >= MAX_RCU_FLAVORS or !RCU.states[f].initialized { return }
+    if RCU.states[f].gp_state != GP_IDLE { return }
 
-        self.gp_count += 1;
-        self.gp_total_time += elapsed;
+    RCU.states[f].gp_state = GP_WAIT
+    RCU.states[f].gp_seq += 1
+    RCU.states[f].gp_start = get_timestamp()
 
-        // Advance callbacks on all CPUs
-        var cpu: u32 = 0;
-        while (cpu < self.num_cpus) : (cpu += 1) {
-            self.per_cpu[cpu].advance_callbacks(gp_seq);
+    // Reset quiescent state masks across all nodes
+    var n_limit: u32 = RCU.states[f].node_count
+    if n_limit > @as(u32, MAX_RCU_NODES) { n_limit = @as(u32, MAX_RCU_NODES) }
+    var ni: u32 = 0
+    while ni < n_limit {
+        let nu: usize = @as(usize, ni)
+        if nu < MAX_RCU_NODES {
+            RCU.states[f].nodes[nu].qsmask = RCU.states[f].nodes[nu].qsmask_init
         }
-
-        self.gp_state.store(GP_IDLE, .Release);
+        ni += 1
     }
 
-    /// Check if grace period needed
-    pub fn gp_needed(self: *RcuState) bool {
-        var cpu: u32 = 0;
-        while (cpu < self.num_cpus) : (cpu += 1) {
-            if (self.per_cpu[cpu].cb_total > 0) {
-                return true;
-            }
+    // Mark all CPUs as needing to report quiescent state
+    var c_limit: u32 = RCU.states[f].num_cpus
+    if c_limit > @as(u32, MAX_RCU_CPUS) { c_limit = @as(u32, MAX_RCU_CPUS) }
+    var c: u32 = 0
+    while c < c_limit {
+        let cu: usize = @as(usize, c)
+        if cu < MAX_RCU_CPUS {
+            RCU.states[f].per_cpu[cu].passed_quiesce = false
+            RCU.states[f].per_cpu[cu].qs_pending = true
         }
-        return false;
+        c += 1
+    }
+}
+
+fn end_gp_flavor(f: usize) {
+    if f >= MAX_RCU_FLAVORS { return }
+
+    RCU.states[f].gp_state = GP_CLEANUP
+    let gp_seq: u64 = RCU.states[f].gp_seq
+    let now: u64 = get_timestamp()
+    if now >= RCU.states[f].gp_start {
+        RCU.states[f].gp_total_time += now - RCU.states[f].gp_start
+    }
+    RCU.states[f].gp_count += 1
+
+    var c_limit: u32 = RCU.states[f].num_cpus
+    if c_limit > @as(u32, MAX_RCU_CPUS) { c_limit = @as(u32, MAX_RCU_CPUS) }
+    var c: u32 = 0
+    while c < c_limit {
+        let cu: usize = @as(usize, c)
+        if cu < MAX_RCU_CPUS {
+            advance_cpu_callbacks(f, cu, gp_seq)
+        }
+        c += 1
     }
 
-    /// Force synchronize (blocking)
-    pub fn synchronize(self: *RcuState) void {
-        // Start GP if not already running
-        if (self.gp_state.load(.Acquire) == GP_IDLE) {
-            self.start_gp();
+    RCU.states[f].gp_state = GP_IDLE
+}
+
+fn report_qs_to_node(f: usize, start_node: u32, start_mask: u64) {
+    if f >= MAX_RCU_FLAVORS { return }
+
+    var cur_node: u32 = start_node
+    var cur_mask: u64 = start_mask
+    var hops: u32 = 0
+
+    // Iterative propagation up the RCU tree (bounded by MAX_RCU_LEVELS)
+    while cur_node != INVALID_NODE and hops < MAX_RCU_LEVELS {
+        let nu: usize = @as(usize, cur_node)
+        if nu >= MAX_RCU_NODES { break }
+
+        lock_node(f, nu)
+        let new_mask: u64 = RCU.states[f].nodes[nu].qsmask & ~cur_mask
+        RCU.states[f].nodes[nu].qsmask = new_mask
+        let parent_idx: u32 = RCU.states[f].nodes[nu].parent_idx
+        let grpnum: u8 = RCU.states[f].nodes[nu].grpnum
+        if new_mask == 0 {
+            RCU.states[f].nodes[nu].completed = RCU.states[f].gp_seq
+        }
+        unlock_node(f, nu)
+
+        if new_mask != 0 {
+            return
         }
 
-        // Wait for GP to complete
-        while (self.gp_state.load(.Acquire) != GP_IDLE) {
-            cpu_relax();
+        if parent_idx == INVALID_NODE {
+            end_gp_flavor(f)
+            return
         }
+
+        cur_node = parent_idx
+        cur_mask = @as(u64, 1) << @as(u64, grpnum & 63)
+        hops += 1
     }
-};
+}
+
+fn report_cpu_qs(f: usize, cpu: usize) {
+    if f >= MAX_RCU_FLAVORS or cpu >= MAX_RCU_CPUS { return }
+    if RCU.states[f].per_cpu[cpu].passed_quiesce { return }
+
+    RCU.states[f].per_cpu[cpu].passed_quiesce = true
+    RCU.states[f].per_cpu[cpu].qs_pending = false
+    RCU.states[f].per_cpu[cpu].qs_count += 1
+
+    let node_idx: u32 = RCU.states[f].per_cpu[cpu].my_node_idx
+    if node_idx != INVALID_NODE {
+        report_qs_to_node(f, node_idx, RCU.states[f].per_cpu[cpu].grpmask)
+    }
+}
+
+fn gp_needed_flavor(f: usize): bool {
+    if f >= MAX_RCU_FLAVORS or !RCU.states[f].initialized { return false }
+    var c_limit: u32 = RCU.states[f].num_cpus
+    if c_limit > @as(u32, MAX_RCU_CPUS) { c_limit = @as(u32, MAX_RCU_CPUS) }
+    var c: u32 = 0
+    while c < c_limit {
+        let cu: usize = @as(usize, c)
+        if cu < MAX_RCU_CPUS {
+            if RCU.states[f].per_cpu[cu].cb_total > 0 { return true }
+        }
+        c += 1
+    }
+    return false
+}
+
+fn synchronize_flavor(f: usize) {
+    if f >= MAX_RCU_FLAVORS or !RCU.states[f].initialized { return }
+    if RCU.states[f].gp_state == GP_IDLE {
+        start_gp_flavor(f)
+    }
+    // Report local CPU quiescent state and complete on single-CPU / bounded spin
+    let cpu: usize = @as(usize, get_cpu())
+    report_cpu_qs(f, cpu)
+    var spins: u32 = 0
+    while spins < 100000 {
+        if RCU.states[f].gp_state == GP_IDLE { break }
+        cpu_relax()
+        spins += 1
+    }
+}
 
 // =============================================================================
-// RCU API
+// Public RCU API
 // =============================================================================
 
-var global_rcu_state: ?*RcuState = null;
-var global_rcu_bh: ?*RcuState = null;
-var global_rcu_sched: ?*RcuState = null;
-
-/// Initialize RCU subsystem
-pub fn rcu_init(num_cpus: u32) !void {
-    global_rcu_state = try RcuState.init(num_cpus, RCU_FLAVOR_NORMAL);
-    global_rcu_bh = try RcuState.init(num_cpus, RCU_FLAVOR_BH);
-    global_rcu_sched = try RcuState.init(num_cpus, RCU_FLAVOR_SCHED);
+export fn rcu_init(num_cpus: u32): i32 {
+    init_rcu_flavor(0, num_cpus, RCU_FLAVOR_NORMAL)
+    init_rcu_flavor(1, num_cpus, RCU_FLAVOR_BH)
+    init_rcu_flavor(2, num_cpus, RCU_FLAVOR_SCHED)
+    return 0
 }
 
-/// Initialize per-CPU RCU data
-pub fn rcu_cpu_init(cpu: u32) !*RcuData {
-    var data = try std.heap.page_allocator.create(RcuData);
-    data.* = RcuData.init(cpu);
-
-    if (global_rcu_state) |state| {
-        state.per_cpu[cpu] = data;
-
-        // Assign to leaf node
-        const leaf_idx = cpu / RCU_FANOUT_LEAF;
-        if (leaf_idx < state.node_count) {
-            data.my_node = &state.nodes[leaf_idx];
-        }
-    }
-
-    return data;
+export fn rcu_read_lock() {
+    RCU.preempt_depth += 1
 }
 
-/// Enter RCU read-side critical section
-pub inline fn rcu_read_lock() void {
-    preempt_disable();
-}
-
-/// Exit RCU read-side critical section
-pub inline fn rcu_read_unlock() void {
-    preempt_enable();
-}
-
-/// RCU-bh read lock
-pub inline fn rcu_read_lock_bh() void {
-    local_bh_disable();
-}
-
-/// RCU-bh read unlock
-pub inline fn rcu_read_unlock_bh() void {
-    local_bh_enable();
-}
-
-/// RCU-sched read lock
-pub inline fn rcu_read_lock_sched() void {
-    preempt_disable();
-}
-
-/// RCU-sched read unlock
-pub inline fn rcu_read_unlock_sched() void {
-    preempt_enable();
-}
-
-/// Dereference RCU-protected pointer
-pub inline fn rcu_dereference(comptime T: type, ptr: *const ?*T) ?*T {
-    atomic.compiler_barrier();
-    return @atomicLoad(?*T, ptr, .Acquire);
-}
-
-/// Assign RCU-protected pointer
-pub inline fn rcu_assign_pointer(comptime T: type, ptr: *?*T, value: ?*T) void {
-    atomic.compiler_barrier();
-    @atomicStore(?*T, ptr, value, .Release);
-}
-
-/// Queue callback for after grace period
-pub fn call_rcu(cb: *RcuCallback, func: *const fn (*anyopaque) void, arg: *anyopaque) void {
-    cb.func = func;
-    cb.arg = arg;
-    cb.next = null;
-
-    const cpu = get_cpu();
-    if (global_rcu_state) |state| {
-        state.per_cpu[cpu].queue_callback(cb);
+export fn rcu_read_unlock() {
+    if RCU.preempt_depth > 0 {
+        RCU.preempt_depth -= 1
     }
 }
 
-/// Synchronous grace period wait
-pub fn synchronize_rcu() void {
-    if (global_rcu_state) |state| {
-        state.synchronize();
+export fn rcu_read_lock_bh() {
+    RCU.bh_depth += 1
+}
+
+export fn rcu_read_unlock_bh() {
+    if RCU.bh_depth > 0 {
+        RCU.bh_depth -= 1
     }
 }
 
-/// RCU-bh synchronize
-pub fn synchronize_rcu_bh() void {
-    if (global_rcu_bh) |state| {
-        state.synchronize();
+export fn rcu_read_lock_sched() {
+    RCU.preempt_depth += 1
+}
+
+export fn rcu_read_unlock_sched() {
+    if RCU.preempt_depth > 0 {
+        RCU.preempt_depth -= 1
     }
 }
 
-/// RCU-sched synchronize
-pub fn synchronize_rcu_sched() void {
-    if (global_rcu_sched) |state| {
-        state.synchronize();
+export fn call_rcu(cb: *RcuCallback, func: RcuCallbackFn, arg: u64) {
+    if @intFromPtr(cb) == 0 { return }
+    cb.func = func
+    cb.arg = arg
+    cb.next = 0
+    let cpu: usize = @as(usize, get_cpu())
+    queue_cb_on_cpu(0, cpu, @intFromPtr(cb))
+}
+
+export fn synchronize_rcu() {
+    synchronize_flavor(0)
+}
+
+export fn synchronize_rcu_bh() {
+    synchronize_flavor(1)
+}
+
+export fn synchronize_rcu_sched() {
+    synchronize_flavor(2)
+}
+
+export fn rcu_note_context_switch() {
+    let cpu: usize = @as(usize, get_cpu())
+    report_cpu_qs(0, cpu)
+}
+
+export fn rcu_barrier() {
+    synchronize_rcu()
+    synchronize_rcu()
+}
+
+export fn rcu_process_callbacks() {
+    let cpu: usize = @as(usize, get_cpu())
+    if !RCU.states[0].initialized { return }
+
+    report_cpu_qs(0, cpu)
+    invoke_cpu_callbacks(0, cpu)
+
+    if RCU.states[0].gp_state == GP_IDLE and gp_needed_flavor(0) {
+        start_gp_flavor(0)
     }
 }
 
-/// Report quiescent state (called at context switch, etc.)
-pub fn rcu_note_context_switch() void {
-    const cpu = get_cpu();
-    if (global_rcu_state) |state| {
-        state.per_cpu[cpu].report_qs(state);
-    }
+export fn rcu_get_gp_count(): u64 {
+    return RCU.states[0].gp_count
 }
 
-/// RCU barrier - wait for all callbacks to complete
-pub fn rcu_barrier() void {
-    synchronize_rcu();
-    synchronize_rcu();  // Two GPs ensure all callbacks done
-}
-
-/// Process callbacks (called from softirq)
-pub fn rcu_process_callbacks() void {
-    const cpu = get_cpu();
-
-    if (global_rcu_state) |state| {
-        // Report quiescent state
-        state.per_cpu[cpu].report_qs(state);
-
-        // Invoke ready callbacks
-        _ = state.per_cpu[cpu].invoke_callbacks();
-
-        // Start new GP if needed
-        if (state.gp_state.load(.Acquire) == GP_IDLE and state.gp_needed()) {
-            state.start_gp();
-        }
-    }
+export fn rcu_get_cb_invoked(cpu: u32): u64 {
+    let cu: usize = @as(usize, cpu)
+    if cu >= MAX_RCU_CPUS { return 0 }
+    return RCU.states[0].per_cpu[cu].cb_invoked
 }
 
 // =============================================================================
 // SRCU (Sleepable RCU)
 // =============================================================================
 
-pub const SrcuStruct = struct {
-    per_cpu_ref: [256]SrcuPerCpu,
+struct SrcuPerCpu {
+    count: [u32; 2],
+}
+
+fn empty_srcu_per_cpu(): SrcuPerCpu {
+    return SrcuPerCpu { count: [0; 2] }
+}
+
+export struct SrcuStruct {
+    per_cpu_ref: [SrcuPerCpu; MAX_RCU_CPUS],
     num_cpus: u32,
-    completed: atomic.AtomicU64,
-    lock: atomic.SpinLock,
+    completed: u64,
+    lock: u32,
+}
 
-    pub fn init(num_cpus: u32) SrcuStruct {
-        var srcu = SrcuStruct{
-            .per_cpu_ref = undefined,
-            .num_cpus = num_cpus,
-            .completed = atomic.AtomicU64.init(0),
-            .lock = atomic.SpinLock.init(),
-        };
-
-        var cpu: u32 = 0;
-        while (cpu < num_cpus) : (cpu += 1) {
-            srcu.per_cpu_ref[cpu] = SrcuPerCpu.init();
+export fn srcu_init(srcu: *SrcuStruct, num_cpus: u32) {
+    if @intFromPtr(srcu) == 0 { return }
+    var clamped: u32 = num_cpus
+    if clamped > @as(u32, MAX_RCU_CPUS) { clamped = @as(u32, MAX_RCU_CPUS) }
+    srcu.num_cpus = clamped
+    srcu.completed = 0
+    srcu.lock = 0
+    var c: u32 = 0
+    while c < clamped {
+        let cu: usize = @as(usize, c)
+        if cu < MAX_RCU_CPUS {
+            srcu.per_cpu_ref[cu] = empty_srcu_per_cpu()
         }
+        c += 1
+    }
+}
 
-        return srcu;
+export fn srcu_read_lock(srcu: *SrcuStruct): u32 {
+    if @intFromPtr(srcu) == 0 { return 0 }
+    let cpu: usize = @as(usize, get_cpu())
+    let idx: usize = @as(usize, srcu.completed & 1)
+    if cpu < MAX_RCU_CPUS and idx < 2 {
+        spinlock.atomic_fetch_add_u32(&srcu.per_cpu_ref[cpu].count[idx], 1)
+    }
+    return @as(u32, idx)
+}
+
+export fn srcu_read_unlock(srcu: *SrcuStruct, idx: u32) {
+    if @intFromPtr(srcu) == 0 { return }
+    let cpu: usize = @as(usize, get_cpu())
+    let slot: usize = @as(usize, idx & 1)
+    if cpu < MAX_RCU_CPUS and slot < 2 {
+        spinlock.atomic_fetch_sub_u32(&srcu.per_cpu_ref[cpu].count[slot], 1)
+    }
+}
+
+export fn srcu_synchronize(srcu: *SrcuStruct) {
+    if @intFromPtr(srcu) == 0 { return }
+    while spinlock.atomic_cmpxchg_u32(&srcu.lock, 0, 1) != 0 {
+        cpu_relax()
     }
 
-    pub fn read_lock(self: *SrcuStruct) u32 {
-        const cpu = get_cpu();
-        const idx = self.completed.load(.Acquire) & 1;
+    let idx: usize = @as(usize, srcu.completed & 1)
+    srcu.completed += 1
 
-        _ = self.per_cpu_ref[cpu].count[idx].fetchAdd(1, .AcqRel);
-
-        atomic.compiler_barrier();
-        return @intCast(idx);
-    }
-
-    pub fn read_unlock(self: *SrcuStruct, idx: u32) void {
-        const cpu = get_cpu();
-        atomic.compiler_barrier();
-        _ = self.per_cpu_ref[cpu].count[idx].fetchSub(1, .AcqRel);
-    }
-
-    pub fn synchronize(self: *SrcuStruct) void {
-        self.lock.lock();
-        defer self.lock.unlock();
-
-        // Flip completed index
-        const idx = self.completed.load(.Acquire) & 1;
-        _ = self.completed.fetchAdd(1, .AcqRel);
-
-        // Wait for all readers with old index
-        var cpu: u32 = 0;
-        while (cpu < self.num_cpus) : (cpu += 1) {
-            while (self.per_cpu_ref[cpu].count[idx].load(.Acquire) > 0) {
-                cpu_relax();
+    var c_limit: u32 = srcu.num_cpus
+    if c_limit > @as(u32, MAX_RCU_CPUS) { c_limit = @as(u32, MAX_RCU_CPUS) }
+    var c: u32 = 0
+    while c < c_limit {
+        let cu: usize = @as(usize, c)
+        if cu < MAX_RCU_CPUS and idx < 2 {
+            var spins: u32 = 0
+            while srcu.per_cpu_ref[cu].count[idx] > 0 and spins < 100000 {
+                cpu_relax()
+                spins += 1
             }
         }
+        c += 1
     }
-};
 
-const SrcuPerCpu = struct {
-    count: [2]atomic.AtomicU64,
-
-    pub fn init() SrcuPerCpu {
-        return SrcuPerCpu{
-            .count = [_]atomic.AtomicU64{
-                atomic.AtomicU64.init(0),
-                atomic.AtomicU64.init(0),
-            },
-        };
-    }
-};
-
-// =============================================================================
-// Utility Functions
-// =============================================================================
-
-fn get_timestamp() u64 {
-    // Would use RDTSC or similar
-    return 0;
-}
-
-fn get_cpu() u32 {
-    // Would read from per-CPU data
-    return 0;
-}
-
-fn cpu_relax() void {
-    // Spin-loop hint
-    asm volatile ("pause" ::: "memory");
-}
-
-fn preempt_disable() void {
-    // Disable preemption
-}
-
-fn preempt_enable() void {
-    // Enable preemption
-}
-
-fn local_bh_disable() void {
-    // Disable bottom halves
-}
-
-fn local_bh_enable() void {
-    // Enable bottom halves
+    spinlock.atomic_store_u32(&srcu.lock, 0)
 }
