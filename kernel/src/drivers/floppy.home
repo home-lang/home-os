@@ -14,75 +14,151 @@ const CMD_WRITE: u8 = 0xC5
 const CMD_SEEK: u8 = 0x0F
 const CMD_SENSE: u8 = 0x08
 
-var floppy_initialized: u32 = 0
-var floppy_dma_channel: u32 = 0
+const FLOPPY_ISA_DMA_CHANNEL: u32 = 2
+const FLOPPY_MSR_RQM: u8 = 0x80
+const FLOPPY_MSR_DIO: u8 = 0x40
 
-fn floppy_wait_ready() {
-  var timeout: u32 = 10000
+var floppy_initialized: u32 = 0
+var floppy_dma_channel: u32 = FLOPPY_ISA_DMA_CHANNEL
+
+fn floppy_wait_write_ready(): u32 {
+  var timeout: u32 = 100000
   while timeout > 0 {
-    if (foundation.inb(FLOPPY_MSR) & 0x80) != 0 {
-      return
+    let msr: u8 = foundation.inb(FLOPPY_MSR)
+    // RQM=1, DIO=0 (ready for host -> FDC byte)
+    if (msr & (FLOPPY_MSR_RQM | FLOPPY_MSR_DIO)) == FLOPPY_MSR_RQM {
+      return 0
     }
     timeout = timeout - 1
   }
+  return 1
 }
 
-fn floppy_send_command(cmd: u8) {
-  floppy_wait_ready()
+fn floppy_wait_read_ready(): u32 {
+  var timeout: u32 = 100000
+  while timeout > 0 {
+    let msr: u8 = foundation.inb(FLOPPY_MSR)
+    // RQM=1, DIO=1 (FDC -> host result byte available)
+    if (msr & (FLOPPY_MSR_RQM | FLOPPY_MSR_DIO)) == (FLOPPY_MSR_RQM | FLOPPY_MSR_DIO) {
+      return 0
+    }
+    timeout = timeout - 1
+  }
+  return 1
+}
+
+fn floppy_send_command(cmd: u8): u32 {
+  if floppy_wait_write_ready() != 0 { return 1 }
   foundation.outb(FLOPPY_DATA, cmd)
+  return 0
+}
+
+fn floppy_read_result_byte(out: *u8): u32 {
+  if floppy_wait_read_ready() != 0 { return 1 }
+  unsafe { *out = foundation.inb(FLOPPY_DATA) }
+  return 0
+}
+
+fn floppy_validate_isa_dma_buf(buffer: u64): u32 {
+  // ISA 8237 DMA is 24-bit (< 16 MiB) and cannot cross a 64 KiB boundary.
+  if buffer == 0 { return 1 }
+  if buffer >= 0x1000000 or buffer + 512 > 0x1000000 { return 1 }
+  if ((buffer & 0xFFFF) + 512) > 0x10000 { return 1 }
+  return 0
+}
+
+fn floppy_seek(track: u8, head: u8): u32 {
+  if floppy_send_command(CMD_SEEK) != 0 { return 1 }
+  if floppy_send_command((head << 2) | 0) != 0 { return 1 }
+  if floppy_send_command(track) != 0 { return 1 }
+
+  // Poll Sense Interrupt Status until seek completes
+  var tries: u32 = 100
+  while tries > 0 {
+    if floppy_send_command(CMD_SENSE) == 0 {
+      var st0: u8 = 0
+      var pcn: u8 = 0
+      if floppy_read_result_byte(&st0) == 0 and floppy_read_result_byte(&pcn) == 0 {
+        if (st0 & 0x20) != 0 and pcn == track {
+          return 0
+        }
+      }
+    }
+    tries = tries - 1
+  }
+  return 1
+}
+
+fn floppy_drain_7_result_bytes(): u32 {
+  var st0: u8 = 0
+  var st1: u8 = 0
+  var st2: u8 = 0
+  var r_c: u8 = 0
+  var r_h: u8 = 0
+  var r_r: u8 = 0
+  var r_n: u8 = 0
+  if floppy_read_result_byte(&st0) != 0 { return 1 }
+  if floppy_read_result_byte(&st1) != 0 { return 1 }
+  if floppy_read_result_byte(&st2) != 0 { return 1 }
+  if floppy_read_result_byte(&r_c) != 0 { return 1 }
+  if floppy_read_result_byte(&r_h) != 0 { return 1 }
+  if floppy_read_result_byte(&r_r) != 0 { return 1 }
+  if floppy_read_result_byte(&r_n) != 0 { return 1 }
+  // Bits 7:6 of ST0 must be 00 (normal termination)
+  if (st0 & 0xC0) != 0 or st1 != 0 or st2 != 0 { return 1 }
+  return 0
 }
 
 export fn floppy_init() {
   if floppy_initialized == 1 { return }
-  
-  floppy_dma_channel = dma.dma_allocate_channel()
-  if floppy_dma_channel == 0xFFFFFFFF {
-    foundation.serial_write_string("[Floppy] Failed to allocate DMA\n")
-    return
-  }
-  
-  // Reset controller
+
+  // ISA floppy controller is hardwired to DMA channel 2.
+  floppy_dma_channel = FLOPPY_ISA_DMA_CHANNEL
+
+  // Reset controller and enable DMA/IRQ + drive 0 motor
   foundation.outb(FLOPPY_DOR, 0x00)
   foundation.outb(FLOPPY_DOR, 0x0C)
-  
+  foundation.outb(FLOPPY_CCR, 0x00)  // 500 kbps (1.44 MB)
+
   floppy_initialized = 1
-  foundation.serial_write_string("[Floppy] Initialized\n")
+  foundation.serial_write_string("[Floppy] Initialized (ISA DMA ch2)\n")
+}
+
+fn floppy_rw_sector(cmd: u8, dma_mode: u8, track: u8, head: u8, sector: u8, buffer: u64): u32 {
+  if floppy_initialized == 0 { return 1 }
+  if head > 1 or sector == 0 or sector > 18 or track >= 80 { return 1 }
+  if floppy_validate_isa_dma_buf(buffer) != 0 { return 1 }
+
+  // Enable drive 0 motor (bit 4) + DMA/IRQ (bit 3) + controller active (bit 2)
+  foundation.outb(FLOPPY_DOR, 0x1C)
+
+  if floppy_seek(track, head) != 0 {
+    foundation.outb(FLOPPY_DOR, 0x0C)
+    return 1
+  }
+
+  dma.dma_setup_transfer(floppy_dma_channel, buffer, 512, dma_mode)
+  dma.dma_start_transfer(floppy_dma_channel)
+
+  if floppy_send_command(cmd) != 0 { return 1 }
+  if floppy_send_command((head << 2) | 0) != 0 { return 1 }
+  if floppy_send_command(track) != 0 { return 1 }
+  if floppy_send_command(head) != 0 { return 1 }
+  if floppy_send_command(sector) != 0 { return 1 }
+  if floppy_send_command(2) != 0 { return 1 }     // 512 bytes/sector
+  if floppy_send_command(18) != 0 { return 1 }    // EOT
+  if floppy_send_command(0x1B) != 0 { return 1 }  // GAP3
+  if floppy_send_command(0xFF) != 0 { return 1 }  // DTL
+
+  let res: u32 = floppy_drain_7_result_bytes()
+  foundation.outb(FLOPPY_DOR, 0x0C)
+  return res
 }
 
 export fn floppy_read_sector(track: u8, head: u8, sector: u8, buffer: u64): u32 {
-  if floppy_initialized == 0 { return 1 }
-  
-  dma.dma_setup_transfer(floppy_dma_channel, buffer, 512, 0x46)
-  dma.dma_start_transfer(floppy_dma_channel)
-  
-  floppy_send_command(CMD_READ)
-  floppy_send_command((head << 2) | 0)
-  floppy_send_command(track)
-  floppy_send_command(head)
-  floppy_send_command(sector)
-  floppy_send_command(2)
-  floppy_send_command(18)
-  floppy_send_command(0x1B)
-  floppy_send_command(0xFF)
-  
-  return 0
+  return floppy_rw_sector(CMD_READ, 0x46, track, head, sector, buffer)
 }
 
 export fn floppy_write_sector(track: u8, head: u8, sector: u8, buffer: u64): u32 {
-  if floppy_initialized == 0 { return 1 }
-  
-  dma.dma_setup_transfer(floppy_dma_channel, buffer, 512, 0x4A)
-  dma.dma_start_transfer(floppy_dma_channel)
-  
-  floppy_send_command(CMD_WRITE)
-  floppy_send_command((head << 2) | 0)
-  floppy_send_command(track)
-  floppy_send_command(head)
-  floppy_send_command(sector)
-  floppy_send_command(2)
-  floppy_send_command(18)
-  floppy_send_command(0x1B)
-  floppy_send_command(0xFF)
-  
-  return 0
+  return floppy_rw_sector(CMD_WRITE, 0x4A, track, head, sector, buffer)
 }

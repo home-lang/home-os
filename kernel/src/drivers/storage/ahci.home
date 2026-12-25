@@ -404,14 +404,27 @@ fn ahci_init_port(ctrl: *AHCIController, port_num: u32): void {
     }
     basics.memset(port.fis, 0, 256)
 
-    // Allocate command tables
+    // Allocate command tables (abort and free everything on OOM so ctba is never 0)
     var i: u32 = 0
-    while i < ctrl.num_cmd_slots {
+    while i < ctrl.num_cmd_slots and i < COMMAND_SLOTS {
         let tbl_size = basics.sizeof(HBA_CMD_TBL)
         port.cmd_tables[i] = basics.aligned_alloc(128, tbl_size) as *HBA_CMD_TBL
-        if port.cmd_tables[i] != null {
-            basics.memset(port.cmd_tables[i], 0, tbl_size)
+        if port.cmd_tables[i] == null {
+            var k: u32 = 0
+            while k < i {
+                if port.cmd_tables[k] != null {
+                    basics.aligned_free(port.cmd_tables[k])
+                    port.cmd_tables[k] = null
+                }
+                k = k + 1
+            }
+            basics.aligned_free(port.fis)
+            basics.aligned_free(port.cmd_list)
+            port.fis = null
+            port.cmd_list = null
+            return
         }
+        basics.memset(port.cmd_tables[i], 0, tbl_size)
         i = i + 1
     }
 
@@ -511,11 +524,17 @@ fn write_u8_at(base: u64, idx: u32, val: u8): void {
 }
 
 fn ahci_identify_device(port: *AHCIPort): bool {
-    var identify_data: [256]u16 = [0; 256]
+    // Heap-allocate a 512-byte aligned DMA buffer instead of DMAing into stack memory.
+    let identify_buf = basics.aligned_alloc(512, 512)
+    if identify_buf == null {
+        return false
+    }
+    basics.memset(identify_buf, 0, 512)
 
     // Set up command
     let slot = ahci_find_slot(port)
     if slot < 0 or slot >= COMMAND_SLOTS as i32 {
+        basics.aligned_free(identify_buf)
         return false
     }
 
@@ -523,6 +542,7 @@ fn ahci_identify_device(port: *AHCIPort): bool {
     let hdr = &port.cmd_list[slot_u32]
     let tbl = port.cmd_tables[slot_u32]
     if hdr == null or tbl == null {
+        basics.aligned_free(identify_buf)
         return false
     }
 
@@ -539,17 +559,20 @@ fn ahci_identify_device(port: *AHCIPort): bool {
 
     // Set up PRDT
     let prdt = &tbl.prdt[0]
-    let data_base: u64 = @intFromPtr(&identify_data)
+    let data_base: u64 = identify_buf as u64
     let data_phys: u64 = basics.virt_to_phys(data_base) as u64
     prdt.dba = data_phys as u32
     prdt.dbau = (data_phys >> 32) as u32
     prdt.dbc = 511  // 512 bytes - 1
+
+    basics.memory_barrier()
 
     // Issue command
     port_write32(port, PORT_CI, 1 << slot_u32)
 
     // Wait for completion
     if not ahci_wait_command(port, slot_u32) {
+        basics.aligned_free(identify_buf)
         return false
     }
 
@@ -576,6 +599,7 @@ fn ahci_identify_device(port: *AHCIPort): bool {
     copy_ata_string(@intFromPtr(&port.model), data_base + 27 * 2, 20)
     copy_ata_string(@intFromPtr(&port.serial), data_base + 10 * 2, 10)
 
+    basics.aligned_free(identify_buf)
     return true
 }
 
@@ -665,123 +689,95 @@ fn ahci_register_block_device(port: *AHCIPort): void {
     block.block_device_register(dev)
 }
 
-fn ahci_block_read(dev: *BlockDevice, lba: u64, count: u32, buffer: *void): i32 {
+fn ahci_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_write: bool): i32 {
     if dev == null or dev.private_data == null or buffer == null or count == 0 or count > 65535 or dev.sector_size == 0 {
         return -1
     }
-    let byte_count: u64 = @as(u64, count) * @as(u64, dev.sector_size)
-    if byte_count == 0 or byte_count > 0x400000 {
-        return -1  // Exceeds single AHCI PRDT 4 MiB limit
-    }
     let port = dev.private_data as *AHCIPort
+    let sec_size: u64 = dev.sector_size as u64
+    let max_chunk_bytes: u64 = 7 * 4096  // Fits in 8 page-level PRDT entries even if unaligned
+    let max_chunk_sectors: u32 = if sec_size >= max_chunk_bytes { 1 } else { (max_chunk_bytes / sec_size) as u32 }
 
-    let slot = ahci_find_slot(port)
-    if slot < 0 or slot >= COMMAND_SLOTS as i32 {
-        return -1
+    var done: u32 = 0
+    while done < count {
+        var chunk: u32 = count - done
+        if chunk > max_chunk_sectors { chunk = max_chunk_sectors }
+        let chunk_bytes: u64 = (chunk as u64) * sec_size
+
+        let slot = ahci_find_slot(port)
+        if slot < 0 or slot >= COMMAND_SLOTS as i32 {
+            return -1
+        }
+        let slot_u32: u32 = slot as u32
+        let hdr = &port.cmd_list[slot_u32]
+        let tbl = port.cmd_tables[slot_u32]
+        if hdr == null or tbl == null {
+            return -1
+        }
+
+        // Build per-page physical PRDT entries so non-contiguous virtual buffers never corrupt RAM
+        var cur_va: u64 = (buffer as u64) + (done as u64) * sec_size
+        var rem: u64 = chunk_bytes
+        var prdt_idx: u32 = 0
+        while rem > 0 {
+            if prdt_idx >= tbl.prdt.len { return -1 }
+            let page_off: u64 = cur_va & 0xFFF
+            var seg_len: u64 = 4096 - page_off
+            if seg_len > rem { seg_len = rem }
+            let seg_phys: u64 = basics.virt_to_phys(cur_va) as u64
+            tbl.prdt[prdt_idx].dba = seg_phys as u32
+            tbl.prdt[prdt_idx].dbau = (seg_phys >> 32) as u32
+            tbl.prdt[prdt_idx].dbc = (seg_len - 1) as u32
+            cur_va = cur_va + seg_len
+            rem = rem - seg_len
+            prdt_idx = prdt_idx + 1
+        }
+
+        hdr.flags = if is_write { 5 | (1 << 6) } else { 5 }
+        hdr.prdtl = prdt_idx as u16
+
+        let cur_lba: u64 = lba + (done as u64)
+        let cfis = &tbl.cfis as *FIS_REG_H2D
+        basics.memset(cfis, 0, basics.sizeof(FIS_REG_H2D))
+        cfis.fis_type = FIS_TYPE_REG_H2D
+        cfis.flags = 0x80
+        cfis.command = if is_write { ATA_CMD_WRITE_DMA_EX } else { ATA_CMD_READ_DMA_EX }
+        cfis.device = 0x40  // LBA mode
+
+        cfis.lba0 = (cur_lba & 0xFF) as u8
+        cfis.lba1 = ((cur_lba >> 8) & 0xFF) as u8
+        cfis.lba2 = ((cur_lba >> 16) & 0xFF) as u8
+        cfis.lba3 = ((cur_lba >> 24) & 0xFF) as u8
+        cfis.lba4 = ((cur_lba >> 32) & 0xFF) as u8
+        cfis.lba5 = ((cur_lba >> 40) & 0xFF) as u8
+
+        cfis.count_low = (chunk & 0xFF) as u8
+        cfis.count_high = ((chunk >> 8) & 0xFF) as u8
+
+        basics.memory_barrier()
+        port_write32(port, PORT_CI, 1 << slot_u32)
+
+        if not ahci_wait_command(port, slot_u32) {
+            return -1
+        }
+
+        done = done + chunk
     }
 
-    let slot_u32: u32 = slot as u32
-    let hdr = &port.cmd_list[slot_u32]
-    let tbl = port.cmd_tables[slot_u32]
-    if hdr == null or tbl == null {
-        return -1
-    }
-
-    hdr.flags = 5  // FIS length
-    hdr.prdtl = 1
-
-    // Command FIS
-    let cfis = &tbl.cfis as *FIS_REG_H2D
-    basics.memset(cfis, 0, basics.sizeof(FIS_REG_H2D))
-    cfis.fis_type = FIS_TYPE_REG_H2D
-    cfis.flags = 0x80
-    cfis.command = ATA_CMD_READ_DMA_EX
-    cfis.device = 0x40  // LBA mode
-
-    cfis.lba0 = (lba & 0xFF) as u8
-    cfis.lba1 = ((lba >> 8) & 0xFF) as u8
-    cfis.lba2 = ((lba >> 16) & 0xFF) as u8
-    cfis.lba3 = ((lba >> 24) & 0xFF) as u8
-    cfis.lba4 = ((lba >> 32) & 0xFF) as u8
-    cfis.lba5 = ((lba >> 40) & 0xFF) as u8
-
-    cfis.count_low = (count & 0xFF) as u8
-    cfis.count_high = ((count >> 8) & 0xFF) as u8
-
-    // PRDT
-    let prdt = &tbl.prdt[0]
-    let data_phys: u64 = basics.virt_to_phys(buffer as u64) as u64
-    prdt.dba = data_phys as u32
-    prdt.dbau = (data_phys >> 32) as u32
-    prdt.dbc = (byte_count - 1) as u32
-
-    // Issue and wait
-    port_write32(port, PORT_CI, 1 << slot_u32)
-
-    if ahci_wait_command(port, slot_u32) {
+    if is_write {
+        port.writes = port.writes + 1
+    } else {
         port.reads = port.reads + 1
-        return 0
     }
+    return 0
+}
 
-    return -1
+fn ahci_block_read(dev: *BlockDevice, lba: u64, count: u32, buffer: *void): i32 {
+    return ahci_block_io(dev, lba, count, buffer, false)
 }
 
 fn ahci_block_write(dev: *BlockDevice, lba: u64, count: u32, buffer: *void): i32 {
-    if dev == null or dev.private_data == null or buffer == null or count == 0 or count > 65535 or dev.sector_size == 0 {
-        return -1
-    }
-    let byte_count: u64 = @as(u64, count) * @as(u64, dev.sector_size)
-    if byte_count == 0 or byte_count > 0x400000 {
-        return -1  // Exceeds single AHCI PRDT 4 MiB limit
-    }
-    let port = dev.private_data as *AHCIPort
-
-    let slot = ahci_find_slot(port)
-    if slot < 0 or slot >= COMMAND_SLOTS as i32 {
-        return -1
-    }
-
-    let slot_u32: u32 = slot as u32
-    let hdr = &port.cmd_list[slot_u32]
-    let tbl = port.cmd_tables[slot_u32]
-    if hdr == null or tbl == null {
-        return -1
-    }
-
-    hdr.flags = 5 | (1 << 6)  // FIS length + Write
-    hdr.prdtl = 1
-
-    let cfis = &tbl.cfis as *FIS_REG_H2D
-    basics.memset(cfis, 0, basics.sizeof(FIS_REG_H2D))
-    cfis.fis_type = FIS_TYPE_REG_H2D
-    cfis.flags = 0x80
-    cfis.command = ATA_CMD_WRITE_DMA_EX
-    cfis.device = 0x40
-
-    cfis.lba0 = (lba & 0xFF) as u8
-    cfis.lba1 = ((lba >> 8) & 0xFF) as u8
-    cfis.lba2 = ((lba >> 16) & 0xFF) as u8
-    cfis.lba3 = ((lba >> 24) & 0xFF) as u8
-    cfis.lba4 = ((lba >> 32) & 0xFF) as u8
-    cfis.lba5 = ((lba >> 40) & 0xFF) as u8
-
-    cfis.count_low = (count & 0xFF) as u8
-    cfis.count_high = ((count >> 8) & 0xFF) as u8
-
-    let prdt = &tbl.prdt[0]
-    let data_phys: u64 = basics.virt_to_phys(buffer as u64) as u64
-    prdt.dba = data_phys as u32
-    prdt.dbau = (data_phys >> 32) as u32
-    prdt.dbc = (byte_count - 1) as u32
-
-    port_write32(port, PORT_CI, 1 << slot_u32)
-
-    if ahci_wait_command(port, slot_u32) {
-        port.writes = port.writes + 1
-        return 0
-    }
-
-    return -1
+    return ahci_block_io(dev, lba, count, buffer, true)
 }
 
 fn ahci_block_flush(dev: *BlockDevice): i32 {
