@@ -246,12 +246,16 @@ fn http_parse_url(url: u64, parsed: *ParsedUrl): u32 {
   }
   parsed.host[host_idx] = 0
 
-  // Default port: 443 for https, 80 otherwise
+  // Reject HTTPS URLs cleanly instead of silently downgrading them to plaintext TCP port 443.
   var is_https: u32 = if scheme_idx == 5 and
     parsed.scheme[0] == 104 and parsed.scheme[1] == 116 and
     parsed.scheme[2] == 116 and parsed.scheme[3] == 112 and
     parsed.scheme[4] == 115 then 1 else 0
-  parsed.port = if is_https == 1 then 443 else 80
+  if is_https == 1 {
+    foundation.serial_write_string("[HTTP] Refusing plaintext downgrade for https:// URL (use TLS)\n")
+    return 1
+  }
+  parsed.port = 80
   if idx < URL_MAX and url_ptr[idx] == 58 {  // ':'
     idx = idx + 1
     var port_str: [u8; 8] = undefined
@@ -549,14 +553,10 @@ fn http_parse_response(conn_idx: u32, data: u64, data_len: u32): u32 {
     resp.header_count = resp.header_count + 1
   }
 
-  // Body starts at offset. Guard against a truncated response where
-  // `offset` ran past `data_len` in the header loop — saturate body_len
-  // at zero instead of wrapping a u32 subtraction.
+  // Body starts at offset. Guard against a truncated response and clear stale body ptr.
   if offset > data_len { offset = data_len }
   resp.body_len = data_len - offset
-  if resp.body_len > 0 {
-    resp.body = data + offset
-  }
+  resp.body = if resp.body_len > 0 { data + offset } else { 0 }
 
   return 0
 }
@@ -579,9 +579,21 @@ export fn http_add_header(request: *HttpRequest, name: u64, value: u64): u32 {
 }
 
 export fn http_request(method: u32, url: u64, body: u64, body_len: u32): u32 {
-  // Parse URL
+  // Parse URL and abort on invalid/unsupported (e.g. https://) URLs
   var parsed: ParsedUrl = undefined
-  http_parse_url(url, @ptrFromInt(parsed))
+  if http_parse_url(url, @ptrFromInt(parsed)) != 0 {
+    http_stats.errors = http_stats.errors + 1
+    return 0xFFFFFFFF
+  }
+  if parsed.host[0] == 0 {
+    http_stats.errors = http_stats.errors + 1
+    return 0xFFFFFFFF
+  }
+  // Reject request bodies that cannot fit alongside headers in the 4 KiB request buffer
+  if body_len > 3072 {
+    http_stats.errors = http_stats.errors + 1
+    return 0xFFFFFFFF
+  }
 
   // Create connection
   var conn_idx: u32 = http_create_connection(@ptrFromInt(parsed.host), parsed.port)
@@ -597,6 +609,9 @@ export fn http_request(method: u32, url: u64, body: u64, body_len: u32): u32 {
   http_connections[conn_idx].request.header_count = 0
   http_connections[conn_idx].request.body = body
   http_connections[conn_idx].request.body_len = body_len
+  http_connections[conn_idx].response.body = 0
+  http_connections[conn_idx].response.body_len = 0
+  http_connections[conn_idx].response.status_code = 0
 
   // Add default headers
   http_add_header(@ptrFromInt(http_connections[conn_idx].request), @ptrFromInt("Host"), @ptrFromInt(parsed.host))
@@ -609,9 +624,14 @@ export fn http_request(method: u32, url: u64, body: u64, body_len: u32): u32 {
     http_add_header(@ptrFromInt(http_connections[conn_idx].request), @ptrFromInt("Content-Length"), @ptrFromInt(len_str))
   }
 
-  // Send request
+  // Send request (reject silent truncation if buffer filled)
   var request_buffer: [u8; 4096] = undefined
   var request_len: u32 = http_build_request(conn_idx, @ptrFromInt(request_buffer), 4096)
+  if request_len == 0 or request_len >= 4096 {
+    http_close_connection(conn_idx)
+    http_stats.errors = http_stats.errors + 1
+    return 0xFFFFFFFF
+  }
 
   var sent: u32 = tcp.tcp_send(http_connections[conn_idx].socket_fd, @ptrFromInt(request_buffer), request_len)
   if sent != request_len {
@@ -660,8 +680,13 @@ export fn http_receive_response(connection_id: u32, response_buffer: u64, buffer
     return 0
   }
 
-  // Parse response
-  http_parse_response(connection_id, response_buffer, received)
+  // Parse response and propagate parse errors cleanly
+  if http_parse_response(connection_id, response_buffer, received) != 0 {
+    http_connections[connection_id].response.body = 0
+    http_connections[connection_id].response.body_len = 0
+    http_stats.errors = http_stats.errors + 1
+    return 0
+  }
 
   http_stats.responses_received = http_stats.responses_received + 1
   http_stats.bytes_received = http_stats.bytes_received + received

@@ -90,13 +90,18 @@ fn rtsp_token_eq(buffer: u64, at: u32, len: u32, literal: u64): u32 {
   return 1
 }
 
+// Parse unsigned integer with overflow saturation at RTSP_MAX_REQUEST + 1
 fn rtsp_parse_uint(buffer: u64, at: u32, len: u32): u32 {
   var value: u32 = 0
   var i: u32 = 0
   while i < len {
     let c: u8 = unsafe { @as(*u8, @ptrFromInt(buffer + at + i)).* }
     if c < '0' or c > '9' { break }
-    value = value * 10 + @as(u32, c - '0')
+    let digit: u32 = @as(u32, c - '0')
+    if value > (0xFFFFFFFF - digit) / 10 {
+      return 0xFFFFFFFF
+    }
+    value = value * 10 + digit
     i = i + 1
   }
   return value
@@ -228,7 +233,8 @@ fn rtsp_parse(buffer: u64, len: u32, out: *RtspRequest): u32 {
   }
 
   // The body has to be here too, or this is still a partial request.
-  if len < header_end + out.content_length { return 0 }
+  // Use subtraction (`out.content_length > len - header_end`) to prevent u32 wraparound.
+  if header_end > len or out.content_length > len - header_end { return 0 }
   out.body_at = header_end
   out.body_len = out.content_length
   return 1
@@ -238,9 +244,11 @@ fn rtsp_parse(buffer: u64, len: u32, out: *RtspRequest): u32 {
 // Responses
 // ============================================================================
 
+const RTSP_RESP_MAX: u32 = 2048
+
 fn rtsp_append(buffer: u64, offset: u32, text: u64): u32 {
   var i: u32 = 0
-  while i < 512 {
+  while i < 512 and offset + i < RTSP_RESP_MAX {
     let c: u8 = unsafe { @as(*u8, @ptrFromInt(text + i)).* }
     if c == 0 { break }
     @as(*u8, @ptrFromInt(buffer + offset + i)).* = c
@@ -250,6 +258,7 @@ fn rtsp_append(buffer: u64, offset: u32, text: u64): u32 {
 }
 
 fn rtsp_append_uint(buffer: u64, offset: u32, value: u32): u32 {
+  if offset >= RTSP_RESP_MAX { return offset }
   if value == 0 {
     unsafe { @as(*u8, @ptrFromInt(buffer + offset)).* = '0' }
     return offset + 1
@@ -258,7 +267,7 @@ fn rtsp_append_uint(buffer: u64, offset: u32, value: u32): u32 {
   var n: u32 = 0
   var v: u32 = value
   while v > 0 {
-    if n >= 0 and n < 10 {
+    if n < 10 {
       digits[n] = @as(u8, (v % 10) + 48)
     } else {
       break
@@ -267,9 +276,9 @@ fn rtsp_append_uint(buffer: u64, offset: u32, value: u32): u32 {
     n = n + 1
   }
   var out: u32 = offset
-  while n > 0 {
+  while n > 0 and out < RTSP_RESP_MAX {
     n = n - 1
-    if n >= 0 and n < 10 {
+    if n < 10 {
       unsafe { @as(*u8, @ptrFromInt(buffer + out)).* = digits[n] }
       out = out + 1
     }
@@ -277,27 +286,35 @@ fn rtsp_append_uint(buffer: u64, offset: u32, value: u32): u32 {
   return out
 }
 
-// Send a response, echoing CSeq. A sender that does not see its own sequence
-// number back treats the reply as belonging to some other request and stalls,
-// so this is not optional politeness.
+// Send a response, echoing CSeq. Bounded strictly to RTSP_RESP_MAX (2048 bytes).
 fn rtsp_respond(status: u64, request: *RtspRequest, body: u64, body_len: u32) {
   var out: [u8; 2048]
   let base: u64 = @intFromPtr(&out)
+
+  var actual_body_len: u32 = body_len
+  // Reserve headroom for status + headers
+  if actual_body_len > RTSP_RESP_MAX - 256 {
+    actual_body_len = RTSP_RESP_MAX - 256
+  }
 
   var n: u32 = rtsp_append(base, 0, "RTSP/1.0 ")
   n = rtsp_append(base, n, status)
   n = rtsp_append(base, n, "\r\nCSeq: ")
   n = rtsp_append(base, n, @intFromPtr(&request.cseq))
   n = rtsp_append(base, n, "\r\nServer: HomeOS/1.0\r\nContent-Length: ")
-  n = rtsp_append_uint(base, n, body_len)
+  n = rtsp_append_uint(base, n, actual_body_len)
   n = rtsp_append(base, n, "\r\n\r\n")
 
-  var i: u32 = 0
-  while i < body_len {
-    unsafe { @as(*u8, @ptrFromInt(base + n + i)).* = @as(*u8, @ptrFromInt(body + i)).* }
-    i = i + 1
+  if n < RTSP_RESP_MAX {
+    let room: u32 = RTSP_RESP_MAX - n
+    if actual_body_len > room { actual_body_len = room }
+    var i: u32 = 0
+    while i < actual_body_len {
+      unsafe { @as(*u8, @ptrFromInt(base + n + i)).* = @as(*u8, @ptrFromInt(body + i)).* }
+      i = i + 1
+    }
+    n = n + actual_body_len
   }
-  n = n + body_len
 
   tcp.tcp_send(rtsp_state.conn_id, base, n)
 }
@@ -404,7 +421,13 @@ export fn rtsp_poll(): u32 {
   let got: u32 = tcp.tcp_recv(rtsp_state.conn_id,
                               @intFromPtr(&rtsp_state.buffer) + rtsp_state.buffered,
                               space, 0)
-  if got == 0 { return 0 }
+  if got == 0 {
+    // Peer closed connection — release conn_id so future clients are not locked out.
+    tcp.tcp_close(rtsp_state.conn_id)
+    rtsp_state.conn_id = RTSP_NO_CONN
+    rtsp_state.buffered = 0
+    return 0
+  }
   rtsp_state.buffered = rtsp_state.buffered + got
 
   var handled: u32 = 0
@@ -413,12 +436,12 @@ export fn rtsp_poll(): u32 {
     rtsp_handle(&request)
     handled = handled + 1
 
-    // Shift any bytes belonging to the next request down to the front.
-    let consumed: u32 = request.body_at + request.body_len
-    if consumed >= rtsp_state.buffered {
+    // Shift any bytes belonging to the next request down to the front (overflow-safe).
+    if request.body_len > rtsp_state.buffered or request.body_at >= rtsp_state.buffered - request.body_len {
       rtsp_state.buffered = 0
       break
     }
+    let consumed: u32 = request.body_at + request.body_len
     let remaining: u32 = rtsp_state.buffered - consumed
     var i: u32 = 0
     while i < remaining {

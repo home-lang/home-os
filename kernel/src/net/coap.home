@@ -258,6 +258,9 @@ export fn coap_start_server(port: u16): u32 {
 
 // Register a resource
 export fn coap_register_resource(path: u64, path_len: u8, handler: u64, methods: u8, observable: u8): u32 {
+    if path == 0 or path_len == 0 or path_len > 64 {
+        return 0
+    }
     if coap_resource_count >= COAP_MAX_RESOURCES {
         return 0
     }
@@ -301,8 +304,9 @@ export fn coap_register_resource(path: u64, path_len: u8, handler: u64, methods:
     return 1
 }
 
-// Parse incoming CoAP message
+// Parse incoming CoAP message and write parsed result back to caller's *CoapMessage
 fn coap_parse_message(data: u64, len: u32, msg: u64): u32 {
+    if data == 0 or msg == 0 { return 0 }
     var message: CoapMessage = unsafe { @as(*CoapMessage, @ptrFromInt(msg)).* }
 
     if len < 4 {
@@ -353,11 +357,21 @@ fn coap_parse_message(data: u64, len: u32, msg: u64): u32 {
         var byte: u8 = unsafe { @as(*u8, @ptrFromInt(data + offset)).* }
         if byte == COAP_PAYLOAD_MARKER {
             offset = offset + 1
+            // RFC 7252 §3: payload marker MUST be followed by at least 1 byte of payload
+            if offset >= len {
+                coap_stats.parse_errors = coap_stats.parse_errors + 1
+                return 0
+            }
             break
         }
 
         var delta: u16 = (byte >> 4) & 0x0F
         var opt_len: u16 = byte & 0x0F
+        // RFC 7252 §3.1: delta==15 or opt_len==15 (when byte != 0xFF) is a message format error
+        if delta == 15 or opt_len == 15 {
+            coap_stats.parse_errors = coap_stats.parse_errors + 1
+            return 0
+        }
         offset = offset + 1
 
         // Extended delta
@@ -385,26 +399,23 @@ fn coap_parse_message(data: u64, len: u32, msg: u64): u32 {
         option_number = option_number + delta
 
         // Bounds-check the option value against the message buffer.
-        // Without this, a crafted opt_len drives the value-copy loop
-        // past `data + len`, leaking surrounding memory into the
-        // parsed option.
-        if offset > len or opt_len > len - offset { return 0 }
+        if offset > len or @as(u32, opt_len) > len - offset { return 0 }
 
         if message.option_count < COAP_MAX_OPTIONS {
+            // Clamp stored length to 256 so consumers never read past value[256]
+            let stored_len: u16 = if opt_len > 256 { 256 } else { opt_len }
             message.options[message.option_count].number = option_number
-            message.options[message.option_count].length = opt_len
+            message.options[message.option_count].length = stored_len
 
             var i: u32 = 0
-            while i < opt_len {
-                if i < 256 {
-                    message.options[message.option_count].value[i] = unsafe { @as(*u8, @ptrFromInt(data + offset + i)).* }
-                }
+            while i < @as(u32, stored_len) {
+                message.options[message.option_count].value[i] = unsafe { @as(*u8, @ptrFromInt(data + offset + i)).* }
                 i = i + 1
             }
             message.option_count = message.option_count + 1
         }
 
-        offset = offset + opt_len
+        offset = offset + @as(u32, opt_len)
     }
 
     // Parse payload
@@ -422,18 +433,26 @@ fn coap_parse_message(data: u64, len: u32, msg: u64): u32 {
         message.payload_len = 0
     }
 
+    // Write parsed CoapMessage back into caller's struct!
+    unsafe { @as(*CoapMessage, @ptrFromInt(msg)).* = message }
     return 1
 }
 
-// Serialize CoAP message to buffer
+// Serialize CoAP message to buffer with strict 1500-byte capacity bounds checks
+const COAP_TX_BUF_CAP: u32 = 1500
+
 fn coap_serialize_message(msg: u64, buffer: u64): u32 {
+    if msg == 0 or buffer == 0 { return 0 }
     var message: CoapMessage = unsafe { @as(*CoapMessage, @ptrFromInt(msg)).* }
     var offset: u32 = 0
+
+    let tkl: u8 = if message.token_len > COAP_MAX_TOKEN_LEN { COAP_MAX_TOKEN_LEN } else { message.token_len }
+    if 4 + @as(u32, tkl) > COAP_TX_BUF_CAP { return 0 }
 
     // Write header
     var byte0: u8 = ((message.version & 0x03) << 6) |
                     ((message.msg_type & 0x03) << 4) |
-                    (message.token_len & 0x0F)
+                    (tkl & 0x0F)
     unsafe { @as(*u8, @ptrFromInt(buffer)).* = byte0 }
     unsafe { @as(*u8, @ptrFromInt(buffer + 1)).* = message.code }
     unsafe { @as(*u8, @ptrFromInt(buffer + 2)).* = (message.message_id >> 8) & 0xFF }
@@ -442,38 +461,48 @@ fn coap_serialize_message(msg: u64, buffer: u64): u32 {
 
     // Write token
     var i: u32 = 0
-    while i < message.token_len {
+    while i < @as(u32, tkl) {
         unsafe { @as(*u8, @ptrFromInt(buffer + offset + i)).* = message.token[i] }
         i = i + 1
     }
-    offset = offset + message.token_len
+    offset = offset + @as(u32, tkl)
 
     // Write options (sorted by number)
     var prev_number: u16 = 0
+    let opt_cnt: u32 = if message.option_count > COAP_MAX_OPTIONS { COAP_MAX_OPTIONS } else { message.option_count }
     i = 0
-    while i < message.option_count {
+    while i < opt_cnt {
+        if message.options[i].number < prev_number { return 0 }
         var delta: u16 = message.options[i].number - prev_number
         var opt_len: u16 = message.options[i].length
+        if opt_len > 256 { opt_len = 256 }
 
         // Encode delta/length nibbles
         var delta_nibble: u8 = 0
         var len_nibble: u8 = 0
+        var extra_hdr: u32 = 1
 
         if delta < 13 {
             delta_nibble = delta
         } else if delta < 269 {
             delta_nibble = 13
+            extra_hdr = extra_hdr + 1
         } else {
             delta_nibble = 14
+            extra_hdr = extra_hdr + 2
         }
 
         if opt_len < 13 {
             len_nibble = opt_len
         } else if opt_len < 269 {
             len_nibble = 13
+            extra_hdr = extra_hdr + 1
         } else {
             len_nibble = 14
+            extra_hdr = extra_hdr + 2
         }
+
+        if offset + extra_hdr + @as(u32, opt_len) > COAP_TX_BUF_CAP { return 0 }
 
         unsafe { @as(*u8, @ptrFromInt(buffer + offset)).* = (delta_nibble << 4) | len_nibble }
         offset = offset + 1
@@ -506,11 +535,11 @@ fn coap_serialize_message(msg: u64, buffer: u64): u32 {
 
         // Option value
         var j: u32 = 0
-        while j < opt_len {
+        while j < @as(u32, opt_len) {
             unsafe { @as(*u8, @ptrFromInt(buffer + offset + j)).* = message.options[i].value[j] }
             j = j + 1
         }
-        offset = offset + opt_len
+        offset = offset + @as(u32, opt_len)
 
         prev_number = message.options[i].number
         i = i + 1
@@ -518,24 +547,35 @@ fn coap_serialize_message(msg: u64, buffer: u64): u32 {
 
     // Write payload marker and payload
     if message.payload_len > 0 {
+        var plen: u32 = message.payload_len
+        if plen > 1024 { plen = 1024 }
+        if offset + 1 + plen > COAP_TX_BUF_CAP { return 0 }
+
         unsafe { @as(*u8, @ptrFromInt(buffer + offset)).* = COAP_PAYLOAD_MARKER }
         offset = offset + 1
 
         i = 0
-        while i < message.payload_len {
+        while i < plen {
             unsafe { @as(*u8, @ptrFromInt(buffer + offset + i)).* = message.payload[i] }
             i = i + 1
         }
-        offset = offset + message.payload_len
+        offset = offset + plen
     }
 
     return offset
 }
 
-// Send CoAP message
+// Send CoAP message (tracks last serialized length for pending retransmission)
+var coap_last_tx_len: u32 = 0
+
 fn coap_send_message(msg: u64): u32 {
     var message: CoapMessage = unsafe { @as(*CoapMessage, @ptrFromInt(msg)).* }
     var len: u32 = coap_serialize_message(msg, @ptrFromInt(coap_tx_buffer))
+    if len == 0 {
+        coap_last_tx_len = 0
+        return 0
+    }
+    coap_last_tx_len = len
 
     var result: u32 = udp.udp_socket_sendto(
         coap_socket,
@@ -621,12 +661,15 @@ export fn coap_get(server_ip: u32, path: u64, callback: u64, user_data: u64): u1
         var ch: u8 = unsafe { @as(*u8, @ptrFromInt(path + i)).* }
         if ch == 0 || ch == '/' {
             if i > start {
+                if msg.option_count >= COAP_MAX_OPTIONS { return 0 }
                 var opt_idx: u32 = msg.option_count
+                let seg_len: u32 = i - start
+                if seg_len > 256 { return 0 }
                 msg.options[opt_idx].number = COAP_OPT_URI_PATH
-                msg.options[opt_idx].length = i - start
+                msg.options[opt_idx].length = seg_len as u16
 
                 var j: u32 = 0
-                while j < (i - start) {
+                while j < seg_len {
                     msg.options[opt_idx].value[j] = unsafe { @as(*u8, @ptrFromInt(path + start + j)).* }
                     j = j + 1
                 }
@@ -680,12 +723,15 @@ export fn coap_post(server_ip: u32, path: u64, data: u64, length: u32): u16 {
         var ch: u8 = unsafe { @as(*u8, @ptrFromInt(path + i)).* }
         if ch == 0 || ch == '/' {
             if i > start {
+                if msg.option_count >= COAP_MAX_OPTIONS { return 0 }
                 var opt_idx: u32 = msg.option_count
+                let seg_len: u32 = i - start
+                if seg_len > 256 { return 0 }
                 msg.options[opt_idx].number = COAP_OPT_URI_PATH
-                msg.options[opt_idx].length = i - start
+                msg.options[opt_idx].length = seg_len as u16
 
                 var j: u32 = 0
-                while j < (i - start) {
+                while j < seg_len {
                     msg.options[opt_idx].value[j] = unsafe { @as(*u8, @ptrFromInt(path + start + j)).* }
                     j = j + 1
                 }
@@ -697,7 +743,8 @@ export fn coap_post(server_ip: u32, path: u64, data: u64, length: u32): u16 {
         i = i + 1
     }
 
-    // Add Content-Format option
+    // Add Content-Format option (bounds-checked against COAP_MAX_OPTIONS)
+    if msg.option_count >= COAP_MAX_OPTIONS { return 0 }
     var cf_idx: u32 = msg.option_count
     msg.options[cf_idx].number = COAP_OPT_CONTENT_FORMAT
     msg.options[cf_idx].length = 1
@@ -747,11 +794,14 @@ export fn coap_put(server_ip: u32, path: u64, data: u64, length: u32): u16 {
         var ch: u8 = unsafe { @as(*u8, @ptrFromInt(path + i)).* }
         if ch == 0 || ch == '/' {
             if i > start {
+                if msg.option_count >= COAP_MAX_OPTIONS { return 0 }
                 var opt_idx: u32 = msg.option_count
+                let seg_len: u32 = i - start
+                if seg_len > 256 { return 0 }
                 msg.options[opt_idx].number = COAP_OPT_URI_PATH
-                msg.options[opt_idx].length = i - start
+                msg.options[opt_idx].length = seg_len as u16
                 var j: u32 = 0
-                while j < (i - start) {
+                while j < seg_len {
                     msg.options[opt_idx].value[j] = unsafe { @as(*u8, @ptrFromInt(path + start + j)).* }
                     j = j + 1
                 }
@@ -804,11 +854,14 @@ export fn coap_delete(server_ip: u32, path: u64): u16 {
         var ch: u8 = unsafe { @as(*u8, @ptrFromInt(path + i)).* }
         if ch == 0 || ch == '/' {
             if i > start {
+                if msg.option_count >= COAP_MAX_OPTIONS { return 0 }
                 var opt_idx: u32 = msg.option_count
+                let seg_len: u32 = i - start
+                if seg_len > 256 { return 0 }
                 msg.options[opt_idx].number = COAP_OPT_URI_PATH
-                msg.options[opt_idx].length = i - start
+                msg.options[opt_idx].length = seg_len as u16
                 var j: u32 = 0
-                while j < (i - start) {
+                while j < seg_len {
                     msg.options[opt_idx].value[j] = unsafe { @as(*u8, @ptrFromInt(path + start + j)).* }
                     j = j + 1
                 }
@@ -829,24 +882,32 @@ export fn coap_delete(server_ip: u32, path: u64): u16 {
     return msg.message_id
 }
 
-// Add pending request
+// Add pending request (captures last serialized TX buffer so retransmit never sends uninit BSS)
 fn coap_add_pending(message_id: u16, token: u64, token_len: u8, addr: u32, port: u16, callback: u64, user_data: u64) {
+    let tkl: u8 = if token_len > COAP_MAX_TOKEN_LEN { COAP_MAX_TOKEN_LEN } else { token_len }
     var i: u32 = 0
     while i < COAP_MAX_PENDING {
         if coap_pending[i].active == 0 {
             coap_pending[i].message_id = message_id
             var j: u32 = 0
-            while j < token_len {
+            while j < @as(u32, tkl) {
                 coap_pending[i].token[j] = unsafe { @as(*u8, @ptrFromInt(token + j)).* }
                 j = j + 1
             }
-            coap_pending[i].token_len = token_len
+            coap_pending[i].token_len = tkl
             coap_pending[i].dst_addr = addr
             coap_pending[i].dst_port = port
             coap_pending[i].retries = 0
             coap_pending[i].timeout = foundation.timer_get_ticks() + COAP_ACK_TIMEOUT_MS
             coap_pending[i].callback = callback
             coap_pending[i].user_data = user_data
+            let save_len: u32 = if coap_last_tx_len > coap_pending[i].data.len { 0 } else { coap_last_tx_len }
+            coap_pending[i].data_len = save_len as u16
+            var b: u32 = 0
+            while b < save_len {
+                coap_pending[i].data[b] = coap_tx_buffer[b]
+                b = b + 1
+            }
             coap_pending[i].active = 1
             coap_pending_count = coap_pending_count + 1
             return
@@ -1013,29 +1074,35 @@ export fn coap_receive() {
 fn coap_handle_request(msg_ptr: u64) {
     var msg: CoapMessage = unsafe { @as(*CoapMessage, @ptrFromInt(msg_ptr)).* }
 
-    // Extract path from options
+    // Extract path from options safely in u32 without u8 wraparound or OOB reads
     var path: [u8; 256] = undefined
-    var path_len: u8 = 0
+    var path_len: u32 = 0
+    var path_overflow: u32 = 0
 
     var i: u32 = 0
-    while i < msg.option_count {
+    while i < msg.option_count and i < COAP_MAX_OPTIONS {
         if msg.options[i].number == COAP_OPT_URI_PATH {
             if path_len > 0 {
+                if path_len >= 255 { path_overflow = 1; break }
                 path[path_len] = '/'
                 path_len = path_len + 1
             }
+            var seg_len: u32 = @as(u32, msg.options[i].length)
+            if seg_len > 256 { seg_len = 256 }
             var j: u32 = 0
-            while j < msg.options[i].length {
+            while j < seg_len {
+                if path_len >= 255 { path_overflow = 1; break }
                 path[path_len] = msg.options[i].value[j]
                 path_len = path_len + 1
                 j = j + 1
             }
+            if path_overflow == 1 { break }
         }
         i = i + 1
     }
 
-    // Find resource
-    var resource_idx: u32 = coap_find_resource(@ptrFromInt(path), path_len)
+    // Find resource (reject paths that overflowed the 255-byte limit)
+    var resource_idx: u32 = if path_overflow == 1 { 0xFFFFFFFF } else { coap_find_resource(@ptrFromInt(path), path_len as u8) }
 
     // Prepare response
     var response: CoapMessage = undefined
@@ -1061,8 +1128,11 @@ fn coap_handle_request(msg_ptr: u64) {
 
     if resource_idx == 0xFFFFFFFF {
         response.code = COAP_RESP_NOT_FOUND
+    } else if msg.code == 0 or msg.code > 4 {
+        // Reject Empty (0.00) or non-method codes instead of underflowing 1 << (msg.code - 1)
+        response.code = COAP_RESP_NOT_ALLOWED
     } else {
-        var method_bit: u8 = 1 << (msg.code - 1)
+        var method_bit: u8 = @as(u8, 1) << @truncate(msg.code - 1, u3)
         if (coap_resources[resource_idx].methods & method_bit) == 0 {
             response.code = COAP_RESP_NOT_ALLOWED
         } else {
