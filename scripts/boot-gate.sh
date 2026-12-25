@@ -111,10 +111,13 @@ MONITOR_PORT=$(( 24000 + ($$ % 1000) ))
 workdir="$(mktemp -d)"
 cleanup() {
     local p
-    for p in "${qemu_pid:-}" "${keypress_pid:-}" "${kbd_pid:-}" "${ps2_pid:-}" "${s3_pid:-}" "${echo_srv_pid:-}" "${echo_client_pid:-}"; do
+    for p in "${qemu_pid:-}" "${feeder_pid:-}" "${keypress_pid:-}" "${kbd_pid:-}" "${ps2_pid:-}" "${s3_pid:-}" "${echo_srv_pid:-}" "${echo_client_pid:-}"; do
         if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            # Reap child subshells/processes as well as direct PID
+            pkill -TERM -P "$p" 2>/dev/null || true
             kill "$p" 2>/dev/null || true
             sleep 0.1
+            pkill -KILL -P "$p" 2>/dev/null || true
             kill -9 "$p" 2>/dev/null || true
         fi
     done
@@ -341,9 +344,9 @@ else
     exit 2
 fi
 
-# Ports for the net-echo gate. Derived from the pid like the monitor port, so
-# two runs on one machine do not collide.
-ECHO_HOST_PORT=7001
+# Ports for the net-echo gate: dynamically pick an unused loopback port for
+# ECHO_HOST_PORT so concurrent runs on one machine never collide.
+ECHO_HOST_PORT="${ECHO_HOST_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)')}"
 ECHO_FWD_PORT=$(( 27000 + ($$ % 1000) ))
 
 # An echo server on the host's loopback. The guest reaches it at 10.0.2.2,
@@ -380,21 +383,10 @@ echo_srv_pid=$!
 
 log="$workdir/serial.log"
 SHOT="${BOOT_SCREENSHOT:-$workdir/screen.ppm}"
-{
-    # Wait for the shell to announce itself rather than guessing how long the
-    # boot takes. It is not a fixed cost: rendering the boot log onto the
-    # framebuffer adds seconds, and feeding commands before the console is
-    # polling loses them — the 16550 receive FIFO is sixteen bytes deep.
+feed_fifo="$workdir/feed.fifo"
+mkfifo "$feed_fifo"
+(
     waited=0
-# The console banner is not the moment the kernel starts reading. It prints
-# "[Shell] serial console ready" and a prompt, and then runs another forty
-# lines of self-tests — net, crypto, ACPI, FPU, homefs, and an RSA signature —
-# before it enters the loop that drains the serial port. Feeding at the banner
-# sends commands into a sixteen-byte FIFO that nobody is emptying, and they
-# are simply lost: the failure looks like a shell that diverged on the first
-# few commands of a script.
-#
-# "[Kernel] Entering main loop" is the line that means input will be read.
     while [ "$waited" -lt "$BOOT_TIMEOUT" ]; do
         if [ -s "$log" ] && grep -qaF '[Kernel] Entering main loop' "$log" 2>/dev/null; then
             break
@@ -410,7 +402,10 @@ SHOT="${BOOT_SCREENSHOT:-$workdir/screen.ppm}"
         sleep 2
     done < "$SCRIPT_DIR/boot-commands.txt"
     sleep "$FEED_TIMEOUT"
-} | "$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
+) > "$feed_fifo" &
+feeder_pid=$!
+
+"$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
     -drive file="$disk",format=raw,if=ide,index=0 \
     -drive file="$fsdisk",format=raw,if=ide,index=1,cache=writethrough \
     -serial stdio \
@@ -421,7 +416,7 @@ SHOT="${BOOT_SCREENSHOT:-$workdir/screen.ppm}"
     -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$ECHO_FWD_PORT-:7002 \
     -device e1000,netdev=n0 \
     -monitor "telnet:127.0.0.1:$MONITOR_PORT,server,nowait" \
-    -display none -vga std -no-reboot -m 256M > "$log" 2>&1 &
+    -display none -vga std -no-reboot -m 256M < "$feed_fifo" > "$log" 2>&1 &
 qemu_pid=$!
 
 # Press a key on the emulated PS/2 keyboard.

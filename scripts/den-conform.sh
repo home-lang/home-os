@@ -87,11 +87,16 @@ fi
 
 workdir="$(mktemp -d)"
 cleanup() {
-    if [ -n "${qemu_pid:-}" ] && kill -0 "$qemu_pid" 2>/dev/null; then
-        kill "$qemu_pid" 2>/dev/null || true
-        sleep 0.1
-        kill -9 "$qemu_pid" 2>/dev/null || true
-    fi
+    local p
+    for p in "${qemu_pid:-}" "${feeder_pid:-}"; do
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            pkill -TERM -P "$p" 2>/dev/null || true
+            kill "$p" 2>/dev/null || true
+            sleep 0.1
+            pkill -KILL -P "$p" 2>/dev/null || true
+            kill -9 "$p" 2>/dev/null || true
+        fi
+    done
     [ "$KEEP" = 1 ] || rm -rf "$workdir"
 }
 trap cleanup EXIT INT TERM
@@ -144,6 +149,10 @@ log="$workdir/serial.log"
 # few commands of a script.
 #
 # "[Kernel] Entering main loop" is the line that means input will be read.
+feed_fifo="$workdir/feed.fifo"
+mkfifo "$feed_fifo"
+(
+    waited=0
     while [ "$waited" -lt "$BOOT_TIMEOUT" ]; do
         if [ -s "$log" ] && grep -qaF '[Kernel] Entering main loop' "$log" 2>/dev/null; then
             break
@@ -154,16 +163,14 @@ log="$workdir/serial.log"
     sleep 1
     while IFS= read -r cmd; do
         printf '%s\n' "$cmd"
-        # Two seconds, matching scripts/boot-gate.sh, which feeds the same
-        # console reliably. A whole line arrives at once and the 16550's
-        # receive FIFO is sixteen bytes deep, so how fast the kernel drains it
-        # matters — and the kernel now does more between lines than it did.
-        # This gate was intermittently losing every command with one second.
         sleep 2
     done < "$workdir/feed.txt"
     sleep 3
-} | "$QEMU" -kernel "$workdir/kernel.bin" \
-    -serial stdio -display none -no-reboot -m 256M > "$log" 2>&1 &
+) > "$feed_fifo" &
+feeder_pid=$!
+
+"$QEMU" -kernel "$workdir/kernel.bin" \
+    -serial stdio -display none -no-reboot -m 256M < "$feed_fifo" > "$log" 2>&1 &
 qemu_pid=$!
 
 # QEMU does not exit when the feeding subshell closes its stdin, so waiting on

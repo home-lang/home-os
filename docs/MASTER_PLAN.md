@@ -49,7 +49,7 @@
 
 ## 2. Honest Baseline
 
-The repository contains a very large body of Home source: roughly **409 kernel `.home` files (~180k lines)** under `kernel/src/`, **125 userspace files** under `apps/`, and a **12-module libc** under `libs/libc/`. The breadth runs from a TCP stack to a compositor, and much of it is written with real care — these are not throwaway sketches.
+The repository contains a very large body of Home source: roughly **438 kernel `.home` files (~190k lines)** under `kernel/src/`, **58 ring-3 userland `.home` files** under `userland/`, **125 userspace files** under `apps/`, and a **12-module libc** under `libs/libc/`. The breadth runs from a TCP stack to a compositor, and much of it is written with real care — these are not throwaway sketches.
 
 **What genuinely exists (written, never executed):**
 
@@ -268,6 +268,14 @@ Bring-up order (each stage proven over serial before the next): serial-first deb
 | S16 | **CLOSED** — the module no longer claims a delivery it cannot make. It could not enter a user handler: that means rewriting the frame the CPU will return through, and the frame belongs to whatever took the trap, not to a pid in this table — `arch/x86_64/usermode.home` does it, keyed by the task whose frame it holds. So `signal_set_handler` now accepts only SIG_DFL and SIG_IGN and refuses an address it would never jump to, and `signal_setup_frame` and `signal_return` — which printed that they were delivering and restoring, and did neither — are gone. What remains is real: queueing, masks, and the default actions, which terminate, stop, continue and ignore through `process.home`. `signal_deliver_pending` now *takes* those actions instead of returning a code for one; it answered 2 for "terminate" and both call sites in `main.home` discard the result, so a SIGKILL arriving there printed `fatal` and the process carried on | `kernel/src/sys/signal.home` | P2 | — |
 | S17 | **CLOSED** — a key pressed on the machine's own keyboard now reaches the shell. `interrupt_dispatch` calls the driver's `keyboard_interrupt_handler` instead of reading port 0x60 and throwing the scancode away, so the driver decodes make and break codes, shift and caps, into its ring buffer; and `serial_shell_poll` drains that buffer into the same input path the serial line feeds, because a character is a character and the shell should not care which wire carried it. The gate no longer asserts on the interrupt count, which was the reason this survived a gate that presses keys: a run of its own types `uname -a` through the QEMU monitor and requires the shell's answer, which no echo of the keys typed can produce | `kernel/src/arch/x86_64/interrupts.home` | P2 | `scripts/boot-gate.sh` (ps2 keyboard run) |
 | S18 | **CLOSED** — the filter is applied where the calls are. `syscall_entry_dispatch` in `arch/x86_64/usermode.home` consults the calling task's whitelist before `syscall_body` runs, so the two dozen calls that layer answers itself — `read`, `write`, `fork`, `wait`, `kill`, `getpid`, `nanosleep`, the signal and pipe paths — are covered for the first time; the kernel's table no longer filters at all, because it was keyed on `current_pid`, which nothing sets for a ring-3 task, and would have applied task 0's filter to whichever task fell through to it. `exit` and `sigreturn` are never refused: a task that cannot exit cannot be stopped and one that cannot return from a handler resumes nowhere. A task installs its own filter with `seccomp(list, count)` (110) and cannot lift or widen it; a child inherits it through `fork`, since a filter shed by forking is only a delay; and the loader clears the slot, so a filter does not outlive the program that asked for it. Two things the move made reachable were wrong and are fixed: `seccomp_init` never cleared the whitelist table, which is declared `undefined`, and strict mode's allowed set was Linux's numbers — 0, 1, 60, 15 — which in this kernel name exit, *fork*, clock_gettime and rmdir, so it permitted forking and refused writing. `userland/bin/sectest.home` asserts an allowed call still works, a denied one returns EPERM, and a forked child is still filtered | `kernel/src/arch/x86_64/usermode.home` | P2 | `scripts/boot-gate.sh` (`exec /bin/sectest`) |
+| S19 | Swap backing-store block/zram I/O returns error until block swap driver is wired | `kernel/src/mm/swap.home` | P2 | Phase 4 memory pressure |
+| S20 | TLS 1.3 handshake key exchange and X.509 certificate chain verification return error until wired | `kernel/src/net/tls.home` | P2 | Phase 4 HTTPS/TLS |
+| S21 | fscrypt AES-XTS/CTS/Adiantum cipher backends return `error.NotImplemented` (no plaintext passthrough) | `kernel/src/security/fscrypt.home` | P2 | Phase 5 encrypted home |
+| S22 | Offline GPT partitioning, formatting, target mount, and bootloader installation return error until wired | `installer/installer.home` | P3 | Phase 6 installer |
+| S23 | Kernel wallpaper PNG/JPEG compressed image decoders return error until wired (uncompressed BMP works) | `kernel/src/ui/wallpaper.home` | P3 | Phase 5 desktop |
+| S24 | Kernel MP3/AAC/FLAC/Opus compressed audio decoders return 0 until wired (PCM/WAV passthrough works) | `kernel/src/media/audio_codec.home` | P3 | Phase 5 media |
+| S25 | KVM VMX/SVM VMLAUNCH guest execution loop returns error until wired | `kernel/src/vm/kvm.home` | P3 | Phase 6 virtualization |
+| S26 | SocketCAN/SJA1000/MCP2515 hardware TX/RX return 0 until wired | `kernel/src/industrial/can_bus.home` | P3 | Phase 6 industrial I/O |
 
 **Register rules:**
 1. A stub may not be closed without a runtime test exercising it.
@@ -456,7 +464,7 @@ This list is the ONLY compile target for Phases 0–1. A file may be added only 
 - `kernel/src/multiboot2.home`
 - `kernel/src/boot/initramfs.home`
 
-**Console (1)**
+**Console (2)**
 - `kernel/src/console/serial_shell.home` — needed by `boot-to-shell`: the interactive serial console. Runs in the kernel and calls the subsystems directly; `apps/shell.home` is the userspace shell and needs an ELF loader and syscall path that do not exist yet.
 - `kernel/src/console/den.home` — needed by `boot-to-shell`: den, the shell itself. The home-os implementation of the language at `~/Code/Tools/den`, which is its conformance oracle (`scripts/den-conform.sh`). `serial_shell.home` owns the terminal and hands it every line that is shell; what stays there is this kernel's own debug commands, which are not part of the language.
 
@@ -530,8 +538,7 @@ gate that needs it. Every one reaches clean codegen today.
 - `kernel/src/security/audit.home`
 - `kernel/src/core/vfs_permissions.home`
 
-**Block devices (2)** — Phase 2 `storage-roundtrip` (vfs_block_io dispatches here):
-- `kernel/src/drivers/ata.home`
+**Block devices (1)** — Phase 2 `storage-roundtrip` (`ata.home` is already listed under Storage above; `vfs_block_io` also dispatches here):
 - `kernel/src/drivers/nvme.home`
 
 **Pseudo-filesystems (4)** — Phase 2 storage (kernel_init mounts them at boot):

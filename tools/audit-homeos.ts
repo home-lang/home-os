@@ -25,6 +25,8 @@ interface AuditReport {
   readonly appsHomeFiles: number;
   readonly libcHomeFiles: number;
   readonly installerHomeFiles: number;
+  readonly toolsHomeFiles: number;
+  readonly packagesZigFiles: number;
   readonly mvkFloor: number;
   readonly typecheckFloor: number;
   readonly verifyFloor: number;
@@ -74,11 +76,12 @@ function readFloor(filePath: string, issues: AuditIssue[]): number {
   return 0;
 }
 
-function parseAppendixA(planPath: string): string[] {
+function parseAppendixA(planPath: string, issues: AuditIssue[]): string[] {
   const lines = fs.readFileSync(planPath, "utf8").split("\n");
   let inAppendix = false;
   const seen = new Set<string>();
-  for (const line of lines) {
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx] ?? "";
     if (line.startsWith("## Appendix A")) {
       inAppendix = true;
     }
@@ -89,6 +92,12 @@ function parseAppendixA(planPath: string): string[] {
     if (endTick > 3) {
       const rel = line.slice(3, endTick);
       if (rel.endsWith(".home")) {
+        if (seen.has(rel)) {
+          issues.push({
+            code: "APPENDIX_A_DUPLICATE",
+            message: `Duplicate Appendix A bullet in docs/MASTER_PLAN.md:${idx + 1}: ${rel}`,
+          });
+        }
         seen.add(rel);
       }
     }
@@ -154,7 +163,7 @@ export function runAudit(repoRoot: string): AuditReport {
   }
 
   const planPath = path.join(repoRoot, "docs", "MASTER_PLAN.md");
-  const appendixA = fs.existsSync(planPath) ? parseAppendixA(planPath) : [];
+  const appendixA = fs.existsSync(planPath) ? parseAppendixA(planPath, issues) : [];
   for (const rel of appendixA) {
     if (!fs.existsSync(path.join(repoRoot, rel))) {
       issues.push({ code: "APPENDIX_A_MISSING", message: `Appendix A file missing: ${rel}` });
@@ -171,14 +180,36 @@ export function runAudit(repoRoot: string): AuditReport {
     }
   }
 
+  // Sunset ratchet for legacy packages/ Zig files (must not grow above 143)
+  const packagesZigCeiling = 143;
+  const packagesZigPaths = walkHomeFiles(path.join(repoRoot, "packages"), ".zig");
+  if (packagesZigPaths.length > packagesZigCeiling) {
+    issues.push({
+      code: "PACKAGES_ZIG_GROWTH",
+      message: `packages/ .zig count (${packagesZigPaths.length}) exceeds sunset ceiling (${packagesZigCeiling})`,
+    });
+  }
+
+  // Forbid committed private signing keys anywhere under tools/ or kernel/
+  for (const keyDir of ["tools", "kernel", "scripts"]) {
+    const keyFiles = walkHomeFiles(path.join(repoRoot, keyDir), ".key");
+    for (const kf of keyFiles) {
+      issues.push({
+        code: "COMMITTED_PRIVATE_KEY",
+        message: `Private signing key committed in repository: ${path.relative(repoRoot, kf)}`,
+      });
+    }
+  }
+
   const kernelHomePaths = walkHomeFiles(path.join(repoRoot, "kernel", "src"), ".home");
   const userlandHomePaths = walkHomeFiles(path.join(repoRoot, "userland"), ".home");
   const appsHomePaths = walkHomeFiles(path.join(repoRoot, "apps"), ".home");
   const libcHomePaths = walkHomeFiles(path.join(repoRoot, "libs", "libc"), ".home");
   const installerHomePaths = walkHomeFiles(path.join(repoRoot, "installer"), ".home");
+  const toolsHomePaths = walkHomeFiles(path.join(repoRoot, "tools"), ".home");
 
   const allHomePaths: string[] = [];
-  for (const group of [kernelHomePaths, userlandHomePaths, appsHomePaths, libcHomePaths, installerHomePaths]) {
+  for (const group of [kernelHomePaths, userlandHomePaths, appsHomePaths, libcHomePaths, installerHomePaths, toolsHomePaths]) {
     for (const p of group) {
       allHomePaths.push(p);
     }
@@ -331,6 +362,8 @@ export function runAudit(repoRoot: string): AuditReport {
   const appsHomeFiles = appsHomePaths.length;
   const libcHomeFiles = libcHomePaths.length;
   const installerHomeFiles = installerHomePaths.length;
+  const toolsHomeFiles = toolsHomePaths.length;
+  const packagesZigFiles = packagesZigPaths.length;
 
   return {
     ok: issues.length === 0,
@@ -340,6 +373,8 @@ export function runAudit(repoRoot: string): AuditReport {
     appsHomeFiles,
     libcHomeFiles,
     installerHomeFiles,
+    toolsHomeFiles,
+    packagesZigFiles,
     mvkFloor,
     typecheckFloor,
     verifyFloor,

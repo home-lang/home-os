@@ -8,7 +8,9 @@ set -e
 MACHINE="raspi3b"
 KERNEL=""
 TIMEOUT=60
-SERIAL_LOG="/tmp/home-os-boot.log"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-boot.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+SERIAL_LOG="$WORK_DIR/home-os-boot.log"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -73,8 +75,8 @@ echo ""
 # Clear old log
 rm -f "$SERIAL_LOG"
 
-# Create expect script for automated testing
-EXPECT_SCRIPT="/tmp/home-os-boot-expect.sh"
+# Create expect script for automated testing inside private mktemp dir
+EXPECT_SCRIPT="$WORK_DIR/home-os-boot-expect.sh"
 cat > "$EXPECT_SCRIPT" << 'EOF'
 #!/usr/bin/expect -f
 

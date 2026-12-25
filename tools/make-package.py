@@ -1,117 +1,200 @@
 #!/usr/bin/env python3
-"""Build and sign a home-os package.
+"""Build, sign, and verify a home-os package using RFC 8032 Ed25519.
 
-The format is deliberately flat and explicit, because the reader is a kernel
-with no allocator to spare and every field it trusts has to be bounded before
-it is used:
-
+Format:
     magic       8 bytes  "HPKG0001"
-    file_count  u32      little-endian
+    file_count  u32      little-endian (1..64)
     payload_len u32      bytes of the entries section
     entries     payload_len bytes
                   per entry: u32 name_len, name, u32 data_len, data
                   each of name and data padded to a 4-byte boundary
-    sig_len     u32
-    signature   sig_len bytes, RSA PKCS#1 v1.5 over SHA-256 of
-                everything before sig_len
-
-The signature covers the header as well as the entries, so a package cannot be
-made to describe a different number of files than it carries.
+    sig_len     u32      64 (Ed25519 signature length)
+    signature   64 bytes, RFC 8032 Ed25519 over everything before sig_len
 
 Usage:
-  make-package.py --genkey DIR                 write signing.key / signing.pub
+  make-package.py --genkey DIR                 write signing.key (0600), signing.pub, default.pub
   make-package.py --key DIR -o PKG NAME=PATH...
+  make-package.py --verify DIR PKG
 """
-import hashlib, json, os, struct, sys, random, secrets
+import hashlib
+import json
+import os
+import secrets
+import struct
+import sys
 
 MAGIC = b"HPKG0001"
 PKG_MAX_FILES = 64
 PKG_MAX_BYTES = 65536
 PKG_MAX_NAME = 64
+ED25519_KEY_BYTES = 32
+ED25519_SIG_BYTES = 64
+
+# ---------------------------------------------------------------------------
+# Pure-Python RFC 8032 Ed25519 (zero external dependencies)
+# ---------------------------------------------------------------------------
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_I = pow(2, (_P - 1) // 4, _P)
 
 
-def is_probable_prime(n, k=32, rng=None):
-    if n < 2:
+def _xrecover(y):
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P != 0:
+        x = (x * _I) % _P
+    if x % 2 != 0:
+        x = _P - x
+    return x
+
+
+_BY = (4 * pow(5, _P - 2, _P)) % _P
+_BX = _xrecover(_BY)
+_B = (_BX, _BY, 1, (_BX * _BY) % _P)
+_ID = (0, 1, 1, 0)
+
+
+def _point_add(p1, p2):
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = ((y1 - x1) * (y2 - x2)) % _P
+    b = ((y1 + x1) * (y2 + x2)) % _P
+    c = (2 * _D * t1 * t2) % _P
+    d = (2 * z1 * z2) % _P
+    e = (b - a) % _P
+    f = (d - c) % _P
+    g = (d + c) % _P
+    h = (b + a) % _P
+    return ((e * f) % _P, (g * h) % _P, (f * g) % _P, (e * h) % _P)
+
+
+def _point_mul(s, p):
+    q = _ID
+    while s > 0:
+        if s & 1:
+            q = _point_add(q, p)
+        p = _point_add(p, p)
+        s >>= 1
+    return q
+
+
+def _encode_point(p):
+    x, y, z, _ = p
+    zi = pow(z, _P - 2, _P)
+    x = (x * zi) % _P
+    y = (y * zi) % _P
+    bits = y | ((x & 1) << 255)
+    return bits.to_bytes(32, "little")
+
+
+def _decode_point(b):
+    if len(b) != 32:
+        return None
+    bits = int.from_bytes(b, "little")
+    sign = (bits >> 255) & 1
+    y = bits & ((1 << 255) - 1)
+    if y >= _P:
+        return None
+    u = (y * y - 1) % _P
+    v = (_D * y * y + 1) % _P
+    xx = (u * pow(v, _P - 2, _P)) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P != 0:
+        x = (x * _I) % _P
+    if (x * x - xx) % _P != 0:
+        return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = _P - x
+    return (x, y, 1, (x * y) % _P)
+
+
+def _clamp_seed(seed):
+    h = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 127
+    a_bytes[31] |= 64
+    return int.from_bytes(a_bytes, "little"), h[32:]
+
+
+def ed25519_public_key(seed):
+    a, _ = _clamp_seed(seed)
+    return _encode_point(_point_mul(a, _B))
+
+
+def ed25519_sign(seed, message):
+    a, prefix = _clamp_seed(seed)
+    pub = _encode_point(_point_mul(a, _B))
+    r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _L
+    r_enc = _encode_point(_point_mul(r, _B))
+    k = int.from_bytes(hashlib.sha512(r_enc + pub + message).digest(), "little") % _L
+    s = (r + k * a) % _L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def ed25519_verify(pub, message, sig):
+    if len(pub) != 32 or len(sig) != 64:
         return False
-    for p in (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37):
-        if n % p == 0:
-            return n == p
-    d, r = n - 1, 0
-    while d % 2 == 0:
-        d //= 2
-        r += 1
-    picker = rng if rng is not None else secrets.SystemRandom()
-    for _ in range(k):
-        a = picker.randrange(2, n - 1)
-        x = pow(a, d, n)
-        if x in (1, n - 1):
-            continue
-        for _ in range(r - 1):
-            x = x * x % n
-            if x == n - 1:
-                break
-        else:
-            return False
-    return True
+    a_pt = _decode_point(pub)
+    r_pt = _decode_point(sig[:32])
+    if a_pt is None or r_pt is None:
+        return False
+    s = int.from_bytes(sig[32:], "little")
+    if s >= _L:
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pub + message).digest(), "little") % _L
+    lhs = _point_mul(s, _B)
+    rhs = _point_add(r_pt, _point_mul(k, a_pt))
+    return _encode_point(lhs) == _encode_point(rhs)
 
 
-def gen_prime(bits, rng):
-    while True:
-        c = rng.getrandbits(bits) | (1 << (bits - 1)) | 1
-        if is_probable_prime(c, rng=rng):
-            return c
+# ---------------------------------------------------------------------------
+# Package Keygen, Build, and Verification
+# ---------------------------------------------------------------------------
 
-
-def genkey(dirpath, bits=2048, seed=None):
-    rng = random.Random(seed) if seed is not None else secrets.SystemRandom()
-    half = bits // 2
-    p = gen_prime(half, rng)
-    q = gen_prime(half, rng)
-    while q == p:
-        q = gen_prime(half, rng)
-    n = p * q
-    if (n.bit_length() + 7) // 8 != bits // 8:
-        raise SystemExit("key came out the wrong size; retry")
-    e = 65537
-    d = pow(e, -1, (p - 1) * (q - 1))
+def genkey(dirpath):
+    seed = secrets.token_bytes(ED25519_KEY_BYTES)
+    pub = ed25519_public_key(seed)
     os.makedirs(dirpath, exist_ok=True)
     key_path = os.path.join(dirpath, "signing.key")
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump({"bits": bits, "n": n, "e": e, "d": d}, f)
+        json.dump({"alg": "ed25519", "seed": seed.hex(), "pub": pub.hex()}, f)
     with open(os.path.join(dirpath, "signing.pub"), "w") as f:
-        json.dump({"bits": bits, "n": n, "e": e}, f)
-    print(f"wrote {dirpath}/signing.key (0600) and signing.pub ({bits}-bit)")
+        json.dump({"alg": "ed25519", "pub": pub.hex()}, f)
+    with open(os.path.join(dirpath, "default.pub"), "wb") as f:
+        f.write(pub)
+    print(f"wrote {dirpath}/signing.key (0600), signing.pub, and default.pub (Ed25519)")
 
 
 def pad4(b):
     return b + b"\0" * (-len(b) % 4)
 
 
-def sign(digest_info, key):
-    klen = key["bits"] // 8
-    padlen = klen - len(digest_info) - 3
-    if padlen < 8:
-        raise SystemExit("key too small for a PKCS#1 v1.5 signature")
-    em = b"\x00\x01" + b"\xff" * padlen + b"\x00" + digest_info
-    m = int.from_bytes(em, "big")
-    return pow(m, key["d"], key["n"]).to_bytes(klen, "big")
-
-
 def validate_member_name(name):
-    nb = name.encode("utf-8")
-    if len(nb) == 0 or len(nb) > PKG_MAX_NAME:
+    # Restrict member names to safe printable ASCII without path separators or traversal.
+    if len(name) == 0 or len(name) > PKG_MAX_NAME:
         raise SystemExit(f"member name length out of range 1..{PKG_MAX_NAME}: {name!r}")
     if name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
         raise SystemExit(f"unsafe member name: {name!r}")
-    return nb
+    for ch in name:
+        code = ord(ch)
+        if code < 0x21 or code > 0x7E:
+            raise SystemExit(f"non-ASCII or control character in member name: {name!r}")
+    return name.encode("ascii")
 
 
 def build(keydir, out, members):
-    if len(members) > PKG_MAX_FILES:
-        raise SystemExit(f"too many members ({len(members)} > {PKG_MAX_FILES})")
+    if len(members) == 0 or len(members) > PKG_MAX_FILES:
+        raise SystemExit(f"member count out of range 1..{PKG_MAX_FILES}: {len(members)}")
     with open(os.path.join(keydir, "signing.key")) as f:
         key = json.load(f)
+    if key.get("alg") != "ed25519":
+        raise SystemExit("signing.key must be an Ed25519 key (regenerate with --genkey)")
+    seed = bytes.fromhex(key["seed"])
     entries = b""
     for spec in members:
         name, _, path = spec.partition("=")
@@ -124,29 +207,89 @@ def build(keydir, out, members):
         entries += struct.pack("<I", len(data)) + pad4(data)
 
     body = MAGIC + struct.pack("<II", len(members), len(entries)) + entries
-    prefix = bytes([0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
-                    0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20])
-    sig = sign(prefix + hashlib.sha256(body).digest(), key)
+    sig = ed25519_sign(seed, body)
     blob = body + struct.pack("<I", len(sig)) + sig
     if len(blob) > PKG_MAX_BYTES:
         raise SystemExit(f"package exceeds {PKG_MAX_BYTES} bytes ({len(blob)})")
     with open(out, "wb") as f:
         f.write(blob)
     print(f"wrote {out}: {len(members)} file(s), {len(body)} bytes signed, "
-          f"{len(sig)}-byte signature")
+          f"{len(sig)}-byte Ed25519 signature")
+
+
+def load_pubkey(keydir):
+    raw_path = os.path.join(keydir, "default.pub")
+    if os.path.isfile(raw_path):
+        with open(raw_path, "rb") as f:
+            pub = f.read()
+        if len(pub) == ED25519_KEY_BYTES:
+            return pub
+    with open(os.path.join(keydir, "signing.pub")) as f:
+        key = json.load(f)
+    if key.get("alg") != "ed25519":
+        raise SystemExit("signing.pub must be an Ed25519 key")
+    pub = bytes.fromhex(key["pub"])
+    if len(pub) != ED25519_KEY_BYTES:
+        raise SystemExit("invalid Ed25519 public key length")
+    return pub
+
+
+def verify(keydir, pkg_path):
+    pub = load_pubkey(keydir)
+    with open(pkg_path, "rb") as f:
+        blob = f.read()
+    if len(blob) < 16 or len(blob) > PKG_MAX_BYTES:
+        raise SystemExit(f"FAIL: invalid package size {len(blob)}")
+    if blob[:8] != MAGIC:
+        raise SystemExit("FAIL: bad HPKG0001 magic")
+    count, payload_len = struct.unpack_from("<II", blob, 8)
+    if count == 0 or count > PKG_MAX_FILES:
+        raise SystemExit(f"FAIL: member count {count} out of range 1..{PKG_MAX_FILES}")
+    body_len = 16 + payload_len
+    if body_len + 4 > len(blob):
+        raise SystemExit("FAIL: truncated before signature length")
+    sig_len = struct.unpack_from("<I", blob, body_len)[0]
+    if sig_len != ED25519_SIG_BYTES:
+        raise SystemExit(f"FAIL: expected {ED25519_SIG_BYTES}-byte Ed25519 signature, got {sig_len}")
+    if body_len + 4 + sig_len > len(blob):
+        raise SystemExit("FAIL: truncated inside signature")
+
+    # Validate every member entry before trusting the payload
+    at = 16
+    for _ in range(count):
+        if body_len - at < 4:
+            raise SystemExit("FAIL: truncated member name length")
+        nlen = struct.unpack_from("<I", blob, at)[0]
+        at += 4
+        npad = (nlen + 3) & ~3
+        if nlen == 0 or npad > body_len - at:
+            raise SystemExit("FAIL: invalid member name length")
+        name = blob[at:at + nlen].decode("ascii", errors="strict")
+        validate_member_name(name)
+        at += npad
+        if body_len - at < 4:
+            raise SystemExit("FAIL: truncated member data length")
+        dlen = struct.unpack_from("<I", blob, at)[0]
+        at += 4
+        dpad = (dlen + 3) & ~3
+        if dlen > body_len - at or dpad > body_len - at:
+            raise SystemExit("FAIL: invalid member data length")
+        at += dpad
+
+    body = blob[:body_len]
+    sig = blob[body_len + 4:body_len + 4 + sig_len]
+    if not ed25519_verify(pub, body, sig):
+        raise SystemExit("FAIL: Ed25519 signature verification failed")
+    print(f"OK: {pkg_path} ({count} member(s), {body_len} bytes verified with Ed25519)")
 
 
 def emit_pubkey_home(keydir):
-    """Print the modulus as Home source, for embedding in the kernel."""
-    with open(os.path.join(keydir, "signing.pub")) as f:
-        key = json.load(f)
-    klen = key["bits"] // 8
-    nb = key["n"].to_bytes(klen, "big")
-    print(f"const PANTRY_KEY_BYTES: u32 = {klen}")
-    print(f"var pantry_key_n: [{klen}]u8 = undefined")
+    pub = load_pubkey(keydir)
+    print(f"const PANTRY_KEY_BYTES: u32 = {len(pub)}")
+    print(f"var pantry_pubkey: [{len(pub)}]u8 = undefined")
     print("fn pantry_key_init() {")
-    for i, b in enumerate(nb):
-        print(f"  pantry_key_n[{i}] = {b}")
+    for i, b in enumerate(pub):
+        print(f"  pantry_pubkey[{i}] = {b}")
     print("}")
 
 
@@ -154,14 +297,13 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     if not a:
         raise SystemExit(__doc__)
-    if a[0] == "--genkey":
+    if a[0] == "--genkey" and len(a) >= 2:
         genkey(a[1])
-    elif a[0] == "--emit-pubkey":
+    elif a[0] == "--emit-pubkey" and len(a) >= 2:
         emit_pubkey_home(a[1])
-    elif a[0] == "--key":
-        keydir = a[1]
-        if a[2] != "-o":
-            raise SystemExit(__doc__)
-        build(keydir, a[3], a[4:])
+    elif a[0] == "--verify" and len(a) >= 3:
+        verify(a[1], a[2])
+    elif a[0] == "--key" and len(a) >= 5 and a[2] == "-o":
+        build(a[1], a[3], a[4:])
     else:
         raise SystemExit(__doc__)

@@ -6,20 +6,14 @@
 
 ## Where the project actually is
 
-The Home-compiled kernel **boots and runs its full initialisation**: memory
-management, the scheduler, the security subsystems, drivers, filesystems,
-networking and system services all initialise on the serial console. The
-milestones are listed in `scripts/boot-milestones.txt` and checked on every
-build.
-
-What executes is the Appendix A set. The rest of this repository is source
-that has been written and parsed, but never run.
+Boot status could not be verified in this run, so this page will not
+claim one way or the other. See Boot status below.
 
 ## Parse rate
 
-**419/419 kernel `.home` files parse (100%)**
+**440/440 kernel `.home` files parse (100%)**
 
-- Compiler: `home-lang/home` @ `bb52bd4ab`
+- Compiler: `home-lang/home` (revision unknown)
 - Every kernel file parses. This is milestone A1.
 
 Parsing is not compiling. A file in this count has been accepted by the
@@ -27,20 +21,20 @@ parser; it has not been typechecked, code-generated, linked, or run.
 
 ## Boot status
 
-✅ **`boot-qemu-x86_64`: PASS** — serial says `HomeOS v0.1: kernel_main reached`
+⬜ **`boot-qemu-x86_64`: UNVERIFIED** — skipped (--no-boot)
 
 Measured by building `kernel/src/mvk_poc.home` through the Home compiler,
 linking it with `kernel/src/boot.s` via `kernel/linker.ld`, and booting the
 result in QEMU with the serial console captured.
 
-✅ **`boot-full-kernel`: PASS** — 210/210 init milestones reached, through to the end of init
+⬜ **`boot-full-kernel`: UNVERIFIED** — skipped (--no-boot)
 
 The line above measures the proof-of-life kernel: one file that prints and
 halts. This one measures the real kernel — every Appendix A file linked into
 one image — against the milestone list in `scripts/boot-milestones.txt`,
 which names one subsystem per entry and may only ever grow.
 
-✅ **`boot-qemu-aarch64`: PASS** — serial says `HomeOS v0.1: aarch64 kernel_main reached`
+⬜ **`boot-qemu-aarch64`: UNVERIFIED** — skipped (--no-boot)
 
 Measured by building `kernel/src/arm64_poc.home` for
 `aarch64-freestanding`, linking it with `kernel/src/arch/arm64/boot.s` via
@@ -53,33 +47,17 @@ only the hardware gate can measure.
 
 ## Codegen ratchet
 
-**85/85 of the Minimum Viable Kernel file set reaches codegen.**
-
-This is the number to watch. The MVK set is
-[MASTER_PLAN Appendix A](docs/MASTER_PLAN.md#appendix-a--minimum-viable-kernel-file-set);
-a file counts only when the compiler produces assembly with no unlowered
-construct in it *and* the assembler accepts that assembly. It may never
-fall — `scripts/mvk-compiles.sh` fails the build if it does.
-
-Run `scripts/mvk-compiles.sh --list` to see what each remaining file is
-waiting on; the failures name the construct, not just the count.
-
-**85/85 of the same set reaches codegen for `aarch64`.**
-
-Kept as its own number rather than averaged in, because the two targets
-advance independently. The gap is not a compiler gap: the files that do
-not lower for ARM are the ones reached by `asm volatile` blocks written
-in x86 assembly, which is emitted verbatim by definition. Making those
-architecture-neutral is kernel work, not backend work.
+Not measured in this run.
 
 ## Source inventory
 
 | Area | `.home` files | Lines |
 |------|--------------:|------:|
-| `kernel/` | 419 | 253,332 |
-| `apps/` | 125 | 16,048 |
-| `libs/` | 12 | 7,240 |
-| `installer/` | 1 | 1,026 |
+| `kernel/` | 440 | 263,328 |
+| `userland/` | 58 | 6,874 |
+| `apps/` | 125 | 15,746 |
+| `libs/` | 12 | 7,777 |
+| `installer/` | 1 | 1,054 |
 
 Breadth is not progress. These files are the corpus the compiler and the
 bring-up work are measured against, not a list of working features.
@@ -109,8 +87,16 @@ CI gate (`scripts/stub-check.sh`).
 | S16 | the module no longer claims a delivery it cannot make. It could not enter a user handler: that means rewriting the frame the CPU will return through, and the frame belongs to whatever took the trap, not to a pid in this table — `arch/x86_64/usermode.home` does it, keyed by the task whose frame it holds. So `signal_set_handler` now accepts only SIG_DFL and SIG_IGN and refuses an address it would never jump to, and `signal_setup_frame` and `signal_return` — which printed that they were delivering and restoring, and did neither — are gone. What remains is real: queueing, masks, and the default actions, which terminate, stop, continue and ignore through `process.home`. `signal_deliver_pending` now *takes* those actions instead of returning a code for one; it answered 2 for "terminate" and both call sites in `main.home` discard the result, so a SIGKILL arriving there printed `fatal` and the process carried on | `kernel/src/sys/signal.home` | 0 | **CLOSED** |
 | S17 | a key pressed on the machine's own keyboard now reaches the shell. `interrupt_dispatch` calls the driver's `keyboard_interrupt_handler` instead of reading port 0x60 and throwing the scancode away, so the driver decodes make and break codes, shift and caps, into its ring buffer; and `serial_shell_poll` drains that buffer into the same input path the serial line feeds, because a character is a character and the shell should not care which wire carried it. The gate no longer asserts on the interrupt count, which was the reason this survived a gate that presses keys: a run of its own types `uname -a` through the QEMU monitor and requires the shell's answer, which no echo of the keys typed can produce | `kernel/src/arch/x86_64/interrupts.home` | 0 | **CLOSED** |
 | S18 | the filter is applied where the calls are. `syscall_entry_dispatch` in `arch/x86_64/usermode.home` consults the calling task's whitelist before `syscall_body` runs, so the two dozen calls that layer answers itself — `read`, `write`, `fork`, `wait`, `kill`, `getpid`, `nanosleep`, the signal and pipe paths — are covered for the first time; the kernel's table no longer filters at all, because it was keyed on `current_pid`, which nothing sets for a ring-3 task, and would have applied task 0's filter to whichever task fell through to it. `exit` and `sigreturn` are never refused: a task that cannot exit cannot be stopped and one that cannot return from a handler resumes nowhere. A task installs its own filter with `seccomp(list, count)` (110) and cannot lift or widen it; a child inherits it through `fork`, since a filter shed by forking is only a delay; and the loader clears the slot, so a filter does not outlive the program that asked for it. Two things the move made reachable were wrong and are fixed: `seccomp_init` never cleared the whitelist table, which is declared `undefined`, and strict mode's allowed set was Linux's numbers — 0, 1, 60, 15 — which in this kernel name exit, *fork*, clock_gettime and rmdir, so it permitted forking and refused writing. `userland/bin/sectest.home` asserts an allowed call still works, a denied one returns EPERM, and a forked child is still filtered | `kernel/src/arch/x86_64/usermode.home` | 0 | **CLOSED** |
+| S19 | Swap backing-store block/zram I/O returns error until block swap driver is wired | `kernel/src/mm/swap.home` | 4 | open — blocks Phase 4 memory pressure |
+| S20 | TLS 1.3 handshake key exchange and X.509 certificate chain verification return error until wired | `kernel/src/net/tls.home` | 1 | open — blocks Phase 4 HTTPS/TLS |
+| S21 | fscrypt AES-XTS/CTS/Adiantum cipher backends return `error.NotImplemented` (no plaintext passthrough) | `kernel/src/security/fscrypt.home` | 6 | open — blocks Phase 5 encrypted home |
+| S22 | Offline GPT partitioning, formatting, target mount, and bootloader installation return error until wired | `installer/installer.home` | 12 | open — blocks Phase 6 installer |
+| S23 | Kernel wallpaper PNG/JPEG compressed image decoders return error until wired (uncompressed BMP works) | `kernel/src/ui/wallpaper.home` | 1 | open — blocks Phase 5 desktop |
+| S24 | Kernel MP3/AAC/FLAC/Opus compressed audio decoders return 0 until wired (PCM/WAV passthrough works) | `kernel/src/media/audio_codec.home` | 4 | open — blocks Phase 5 media |
+| S25 | KVM VMX/SVM VMLAUNCH guest execution loop returns error until wired | `kernel/src/vm/kvm.home` | 1 | open — blocks Phase 6 virtualization |
+| S26 | SocketCAN/SJA1000/MCP2515 hardware TX/RX return 0 until wired | `kernel/src/industrial/can_bus.home` | 2 | open — blocks Phase 6 industrial I/O |
 
-0 of 17 entries open.
+8 of 25 entries open.
 
 ## Phase gates ([MASTER_PLAN §4](docs/MASTER_PLAN.md#4-the-phase-map))
 
@@ -125,17 +111,16 @@ started" means below.
 | Phase | Gate | Status |
 |-------|------|--------|
 | 0 | `parse-rate` | ✅ green |
-| 0 | `stub-register` | ✅ pass — stub-register OK — 17 entries, none open |
-| 0 | `boot-qemu-x86_64` | ✅ pass |
-| 0.5 | `mvk-compiles` | ✅ green |
-| 1 | `boot-to-shell` | ✅ green |
-| 2 | `storage-roundtrip` | ✅ green — fsck OK: 8192 blocks, 3 file(s) [hello.txt, second.txt, written.txt], 8175 free blocks, clean |
-| 2 | `net-echo` | ✅ green — net-echo both ways, host client got 32 bytes back |
-| 2 | `fb-boot-log` | ✅ green — framebuffer 2359312 bytes, 3 distinct byte values |
-| 3 | `libc-suite` | ✅ green — asserted as `libc-suite: every check passed` |
-| 3 | `shell-suite` | ✅ green — 42 lines identical to the reference den, 2 script(s) |
-| 3 | `coreutils-suite` | ✅ green — 56 distinct programs run from /bin under the boot gate |
-| 3 | `pantry-local-install` | ✅ green — asserted as `[pantry] REFUSED: signature does not verify` |
+| 0 | `stub-register` | ✅ pass — stub-register OK — 8 of 25 entries open, all marked and placed correctly |
+| 0 | `boot-qemu-x86_64` | ⬜ unverified |
+| 1 | `boot-to-shell` | ⬜ unverified — the boot gate did not run |
+| 2 | `storage-roundtrip` | ⬜ unverified — the boot gate did not run |
+| 2 | `net-echo` | ⬜ unverified — the boot gate did not run |
+| 2 | `fb-boot-log` | ⬜ unverified — the boot gate did not run |
+| 3 | `libc-suite` | ⬜ unverified — the boot gate did not run |
+| 3 | `shell-suite` | ⬜ skipped (--no-boot) |
+| 3 | `coreutils-suite` | ⬜ unverified — the boot gate did not run |
+| 3 | `pantry-local-install` | ⬜ unverified — the boot gate did not run |
 | 4 | `craft-demo` | ⬜ not started — nothing enforces it yet |
 | 4 | `wm-layouts` | ⬜ not started — nothing enforces it yet |
 | 5 | `iso-install` | ⬜ not started — nothing enforces it yet |

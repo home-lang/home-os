@@ -172,6 +172,9 @@ cleanup_aarch64_boot() {
         sleep 0.1
         kill -9 "$ACTIVE_QPID" 2>/dev/null || true
     fi
+    if [ "${KEEP:-0}" != 1 ] && [ -n "${BUILD:-}" ]; then
+        rm -rf "$BUILD"
+    fi
 }
 trap cleanup_aarch64_boot EXIT INT TERM
 

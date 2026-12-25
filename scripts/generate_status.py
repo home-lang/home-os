@@ -427,6 +427,7 @@ def run_boot_gate(home):
 def main():
     no_boot = "--no-boot" in sys.argv
     check = "--check" in sys.argv
+    check_structure = "--check-structure" in sys.argv
 
     home = find_compiler()
     if not home:
@@ -665,6 +666,29 @@ def main():
         w("")
 
     text = "\n".join(L) + "\n"
+
+    if check_structure:
+        current = open(OUT).read() if os.path.exists(OUT) else ""
+        def extract_section(doc, heading):
+            m = re.search(rf"(^## {re.escape(heading)}\n.*?)(?=^## |\Z)", doc, re.M | re.S)
+            return m.group(1).strip() if m else ""
+        errors = []
+        if failing:
+            errors.append(f"{len(failing)} kernel file(s) failed to parse")
+        if stub_state != "PASS":
+            errors.append(f"stub-register check failed: {stub_detail}")
+        if unlisted:
+            errors.append("unlisted Tier-1 gates: " + ", ".join(unlisted))
+        cur_stub = extract_section(current, "Stub-Burndown Register")
+        new_stub = extract_section(text, "Stub-Burndown Register")
+        if cur_stub != new_stub:
+            errors.append("Stub-Burndown Register in IMPLEMENTATION_STATUS.md is stale")
+        if errors:
+            for err in errors:
+                print(f"IMPLEMENTATION_STATUS.md check failed: {err}", file=sys.stderr)
+            return 1
+        print("IMPLEMENTATION_STATUS.md structure is up to date")
+        return 0
 
     if check:
         current = open(OUT).read() if os.path.exists(OUT) else ""

@@ -93,8 +93,12 @@ def dir_block(entries):
     out = bytearray()
     for i, (ino, name, ftype) in enumerate(entries):
         nb = name.encode()
+        if len(nb) > 255:
+            raise SystemExit(f'directory entry name exceeds 255 bytes: {name!r}')
         need = 8 + len(nb)
         rec = (need + 3) & ~3
+        if len(out) + rec > BLOCK_SIZE:
+            raise SystemExit(f'directory entries exceed single {BLOCK_SIZE}-byte block at {name!r}')
         if i == len(entries) - 1:
             rec = BLOCK_SIZE - len(out)
         out += struct.pack('<IHBB', ino, rec, len(nb), ftype)
@@ -157,14 +161,16 @@ def build(path, size_mb, files):
     inode_table[ROOT_INO] = inode(
         S_IFDIR | 0o755, BLOCK_SIZE, BLOCK_SIZE // 512, [root_block], links=2)
 
-    # Bitmaps.
+    # Bitmaps (s_first_data_block == 1 on 1 KiB EXT2: bit 0 represents block 1).
+    # Block 0 is the boot block outside the block-group bitmap.
+    used_in_group = [b for b in used_blocks if b >= 1]
     block_bitmap = bytearray(BLOCK_SIZE)
-    for b in used_blocks:
-        set_bit(block_bitmap, b)
-    # Blocks past the end of the filesystem are marked used, which is what
-    # fsck expects of the padding in a bitmap block.
-    for b in range(blocks, BLOCK_SIZE * 8):
-        set_bit(block_bitmap, b)
+    for b in used_in_group:
+        set_bit(block_bitmap, b - 1)
+    # Bits past the end of the filesystem (blocks - 1 valid group blocks) are padded as 1.
+    group_blocks = blocks - 1
+    for idx in range(group_blocks, BLOCK_SIZE * 8):
+        set_bit(block_bitmap, idx)
     img.put(bb_block, bytes(block_bitmap))
 
     inode_bitmap = bytearray(BLOCK_SIZE)
@@ -178,7 +184,7 @@ def build(path, size_mb, files):
         off = (ino - 1) * INODE_SIZE
         img.put(it_block + off // BLOCK_SIZE, raw, off % BLOCK_SIZE)
 
-    free_blocks = blocks - len(used_blocks)
+    free_blocks = group_blocks - len(used_in_group)
     free_inodes = inodes_per_group - (next_ino - 1)
 
     img.put(1, superblock(inodes_per_group, blocks, free_blocks,
@@ -275,20 +281,47 @@ def check(path, expect):
         problems.append(f'free inode count is {free_inodes}, but inode bitmap '
                         f'has {used_inodes} of {inodes} used ({expected_free_inodes} free)')
 
-    # The free-block count must match the bitmap. A write path that allocates
-    # a block, records it in the bitmap and the inode, but forgets to
-    # decrement the count leaves a filesystem that passes every structural
-    # check and hands the same block out twice on the next allocation.
-    used_in_bitmap = sum(bin(b).count('1') for b in bitmap[:(blocks + 7) // 8])
-    # Bits past the end of the filesystem are set as padding and are not
-    # allocations, so they are excluded from the comparison.
-    padding = sum(1 for i in range(blocks, ((blocks + 7) // 8) * 8) if bit(i))
-    used_in_bitmap -= padding
-    expected_free = blocks - used_in_bitmap
+    # The free-block count must match the bitmap (bit idx = block - first_data).
+    group_blocks = blocks - first_data
+    used_in_bitmap = sum(1 for idx in range(group_blocks) if bit(idx))
+    expected_free = group_blocks - used_in_bitmap
     if expected_free != free_blocks:
         problems.append(f'free block count is {free_blocks}, but the bitmap '
-                        f'has {used_in_bitmap} of {blocks} blocks in use '
+                        f'has {used_in_bitmap} of {group_blocks} blocks in use '
                         f'({expected_free} free)')
+
+    # Verify direct and singly-indirect blocks for every regular file in root dir.
+    for ename, eino in entries.items():
+        if ename in ('.', '..'):
+            continue
+        if eino < 1 or eino > inodes:
+            problems.append(f'entry {ename!r} references out-of-range inode {eino}')
+            continue
+        if not ibit(eino - 1):
+            problems.append(f'inode {eino} ({ename}) is not marked used in inode bitmap')
+        raw_ino = read_inode(data, it, eino)
+        direct_ptrs = struct.unpack_from('<12I', raw_ino, 40)
+        for dp in direct_ptrs:
+            if dp != 0:
+                if dp < first_data or dp >= blocks:
+                    problems.append(f'inode {eino} direct block {dp} out of range')
+                elif not bit(dp - first_data):
+                    problems.append(f'inode {eino} direct block {dp} not marked in bitmap')
+        ind_blk = struct.unpack_from('<I', raw_ino, 40 + 12 * 4)[0]
+        if ind_blk != 0:
+            if ind_blk < first_data or ind_blk >= blocks:
+                problems.append(f'inode {eino} indirect block {ind_blk} out of range')
+            else:
+                if not bit(ind_blk - first_data):
+                    problems.append(f'inode {eino} indirect block {ind_blk} not marked in bitmap')
+                ind_off = ind_blk * BLOCK_SIZE
+                for idx in range(BLOCK_SIZE // 4):
+                    bp = struct.unpack_from('<I', data, ind_off + idx * 4)[0]
+                    if bp != 0:
+                        if bp < first_data or bp >= blocks:
+                            problems.append(f'inode {eino} indirect entry {bp} out of range')
+                        elif not bit(bp - first_data):
+                            problems.append(f'inode {eino} indirect entry {bp} not marked in bitmap')
 
     for name, ino in entries.items():
         if name in ('.', '..'):
@@ -302,9 +335,9 @@ def check(path, expect):
             b = struct.unpack_from('<I', raw, 40 + i * 4)[0]
             if b == 0:
                 continue
-            if b >= blocks:
+            if b < first_data or b >= blocks:
                 problems.append(f'{name}: block {b} past end of filesystem')
-            elif not bit(b):
+            elif not bit(b - first_data):
                 problems.append(f'{name}: block {b} is in use but marked free')
 
     for spec in expect:
