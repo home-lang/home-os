@@ -206,17 +206,18 @@ export fn sparse_read(file: *SparseFile, offset: u64, buffer: *u8, len: usize): 
         let res = extents.extent_tree_lookup(&file.extent_tree, block)
         if res.found and !res.unwritten {
             let data_ptr: u64 = block_io.bread(file.device_id, res.physical)
-            if data_ptr != 0 {
-                var i: u64 = 0
-                while i < bytes_in_block {
-                    unsafe {
-                        let b: u8 = @as(*u8, @ptrFromInt(data_ptr + block_offset + i)).*
-                        @as(*u8, @ptrFromInt(@intFromPtr(buffer) + bytes_read + i)).* = b
-                    }
-                    i += 1
-                }
-                block_io.brelse(data_ptr)
+            if data_ptr == 0 {
+                return @as(usize, bytes_read)
             }
+            var i: u64 = 0
+            while i < bytes_in_block {
+                unsafe {
+                    let b: u8 = @as(*u8, @ptrFromInt(data_ptr + block_offset + i)).*
+                    @as(*u8, @ptrFromInt(@intFromPtr(buffer) + bytes_read + i)).* = b
+                }
+                i += 1
+            }
+            block_io.brelse(data_ptr)
         } else {
             // Hole or unwritten extent: return zeros
             var i: u64 = 0
@@ -277,20 +278,25 @@ export fn sparse_write(file: *SparseFile, offset: u64, data: *u8, len: usize): u
                 phys_block = extents.extent_tree_map(&file.extent_tree, block, 1, extents.ALLOC_HINT_NO_DELAY)
             }
 
-            if phys_block != extents.INVALID_BLOCK {
-                let dst_ptr: u64 = block_io.bread(file.device_id, phys_block)
-                if dst_ptr != 0 {
-                    var wi: u64 = 0
-                    while wi < bytes_in_block {
-                        unsafe {
-                            let b: u8 = @as(*u8, @ptrFromInt(@intFromPtr(data) + bytes_written + wi)).*
-                            @as(*u8, @ptrFromInt(dst_ptr + block_offset + wi)).* = b
-                        }
-                        wi += 1
-                    }
-                    block_io.bwrite(file.device_id, phys_block, dst_ptr)
-                    block_io.brelse(dst_ptr)
+            if phys_block == extents.INVALID_BLOCK {
+                break
+            }
+            let dst_ptr: u64 = block_io.bread(file.device_id, phys_block)
+            if dst_ptr == 0 {
+                break
+            }
+            var wi: u64 = 0
+            while wi < bytes_in_block {
+                unsafe {
+                    let b: u8 = @as(*u8, @ptrFromInt(@intFromPtr(data) + bytes_written + wi)).*
+                    @as(*u8, @ptrFromInt(dst_ptr + block_offset + wi)).* = b
                 }
+                wi += 1
+            }
+            let wrc: i32 = block_io.bwrite(file.device_id, phys_block, dst_ptr)
+            block_io.brelse(dst_ptr)
+            if wrc != 0 {
+                break
             }
         }
 
@@ -313,6 +319,22 @@ export fn sparse_write(file: *SparseFile, offset: u64, data: *u8, len: usize): u
 // Hole Punching & Range Operations
 // =============================================================================
 
+fn sparse_zero_partial_block(file: *SparseFile, block: u64, start_in_block: u64, zero_len: u64): i32 {
+    if zero_len == 0 { return 0 }
+    let res = extents.extent_tree_lookup(&file.extent_tree, block)
+    if !res.found or res.unwritten { return 0 }
+    let ptr: u64 = block_io.bread(file.device_id, res.physical)
+    if ptr == 0 { return -1 }
+    var i: u64 = 0
+    while i < zero_len {
+        unsafe { @as(*u8, @ptrFromInt(ptr + start_in_block + i)).* = 0 }
+        i += 1
+    }
+    let wrc: i32 = block_io.bwrite(file.device_id, res.physical, ptr)
+    block_io.brelse(ptr)
+    return wrc
+}
+
 export fn sparse_punch_hole(file: *SparseFile, offset: u64, length: u64): i32 {
     if @intFromPtr(file) == 0 { return -1 }
     let bs: u64 = @as(u64, file.block_size)
@@ -320,8 +342,37 @@ export fn sparse_punch_hole(file: *SparseFile, offset: u64, length: u64): i32 {
     if length == 0 { return 0 }
     if offset > 0xFFFFFFFFFFFFFFFF - length or offset > 0xFFFFFFFFFFFFFFFF - bs { return -1 }
 
+    let end_off: u64 = offset + length
+    let first_block: u64 = offset / bs
+    let last_block: u64 = (end_off - 1) / bs
+
+    // Single-block partial punch
+    if first_block == last_block and (offset % bs != 0 or end_off % bs != 0) {
+        if sparse_zero_partial_block(file, first_block, offset % bs, length) != 0 {
+            return -1
+        }
+        file.cache_valid = false
+        return 0
+    }
+
+    // Zero partial head block if unaligned start
+    if (offset % bs) != 0 {
+        let head_off: u64 = offset % bs
+        if sparse_zero_partial_block(file, first_block, head_off, bs - head_off) != 0 {
+            return -1
+        }
+    }
+
+    // Zero partial tail block if unaligned end
+    if (end_off % bs) != 0 {
+        if sparse_zero_partial_block(file, last_block, 0, end_off % bs) != 0 {
+            return -1
+        }
+    }
+
+    // Unmap all full interior blocks
     let start_block: u64 = (offset + bs - 1) / bs
-    let end_block: u64 = (offset + length) / bs
+    let end_block: u64 = end_off / bs
 
     if start_block < end_block {
         let blocks_to_free: u64 = end_block - start_block
@@ -339,10 +390,12 @@ export fn sparse_collapse_range(file: *SparseFile, offset: u64, length: u64): i3
     let bs: u64 = @as(u64, file.block_size)
     if bs == 0 { return -1 }
     if (offset % bs) != 0 or (length % bs) != 0 { return -1 }
-    if length > file.size { return -1 }
+    if offset >= file.size or length > file.size - offset { return -1 }
 
+    let blocks_u64: u64 = length / bs
+    if blocks_u64 > 0xFFFFFFFF { return -1 }
     let start_block: u64 = offset / bs
-    let blocks_to_remove: u32 = @as(u32, length / bs)
+    let blocks_to_remove: u32 = @as(u32, blocks_u64)
     extents.extent_tree_unmap(&file.extent_tree, start_block, blocks_to_remove)
     extents.extent_tree_shift_left(&file.extent_tree, start_block, blocks_to_remove)
 

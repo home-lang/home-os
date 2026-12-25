@@ -208,11 +208,12 @@ fn parse_mbr(table: *PartitionTable, mbr: *MBR) bool {
     var count: u32 = 0
     var i: u32 = 0
 
-    while (i < MAX_MBR_PARTITIONS) {
+    while (i < MAX_MBR_PARTITIONS and count < MAX_PARTITIONS) {
         var entry: *MBRPartitionEntry = &mbr.partitions[i]
 
         if (entry.type_code != PART_TYPE_EMPTY) {
-            var part: *Partition = &table.partitions[count]
+            let slot: u32 = count
+            var part: *Partition = &table.partitions[slot]
 
             part.valid = true
             part.bootable = (entry.status == 0x80)
@@ -249,12 +250,14 @@ fn parse_mbr(table: *PartitionTable, mbr: *MBR) bool {
             }
             serial.write_string("\n")
 
+            // Advance count BEFORE recursing into extended partitions so the
+            // first logical partition does not overwrite the extended entry.
+            count = slot + 1
+
             // Handle extended partitions
             if (entry.type_code == PART_TYPE_EXTENDED or entry.type_code == PART_TYPE_EXTENDED_LBA) {
                 parse_extended_partitions(table, entry.first_lba, &count)
             }
-
-            count += 1
         }
 
         i += 1
@@ -273,8 +276,10 @@ fn parse_mbr(table: *PartitionTable, mbr: *MBR) bool {
 fn parse_extended_partitions(table: *PartitionTable, ext_start: u32, count: *u32) void {
     var current_lba: u64 = @as(u64, ext_start)
     var logical_num: u32 = 5  // Logical partitions start at 5
+    var depth: u32 = 0
 
-    while (current_lba != 0 and unsafe { count.* } < MAX_PARTITIONS) {
+    while (current_lba != 0 and depth < 128 and unsafe { count.* } < MAX_PARTITIONS) {
+        depth += 1
         // Read EBR (Extended Boot Record)
         var ebr_buffer: [512]u8 = [0; 512]
         let ebr_ptr: *u8 = @ptrFromInt(@intFromPtr(&ebr_buffer))
@@ -291,6 +296,7 @@ fn parse_extended_partitions(table: *PartitionTable, ext_start: u32, count: *u32
         // First entry is the logical partition
         if (ebr.partitions[0].type_code != PART_TYPE_EMPTY) {
             let slot: u32 = unsafe { count.* }
+            if (slot >= MAX_PARTITIONS) { break }
             var part: *Partition = &table.partitions[slot]
 
             part.valid = true
@@ -313,13 +319,37 @@ fn parse_extended_partitions(table: *PartitionTable, ext_start: u32, count: *u32
             logical_num += 1
         }
 
-        // Second entry points to next EBR
+        // Second entry points to next EBR; require strictly advancing LBA to prevent cycles.
         if (ebr.partitions[1].type_code != PART_TYPE_EMPTY) {
-            current_lba = @as(u64, ext_start) + @as(u64, ebr.partitions[1].first_lba)
+            let next_lba: u64 = @as(u64, ext_start) + @as(u64, ebr.partitions[1].first_lba)
+            if (next_lba <= current_lba) {
+                break
+            }
+            current_lba = next_lba
         } else {
             break
         }
     }
+}
+
+fn gpt_crc32(data: *u8, len: u32): u32 {
+    var crc: u32 = 0xFFFFFFFF
+    var i: u32 = 0
+    while (i < len) {
+        let byte: u8 = unsafe { @as(*u8, @ptrFromInt(@intFromPtr(data) + @as(u64, i))).* }
+        crc = crc ^ @as(u32, byte)
+        var b: u32 = 0
+        while (b < 8) {
+            if ((crc & 1) != 0) {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            b += 1
+        }
+        i += 1
+    }
+    return ~crc
 }
 
 // Parse GPT partition table
@@ -334,13 +364,38 @@ fn parse_gpt(table: *PartitionTable) bool {
 
     var header: *GPTHeader = @ptrFromInt(@intFromPtr(&header_buffer))
 
-    // Verify GPT signature
+    // Verify GPT signature and header size (UEFI spec >= 92, <= 512)
     if (header.signature != GPT_SIGNATURE) {
         serial.write_string("[PARTITION] Invalid GPT signature\n")
         return false
     }
+    if (header.header_size < 92 or header.header_size > 512) {
+        serial.write_string("[PARTITION] Invalid GPT header size\n")
+        return false
+    }
+    // Verify GPT header CRC32 (with header_crc32 field at bytes 16..19 zeroed)
+    let expected_hdr_crc: u32 = header.header_crc32
+    var hdr_copy: [512]u8 = [0; 512]
+    var ci: u32 = 0
+    while (ci < header.header_size and ci < 512) {
+        let cidx: u32 = ci
+        if (cidx < hdr_copy.len and cidx < header_buffer.len) {
+            hdr_copy[cidx] = header_buffer[cidx]
+        }
+        ci += 1
+    }
+    hdr_copy[16] = 0
+    hdr_copy[17] = 0
+    hdr_copy[18] = 0
+    hdr_copy[19] = 0
+    if (gpt_crc32(@ptrFromInt(@intFromPtr(&hdr_copy)), header.header_size) != expected_hdr_crc) {
+        serial.write_string("[PARTITION] Invalid GPT header CRC32\n")
+        return false
+    }
+
+    // UEFI spec: GPT partition entry size is >= 128 bytes and <= 512 bytes
     let entry_size: u32 = header.partition_entry_size
-    if (entry_size == 0 or entry_size > 512) {
+    if (entry_size < 128 or entry_size > 512) {
         serial.write_string("[PARTITION] Invalid GPT entry size\n")
         return false
     }
@@ -365,10 +420,12 @@ fn parse_gpt(table: *PartitionTable) bool {
         i += 1
     }
 
-    // Read partition entries
+    // Read partition entries (overflow-safe sector calculation)
     let entries_per_sector: u32 = 512 / entry_size
     if (entries_per_sector == 0) { return false }
-    var num_sectors: u32 = (header.num_partition_entries + entries_per_sector - 1) / entries_per_sector
+    var capped_entries: u32 = header.num_partition_entries
+    if (capped_entries > 4096) { capped_entries = 4096 }
+    var num_sectors: u32 = (capped_entries + entries_per_sector - 1) / entries_per_sector
 
     var count: u32 = 0
     var sector: u32 = 0
@@ -394,7 +451,8 @@ fn parse_gpt(table: *PartitionTable) bool {
                 part.part_index = (sector * entries_per_sector) + entry_idx
                 part.start_lba = entry.first_lba
                 if (entry.last_lba >= entry.first_lba) {
-                    part.size_sectors = entry.last_lba - entry.first_lba + 1
+                    let span: u64 = entry.last_lba - entry.first_lba
+                    part.size_sectors = if (span == 0xFFFFFFFFFFFFFFFF) { 0xFFFFFFFFFFFFFFFF } else { span + 1 }
                 } else {
                     part.size_sectors = 0
                 }
