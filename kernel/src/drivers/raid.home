@@ -46,8 +46,24 @@ export fn raid_init() {
 
 export fn raid_create_array(level: u32, disk_ids: u64, disk_count: u32, stripe_size: u32): u32 {
   if raid_array_count >= MAX_RAID_ARRAYS { return 0xFFFFFFFF }
-  if disk_count > MAX_RAID_DISKS { return 0xFFFFFFFF }
-  
+  if disk_ids == 0 or disk_count == 0 or disk_count > MAX_RAID_DISKS { return 0xFFFFFFFF }
+  if stripe_size == 0 or (stripe_size & 511) != 0 { return 0xFFFFFFFF }
+
+  // Enforce minimum disk counts per RAID level to prevent underflows / invalid arrays.
+  if level == RAID_0 {
+    if disk_count < 1 { return 0xFFFFFFFF }
+  } else if level == RAID_1 {
+    if disk_count < 2 { return 0xFFFFFFFF }
+  } else if level == RAID_5 {
+    if disk_count < 3 { return 0xFFFFFFFF }
+  } else if level == RAID_6 {
+    if disk_count < 4 { return 0xFFFFFFFF }
+  } else if level == RAID_10 {
+    if disk_count < 4 or (disk_count & 1) != 0 { return 0xFFFFFFFF }
+  } else {
+    return 0xFFFFFFFF
+  }
+
   var array_id: u32 = raid_array_count
   
   raid_arrays[array_id].level = level
@@ -58,7 +74,7 @@ export fn raid_create_array(level: u32, disk_ids: u64, disk_count: u32, stripe_s
   // Add disks
   var i: u32 = 0
   while i < disk_count {
-    var disk_id: u32 = unsafe { @as(*u32, @ptrFromInt(disk_ids + (i * 4))).* }
+    var disk_id: u32 = unsafe { @as(*u32, @ptrFromInt(disk_ids + (@as(u64, i) * 4))).* }
     raid_arrays[array_id].disks[i].device_id = disk_id
     raid_arrays[array_id].disks[i].status = 1  // Online
     raid_arrays[array_id].disks[i].size = raid_get_disk_size(disk_id)
@@ -81,15 +97,19 @@ export fn raid_create_array(level: u32, disk_ids: u64, disk_count: u32, stripe_s
 
 fn raid_calculate_size(level: u32, disk_count: u32, disk_size: u64): u64 {
   if level == RAID_0 {
-    return disk_size * disk_count
+    return disk_size * @as(u64, disk_count)
   } else if level == RAID_1 {
+    if disk_count < 2 { return 0 }
     return disk_size
   } else if level == RAID_5 {
-    return disk_size * (disk_count - 1)
+    if disk_count < 3 { return 0 }
+    return disk_size * @as(u64, disk_count - 1)
   } else if level == RAID_6 {
-    return disk_size * (disk_count - 2)
+    if disk_count < 4 { return 0 }
+    return disk_size * @as(u64, disk_count - 2)
   } else if level == RAID_10 {
-    return disk_size * (disk_count / 2)
+    if disk_count < 4 { return 0 }
+    return disk_size * @as(u64, disk_count / 2)
   }
   return 0
 }
@@ -115,64 +135,161 @@ export fn raid_read(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
   return 0
 }
 
-fn raid_read_raid0(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
-  // Striping: distribute reads across disks
-  var stripe_size: u32 = raid_arrays[array_id].stripe_size
-  var disk_count: u32 = raid_arrays[array_id].disk_count
+// Sector-safe ATA read using a 512-byte bounce buffer for unaligned starts/tails
+// so caller `buffer` is never overflowed on non-512-byte sizes or offsets.
+fn raid_disk_read_bytes(disk_id: u32, disk_offset: u64, buffer: u64, size: u32): u32 {
+  if buffer == 0 or size == 0 { return 0 }
+  var bounce: [u8; 512] = [0; 512]
+  var done: u32 = 0
+  while done < size {
+    let cur_off: u64 = disk_offset + @as(u64, done)
+    let sector: u64 = cur_off >> 9
+    let sec_off: u32 = @truncate(cur_off & 511, u32)
+    let rem: u32 = size - done
+    if sec_off == 0 and rem >= 512 {
+      let full_sectors: u32 = rem >> 9
+      if ata.ata_read_sectors(disk_id, sector, full_sectors, buffer + @as(u64, done)) != 0 {
+        return 1
+      }
+      done = done + (full_sectors << 9)
+    } else {
+      if ata.ata_read_sectors(disk_id, sector, 1, @intFromPtr(&bounce[0])) != 0 {
+        return 1
+      }
+      var take: u32 = 512 - sec_off
+      if take > rem { take = rem }
+      var k: u32 = 0
+      while k < take {
+        unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, done + k))).* = bounce[sec_off + k] }
+        k = k + 1
+      }
+      done = done + take
+    }
+  }
+  return 0
+}
 
-  // A misconfigured array could have stripe_size == 0 or disk_count == 0,
-  // which would divide-by-zero on the first iteration. Bail out instead.
-  if stripe_size == 0 or disk_count == 0 { return 0 }
+// Sector-safe ATA write with read-modify-write bounce buffering for partial sectors.
+fn raid_disk_write_bytes(disk_id: u32, disk_offset: u64, buffer: u64, size: u32): u32 {
+  if buffer == 0 or size == 0 { return 0 }
+  var bounce: [u8; 512] = [0; 512]
+  var done: u32 = 0
+  while done < size {
+    let cur_off: u64 = disk_offset + @as(u64, done)
+    let sector: u64 = cur_off >> 9
+    let sec_off: u32 = @truncate(cur_off & 511, u32)
+    let rem: u32 = size - done
+    if sec_off == 0 and rem >= 512 {
+      let full_sectors: u32 = rem >> 9
+      if ata.ata_write_sectors(disk_id, sector, full_sectors, buffer + @as(u64, done)) != 0 {
+        return 1
+      }
+      done = done + (full_sectors << 9)
+    } else {
+      if ata.ata_read_sectors(disk_id, sector, 1, @intFromPtr(&bounce[0])) != 0 {
+        return 1
+      }
+      var take: u32 = 512 - sec_off
+      if take > rem { take = rem }
+      var k: u32 = 0
+      while k < take {
+        bounce[sec_off + k] = unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, done + k))).* }
+        k = k + 1
+      }
+      if ata.ata_write_sectors(disk_id, sector, 1, @intFromPtr(&bounce[0])) != 0 {
+        return 1
+      }
+      done = done + take
+    }
+  }
+  return 0
+}
+
+fn raid_read_raid0(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
+  // Striping: distribute reads across disks (keep stripe index in u64).
+  var stripe_size: u64 = @as(u64, raid_arrays[array_id].stripe_size)
+  var disk_count: u64 = @as(u64, raid_arrays[array_id].disk_count)
+
+  if stripe_size == 0 or disk_count == 0 or buffer == 0 { return 0 }
 
   var bytes_read: u32 = 0
   var current_offset: u64 = offset
 
   while bytes_read < size {
-    var stripe: u32 = @truncate(current_offset / stripe_size, u32)
-    var disk: u32 = stripe % disk_count
-    var disk_offset: u64 = (stripe / disk_count) * stripe_size + (current_offset % stripe_size)
-    
-    var chunk_size: u32 = stripe_size - @truncate(current_offset % stripe_size, u32)
+    let stripe: u64 = current_offset / stripe_size
+    let disk: u32 = @truncate(stripe % disk_count, u32)
+    let disk_offset: u64 = (stripe / disk_count) * stripe_size + (current_offset % stripe_size)
+
+    var chunk_size: u32 = @truncate(stripe_size - (current_offset % stripe_size), u32)
     if chunk_size > size - bytes_read {
       chunk_size = size - bytes_read
     }
-    
-    // Read from disk
-    var disk_id: u32 = raid_arrays[array_id].disks[disk].device_id
-    let sectors: u32 = (chunk_size + 511) >> 9
-    if sectors > 0 {
-      ata.ata_read_sectors(disk_id, disk_offset >> 9, sectors, buffer + bytes_read)
+
+    if raid_arrays[array_id].disks[disk].status != 1 {
+      return bytes_read
     }
-    
+    var disk_id: u32 = raid_arrays[array_id].disks[disk].device_id
+    if raid_disk_read_bytes(disk_id, disk_offset, buffer + @as(u64, bytes_read), chunk_size) != 0 {
+      return bytes_read
+    }
+
     bytes_read = bytes_read + chunk_size
-    current_offset = current_offset + chunk_size
+    current_offset = current_offset + @as(u64, chunk_size)
   }
-  
+
   return bytes_read
 }
 
 fn raid_read_raid1(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
-  // Mirroring: read from first available disk
+  if buffer == 0 or size == 0 { return 0 }
+  // Mirroring: try each online mirror until one succeeds.
   var i: u32 = 0
   while i < raid_arrays[array_id].disk_count {
     if raid_arrays[array_id].disks[i].status == 1 {
       var disk_id: u32 = raid_arrays[array_id].disks[i].device_id
-      let sectors: u32 = (size + 511) >> 9
-      if sectors > 0 and ata.ata_read_sectors(disk_id, offset >> 9, sectors, buffer) == 0 {
+      if raid_disk_read_bytes(disk_id, offset, buffer, size) == 0 {
         return size
       }
-      return 0
     }
     i = i + 1
   }
-  
+
   return 0
 }
 
 fn raid_read_raid5(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
-  // RAID5: striping with distributed parity
-  // Simplified implementation
-  return raid_read_raid0(array_id, offset, buffer, size)
+  // RAID-5: distributed parity across N disks (N - 1 data stripes per row).
+  let stripe_size: u64 = @as(u64, raid_arrays[array_id].stripe_size)
+  let disk_count: u64 = @as(u64, raid_arrays[array_id].disk_count)
+  if stripe_size == 0 or disk_count < 3 or buffer == 0 { return 0 }
+  let data_disks: u64 = disk_count - 1
+
+  var bytes_read: u32 = 0
+  var current_offset: u64 = offset
+  while bytes_read < size {
+    let logical_stripe: u64 = current_offset / stripe_size
+    let row: u64 = logical_stripe / data_disks
+    let data_slot: u64 = logical_stripe % data_disks
+    let parity_disk: u64 = (disk_count - 1) - (row % disk_count)
+    let phys_disk: u32 = @truncate(if data_slot < parity_disk { data_slot } else { data_slot + 1 }, u32)
+    let disk_offset: u64 = row * stripe_size + (current_offset % stripe_size)
+
+    var chunk_size: u32 = @truncate(stripe_size - (current_offset % stripe_size), u32)
+    if chunk_size > size - bytes_read {
+      chunk_size = size - bytes_read
+    }
+
+    if raid_arrays[array_id].disks[phys_disk].status != 1 {
+      return bytes_read
+    }
+    let disk_id: u32 = raid_arrays[array_id].disks[phys_disk].device_id
+    if raid_disk_read_bytes(disk_id, disk_offset, buffer + @as(u64, bytes_read), chunk_size) != 0 {
+      return bytes_read
+    }
+    bytes_read = bytes_read + chunk_size
+    current_offset = current_offset + @as(u64, chunk_size)
+  }
+  return bytes_read
 }
 
 export fn raid_write(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
@@ -192,30 +309,108 @@ export fn raid_write(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
 }
 
 fn raid_write_raid0(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
-  // Similar to read but write to each disk
-  return size
+  let stripe_size: u64 = @as(u64, raid_arrays[array_id].stripe_size)
+  let disk_count: u64 = @as(u64, raid_arrays[array_id].disk_count)
+  if stripe_size == 0 or disk_count == 0 or buffer == 0 { return 0 }
+
+  var bytes_written: u32 = 0
+  var current_offset: u64 = offset
+  while bytes_written < size {
+    let stripe: u64 = current_offset / stripe_size
+    let disk: u32 = @truncate(stripe % disk_count, u32)
+    let disk_offset: u64 = (stripe / disk_count) * stripe_size + (current_offset % stripe_size)
+
+    var chunk_size: u32 = @truncate(stripe_size - (current_offset % stripe_size), u32)
+    if chunk_size > size - bytes_written {
+      chunk_size = size - bytes_written
+    }
+
+    if raid_arrays[array_id].disks[disk].status != 1 {
+      return bytes_written
+    }
+    let disk_id: u32 = raid_arrays[array_id].disks[disk].device_id
+    if raid_disk_write_bytes(disk_id, disk_offset, buffer + @as(u64, bytes_written), chunk_size) != 0 {
+      return bytes_written
+    }
+    bytes_written = bytes_written + chunk_size
+    current_offset = current_offset + @as(u64, chunk_size)
+  }
+  return bytes_written
 }
 
 fn raid_write_raid1(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
-  // Write to all mirrors
+  if buffer == 0 or size == 0 { return 0 }
+  // Write to all online mirrors; report success only if at least one mirror succeeded.
+  var succeeded: u32 = 0
   var i: u32 = 0
   while i < raid_arrays[array_id].disk_count {
     if raid_arrays[array_id].disks[i].status == 1 {
       var disk_id: u32 = raid_arrays[array_id].disks[i].device_id
-      let sectors: u32 = (size + 511) >> 9
-      if sectors > 0 {
-        ata.ata_write_sectors(disk_id, offset >> 9, sectors, buffer)
+      if raid_disk_write_bytes(disk_id, offset, buffer, size) == 0 {
+        succeeded = succeeded + 1
       }
     }
     i = i + 1
   }
-  
-  return size
+
+  return if succeeded > 0 { size } else { 0 }
 }
 
 fn raid_write_raid5(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
-  // RAID5: calculate and write parity
-  return size
+  // RAID-5 read-modify-write parity update:
+  // parity_new = parity_old ^ data_old ^ data_new
+  let stripe_size: u64 = @as(u64, raid_arrays[array_id].stripe_size)
+  let disk_count: u64 = @as(u64, raid_arrays[array_id].disk_count)
+  if stripe_size == 0 or disk_count < 3 or buffer == 0 { return 0 }
+  let data_disks: u64 = disk_count - 1
+
+  var old_buf: [u8; 512] = [0; 512]
+  var par_buf: [u8; 512] = [0; 512]
+  var bytes_written: u32 = 0
+  var current_offset: u64 = offset
+
+  while bytes_written < size {
+    let logical_stripe: u64 = current_offset / stripe_size
+    let row: u64 = logical_stripe / data_disks
+    let data_slot: u64 = logical_stripe % data_disks
+    let parity_disk: u32 = @truncate((disk_count - 1) - (row % disk_count), u32)
+    let phys_disk: u32 = @truncate(if data_slot < @as(u64, parity_disk) { data_slot } else { data_slot + 1 }, u32)
+    let disk_offset: u64 = row * stripe_size + (current_offset % stripe_size)
+
+    var chunk_size: u32 = @truncate(stripe_size - (current_offset % stripe_size), u32)
+    if chunk_size > size - bytes_written { chunk_size = size - bytes_written }
+    if chunk_size > 512 { chunk_size = 512 }
+
+    if raid_arrays[array_id].disks[phys_disk].status != 1 or
+       raid_arrays[array_id].disks[parity_disk].status != 1 {
+      return bytes_written
+    }
+    let data_disk_id: u32 = raid_arrays[array_id].disks[phys_disk].device_id
+    let par_disk_id: u32 = raid_arrays[array_id].disks[parity_disk].device_id
+
+    if raid_disk_read_bytes(data_disk_id, disk_offset, @intFromPtr(&old_buf[0]), chunk_size) != 0 {
+      return bytes_written
+    }
+    if raid_disk_read_bytes(par_disk_id, disk_offset, @intFromPtr(&par_buf[0]), chunk_size) != 0 {
+      return bytes_written
+    }
+    var k: u32 = 0
+    while k < chunk_size {
+      let new_byte: u8 = unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, bytes_written + k))).* }
+      par_buf[k] = par_buf[k] ^ old_buf[k] ^ new_byte
+      k = k + 1
+    }
+    if raid_disk_write_bytes(data_disk_id, disk_offset, buffer + @as(u64, bytes_written), chunk_size) != 0 {
+      return bytes_written
+    }
+    if raid_disk_write_bytes(par_disk_id, disk_offset, @intFromPtr(&par_buf[0]), chunk_size) != 0 {
+      return bytes_written
+    }
+
+    bytes_written = bytes_written + chunk_size
+    current_offset = current_offset + @as(u64, chunk_size)
+  }
+  return bytes_written
 }
 
 export fn raid_get_status(array_id: u32): u32 {

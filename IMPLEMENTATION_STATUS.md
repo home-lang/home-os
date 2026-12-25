@@ -53,7 +53,7 @@ Not measured in this run.
 
 | Area | `.home` files | Lines |
 |------|--------------:|------:|
-| `kernel/` | 440 | 263,328 |
+| `kernel/` | 440 | 262,515 |
 | `userland/` | 58 | 6,874 |
 | `apps/` | 125 | 15,746 |
 | `libs/` | 12 | 7,777 |
@@ -95,8 +95,9 @@ CI gate (`scripts/stub-check.sh`).
 | S24 | Kernel MP3/AAC/FLAC/Opus compressed audio decoders return 0 until wired (PCM/WAV passthrough works) | `kernel/src/media/audio_codec.home` | 4 | open — blocks Phase 5 media |
 | S25 | KVM VMX/SVM VMLAUNCH guest execution loop returns error until wired | `kernel/src/vm/kvm.home` | 1 | open — blocks Phase 6 virtualization |
 | S26 | SocketCAN/SJA1000/MCP2515 hardware TX/RX return 0 until wired | `kernel/src/industrial/can_bus.home` | 2 | open — blocks Phase 6 industrial I/O |
+| S27 | TCG TPM 2.0 FIFO/CRB PCR extend, RNG, and seal/unseal return error/0 until wired | `kernel/src/drivers/tpm.home` | 4 | open — blocks Phase 5 measured boot |
 
-8 of 25 entries open.
+9 of 26 entries open.
 
 ## Phase gates ([MASTER_PLAN §4](docs/MASTER_PLAN.md#4-the-phase-map))
 
@@ -111,7 +112,7 @@ started" means below.
 | Phase | Gate | Status |
 |-------|------|--------|
 | 0 | `parse-rate` | ✅ green |
-| 0 | `stub-register` | ✅ pass — stub-register OK — 8 of 25 entries open, all marked and placed correctly |
+| 0 | `stub-register` | ✅ pass — stub-register OK — 9 of 26 entries open, all marked and placed correctly |
 | 0 | `boot-qemu-x86_64` | ⬜ unverified |
 | 1 | `boot-to-shell` | ⬜ unverified — the boot gate did not run |
 | 2 | `storage-roundtrip` | ⬜ unverified — the boot gate did not run |

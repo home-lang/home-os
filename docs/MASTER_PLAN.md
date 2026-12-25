@@ -276,6 +276,7 @@ Bring-up order (each stage proven over serial before the next): serial-first deb
 | S24 | Kernel MP3/AAC/FLAC/Opus compressed audio decoders return 0 until wired (PCM/WAV passthrough works) | `kernel/src/media/audio_codec.home` | P3 | Phase 5 media |
 | S25 | KVM VMX/SVM VMLAUNCH guest execution loop returns error until wired | `kernel/src/vm/kvm.home` | P3 | Phase 6 virtualization |
 | S26 | SocketCAN/SJA1000/MCP2515 hardware TX/RX return 0 until wired | `kernel/src/industrial/can_bus.home` | P3 | Phase 6 industrial I/O |
+| S27 | TCG TPM 2.0 FIFO/CRB PCR extend, RNG, and seal/unseal return error/0 until wired | `kernel/src/drivers/tpm.home` | P2 | Phase 5 measured boot |
 
 **Register rules:**
 1. A stub may not be closed without a runtime test exercising it.

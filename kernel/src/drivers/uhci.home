@@ -127,14 +127,26 @@ fn uhci_write32(offset: u16, value: u32) {
 // TRANSFER DESCRIPTOR OPERATIONS
 // ============================================================================
 
+var uhci_td_pool_used: u32 = 0
+var uhci_qh_pool_used: u32 = 0
+
 fn uhci_alloc_td(): u64 {
-  var td: u64 = memory.kmalloc(32)
-  if td == 0 { return 0 }
+  // UHCI §3.2 requires 16-byte physical alignment for TDs (low 4 bits are link flags).
+  if uhci_td_pool == 0 or uhci_td_pool_used >= 128 {
+    uhci_td_pool = memory.pmm_alloc_pages(1)
+    if uhci_td_pool == 0 { return 0 }
+    memory.memset(uhci_td_pool, 0, 4096)
+    uhci_td_pool_used = 0
+  }
+  let td: u64 = uhci_td_pool + (@as(u64, uhci_td_pool_used) * 32)
+  uhci_td_pool_used = uhci_td_pool_used + 1
   memory.memset(td, 0, 32)
   return td
 }
 
-fn uhci_init_td(td_addr: u64, pid: u8, address: u8, endpoint: u8, toggle: u8, data: u64, length: u32, lowspeed: u8) {
+fn uhci_init_td(td_addr: u64, pid: u8, address: u8, endpoint: u8, toggle: u8, data: u64, length: u32, lowspeed: u8): u32 {
+  // UHCI 11-bit MaxLen field supports 0..1280 bytes (0x7FF encodes 0 bytes).
+  if length > 1280 { return 1 }
   var td: *UhciTd = @ptrFromInt(td_addr)
 
   td.link = TD_PTR_TERMINATE
@@ -147,7 +159,7 @@ fn uhci_init_td(td_addr: u64, pid: u8, address: u8, endpoint: u8, toggle: u8, da
   td.status = status
 
   // Token: MaxLen, Toggle, Endpoint, Address, PID
-  var maxlen: u32 = if length == 0 { 0x7FF } else { length - 1 }
+  var maxlen: u32 = if length == 0 { 0x7FF } else { (length - 1) & 0x7FF }
   td.token = (maxlen << 21) |
              (toggle as u32 << 19) |
              (endpoint as u32 << 15) |
@@ -155,11 +167,19 @@ fn uhci_init_td(td_addr: u64, pid: u8, address: u8, endpoint: u8, toggle: u8, da
              (pid as u32)
 
   td.buffer = (data & 0xFFFFFFFF) as u32
+  return 0
 }
 
 fn uhci_alloc_qh(): u64 {
-  var qh: u64 = memory.kmalloc(16)
-  if qh == 0 { return 0 }
+  // UHCI §3.3 requires 16-byte physical alignment for QHs.
+  if uhci_qh_pool == 0 or uhci_qh_pool_used >= 256 {
+    uhci_qh_pool = memory.pmm_alloc_pages(1)
+    if uhci_qh_pool == 0 { return 0 }
+    memory.memset(uhci_qh_pool, 0, 4096)
+    uhci_qh_pool_used = 0
+  }
+  let qh: u64 = uhci_qh_pool + (@as(u64, uhci_qh_pool_used) * 16)
+  uhci_qh_pool_used = uhci_qh_pool_used + 1
   memory.memset(qh, 0, 16)
 
   var q: *UhciQh = @ptrFromInt(qh)
@@ -337,41 +357,57 @@ export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, valu
   @as(*volatile u16, @ptrFromInt(setup_data + 4)).* = index
   @as(*volatile u16, @ptrFromInt(setup_data + 6)).* = length
 
-  uhci_init_td(setup_td, PID_SETUP, address, 0, 0, setup_data, 8, 0)
+  if uhci_init_td(setup_td, PID_SETUP, address, 0, 0, setup_data, 8, 0) != 0 {
+    memory.kfree(setup_data)
+    return 1
+  }
 
-  // Allocate data TD if needed
-  var data_td: u64 = 0
+  // Allocate chunked data TDs (USB 1.1 EP0 max packet <= 64 bytes) if needed.
+  var prev_td: u64 = setup_td
   if length > 0 {
-    data_td = uhci_alloc_td()
-    if data_td == 0 { return 1 }
-
     var pid: u8 = if (request_type & 0x80) != 0 { PID_IN } else { PID_OUT }
-    uhci_init_td(data_td, pid, address, 0, 1, data, length as u32, 0)
-
-    // Link setup -> data
-    var setup: *UhciTd = @ptrFromInt(setup_td)
-    setup.link = (data_td & 0xFFFFFFFF) as u32 | TD_PTR_DEPTH
+    var offset: u32 = 0
+    var toggle: u8 = 1
+    while offset < @as(u32, length) {
+      let td: u64 = uhci_alloc_td()
+      if td == 0 {
+        memory.kfree(setup_data)
+        return 1
+      }
+      var chunk: u32 = @as(u32, length) - offset
+      if chunk > 64 { chunk = 64 }
+      if uhci_init_td(td, pid, address, 0, toggle, data + @as(u64, offset), chunk, 0) != 0 {
+        memory.kfree(setup_data)
+        return 1
+      }
+      var prev: *UhciTd = @ptrFromInt(prev_td)
+      prev.link = (td & 0xFFFFFFFF) as u32 | TD_PTR_DEPTH
+      prev_td = td
+      offset = offset + chunk
+      toggle = toggle ^ 1
+    }
   }
 
   // Allocate status TD
   var status_td: u64 = uhci_alloc_td()
-  if status_td == 0 { return 1 }
+  if status_td == 0 {
+    memory.kfree(setup_data)
+    return 1
+  }
 
   var status_pid: u8 = if length == 0 or (request_type & 0x80) == 0 { PID_IN } else { PID_OUT }
-  uhci_init_td(status_td, status_pid, address, 0, 1, 0, 0, 0)
+  if uhci_init_td(status_td, status_pid, address, 0, 1, 0, 0, 0) != 0 {
+    memory.kfree(setup_data)
+    return 1
+  }
 
   // Set IOC on status TD
   var status: *UhciTd = @ptrFromInt(status_td)
   status.status = status.status | (1 << 24)  // IOC
 
-  // Link chain
-  if data_td != 0 {
-    var data: *UhciTd = @ptrFromInt(data_td)
-    data.link = (status_td & 0xFFFFFFFF) as u32 | TD_PTR_DEPTH
-  } else {
-    var setup: *UhciTd = @ptrFromInt(setup_td)
-    setup.link = (status_td & 0xFFFFFFFF) as u32 | TD_PTR_DEPTH
-  }
+  // Link final data/setup TD -> status TD
+  var prev_tail: *UhciTd = @ptrFromInt(prev_td)
+  prev_tail.link = (status_td & 0xFFFFFFFF) as u32 | TD_PTR_DEPTH
 
   // Link QH to TD chain
   var q: *UhciQh = @ptrFromInt(qh)
@@ -392,6 +428,7 @@ export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, valu
 
   // Remove QH from frame list
   @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = old_frame
+  memory.kfree(setup_data)
 
   if timeout == 0 {
     return 1
@@ -402,6 +439,7 @@ export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, valu
 
 export fn uhci_bulk_transfer(address: u8, endpoint: u8, data: u64, length: u32, direction: u8): u32 {
   if uhci_initialized == 0 { return 1 }
+  if length > 1280 { return 1 }
 
   var qh: u64 = uhci_alloc_qh()
   if qh == 0 { return 1 }
@@ -410,7 +448,7 @@ export fn uhci_bulk_transfer(address: u8, endpoint: u8, data: u64, length: u32, 
   if td == 0 { return 1 }
 
   var pid: u8 = if direction != 0 { PID_IN } else { PID_OUT }
-  uhci_init_td(td, pid, address, endpoint, 0, data, length, 0)
+  if uhci_init_td(td, pid, address, endpoint, 0, data, length, 0) != 0 { return 1 }
 
   // Set IOC
   var t: *UhciTd = @ptrFromInt(td)

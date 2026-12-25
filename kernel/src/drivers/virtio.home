@@ -55,6 +55,7 @@ struct VirtqUsedElem {
 struct VirtioDevice {
   device_type: u32,
   base_addr: u64,
+  is_io: u32,
   irq: u32,
   status: u8,
   features: u64,
@@ -67,12 +68,12 @@ var virtio_initialized: u32 = 0
 
 export fn virtio_init() {
   if virtio_initialized == 1 { return }
-  
+
   foundation.serial_write_string("[Virtio] Scanning for virtio devices...\n")
-  
+
   // Scan PCI bus for virtio devices
   virtio_scan_pci()
-  
+
   virtio_initialized = 1
   foundation.serial_write_string("[Virtio] Found ")
   foundation.serial_write_hex(virtio_device_count)
@@ -88,15 +89,23 @@ fn virtio_scan_pci() {
       var func: u32 = 0
       while func < 8 {
         var vendor: u32 = pci.pci_config_read(@truncate(bus, u8), @truncate(dev, u8), @truncate(func, u8), 0)
-        
+
         if (vendor & 0xFFFF) == 0x1AF4 {
           var device_id: u32 = (vendor >> 16) & 0xFFFF
-          
+
+          // VirtIO §4.1.2.1: transitional devices (0x1000..0x103F) identify
+          // their device type via PCI Subsystem Device ID at offset 0x2E.
           if device_id >= 0x1000 and device_id <= 0x103F {
-            virtio_register_device(bus, dev, func, device_id - 0x1000 + 1)
+            let sub_reg: u32 = pci.pci_config_read(@truncate(bus, u8), @truncate(dev, u8), @truncate(func, u8), 0x2C)
+            let sub_dev_id: u32 = (sub_reg >> 16) & 0xFFFF
+            if sub_dev_id != 0 and sub_dev_id != 0xFFFF {
+              virtio_register_device(bus, dev, func, sub_dev_id)
+            }
+          } else if device_id >= 0x1040 and device_id <= 0x107F {
+            virtio_register_device(bus, dev, func, device_id - 0x1040)
           }
         }
-        
+
         func = func + 1
       }
       dev = dev + 1
@@ -108,17 +117,29 @@ fn virtio_scan_pci() {
 fn virtio_register_device(bus: u32, dev: u32, func: u32, device_type: u32) {
   let slot: u32 = virtio_device_count
   if slot >= MAX_VIRTIO_DEVICES or slot >= virtio_devices.len { return }
-  
-  var base_addr: u64 = @as(u64, pci.pci_read_bar_at(@truncate(bus, u8), @truncate(dev, u8), @truncate(func, u8), 0))
+
+  let raw_bar0: u32 = pci.pci_config_read(@truncate(bus, u8), @truncate(dev, u8), @truncate(func, u8), 0x10)
+  let is_io: u32 = if (raw_bar0 & 1) != 0 { 1 } else { 0 }
+  var base_addr: u64 = if is_io == 1 {
+    @as(u64, raw_bar0 & 0xFFFFFFFC)
+  } else {
+    @as(u64, raw_bar0 & 0xFFFFFFF0)
+  }
   if base_addr == 0 { return }
+  if is_io == 1 and base_addr > 0xFFFF { return }
+
+  // Enable PCI Bus Mastering + Memory/I/O space for virtqueue DMA.
+  pci.pci_enable_bus_master_at(@truncate(bus, u8), @truncate(dev, u8), @truncate(func, u8))
+
   var irq: u32 = pci.pci_config_read(@truncate(bus, u8), @truncate(dev, u8), @truncate(func, u8), 0x3C) & 0xFF
-  
+
   virtio_devices[slot].device_type = device_type
   virtio_devices[slot].base_addr = base_addr
+  virtio_devices[slot].is_io = is_io
   virtio_devices[slot].irq = irq
   virtio_devices[slot].status = 0
   virtio_devices[slot].queue_count = 0
-  
+
   foundation.serial_write_string("[Virtio] Found device type ")
   foundation.serial_write_hex(device_type)
   foundation.serial_write_string(" at ")
@@ -126,96 +147,144 @@ fn virtio_register_device(bus: u32, dev: u32, func: u32, device_type: u32) {
   foundation.serial_write_string(":")
   foundation.serial_write_hex(dev)
   foundation.serial_write_string("\n")
-  
+
   // Initialize device
   virtio_init_device(slot)
-  
+
   virtio_device_count = slot + 1
 }
 
 fn virtio_init_device(dev_id: u32) {
   if dev_id >= MAX_VIRTIO_DEVICES or dev_id >= virtio_devices.len { return }
   var base: u64 = virtio_devices[dev_id].base_addr
+  var is_io: u32 = virtio_devices[dev_id].is_io
   if base == 0 { return }
-  
+
   // Reset device
-  virtio_write_status(base, 0)
-  
+  virtio_write_status(base, is_io, 0)
+
   // Acknowledge device
-  virtio_write_status(base, VIRTIO_STATUS_ACKNOWLEDGE)
-  
+  virtio_write_status(base, is_io, VIRTIO_STATUS_ACKNOWLEDGE)
+
   // Driver loaded
-  virtio_write_status(base, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER)
-  
+  virtio_write_status(base, is_io, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER)
+
   // Read features
-  var features: u64 = virtio_read_features(base)
+  var features: u64 = virtio_read_features(base, is_io)
   virtio_devices[dev_id].features = features
-  
-  // Write features (accept all)
-  virtio_write_features(base, features)
-  
-  // Features OK
-  virtio_write_status(base, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK)
-  
+
+  // Write features (accept negotiated subset)
+  virtio_write_features(base, is_io, features)
+
+  // Features OK + mandatory VirtIO readback check
+  let feat_status: u8 = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK
+  virtio_write_status(base, is_io, feat_status)
+  if (virtio_read_status(base, is_io) & VIRTIO_STATUS_FEATURES_OK) == 0 {
+    virtio_write_status(base, is_io, VIRTIO_STATUS_FAILED)
+    virtio_devices[dev_id].status = VIRTIO_STATUS_FAILED
+    return
+  }
+
   // Setup virtqueues
-  virtio_setup_queues(dev_id)
-  
+  if virtio_setup_queues(dev_id) != 0 {
+    virtio_write_status(base, is_io, VIRTIO_STATUS_FAILED)
+    virtio_devices[dev_id].status = VIRTIO_STATUS_FAILED
+    return
+  }
+
   // Driver OK
-  virtio_write_status(base, VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER | VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK)
-  
+  virtio_write_status(base, is_io, feat_status | VIRTIO_STATUS_DRIVER_OK)
+
   virtio_devices[dev_id].status = VIRTIO_STATUS_DRIVER_OK
 }
 
-fn virtio_setup_queues(dev_id: u32) {
-  if dev_id >= MAX_VIRTIO_DEVICES or dev_id >= virtio_devices.len { return }
+fn virtio_setup_queues(dev_id: u32): u32 {
+  if dev_id >= MAX_VIRTIO_DEVICES or dev_id >= virtio_devices.len { return 1 }
   var base: u64 = virtio_devices[dev_id].base_addr
-  if base == 0 { return }
-  
+  var is_io: u32 = virtio_devices[dev_id].is_io
+  if base == 0 { return 1 }
+
   // Setup queue 0
-  virtio_write_u16(base + 0x0E, 0)  // Select queue 0
-  
-  var queue_size: u16 = virtio_read_u16(base + 0x0C)
+  virtio_write_u16(base, is_io, 0x0E, 0)  // Select queue 0
+
+  var queue_size: u16 = virtio_read_u16(base, is_io, 0x0C)
   if queue_size > 0 {
-    // Allocate queue memory
+    // Allocate and zero 4 contiguous DMA pages for the virtqueue rings.
     var queue_mem: u64 = memory.pmm_alloc_pages(4)
-    if queue_mem == 0 { return }
-    
-    // Write queue address
-    virtio_write_u32(base + 0x08, @truncate(queue_mem >> 12, u32))
-    
+    if queue_mem == 0 { return 1 }
+    memory.memset(queue_mem, 0, 4 * 4096)
+
+    // Write queue PFN (legacy VirtIO requires 32-bit PFN)
+    let pfn: u64 = queue_mem >> 12
+    if pfn > 0xFFFFFFFF {
+      memory.pmm_free_pages(queue_mem, 4)
+      return 1
+    }
+    virtio_write_u32(base, is_io, 0x08, @truncate(pfn, u32))
+
     virtio_devices[dev_id].queue_count = 1
   }
+  return 0
 }
 
-fn virtio_write_status(base: u64, status: u8) {
+fn virtio_read_status(base: u64, is_io: u32): u8 {
+  if is_io == 1 {
+    return foundation.inb(@truncate(base, u16) + 0x12)
+  }
+  return unsafe { @as(*volatile u8, @ptrFromInt(base + 0x12)).* }
+}
+
+fn virtio_write_status(base: u64, is_io: u32, status: u8) {
+  if is_io == 1 {
+    foundation.outb(@truncate(base, u16) + 0x12, status)
+    return
+  }
   unsafe { @as(*volatile u8, @ptrFromInt(base + 0x12)).* = status }
 }
 
-fn virtio_read_features(base: u64): u64 {
+fn virtio_read_features(base: u64, is_io: u32): u64 {
+  if is_io == 1 {
+    return @as(u64, foundation.inl(@truncate(base, u16) + 0x00))
+  }
   return @as(u64, unsafe { @as(*volatile u32, @ptrFromInt(base + 0x00)).* })
 }
 
-fn virtio_write_features(base: u64, features: u64) {
+fn virtio_write_features(base: u64, is_io: u32, features: u64) {
+  if is_io == 1 {
+    foundation.outl(@truncate(base, u16) + 0x04, @truncate(features, u32))
+    return
+  }
   unsafe { @as(*volatile u32, @ptrFromInt(base + 0x04)).* = @truncate(features, u32) }
 }
 
-fn virtio_read_u16(addr: u64): u16 {
-  return unsafe { @as(*volatile u16, @ptrFromInt(addr)).* }
+fn virtio_read_u16(base: u64, is_io: u32, offset: u16): u16 {
+  if is_io == 1 {
+    return foundation.inw(@truncate(base, u16) + offset)
+  }
+  return unsafe { @as(*volatile u16, @ptrFromInt(base + @as(u64, offset))).* }
 }
 
-fn virtio_write_u16(addr: u64, value: u16) {
-  unsafe { @as(*volatile u16, @ptrFromInt(addr)).* = value }
+fn virtio_write_u16(base: u64, is_io: u32, offset: u16, value: u16) {
+  if is_io == 1 {
+    foundation.outw(@truncate(base, u16) + offset, value)
+    return
+  }
+  unsafe { @as(*volatile u16, @ptrFromInt(base + @as(u64, offset))).* = value }
 }
 
-fn virtio_write_u32(addr: u64, value: u32) {
-  @as(*volatile u32, @ptrFromInt(addr)).* = value
+fn virtio_write_u32(base: u64, is_io: u32, offset: u16, value: u32) {
+  if is_io == 1 {
+    foundation.outl(@truncate(base, u16) + offset, value)
+    return
+  }
+  unsafe { @as(*volatile u32, @ptrFromInt(base + @as(u64, offset))).* = value }
 }
 
-// Virtio-net (network)
-export fn virtio_net_init(dev_id: u32): u32 {
+// Virtio-net (PCI transport device init — distinct from virtio_net.home's virtio_net_init)
+export fn virtio_pci_net_init(dev_id: u32): u32 {
   if dev_id >= virtio_device_count or dev_id >= virtio_devices.len { return 0 }
   if virtio_devices[dev_id].device_type != VIRTIO_ID_NET { return 0 }
-  
+
   foundation.serial_write_string("[Virtio-Net] Network device initialized\n")
   return 1
 }

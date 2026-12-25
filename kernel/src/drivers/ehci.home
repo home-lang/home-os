@@ -176,14 +176,30 @@ fn ehci_init_qh(qh_addr: u64, address: u8, endpoint: u8, max_packet: u16, speed:
   qh.overlay.token = 0
 }
 
+var ehci_qtd_pool_page: u64 = 0
+var ehci_qtd_pool_used: u32 = 0
+
 fn ehci_alloc_qtd(): u64 {
-  var qtd: u64 = memory.kmalloc(64)
-  if qtd == 0 { return 0 }
+  // EHCI §3.5 requires qTD addresses to be 32-byte aligned in physical memory.
+  // Carve 64-byte slots out of 4 KB PMM pages so every qTD is 64-byte aligned.
+  if ehci_qtd_pool_page == 0 or ehci_qtd_pool_used >= 64 {
+    ehci_qtd_pool_page = memory.pmm_alloc_pages(1)
+    if ehci_qtd_pool_page == 0 { return 0 }
+    memory.memset(ehci_qtd_pool_page, 0, 4096)
+    ehci_qtd_pool_used = 0
+  }
+  let qtd: u64 = ehci_qtd_pool_page + (@as(u64, ehci_qtd_pool_used) * 64)
+  ehci_qtd_pool_used = ehci_qtd_pool_used + 1
   memory.memset(qtd, 0, 64)
   return qtd
 }
 
-fn ehci_init_qtd(qtd_addr: u64, pid: u8, toggle: u8, data: u64, length: u32) {
+fn ehci_init_qtd(qtd_addr: u64, pid: u8, toggle: u8, data: u64, length: u32): u32 {
+  // Single EHCI qTD spans at most 5 4 KB pages (20 KB max, and page-offset + length <= 20 KB).
+  if length > 20480 { return 1 }
+  let page_off: u64 = data & 0xFFF
+  if page_off + @as(u64, length) > 20480 { return 1 }
+
   var qtd: *EhciQtd = @ptrFromInt(qtd_addr)
 
   qtd.next = 1  // Terminate
@@ -196,21 +212,36 @@ fn ehci_init_qtd(qtd_addr: u64, pid: u8, toggle: u8, data: u64, length: u32) {
               (toggle as u32 << 31) |
               0x80                           // Active
 
-  // Buffer pointers
+  // Populate buffer[0..4] for every 4 KB page spanned by [data, data + length).
   qtd.buffer[0] = (data & 0xFFFFFFFF) as u32
-  if length > 4096 {
-    qtd.buffer[1] = ((data + 4096) & 0xFFFFF000) as u32
+  qtd.buffer[1] = 0
+  qtd.buffer[2] = 0
+  qtd.buffer[3] = 0
+  qtd.buffer[4] = 0
+  if length > 0 {
+    let base_page: u64 = data & ~0xFFF
+    let end_off: u64 = page_off + @as(u64, length)
+    var p: u32 = 1
+    while p < 5 {
+      if end_off > (@as(u64, p) * 4096) {
+        qtd.buffer[p] = ((base_page + (@as(u64, p) * 4096)) & 0xFFFFF000) as u32
+      }
+      p = p + 1
+    }
   }
+  return 0
 }
 
 // ============================================================================
 // PORT OPERATIONS
 // ============================================================================
 
-fn ehci_reset_port(port: u32): u32 {
-  var portsc: u32 = ehci_port_read32(port)
+const PORT_RW1C_MASK: u32 = PORT_CSC | PORT_PEC | PORT_OCC
 
-  // Set reset bit
+fn ehci_reset_port(port: u32): u32 {
+  var portsc: u32 = ehci_port_read32(port) & ~PORT_RW1C_MASK
+
+  // Set reset bit (preserve RW1C status bits by masking them to 0)
   portsc = portsc | PORT_RESET
   portsc = portsc & ~PORT_PE  // Clear enable
   ehci_port_write32(port, portsc)
@@ -220,7 +251,7 @@ fn ehci_reset_port(port: u32): u32 {
   while delay > 0 { delay = delay - 1 }
 
   // Clear reset bit
-  portsc = ehci_port_read32(port)
+  portsc = ehci_port_read32(port) & ~PORT_RW1C_MASK
   portsc = portsc & ~PORT_RESET
   ehci_port_write32(port, portsc)
 
@@ -239,7 +270,7 @@ fn ehci_reset_port(port: u32): u32 {
   }
 
   // Release to companion controller
-  portsc = portsc | PORT_OWNER
+  portsc = (portsc & ~PORT_RW1C_MASK) | PORT_OWNER
   ehci_port_write32(port, portsc)
   return 0  // Not high speed
 }
@@ -336,6 +367,8 @@ export fn ehci_init() {
   ehci_async_list_head = ehci_alloc_qh()
   if ehci_async_list_head == 0 {
     foundation.serial_write_string("[EHCI] Failed to allocate async list head\n")
+    memory.pmm_free_pages(ehci_periodic_list, 1)
+    ehci_periodic_list = 0
     return
   }
 
@@ -424,16 +457,25 @@ export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, valu
   @as(*volatile u16, @ptrFromInt(setup_data + 4)).* = index
   @as(*volatile u16, @ptrFromInt(setup_data + 6)).* = length
 
-  ehci_init_qtd(setup_qtd, PID_SETUP, 0, setup_data, 8)
+  if ehci_init_qtd(setup_qtd, PID_SETUP, 0, setup_data, 8) != 0 {
+    memory.kfree(setup_data)
+    return 1
+  }
 
   // Allocate data QTD if needed
   var data_qtd: u64 = 0
   if length > 0 {
     data_qtd = ehci_alloc_qtd()
-    if data_qtd == 0 { return 1 }
+    if data_qtd == 0 {
+      memory.kfree(setup_data)
+      return 1
+    }
 
     var pid: u8 = if (request_type & 0x80) != 0 { PID_IN } else { PID_OUT }
-    ehci_init_qtd(data_qtd, pid, 1, data, length as u32)
+    if ehci_init_qtd(data_qtd, pid, 1, data, length as u32) != 0 {
+      memory.kfree(setup_data)
+      return 1
+    }
 
     // Link setup -> data
     var setup: *EhciQtd = @ptrFromInt(setup_qtd)
@@ -442,10 +484,16 @@ export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, valu
 
   // Allocate status QTD
   var status_qtd: u64 = ehci_alloc_qtd()
-  if status_qtd == 0 { return 1 }
+  if status_qtd == 0 {
+    memory.kfree(setup_data)
+    return 1
+  }
 
   var status_pid: u8 = if length == 0 or (request_type & 0x80) == 0 { PID_IN } else { PID_OUT }
-  ehci_init_qtd(status_qtd, status_pid, 1, 0, 0)
+  if ehci_init_qtd(status_qtd, status_pid, 1, 0, 0) != 0 {
+    memory.kfree(setup_data)
+    return 1
+  }
 
   // Link chain
   if data_qtd != 0 {
@@ -477,6 +525,7 @@ export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, valu
 
   // Remove QH from list
   head.next = qh_ptr.next
+  memory.kfree(setup_data)
 
   if timeout == 0 {
     return 1  // Timeout
@@ -487,6 +536,7 @@ export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, valu
 
 export fn ehci_bulk_transfer(address: u8, endpoint: u8, data: u64, length: u32, direction: u8): u32 {
   if ehci_initialized == 0 { return 1 }
+  if length > 20480 { return 1 }
 
   var qh: u64 = ehci_alloc_qh()
   if qh == 0 { return 1 }
@@ -497,7 +547,7 @@ export fn ehci_bulk_transfer(address: u8, endpoint: u8, data: u64, length: u32, 
   if qtd == 0 { return 1 }
 
   var pid: u8 = if direction != 0 { PID_IN } else { PID_OUT }
-  ehci_init_qtd(qtd, pid, 0, data, length)
+  if ehci_init_qtd(qtd, pid, 0, data, length) != 0 { return 1 }
 
   var qh_ptr: *EhciQh = @ptrFromInt(qh)
   qh_ptr.overlay.next = (qtd & 0xFFFFFFFF) as u32
