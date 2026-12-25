@@ -109,6 +109,8 @@ def set_bit(bitmap, index):
 
 
 def build(path, size_mb, files):
+    if size_mb < 1 or size_mb > 8:
+        raise SystemExit(f'size_mb must be in 1..8 for single-group 1KB ext2 (got {size_mb})')
     blocks = (size_mb * 1024 * 1024) // BLOCK_SIZE
     inodes_per_group = 64
 
@@ -127,9 +129,13 @@ def build(path, size_mb, files):
     root_entries = [(ROOT_INO, '.', FT_DIR), (ROOT_INO, '..', FT_DIR)]
 
     for name, content in files:
+        if next_ino > inodes_per_group:
+            raise SystemExit(f'too many files: exceeds {inodes_per_group} inodes')
         payload = content.encode() if isinstance(content, str) else content
         needed = (len(payload) + BLOCK_SIZE - 1) // BLOCK_SIZE
         assert needed <= 12, f'{name} needs indirect blocks; keep test files small'
+        if next_block + needed + 1 > blocks:
+            raise SystemExit(f'filesystem image too small for {name}')
         ptrs = []
         for i in range(needed):
             b = next_block
@@ -192,7 +198,8 @@ def read_inode(data, it_block, ino):
 
 
 def check(path, expect):
-    data = open(path, 'rb').read()
+    with open(path, 'rb') as f:
+        data = f.read()
     problems = []
 
     magic = struct.unpack_from('<H', data, 1024 + 56)[0]
@@ -247,13 +254,26 @@ def check(path, expect):
     pos = 0
     while pos < BLOCK_SIZE - 8:
         ino, rec, nlen, _ft = struct.unpack_from('<IHBB', data, off + pos)
-        if rec == 0:
-            problems.append(f'directory entry at +{pos} has rec_len 0')
+        if rec < 8 or (rec % 4) != 0 or pos + rec > BLOCK_SIZE:
+            problems.append(f'directory entry at +{pos} has invalid rec_len {rec}')
+            break
+        if 8 + nlen > rec:
+            problems.append(f'directory entry at +{pos} has nlen {nlen} > rec_len - 8 ({rec - 8})')
             break
         if ino != 0:
             name = data[off + pos + 8:off + pos + 8 + nlen].decode('latin1')
             entries[name] = ino
         pos += rec
+
+    # Check inode bitmap consistency alongside block bitmap.
+    ibitmap = data[ib * BLOCK_SIZE:(ib + 1) * BLOCK_SIZE]
+    def ibit(i):
+        return (ibitmap[i // 8] >> (i % 8)) & 1
+    used_inodes = sum(1 for i in range(inodes) if ibit(i))
+    expected_free_inodes = inodes - used_inodes
+    if expected_free_inodes != free_inodes:
+        problems.append(f'free inode count is {free_inodes}, but inode bitmap '
+                        f'has {used_inodes} of {inodes} used ({expected_free_inodes} free)')
 
     # The free-block count must match the bitmap. A write path that allocates
     # a block, records it in the bitmap and the inode, but forgets to

@@ -97,20 +97,30 @@ run_test() {
   local test_name=$1
   local test_script=$2
 
-  ((TOTAL_TESTS++))
+  TOTAL_TESTS=$((TOTAL_TESTS + 1))
 
   if [ $VERBOSE -eq 1 ]; then
     log_info "Running: $test_name"
   fi
 
   local output_file="$OUTPUT_DIR/${test_name}.log"
+  local status_file="$OUTPUT_DIR/${test_name}.status"
+  local rc=0
 
-  if timeout 300 bash "$test_script" > "$output_file" 2>&1; then
-    ((PASSED_TESTS++))
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 300 bash "$test_script" > "$output_file" 2>&1 || rc=$?
+  else
+    bash "$test_script" > "$output_file" 2>&1 || rc=$?
+  fi
+
+  if [ "$rc" -eq 0 ]; then
+    echo "PASS" > "$status_file"
+    PASSED_TESTS=$((PASSED_TESTS + 1))
     log_success "$test_name"
     return 0
   else
-    ((FAILED_TESTS++))
+    echo "FAIL" > "$status_file"
+    FAILED_TESTS=$((FAILED_TESTS + 1))
     log_error "$test_name"
     if [ $VERBOSE -eq 1 ]; then
       echo "--- Test output ---"
@@ -121,13 +131,29 @@ run_test() {
   fi
 }
 
+# Tally status files written by parallel subshells
+recount_results() {
+  local pass=0 fail=0 f
+  for f in "$OUTPUT_DIR"/*.status; do
+    [ -f "$f" ] || continue
+    if [ "$(cat "$f")" = "PASS" ]; then
+      pass=$((pass + 1))
+    else
+      fail=$((fail + 1))
+    fi
+  done
+  PASSED_TESTS=$pass
+  FAILED_TESTS=$fail
+  TOTAL_TESTS=$((pass + fail + SKIPPED_TESTS))
+}
+
 # Function to skip a test
 skip_test() {
   local test_name=$1
   local reason=$2
 
-  ((TOTAL_TESTS++))
-  ((SKIPPED_TESTS++))
+  TOTAL_TESTS=$((TOTAL_TESTS + 1))
+  SKIPPED_TESTS=$((SKIPPED_TESTS + 1))
   log_warning "$test_name (skipped: $reason)"
 }
 
@@ -224,6 +250,9 @@ if [ "$TEST_SUITE" == "all" ] || [ "$TEST_SUITE" == "stress" ]; then
     fi
   done
 fi
+
+# Tally parallel subshell results before reporting
+recount_results
 
 # Calculate duration
 END_TIME=$(date +%s)
