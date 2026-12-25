@@ -559,7 +559,7 @@ fn region_overlaps(as: *UserAddressSpace, start: u64, end: u64): bool {
 // Page Mapping
 // ============================================================================
 
-fn map_vma_pages(as: *UserAddressSpace, vma: *VMA) {
+fn map_vma_pages(as: *UserAddressSpace, vma: *VMA): bool {
     var addr: u64 = vma.start
     var writable: bool = (vma.flags & VMA_WRITE) != 0
     var no_exec: bool = (vma.flags & VMA_EXEC) == 0
@@ -573,11 +573,22 @@ fn map_vma_pages(as: *UserAddressSpace, vma: *VMA) {
             break
         }
 
-        // Allocate physical page
+        // Allocate physical page; on OOM roll back every page mapped so far
         var phys: u64 = pmm.alloc_page()
         if phys == 0 {
             foundation.serial_write_string("[USER_SPACE] ERROR: Out of physical memory\n")
-            break
+            var rollback: u64 = vma.start
+            while rollback < addr {
+                var rphys: u64 = vmm.getPhysicalAddr(rollback)
+                if rphys != 0 {
+                    vmm.unmapPage(rollback)
+                    pmm.free_page(rphys)
+                    if as.resident > 0 { as.resident = as.resident - 1 }
+                }
+                rollback = rollback + PAGE_SIZE
+            }
+            vmm.switchAddressSpace(old_pml4)
+            return false
         }
 
         // Zero the page
@@ -593,6 +604,35 @@ fn map_vma_pages(as: *UserAddressSpace, vma: *VMA) {
     }
 
     // Restore address space
+    vmm.switchAddressSpace(old_pml4)
+    return true
+}
+
+fn unmap_vma_range(as: *UserAddressSpace, start: u64, end: u64) {
+    var addr: u64 = start
+    var old_pml4: u64 = vmm.getCurrentAddressSpace()
+    vmm.switchAddressSpace(as.pml4)
+
+    loop {
+        if addr >= end {
+            break
+        }
+
+        var phys: u64 = vmm.getPhysicalAddr(addr)
+        if phys != 0 {
+            vmm.unmapPage(addr)
+            if memory.pmm_ref_get(phys) > 1 {
+                memory.pmm_ref_dec(phys)
+            } else {
+                pmm.free_page(phys)
+            }
+            stats.pages_unmapped = stats.pages_unmapped + 1
+            if as.resident > 0 { as.resident = as.resident - 1 }
+        }
+
+        addr = addr + PAGE_SIZE
+    }
+
     vmm.switchAddressSpace(old_pml4)
 }
 
@@ -760,8 +800,12 @@ export fn user_mmap(as: *UserAddressSpace, addr: u64, length: u64, flags: u32): 
     // Add to list
     add_vma_to_list(as, vma)
 
-    // Map pages
-    map_vma_pages(as, vma)
+    // Map pages; on OOM remove and free the VMA instead of returning an unmapped region
+    if !map_vma_pages(as, vma) {
+        remove_vma_from_list(as, vma)
+        free_vma(vma)
+        return 0
+    }
 
     as.total_vm = as.total_vm + aligned_length
 
@@ -793,23 +837,47 @@ export fn user_munmap(as: *UserAddressSpace, addr: u64, length: u64): i32 {
 
         var next: *VMA = vma.next
 
-        // Check if VMA overlaps with region
+        // Check if VMA overlaps with [addr, end_addr) — handle full, front, tail, and middle splits
         if addr < vma.end and end_addr > vma.start {
-            // Unmap pages
-            unmap_vma_pages(as, vma)
+            var ov_start: u64 = if addr > vma.start { addr } else { vma.start }
+            var ov_end: u64 = if end_addr < vma.end { end_addr } else { vma.end }
+            var unmapped_len: u64 = ov_end - ov_start
 
-            // Remove from list
-            remove_vma_from_list(as, vma)
+            // Unmap only the overlapping page range
+            unmap_vma_range(as, ov_start, ov_end)
 
-            var vma_len: u64 = if vma.end >= vma.start { vma.end - vma.start } else { 0 }
-            if as.total_vm >= vma_len {
-                as.total_vm = as.total_vm - vma_len
+            if ov_start == vma.start and ov_end == vma.end {
+                // Full VMA removal
+                remove_vma_from_list(as, vma)
+                free_vma(vma)
+            } else if ov_start == vma.start {
+                // Trim front of VMA
+                vma.start = ov_end
+            } else if ov_end == vma.end {
+                // Trim tail of VMA
+                vma.end = ov_start
+            } else {
+                // Middle punch-hole: split into [vma.start, ov_start) and [ov_end, vma.end)
+                var right_vma: *VMA = alloc_vma()
+                if right_vma == null {
+                    return -1
+                }
+                right_vma.start = ov_end
+                right_vma.end = vma.end
+                right_vma.flags = vma.flags
+                right_vma.vma_type = vma.vma_type
+                right_vma.file_offset = vma.file_offset + (ov_end - vma.start)
+                right_vma.file_inode = vma.file_inode
+                right_vma.cow_count = vma.cow_count
+                vma.end = ov_start
+                add_vma_to_list(as, right_vma)
+            }
+
+            if as.total_vm >= unmapped_len {
+                as.total_vm = as.total_vm - unmapped_len
             } else {
                 as.total_vm = 0
             }
-
-            // Free VMA
-            free_vma(vma)
         }
 
         vma = next
@@ -1123,8 +1191,9 @@ export fn handle_cow_fault(as: *UserAddressSpace, fault_addr: u64): bool {
         return false
     }
 
-    // Check if COW
-    if vma.cow_count == 0 {
+    // Check if this VMA is writable + private (COW is tracked per physical page via pmm_ref_get,
+    // NOT by decrementing vma.cow_count once per page fault which broke multi-page COW VMAs!)
+    if (vma.flags & VMA_WRITE) == 0 or (vma.flags & VMA_PRIVATE) == 0 {
         return false
     }
 
@@ -1141,7 +1210,16 @@ export fn handle_cow_fault(as: *UserAddressSpace, fault_addr: u64): bool {
         return false
     }
 
-    // Allocate new physical page
+    // If this process is the sole owner of the physical frame (refcount <= 1),
+    // promote the existing page to writable in place without copying.
+    if memory.pmm_ref_get(old_phys) <= 1 {
+        vmm.setPageFlags(page_addr, true, true, (vma.flags & VMA_EXEC) == 0)
+        vmm.switchAddressSpace(old_pml4)
+        stats.cow_faults = stats.cow_faults + 1
+        return true
+    }
+
+    // Allocate new physical page for copy-on-write
     var new_phys: u64 = pmm.alloc_page()
     if new_phys == 0 {
         vmm.switchAddressSpace(old_pml4)
@@ -1163,9 +1241,6 @@ export fn handle_cow_fault(as: *UserAddressSpace, fault_addr: u64): bool {
     }
 
     vmm.switchAddressSpace(old_pml4)
-
-    // Decrement COW count
-    vma.cow_count = vma.cow_count - 1
 
     stats.cow_faults = stats.cow_faults + 1
 

@@ -6,6 +6,7 @@ import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../vmm.home" as vmm
 import "../perf/lockfree.home" as lockfree
+import "../sync/spinlock.home" as spinlock
 
 // =============================================================================
 // KSM Configuration
@@ -34,14 +35,16 @@ const PAGE_SHIFT: u32 = 12
 
 // KSM page tracking
 struct ksm_rmap_item {
-  mm: u64,                    // Process mm_struct pointer
-  address: u64,               // Virtual address in process
-  oldchecksum: u32,           // Previous checksum
-  age: u32,                   // Scan age
-  node: ksm_tree_node,        // Tree node linkage
-  next: u64,                  // Next rmap item (linked list)
-  flags: u32,
-  _pad: u32
+  mm: u64,                    // +0: Process mm_struct pointer
+  address: u64,               // +8: Virtual address in process
+  oldchecksum: u32,           // +16: Previous checksum
+  age: u32,                   // +20: Scan age
+  node: ksm_tree_node,        // +24..+55: Tree node linkage
+  next: u64,                  // +56: Next rmap item in mm_slot.rmap_list
+  flags: u32,                 // +64: PAGE_KSM_* flags
+  _pad: u32,                  // +68: Padding
+  stable_next: u64,           // +72: Next rmap item in stable_node.rmap_head
+  stable_node: u64            // +80: Back-pointer to owning stable_node (0 if unmerged)
 }
 
 // Red-black tree node for stable/unstable trees
@@ -130,8 +133,9 @@ var ksm_scan_state: ksm_scan = undefined
 // Statistics
 var ksm_stats_data: ksm_stats = undefined
 
-// Initialization flag
+// Initialization flag and global lock
 var ksm_initialized: u32 = 0
+var ksm_lock: spinlock.Spinlock = undefined
 
 // =============================================================================
 // Initialization
@@ -141,6 +145,8 @@ export fn ksm_init() {
   if ksm_initialized == 1 {
     return
   }
+
+  spinlock.spinlock_init(&ksm_lock)
 
   // Initialize hash table
   var i: u32 = 0
@@ -192,6 +198,8 @@ export fn ksm_enable(run_mode: u32): i32 {
     return -22  // EINVAL
   }
 
+  spinlock.spinlock_acquire_irq(&ksm_lock)
+
   var old_mode: u32 = ksm_run
   ksm_run = run_mode
 
@@ -204,6 +212,7 @@ export fn ksm_enable(run_mode: u32): i32 {
     foundation.serial_write_string("[KSM] Stopped\n")
   }
 
+  spinlock.spinlock_release_irq(&ksm_lock)
   return 0
 }
 
@@ -247,11 +256,14 @@ export fn ksm_madvise_merge(mm: u64, start: u64, end: u64): i32 {
     return -22
   }
 
+  spinlock.spinlock_acquire_irq(&ksm_lock)
+
   // Find or create mm_slot
   var slot: u64 = find_mm_slot(mm)
   if slot == 0 {
     slot = create_mm_slot(mm)
     if slot == 0 {
+      spinlock.spinlock_release_irq(&ksm_lock)
       return -12  // ENOMEM
     }
   }
@@ -259,25 +271,35 @@ export fn ksm_madvise_merge(mm: u64, start: u64, end: u64): i32 {
   // Create rmap_items for each page in the range
   var addr: u64 = start
   while addr < end {
-    var rmap: u64 = create_rmap_item(mm, addr)
-    if rmap == 0 {
-      // Out of memory, partial success
-      break
-    }
+    if find_rmap_item(slot, addr) == 0 {
+      var rmap: u64 = create_rmap_item(mm, addr)
+      if rmap == 0 {
+        // Out of memory, partial success
+        break
+      }
 
-    // Add to mm_slot's rmap list
-    add_rmap_to_slot(slot, rmap)
+      // Add to mm_slot's rmap list
+      add_rmap_to_slot(slot, rmap)
+    }
 
     addr = addr + PAGE_SIZE
   }
 
+  spinlock.spinlock_release_irq(&ksm_lock)
   return 0
 }
 
 // Unregister a memory region from KSM
 export fn ksm_madvise_unmerge(mm: u64, start: u64, end: u64): i32 {
+  if ksm_initialized == 0 {
+    return 0
+  }
+
+  spinlock.spinlock_acquire_irq(&ksm_lock)
+
   var slot: u64 = find_mm_slot(mm)
   if slot == 0 {
+    spinlock.spinlock_release_irq(&ksm_lock)
     return 0  // Not registered
   }
 
@@ -286,6 +308,14 @@ export fn ksm_madvise_unmerge(mm: u64, start: u64, end: u64): i32 {
   while addr < end {
     var rmap: u64 = find_rmap_item(slot, addr)
     if rmap != 0 {
+      // Remove any unstable-tree reference before freeing rmap to avoid UAF
+      unstable_tree_remove_rmap(rmap)
+
+      // Advance scan cursor if it points to the rmap being freed
+      if ksm_scan_state.rmap_list == rmap {
+        ksm_scan_state.rmap_list = unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* }
+      }
+
       // Unmerge if merged (flags live at rmap + 64, not +48 which is tree_node.color)
       if (unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* } & PAGE_KSM_MERGED) != 0 {
         unmerge_rmap_item(rmap)
@@ -296,6 +326,7 @@ export fn ksm_madvise_unmerge(mm: u64, start: u64, end: u64): i32 {
     addr = addr + PAGE_SIZE
   }
 
+  spinlock.spinlock_release_irq(&ksm_lock)
   return 0
 }
 
@@ -416,8 +447,10 @@ fn create_rmap_item(mm: u64, address: u64): u64 {
   unsafe { @as(*u64, @ptrFromInt(rmap + 32)).* = 0 }                // left
   unsafe { @as(*u64, @ptrFromInt(rmap + 40)).* = 0 }                // right
   unsafe { @as(*volatile u32, @ptrFromInt(rmap + 48)).* = 0 }                // color
-  unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* = 0 }                // next
+  unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* = 0 }                // next (mm_slot list)
   unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* = PAGE_KSM_CANDIDATE }  // flags
+  unsafe { @as(*u64, @ptrFromInt(rmap + 72)).* = 0 }                // stable_next
+  unsafe { @as(*u64, @ptrFromInt(rmap + 80)).* = 0 }                // stable_node
 
   return rmap
 }
@@ -469,9 +502,11 @@ fn find_rmap_item(slot: u64, address: u64): u64 {
 
 // Main scanning function (called periodically)
 export fn ksm_scan() {
-  if ksm_run != KSM_RUN_MERGE {
+  if ksm_initialized == 0 || ksm_run != KSM_RUN_MERGE {
     return
   }
+
+  spinlock.spinlock_acquire_irq(&ksm_lock)
 
   var pages_scanned: u32 = 0
 
@@ -493,6 +528,8 @@ export fn ksm_scan() {
     pages_scanned = pages_scanned + 1
     ksm_stats_data.pages_scanned = ksm_stats_data.pages_scanned + 1
   }
+
+  spinlock.spinlock_release_irq(&ksm_lock)
 }
 
 fn get_next_rmap_item(): u64 {
@@ -600,24 +637,25 @@ fn try_to_merge_page(rmap: u64, page: u64, checksum: u32) {
   if unstable != 0 {
     // Found matching candidate
     var other_rmap: u64 = unsafe { @as(*u64, @ptrFromInt(unstable)).* }
+    if other_rmap != rmap {
+      // Try to merge both pages (remaps both COW onto `page` and releases the duplicate)
+      if try_to_merge_two_pages(rmap, other_rmap) == 0 {
+        // Success - create stable node
+        var new_stable: u64 = create_stable_node(page, checksum)
+        if new_stable != 0 {
+          add_to_stable_node(new_stable, rmap)
+          add_to_stable_node(new_stable, other_rmap)
+          stable_tree_insert(new_stable)
 
-    // Try to merge both pages
-    if try_to_merge_two_pages(rmap, other_rmap) == 0 {
-      // Success - create stable node
-      var new_stable: u64 = create_stable_node(page, checksum)
-      if new_stable != 0 {
-        add_to_stable_node(new_stable, rmap)
-        add_to_stable_node(new_stable, other_rmap)
-        stable_tree_insert(new_stable)
+          // Remove from unstable tree
+          unstable_tree_remove(unstable)
+          memory.kfree(unstable)
 
-        // Remove from unstable tree
-        unstable_tree_remove(unstable)
-        memory.kfree(unstable)
-
-        ksm_stats_data.pages_shared = ksm_stats_data.pages_shared + 1
-        ksm_stats_data.pages_sharing = ksm_stats_data.pages_sharing + 2
+          ksm_stats_data.pages_shared = ksm_stats_data.pages_shared + 1
+          ksm_stats_data.pages_sharing = ksm_stats_data.pages_sharing + 2
+        }
+        return
       }
-      return
     }
   }
 
@@ -646,14 +684,28 @@ fn try_to_merge_with_stable(rmap: u64, stable: u64): i32 {
 
   var mm: u64 = unsafe { @as(*u64, @ptrFromInt(rmap)).* }
   var address: u64 = unsafe { @as(*u64, @ptrFromInt(rmap + 8)).* }
+  var old_page: u64 = get_page_for_address(mm, address)
   var stable_page: u64 = unsafe { @as(*u64, @ptrFromInt(stable)).* } << PAGE_SHIFT
 
-  // Remap virtual address to stable page (COW)
-  if remap_page_to_ksm(mm, address, stable_page) != 0 {
+  if old_page == 0 || stable_page == 0 {
     return -1
   }
 
-  // Add to stable node's rmap list
+  // Acquire reference on shared KSM page before exposing it in the PTE
+  memory.pmm_ref_inc(stable_page)
+
+  // Remap virtual address to stable page (read-only COW)
+  if remap_page_to_ksm(mm, address, stable_page) != 0 {
+    memory.pmm_ref_dec(stable_page)
+    return -1
+  }
+
+  // Release the replaced private physical frame
+  if old_page != stable_page {
+    memory.pmm_ref_dec(old_page)
+  }
+
+  // Add to stable node's rmap list (using dedicated stable_next at +72)
   add_to_stable_node(stable, rmap)
 
   // Mark rmap as merged
@@ -671,7 +723,7 @@ fn try_to_merge_two_pages(rmap1: u64, rmap2: u64): i32 {
   var page1: u64 = get_page_for_address(mm1, addr1)
   var page2: u64 = get_page_for_address(mm2, addr2)
 
-  if page1 == 0 || page2 == 0 {
+  if page1 == 0 || page2 == 0 || page1 == page2 {
     return -1
   }
 
@@ -680,18 +732,74 @@ fn try_to_merge_two_pages(rmap1: u64, rmap2: u64): i32 {
     return -1
   }
 
+  // Make page1 read-only COW in mm1 first
+  if remap_page_to_ksm(mm1, addr1, page1) != 0 {
+    return -1
+  }
+
+  // Hold extra reference on page1 before mapping it into mm2
+  memory.pmm_ref_inc(page1)
+  if remap_page_to_ksm(mm2, addr2, page1) != 0 {
+    memory.pmm_ref_dec(page1)
+    return -1
+  }
+
+  // Release the deduplicated physical frame page2
+  memory.pmm_ref_dec(page2)
+
+  // Mark both rmap items as merged
+  unsafe {
+    @as(*volatile u32, @ptrFromInt(rmap1 + 64)).* = @as(*volatile u32, @ptrFromInt(rmap1 + 64)).* | PAGE_KSM_MERGED
+    @as(*volatile u32, @ptrFromInt(rmap2 + 64)).* = @as(*volatile u32, @ptrFromInt(rmap2 + 64)).* | PAGE_KSM_MERGED
+  }
+
   return 0
 }
 
 fn add_to_stable_node(stable: u64, rmap: u64) {
-  // Add rmap to stable node's list
+  // Link via dedicated stable_next (+72) so mm_slot.rmap_list (+56) is never clobbered
   var head: u64 = unsafe { @as(*u64, @ptrFromInt(stable + 8)).* }
-  unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* = head }
-  unsafe { @as(*u64, @ptrFromInt(stable + 8)).* = rmap }
+  unsafe {
+    @as(*u64, @ptrFromInt(rmap + 72)).* = head
+    @as(*u64, @ptrFromInt(rmap + 80)).* = stable
+    @as(*u64, @ptrFromInt(stable + 8)).* = rmap
+  }
 
   // Increment count
   var count: u32 = unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* }
   unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* = count + 1 }
+}
+
+fn remove_from_stable_node(rmap: u64) {
+  var stable: u64 = unsafe { @as(*u64, @ptrFromInt(rmap + 80)).* }
+  if stable == 0 {
+    return
+  }
+
+  var prev: u64 = 0
+  var curr: u64 = unsafe { @as(*u64, @ptrFromInt(stable + 8)).* }
+  while curr != 0 {
+    var next_s: u64 = unsafe { @as(*u64, @ptrFromInt(curr + 72)).* }
+    if curr == rmap {
+      if prev == 0 {
+        unsafe { @as(*u64, @ptrFromInt(stable + 8)).* = next_s }
+      } else {
+        unsafe { @as(*u64, @ptrFromInt(prev + 72)).* = next_s }
+      }
+      var count: u32 = unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* }
+      if count > 0 {
+        unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* = count - 1 }
+      }
+      break
+    }
+    prev = curr
+    curr = next_s
+  }
+
+  unsafe {
+    @as(*u64, @ptrFromInt(rmap + 72)).* = 0
+    @as(*u64, @ptrFromInt(rmap + 80)).* = 0
+  }
 }
 
 fn create_stable_node(page: u64, checksum: u32): u64 {
@@ -887,6 +995,23 @@ fn unstable_tree_remove(node: u64) {
   }
 }
 
+fn find_unstable_node_by_rmap(node: u64, rmap: u64): u64 {
+  if node == 0 { return 0 }
+  if unsafe { @as(*u64, @ptrFromInt(node)).* } == rmap { return node }
+  var found: u64 = find_unstable_node_by_rmap(unsafe { @as(*u64, @ptrFromInt(node + 16)).* }, rmap)
+  if found != 0 { return found }
+  return find_unstable_node_by_rmap(unsafe { @as(*u64, @ptrFromInt(node + 24)).* }, rmap)
+}
+
+fn unstable_tree_remove_rmap(rmap: u64) {
+  var node: u64 = find_unstable_node_by_rmap(unstable_tree_root, rmap)
+  while node != 0 {
+    unstable_tree_remove(node)
+    memory.kfree(node)
+    node = find_unstable_node_by_rmap(unstable_tree_root, rmap)
+  }
+}
+
 fn clear_unstable_tree() {
   // Free all nodes in unstable tree
   clear_unstable_subtree(unstable_tree_root)
@@ -972,7 +1097,16 @@ fn unmerge_rmap_item(rmap: u64) {
   }
 
   // Remap to new writable page (present=1, writable=2, user=4)
-  memory.vmm_map_page_in(mm, address, new_page, 0x07)
+  if memory.vmm_map_page_in(mm, address, new_page, 0x07) == 0 {
+    memory.pmm_free_page(new_page)
+    return
+  }
+
+  // Release reference on the old shared KSM page and detach from stable_node
+  if old_page != 0 {
+    memory.pmm_ref_dec(old_page)
+  }
+  remove_from_stable_node(rmap)
 
   // Clear merged flag
   var cur_flags: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* }
@@ -986,6 +1120,7 @@ fn unmerge_rmap_item(rmap: u64) {
 fn handle_cow_break(rmap: u64) {
   // A COW break occurred - the page was written to
   // The kernel already created a copy, just update our tracking
+  remove_from_stable_node(rmap)
 
   var cur_flags: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* }
   unsafe {

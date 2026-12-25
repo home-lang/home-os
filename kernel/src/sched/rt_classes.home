@@ -13,6 +13,7 @@
 // 6. SCHED_IDLE - Only runs when system is idle
 
 import "../drivers/serial.home" as serial
+import "../sync/spinlock.home" as spinlock
 
 // ============================================================================
 // Constants
@@ -91,6 +92,8 @@ pub const RTTask = struct {
     pi_chain: u32,          // PID of task we're boosting
 
     // Run queue linkage
+    on_rq: bool,            // True iff currently linked into rt_rq
+    queued_prio: u32,       // Priority bucket currently linked in
     next: u32,              // Next task in priority queue
     prev: u32,              // Previous task
 }
@@ -125,6 +128,7 @@ pub const RTRunQueue = struct {
 
 var rt_tasks: [MAX_RT_TASKS]RTTask = undefined
 var rt_rq: RTRunQueue = undefined
+var rt_lock: spinlock.Spinlock = undefined
 var initialized: bool = false
 
 // Statistics
@@ -142,6 +146,7 @@ export fn rt_classes_init() void {
     }
 
     serial.write_string("[RT-CLASS] Initializing real-time scheduling classes...\n")
+    spinlock.spinlock_init(&rt_lock)
 
     // Initialize task pool
     var i: u32 = 0
@@ -159,6 +164,8 @@ export fn rt_classes_init() void {
         rt_tasks[i].pi_protocol = PI_NONE
         rt_tasks[i].boosted_priority = 0
         rt_tasks[i].pi_chain = 0
+        rt_tasks[i].on_rq = false
+        rt_tasks[i].queued_prio = 0
         rt_tasks[i].next = 0xFFFFFFFF
         rt_tasks[i].prev = 0xFFFFFFFF
 
@@ -249,19 +256,26 @@ export fn sched_setscheduler(pid: u32, policy: u32, priority: u32) i32 {
         }
     }
 
+    spinlock.spinlock_acquire_irq(&rt_lock)
+
     var slot: u32 = find_task(pid)
     if (slot == 0xFFFFFFFF) {
         // New RT task
         slot = alloc_task_slot()
         if (slot == 0xFFFFFFFF) {
+            spinlock.spinlock_release_irq(&rt_lock)
             return -12  // ENOMEM
         }
         rt_tasks[slot].pid = pid
         rt_tasks[slot].state = RT_TASK_READY
+        rt_tasks[slot].on_rq = false
+        rt_tasks[slot].boosted_priority = 0
+        rt_tasks[slot].next = 0xFFFFFFFF
+        rt_tasks[slot].prev = 0xFFFFFFFF
     }
 
-    // Remove from current queue if changing policy
-    if (rt_tasks[slot].state == RT_TASK_READY) {
+    // Remove from current queue only if actually enqueued
+    if (rt_tasks[slot].on_rq) {
         dequeue_task(slot)
     }
 
@@ -274,10 +288,12 @@ export fn sched_setscheduler(pid: u32, policy: u32, priority: u32) i32 {
         rt_tasks[slot].time_slice_orig = DEFAULT_RR_TIMESLICE_MS
     }
 
-    // Re-enqueue if ready
-    if (rt_tasks[slot].state == RT_TASK_READY) {
+    // Re-enqueue if ready and RT policy
+    if (rt_tasks[slot].state == RT_TASK_READY and policy != SCHED_NORMAL) {
         enqueue_task(slot)
     }
+
+    spinlock.spinlock_release_irq(&rt_lock)
 
     serial.write_string("[RT-CLASS] PID ")
     serial.write_u32(pid)
@@ -292,11 +308,17 @@ export fn sched_setscheduler(pid: u32, policy: u32, priority: u32) i32 {
 
 // Get scheduling policy
 export fn sched_getscheduler(pid: u32) i32 {
-    var slot: u32 = find_task(pid)
-    if (slot == 0xFFFFFFFF) {
-        return SCHED_NORMAL  // Default
+    if (!initialized) {
+        return SCHED_NORMAL
     }
-    return @as(i32, @intCast(rt_tasks[slot].policy))
+    spinlock.spinlock_acquire_irq(&rt_lock)
+    var slot: u32 = find_task(pid)
+    var res: i32 = SCHED_NORMAL
+    if (slot != 0xFFFFFFFF) {
+        res = @as(i32, @intCast(rt_tasks[slot].policy))
+    }
+    spinlock.spinlock_release_irq(&rt_lock)
+    return res
 }
 
 // Set SCHED_DEADLINE parameters
@@ -310,25 +332,41 @@ export fn sched_setattr_deadline(
         return -1
     }
 
-    // Validate parameters (runtime <= deadline <= period)
-    if (runtime_ns > deadline_ns or deadline_ns > period_ns) {
+    // Validate parameters: strictly positive and runtime <= deadline <= period
+    if (runtime_ns == 0 or period_ns == 0 or runtime_ns > deadline_ns or deadline_ns > period_ns) {
         return -22  // EINVAL
     }
 
-    // Check bandwidth (runtime/period <= some limit, e.g., 95%)
-    var bandwidth: u64 = (runtime_ns * 100) / period_ns
+    // Overflow-safe bandwidth check (runtime / period in percent)
+    var bandwidth: u64 = 0
+    if (period_ns >= 100) {
+        bandwidth = runtime_ns / (period_ns / 100)
+    } else {
+        bandwidth = (runtime_ns * 100) / period_ns
+    }
     if (bandwidth > 95) {
         serial.write_string("[RT-CLASS] WARNING: DEADLINE task exceeds 95% bandwidth\n")
     }
+
+    spinlock.spinlock_acquire_irq(&rt_lock)
 
     var slot: u32 = find_task(pid)
     if (slot == 0xFFFFFFFF) {
         slot = alloc_task_slot()
         if (slot == 0xFFFFFFFF) {
+            spinlock.spinlock_release_irq(&rt_lock)
             return -12  // ENOMEM
         }
         rt_tasks[slot].pid = pid
         rt_tasks[slot].state = RT_TASK_READY
+        rt_tasks[slot].on_rq = false
+        rt_tasks[slot].next = 0xFFFFFFFF
+        rt_tasks[slot].prev = 0xFFFFFFFF
+    }
+
+    // Dequeue from any existing RT/DEADLINE queue before switching policy
+    if (rt_tasks[slot].on_rq) {
+        dequeue_task(slot)
     }
 
     rt_tasks[slot].policy = SCHED_DEADLINE
@@ -341,6 +379,8 @@ export fn sched_setattr_deadline(
     if (rt_tasks[slot].state == RT_TASK_READY) {
         enqueue_task(slot)
     }
+
+    spinlock.spinlock_release_irq(&rt_lock)
 
     serial.write_string("[RT-CLASS] DEADLINE task PID ")
     serial.write_u32(pid)
@@ -433,17 +473,35 @@ fn find_highest_priority() u32 {
     return 0xFFFFFFFF  // No RT tasks
 }
 
-// Enqueue task to appropriate run queue
+fn effective_priority(slot: u32) u32 {
+    var p: u32 = rt_tasks[slot].priority
+    if (rt_tasks[slot].boosted_priority > p) {
+        p = rt_tasks[slot].boosted_priority
+    }
+    if (p > MAX_RT_PRIORITY) {
+        p = MAX_RT_PRIORITY
+    }
+    return p
+}
+
+// Enqueue task to appropriate run queue (caller holds rt_lock)
 fn enqueue_task(slot: u32) void {
+    if (rt_tasks[slot].on_rq) {
+        return
+    }
+
     var policy: u32 = rt_tasks[slot].policy
 
     if (policy == SCHED_DEADLINE) {
         // Insert in EDF order (earliest deadline first)
         enqueue_deadline(slot)
         rt_rq.nr_deadline += 1
+        rt_rq.dl_count += 1
+        rt_tasks[slot].on_rq = true
+        rt_rq.nr_running += 1
     } else if (policy == SCHED_FIFO or policy == SCHED_RR) {
-        // Insert at tail of priority queue
-        var prio: u32 = rt_tasks[slot].priority
+        // Insert at tail of effective priority queue
+        var prio: u32 = effective_priority(slot)
 
         if (rt_rq.queue_head[prio] == 0xFFFFFFFF) {
             // Empty queue
@@ -461,15 +519,16 @@ fn enqueue_task(slot: u32) void {
         }
 
         set_bitmap(prio)
+        rt_tasks[slot].queued_prio = prio
+        rt_tasks[slot].on_rq = true
 
         if (policy == SCHED_FIFO) {
             rt_rq.nr_fifo += 1
         } else {
             rt_rq.nr_rr += 1
         }
+        rt_rq.nr_running += 1
     }
-
-    rt_rq.nr_running += 1
 }
 
 // Enqueue DEADLINE task in EDF order
@@ -511,15 +570,23 @@ fn enqueue_deadline(slot: u32) void {
     rt_tasks[slot].next = 0xFFFFFFFF
 }
 
-// Dequeue task from run queue
+// Dequeue task from run queue (caller holds rt_lock)
 fn dequeue_task(slot: u32) void {
+    if (!rt_tasks[slot].on_rq) {
+        return
+    }
+
     var policy: u32 = rt_tasks[slot].policy
 
     if (policy == SCHED_DEADLINE) {
         dequeue_deadline(slot)
         if (rt_rq.nr_deadline > 0) rt_rq.nr_deadline -= 1
+        if (rt_rq.dl_count > 0) rt_rq.dl_count -= 1
     } else if (policy == SCHED_FIFO or policy == SCHED_RR) {
-        var prio: u32 = rt_tasks[slot].priority
+        var prio: u32 = rt_tasks[slot].queued_prio
+        if (prio > MAX_RT_PRIORITY) {
+            prio = MAX_RT_PRIORITY
+        }
 
         // Update linked list
         if (rt_tasks[slot].prev != 0xFFFFFFFF) {
@@ -548,6 +615,7 @@ fn dequeue_task(slot: u32) void {
 
     rt_tasks[slot].next = 0xFFFFFFFF
     rt_tasks[slot].prev = 0xFFFFFFFF
+    rt_tasks[slot].on_rq = false
 
     if (rt_rq.nr_running > 0) rt_rq.nr_running -= 1
 }
@@ -569,9 +637,7 @@ fn dequeue_deadline(slot: u32) void {
 // Scheduling
 // ============================================================================
 
-// Pick next RT task to run
-// Returns PID or 0xFFFFFFFF if no RT task
-export fn rt_pick_next_task() u32 {
+fn rt_pick_next_task_unlocked() u32 {
     if (!initialized or rt_rq.nr_running == 0) {
         return 0xFFFFFFFF
     }
@@ -595,6 +661,7 @@ export fn rt_pick_next_task() u32 {
             // Re-insert in deadline order
             dequeue_deadline(slot)
             enqueue_deadline(slot)
+            return rt_tasks[rt_rq.dl_head].pid
         }
     }
 
@@ -610,18 +677,29 @@ export fn rt_pick_next_task() u32 {
     return 0xFFFFFFFF
 }
 
+// Pick next RT task to run
+// Returns PID or 0xFFFFFFFF if no RT task
+export fn rt_pick_next_task() u32 {
+    if (!initialized) {
+        return 0xFFFFFFFF
+    }
+    spinlock.spinlock_acquire_irq(&rt_lock)
+    var pid: u32 = rt_pick_next_task_unlocked()
+    spinlock.spinlock_release_irq(&rt_lock)
+    return pid
+}
+
 // Check if RT task should preempt current
 export fn rt_check_preempt(current_pid: u32) bool {
     if (!initialized) {
         return false
     }
 
-    var next: u32 = rt_pick_next_task()
-    if (next == 0xFFFFFFFF) {
-        return false
-    }
+    spinlock.spinlock_acquire_irq(&rt_lock)
 
-    if (next == current_pid) {
+    var next: u32 = rt_pick_next_task_unlocked()
+    if (next == 0xFFFFFFFF or next == current_pid) {
+        spinlock.spinlock_release_irq(&rt_lock)
         return false
     }
 
@@ -629,37 +707,46 @@ export fn rt_check_preempt(current_pid: u32) bool {
     var next_slot: u32 = find_task(next)
 
     if (next_slot == 0xFFFFFFFF) {
+        spinlock.spinlock_release_irq(&rt_lock)
         return false
     }
 
+    var should_preempt: bool = false
     // DEADLINE always preempts non-DEADLINE
     if (rt_tasks[next_slot].policy == SCHED_DEADLINE) {
         if (current_slot == 0xFFFFFFFF or
             rt_tasks[current_slot].policy != SCHED_DEADLINE) {
-            return true
+            should_preempt = true
+        } else {
+            should_preempt = rt_tasks[next_slot].dl_params.current_deadline <
+                             rt_tasks[current_slot].dl_params.current_deadline
         }
-        // Earlier deadline preempts
-        return rt_tasks[next_slot].dl_params.current_deadline <
-               rt_tasks[current_slot].dl_params.current_deadline
+    } else if (current_slot == 0xFFFFFFFF) {
+        should_preempt = true
+    } else {
+        should_preempt = effective_priority(next_slot) > effective_priority(current_slot)
     }
 
-    // RT preempts non-RT
-    if (current_slot == 0xFFFFFFFF) {
-        return true
-    }
-
-    // Higher priority preempts (higher number = higher priority)
-    return rt_tasks[next_slot].priority > rt_tasks[current_slot].priority
+    spinlock.spinlock_release_irq(&rt_lock)
+    return should_preempt
 }
 
 // Timer tick handler for RT tasks
 export fn rt_tick() void {
-    if (!initialized or rt_rq.current == 0xFFFFFFFF) {
+    if (!initialized) {
+        return
+    }
+
+    spinlock.spinlock_acquire_irq(&rt_lock)
+
+    if (rt_rq.current == 0xFFFFFFFF) {
+        spinlock.spinlock_release_irq(&rt_lock)
         return
     }
 
     var slot: u32 = find_task(rt_rq.current)
     if (slot == 0xFFFFFFFF) {
+        spinlock.spinlock_release_irq(&rt_lock)
         return
     }
 
@@ -676,9 +763,11 @@ export fn rt_tick() void {
         if (rt_tasks[slot].time_slice == 0) {
             rt_tasks[slot].time_slice = rt_tasks[slot].time_slice_orig
 
-            // Requeue at tail
-            dequeue_task(slot)
-            enqueue_task(slot)
+            // Requeue at tail if currently queued
+            if (rt_tasks[slot].on_rq) {
+                dequeue_task(slot)
+                enqueue_task(slot)
+            }
 
             total_preemptions += 1
             rt_tasks[slot].preemptions += 1
@@ -694,10 +783,6 @@ export fn rt_tick() void {
         // Check for deadline miss
         var now: u64 = get_time_ns()
         if (now > rt_tasks[slot].dl_params.current_deadline) {
-            serial.write_string("[RT-CLASS] DEADLINE MISS: PID ")
-            serial.write_u32(rt_tasks[slot].pid)
-            serial.write_string("\n")
-
             rt_tasks[slot].deadline_misses += 1
             total_deadline_misses += 1
 
@@ -705,72 +790,79 @@ export fn rt_tick() void {
             rt_tasks[slot].dl_params.remaining_runtime = rt_tasks[slot].dl_params.runtime
             rt_tasks[slot].dl_params.current_deadline = now + rt_tasks[slot].dl_params.deadline
 
-            // Re-order in queue
-            dequeue_deadline(slot)
-            enqueue_deadline(slot)
+            // Re-order in queue if queued
+            if (rt_tasks[slot].on_rq) {
+                dequeue_deadline(slot)
+                enqueue_deadline(slot)
+            }
         }
     }
     // SCHED_FIFO: no action needed (runs until blocks or yields)
+
+    spinlock.spinlock_release_irq(&rt_lock)
 }
 
 // Mark task as running
 export fn rt_task_running(pid: u32) void {
+    if (!initialized) { return }
+    spinlock.spinlock_acquire_irq(&rt_lock)
     var slot: u32 = find_task(pid)
-    if (slot == 0xFFFFFFFF) {
-        return
+    if (slot != 0xFFFFFFFF) {
+        rt_tasks[slot].state = RT_TASK_RUNNING
+        rt_tasks[slot].switches += 1
+        rt_rq.current = pid
+        total_rt_switches += 1
     }
-
-    rt_tasks[slot].state = RT_TASK_RUNNING
-    rt_tasks[slot].switches += 1
-    rt_rq.current = pid
-    total_rt_switches += 1
+    spinlock.spinlock_release_irq(&rt_lock)
 }
 
 // Mark task as blocked
 export fn rt_task_blocked(pid: u32) void {
+    if (!initialized) { return }
+    spinlock.spinlock_acquire_irq(&rt_lock)
     var slot: u32 = find_task(pid)
-    if (slot == 0xFFFFFFFF) {
-        return
+    if (slot != 0xFFFFFFFF) {
+        rt_tasks[slot].state = RT_TASK_BLOCKED
+        if (rt_tasks[slot].on_rq) {
+            dequeue_task(slot)
+        }
+        if (rt_rq.current == pid) {
+            rt_rq.current = 0xFFFFFFFF
+        }
     }
-
-    rt_tasks[slot].state = RT_TASK_BLOCKED
-    dequeue_task(slot)
-
-    if (rt_rq.current == pid) {
-        rt_rq.current = 0xFFFFFFFF
-    }
+    spinlock.spinlock_release_irq(&rt_lock)
 }
 
 // Wake up blocked task
 export fn rt_task_wake(pid: u32) void {
+    if (!initialized) { return }
+    spinlock.spinlock_acquire_irq(&rt_lock)
     var slot: u32 = find_task(pid)
-    if (slot == 0xFFFFFFFF) {
-        return
-    }
-
-    if (rt_tasks[slot].state == RT_TASK_BLOCKED) {
+    if (slot != 0xFFFFFFFF and rt_tasks[slot].state == RT_TASK_BLOCKED) {
         rt_tasks[slot].state = RT_TASK_READY
         enqueue_task(slot)
     }
+    spinlock.spinlock_release_irq(&rt_lock)
 }
 
 // Remove task completely
 export fn rt_task_exit(pid: u32) void {
+    if (!initialized) { return }
+    spinlock.spinlock_acquire_irq(&rt_lock)
     var slot: u32 = find_task(pid)
-    if (slot == 0xFFFFFFFF) {
-        return
+    if (slot != 0xFFFFFFFF) {
+        // Only dequeue if currently linked into a run queue (never double-dequeue blocked tasks)
+        if (rt_tasks[slot].on_rq) {
+            dequeue_task(slot)
+        }
+        rt_tasks[slot].state = RT_TASK_FREE
+        rt_tasks[slot].pid = 0
+        rt_tasks[slot].boosted_priority = 0
+        if (rt_rq.current == pid) {
+            rt_rq.current = 0xFFFFFFFF
+        }
     }
-
-    if (rt_tasks[slot].state != RT_TASK_FREE) {
-        dequeue_task(slot)
-    }
-
-    rt_tasks[slot].state = RT_TASK_FREE
-    rt_tasks[slot].pid = 0
-
-    if (rt_rq.current == pid) {
-        rt_rq.current = 0xFFFFFFFF
-    }
+    spinlock.spinlock_release_irq(&rt_lock)
 }
 
 // ============================================================================
@@ -779,56 +871,52 @@ export fn rt_task_exit(pid: u32) void {
 
 // Boost priority when holding mutex needed by higher-priority task
 export fn rt_pi_boost(holder_pid: u32, waiter_pid: u32) void {
+    if (!initialized) { return }
+    spinlock.spinlock_acquire_irq(&rt_lock)
+
     var holder_slot: u32 = find_task(holder_pid)
     var waiter_slot: u32 = find_task(waiter_pid)
 
     if (holder_slot == 0xFFFFFFFF or waiter_slot == 0xFFFFFFFF) {
+        spinlock.spinlock_release_irq(&rt_lock)
         return
     }
 
-    // Only boost if waiter has higher priority
-    if (rt_tasks[waiter_slot].priority > rt_tasks[holder_slot].priority) {
-        rt_tasks[holder_slot].boosted_priority = rt_tasks[waiter_slot].priority
-        rt_tasks[holder_slot].pi_chain = waiter_pid
-
-        serial.write_string("[RT-CLASS] PI: boosting PID ")
-        serial.write_u32(holder_pid)
-        serial.write_string(" to priority ")
-        serial.write_u32(rt_tasks[waiter_slot].priority)
-        serial.write_string("\n")
-
-        // Re-enqueue at new priority
-        if (rt_tasks[holder_slot].state == RT_TASK_READY) {
+    var target_prio: u32 = effective_priority(waiter_slot)
+    if (target_prio > effective_priority(holder_slot)) {
+        var was_on_rq: bool = rt_tasks[holder_slot].on_rq
+        if (was_on_rq) {
             dequeue_task(holder_slot)
-            var old_prio: u32 = rt_tasks[holder_slot].priority
-            rt_tasks[holder_slot].priority = rt_tasks[waiter_slot].priority
+        }
+        rt_tasks[holder_slot].boosted_priority = target_prio
+        rt_tasks[holder_slot].pi_chain = waiter_pid
+        if (was_on_rq) {
             enqueue_task(holder_slot)
-            rt_tasks[holder_slot].priority = old_prio  // Keep original
         }
     }
+
+    spinlock.spinlock_release_irq(&rt_lock)
 }
 
 // Restore original priority after releasing mutex
 export fn rt_pi_unboost(pid: u32) void {
+    if (!initialized) { return }
+    spinlock.spinlock_acquire_irq(&rt_lock)
+
     var slot: u32 = find_task(pid)
-    if (slot == 0xFFFFFFFF) {
-        return
-    }
-
-    if (rt_tasks[slot].boosted_priority != 0) {
-        serial.write_string("[RT-CLASS] PI: unboosting PID ")
-        serial.write_u32(pid)
-        serial.write_string("\n")
-
+    if (slot != 0xFFFFFFFF and rt_tasks[slot].boosted_priority != 0) {
+        var was_on_rq: bool = rt_tasks[slot].on_rq
+        if (was_on_rq) {
+            dequeue_task(slot)
+        }
         rt_tasks[slot].boosted_priority = 0
         rt_tasks[slot].pi_chain = 0
-
-        // Re-enqueue at original priority
-        if (rt_tasks[slot].state == RT_TASK_READY) {
-            dequeue_task(slot)
+        if (was_on_rq) {
             enqueue_task(slot)
         }
     }
+
+    spinlock.spinlock_release_irq(&rt_lock)
 }
 
 // ============================================================================
