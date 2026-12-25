@@ -188,13 +188,17 @@ pub const SignatureDatabase = struct {
     }
 
     pub fn verify_signature(self: *const SignatureDatabase, data: []const u8, signature: []const u8) bool {
+        return self.find_verifying_cert(data, signature) != null;
+    }
+
+    pub fn find_verifying_cert(self: *const SignatureDatabase, data: []const u8, signature: []const u8) ?[]const u8 {
         var i: u32 = 0;
         while (i < self.x509_count) : (i += 1) {
             if (crypto.verify_pkcs7(self.x509_certs[i], data, signature)) {
-                return true;
+                return self.x509_certs[i];
             }
         }
-        return false;
+        return null;
     }
 };
 
@@ -252,6 +256,14 @@ pub const SecureBootContext = struct {
     // MOK (Machine Owner Key) for shim support
     mok_list: SignatureDatabase,
     mokx_list: ForbiddenDatabase,
+    mok_password_salt: [16]u8,
+    mok_password_hash: [32]u8,
+    mok_password_set: bool,
+
+    // Monotonic EFI timestamps for anti-replay protection on authenticated updates
+    last_kek_timestamp: u64,
+    last_db_timestamp: u64,
+    last_dbx_timestamp: u64,
 
     // Audit log
     audit_log: AuditLog,
@@ -275,6 +287,12 @@ pub const SecureBootContext = struct {
             .dbx = ForbiddenDatabase.init(),
             .mok_list = SignatureDatabase.init(),
             .mokx_list = ForbiddenDatabase.init(),
+            .mok_password_salt = [_]u8{0} ** 16,
+            .mok_password_hash = [_]u8{0} ** 32,
+            .mok_password_set = false,
+            .last_kek_timestamp = 0,
+            .last_db_timestamp = 0,
+            .last_dbx_timestamp = 0,
             .audit_log = AuditLog.init(),
             .config = SecureBootConfig.default(),
         };
@@ -393,17 +411,34 @@ pub fn verify_image(ctx: *SecureBootContext, image: []const u8) VerificationResu
         return .NO_SIGNATURE;
     };
 
-    // Verify against signature database
+    // Verify against signature database, checking certificate revocation lists first
     const to_verify = get_authenticode_digest_content(image) catch return .VERIFICATION_ERROR;
 
-    if (ctx.db.verify_signature(to_verify, signature)) {
+    if (ctx.dbx.is_revoked_cert(signature) or
+        (ctx.config.allow_mok and ctx.mokx_list.is_revoked_cert(signature)))
+    {
+        ctx.audit_log.log(.IMAGE_FORBIDDEN, "Image signed by revoked certificate");
+        return .CERTIFICATE_REVOKED;
+    }
+
+    if (ctx.db.find_verifying_cert(to_verify, signature)) |signer_cert| {
+        if (ctx.dbx.is_revoked_cert(signer_cert) or
+            (ctx.config.allow_mok and ctx.mokx_list.is_revoked_cert(signer_cert)))
+        {
+            ctx.audit_log.log(.IMAGE_FORBIDDEN, "Matched db certificate is revoked");
+            return .CERTIFICATE_REVOKED;
+        }
         ctx.audit_log.log(.IMAGE_VERIFIED, "Image signature verified against db");
         return .CERTIFICATE_ALLOWED;
     }
 
     // Check MOK if enabled
     if (ctx.config.allow_mok) {
-        if (ctx.mok_list.verify_signature(to_verify, signature)) {
+        if (ctx.mok_list.find_verifying_cert(to_verify, signature)) |mok_cert| {
+            if (ctx.dbx.is_revoked_cert(mok_cert) or ctx.mokx_list.is_revoked_cert(mok_cert)) {
+                ctx.audit_log.log(.IMAGE_FORBIDDEN, "Matched MOK certificate is revoked");
+                return .CERTIFICATE_REVOKED;
+            }
             ctx.audit_log.log(.MOK_VERIFIED, "Image signature verified against MOK");
             return .MOK_ALLOWED;
         }
@@ -695,26 +730,45 @@ pub fn enroll_platform_key(ctx: *SecureBootContext, cert: []const u8, owner: [16
     ctx.audit_log.log(.KEY_ENROLLED, "Platform key enrolled");
 }
 
-/// Enroll a Key Exchange Key
-pub fn enroll_kek(ctx: *SecureBootContext, cert: []const u8, auth_signature: []const u8) !void {
-    // Must be signed by PK over the certificate being enrolled
-    if (!ctx.platform_key.verify(cert, auth_signature)) {
+fn build_auth_digest(timestamp: u64, payload: []const u8, out_digest: *[32]u8) void {
+    var hasher = crypto.sha256_init();
+    const ts_bytes = @as([*]const u8, @ptrCast(&timestamp))[0..8];
+    hasher.update(ts_bytes);
+    hasher.update(payload);
+    hasher.finalize(out_digest);
+}
+
+/// Enroll a Key Exchange Key with monotonic EFI timestamp anti-replay check
+pub fn enroll_kek(ctx: *SecureBootContext, cert: []const u8, timestamp: u64, auth_signature: []const u8) !void {
+    if (timestamp <= ctx.last_kek_timestamp) {
+        return error.ReplayDetected;
+    }
+    var digest: [32]u8 = undefined;
+    build_auth_digest(timestamp, cert, &digest);
+    // Must be signed by PK over (timestamp || cert)
+    if (!ctx.platform_key.verify(&digest, auth_signature)) {
         return error.AuthenticationFailed;
     }
 
     try ctx.kek.add(cert);
+    ctx.last_kek_timestamp = timestamp;
     ctx.audit_log.log(.KEY_ENROLLED, "KEK enrolled");
 }
 
-/// Add entry to signature database
-pub fn add_to_db(ctx: *SecureBootContext, entry: SignatureEntry, auth_signature: []const u8) !void {
+/// Add entry to signature database with monotonic EFI timestamp anti-replay check
+pub fn add_to_db(ctx: *SecureBootContext, entry: SignatureEntry, timestamp: u64, auth_signature: []const u8) !void {
+    if (timestamp <= ctx.last_db_timestamp) {
+        return error.ReplayDetected;
+    }
     const signed_payload: []const u8 = switch (entry) {
         .hash => |h| h[0..],
         .certificate => |c| c,
     };
-    // Must be signed by KEK or PK over the entry payload
-    if (!ctx.kek.verify_any(signed_payload, auth_signature) and
-        !ctx.platform_key.verify(signed_payload, auth_signature))
+    var digest: [32]u8 = undefined;
+    build_auth_digest(timestamp, signed_payload, &digest);
+    // Must be signed by KEK or PK over (timestamp || entry payload)
+    if (!ctx.kek.verify_any(&digest, auth_signature) and
+        !ctx.platform_key.verify(&digest, auth_signature))
     {
         return error.AuthenticationFailed;
     }
@@ -724,18 +778,24 @@ pub fn add_to_db(ctx: *SecureBootContext, entry: SignatureEntry, auth_signature:
         .certificate => |c| try ctx.db.add_certificate(c),
     }
 
+    ctx.last_db_timestamp = timestamp;
     ctx.audit_log.log(.DB_UPDATED, "Signature database updated");
 }
 
-/// Add entry to forbidden database
-pub fn add_to_dbx(ctx: *SecureBootContext, entry: SignatureEntry, auth_signature: []const u8) !void {
+/// Add entry to forbidden database with monotonic EFI timestamp anti-replay check
+pub fn add_to_dbx(ctx: *SecureBootContext, entry: SignatureEntry, timestamp: u64, auth_signature: []const u8) !void {
+    if (timestamp <= ctx.last_dbx_timestamp) {
+        return error.ReplayDetected;
+    }
     const signed_payload: []const u8 = switch (entry) {
         .hash => |h| h[0..],
         .certificate => |c| c,
     };
-    // Must be signed by KEK or PK over the entry payload
-    if (!ctx.kek.verify_any(signed_payload, auth_signature) and
-        !ctx.platform_key.verify(signed_payload, auth_signature))
+    var digest: [32]u8 = undefined;
+    build_auth_digest(timestamp, signed_payload, &digest);
+    // Must be signed by KEK or PK over (timestamp || entry payload)
+    if (!ctx.kek.verify_any(&digest, auth_signature) and
+        !ctx.platform_key.verify(&digest, auth_signature))
     {
         return error.AuthenticationFailed;
     }
@@ -753,6 +813,7 @@ pub fn add_to_dbx(ctx: *SecureBootContext, entry: SignatureEntry, auth_signature
         },
     }
 
+    ctx.last_dbx_timestamp = timestamp;
     ctx.audit_log.log(.DBX_UPDATED, "Forbidden database updated");
 }
 
@@ -765,34 +826,75 @@ pub const SignatureEntry = union(enum) {
 // MOK (Machine Owner Key) Support
 // =============================================================================
 
-/// Enroll MOK (requires password or physical presence)
+fn compute_salted_password_hash(salt: *const [16]u8, password: []const u8, out_hash: *[32]u8) void {
+    var hasher = crypto.sha256_init();
+    hasher.update(salt);
+    hasher.update(password);
+    hasher.finalize(out_hash);
+}
+
+fn ct_eq_32(a: *const [32]u8, b: *const [32]u8) bool {
+    var diff: u8 = 0;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+}
+
+/// Set salted MOK administration password hash
+pub fn set_mok_password(ctx: *SecureBootContext, salt: [16]u8, password: []const u8) !void {
+    if (password.len < 8) return error.PasswordTooShort;
+    ctx.mok_password_salt = salt;
+    compute_salted_password_hash(&ctx.mok_password_salt, password, &ctx.mok_password_hash);
+    ctx.mok_password_set = true;
+}
+
+fn verify_mok_password(ctx: *const SecureBootContext, password: ?[]const u8) !void {
+    if (!ctx.config.mok_requires_password) return;
+    if (!ctx.mok_password_set) return error.PasswordNotConfigured;
+    const pw = password orelse return error.PasswordRequired;
+    if (pw.len == 0) return error.AuthenticationFailed;
+    var candidate: [32]u8 = undefined;
+    defer crypto.secure_zero(&candidate);
+    compute_salted_password_hash(&ctx.mok_password_salt, pw, &candidate);
+    if (!ct_eq_32(&candidate, &ctx.mok_password_hash)) {
+        return error.AuthenticationFailed;
+    }
+}
+
+/// Enroll MOK (requires verified salted password or physical presence)
 pub fn enroll_mok(ctx: *SecureBootContext, cert: []const u8, password: ?[]const u8) !void {
     if (!ctx.config.allow_mok) {
         return error.MOKNotAllowed;
     }
-
-    if (ctx.config.mok_requires_password) {
-        if (password == null) {
-            return error.PasswordRequired;
-        }
-        // Verify password against stored hash
-    }
+    try verify_mok_password(ctx, password);
 
     try ctx.mok_list.add_certificate(cert);
     ctx.audit_log.log(.KEY_ENROLLED, "MOK enrolled");
 }
 
-/// Delete MOK
+/// Delete MOK (requires verified salted password)
 pub fn delete_mok(ctx: *SecureBootContext, cert_hash: [32]u8, password: ?[]const u8) !void {
-    if (ctx.config.mok_requires_password) {
-        if (password == null) {
-            return error.PasswordRequired;
+    try verify_mok_password(ctx, password);
+
+    var i: u32 = 0;
+    while (i < ctx.mok_list.x509_count) : (i += 1) {
+        var h: [32]u8 = undefined;
+        var hasher = crypto.sha256_init();
+        hasher.update(ctx.mok_list.x509_certs[i]);
+        hasher.finalize(&h);
+        if (ct_eq_32(&h, &cert_hash)) {
+            var j: u32 = i;
+            while (j + 1 < ctx.mok_list.x509_count) : (j += 1) {
+                ctx.mok_list.x509_certs[j] = ctx.mok_list.x509_certs[j + 1];
+            }
+            ctx.mok_list.x509_count -= 1;
+            ctx.audit_log.log(.KEY_DELETED, "MOK deleted");
+            return;
         }
     }
-
-    _ = cert_hash;
-    // Find and remove certificate
-    ctx.audit_log.log(.KEY_DELETED, "MOK deleted");
+    return error.CertificateNotFound;
 }
 
 // =============================================================================

@@ -78,8 +78,14 @@ export fn seccomp_set_mode_filter(pid: u32, instructions: u64, count: u32): u32 
   if count > MAX_FILTER_INSTRUCTIONS { return 0 }
   if count > 0 and instructions == 0 { return 0 }
 
-  // Step 1: Save old mode and temporarily deny by default.
-  var old_mode: u32 = process_filters[pid].mode
+  // Monotonicity: once a task is in STRICT or FILTER mode, forbid replacing
+  // the active filter with a potentially weaker one (reset only happens on
+  // task teardown via seccomp_task_reset).
+  if process_filters[pid].mode != SECCOMP_MODE_DISABLED {
+    return 0
+  }
+
+  // Step 1: Temporarily deny by default while copying instructions.
   process_filters[pid].mode = SECCOMP_MODE_STRICT
 
   // Step 2: Copy BPF instructions into place.
@@ -240,20 +246,39 @@ export fn seccomp_get_violations(): u64 {
 
 export fn seccomp_fork(parent_pid: u32, child_pid: u32): u32 {
   if parent_pid >= process_filters.len or child_pid >= process_filters.len { return 0 }
-  
-  // Child inherits parent's seccomp filter
+  if parent_pid >= process_whitelists.len or child_pid >= process_whitelists.len { return 0 }
+
+  // Child inherits parent's BPF seccomp filter
   var count: u32 = process_filters[parent_pid].instruction_count
   if count > MAX_FILTER_INSTRUCTIONS { count = MAX_FILTER_INSTRUCTIONS }
   process_filters[child_pid].mode = process_filters[parent_pid].mode
   process_filters[child_pid].instruction_count = count
-  
+
   var i: u32 = 0
   while i < count {
     let idx: u32 = i
-    process_filters[child_pid].instructions[idx] = process_filters[parent_pid].instructions[idx]
+    if idx < MAX_FILTER_INSTRUCTIONS {
+      process_filters[child_pid].instructions[idx] = process_filters[parent_pid].instructions[idx]
+    }
     i = i + 1
   }
-  
+
+  // Child also inherits parent's syscall whitelist
+  var wl_count: u32 = process_whitelists[parent_pid].count
+  if wl_count > MAX_WHITELIST_SIZE { wl_count = MAX_WHITELIST_SIZE }
+  process_whitelists[child_pid].enabled = process_whitelists[parent_pid].enabled
+  process_whitelists[child_pid].count = wl_count
+  process_whitelists[child_pid].audit = process_whitelists[parent_pid].audit
+
+  i = 0
+  while i < wl_count {
+    let widx: u32 = i
+    if widx < MAX_WHITELIST_SIZE {
+      process_whitelists[child_pid].syscalls[widx] = process_whitelists[parent_pid].syscalls[widx]
+    }
+    i = i + 1
+  }
+
   return 1
 }
 
@@ -267,11 +292,11 @@ export fn seccomp_create_readonly_filter(pid: u32): u32 {
     readonly_filter_insts[0].code = 0x20
     readonly_filter_insts[0].k = 0
     
-    // Check if syscall == read (0)
+    // Check if syscall == SYS_READ (2)
     readonly_filter_insts[1].code = 0x15
     readonly_filter_insts[1].jt = 0
     readonly_filter_insts[1].jf = 1
-    readonly_filter_insts[1].k = 0
+    readonly_filter_insts[1].k = SYS_READ
     
     // Allow
     readonly_filter_insts[2].code = 0x06
@@ -326,9 +351,10 @@ struct SyscallWhitelist {
 
 var process_whitelists: [SyscallWhitelist; 256] = undefined
 
-// Initialize whitelist for a process
+// Initialize whitelist for a process (refused once a whitelist is already active)
 export fn seccomp_whitelist_init(pid: u32) {
   if pid >= process_whitelists.len { return }
+  if process_whitelists[pid].enabled == 1 { return }
 
   process_whitelists[pid].enabled = 0
   process_whitelists[pid].count = 0
@@ -345,15 +371,18 @@ export fn seccomp_whitelist_enable(pid: u32) {
   foundation.serial_write_string("\n")
 }
 
-// Disable whitelist mode
+// Disable whitelist mode — seccomp is monotonic, so active whitelists cannot
+// be disabled at runtime (only cleared on task teardown via seccomp_task_reset).
 export fn seccomp_whitelist_disable(pid: u32) {
   if pid >= process_whitelists.len { return }
+  if process_whitelists[pid].enabled == 1 { return }
   process_whitelists[pid].enabled = 0
 }
 
-// Add syscall to whitelist
+// Add syscall to whitelist (refused once whitelist is enabled to preserve monotonicity)
 export fn seccomp_whitelist_add(pid: u32, syscall_nr: u32): u32 {
   if pid >= process_whitelists.len { return 0 }
+  if process_whitelists[pid].enabled == 1 { return 0 }
 
   var count: u32 = process_whitelists[pid].count
   if count >= MAX_WHITELIST_SIZE { return 0 }
@@ -361,14 +390,20 @@ export fn seccomp_whitelist_add(pid: u32, syscall_nr: u32): u32 {
   // Check if already in list
   var i: u32 = 0
   while i < count {
-    if process_whitelists[pid].syscalls[i] == syscall_nr {
-      return 1  // Already whitelisted
+    let idx: u32 = i
+    if idx < MAX_WHITELIST_SIZE {
+      if process_whitelists[pid].syscalls[idx] == syscall_nr {
+        return 1  // Already whitelisted
+      }
     }
     i = i + 1
   }
 
-  process_whitelists[pid].syscalls[count] = syscall_nr
-  process_whitelists[pid].count = count + 1
+  let slot: u32 = count
+  if slot < MAX_WHITELIST_SIZE {
+    process_whitelists[pid].syscalls[slot] = syscall_nr
+    process_whitelists[pid].count = count + 1
+  }
   return 1
 }
 
@@ -396,9 +431,9 @@ export fn seccomp_whitelist_remove(pid: u32, syscall_nr: u32): u32 {
   return 0
 }
 
-// Check if syscall is whitelisted
+// Check if syscall is whitelisted (fails closed on out-of-range PID)
 export fn seccomp_whitelist_check(pid: u32, syscall_nr: u32): u32 {
-  if pid >= process_whitelists.len { return SECCOMP_RET_ALLOW }
+  if pid >= process_whitelists.len { return SECCOMP_RET_KILL_PROCESS }
   if process_whitelists[pid].enabled == 0 { return SECCOMP_RET_ALLOW }
 
   var count: u32 = process_whitelists[pid].count
@@ -406,8 +441,11 @@ export fn seccomp_whitelist_check(pid: u32, syscall_nr: u32): u32 {
   var i: u32 = 0
 
   while i < count {
-    if process_whitelists[pid].syscalls[i] == syscall_nr {
-      return SECCOMP_RET_ALLOW
+    let idx: u32 = i
+    if idx < MAX_WHITELIST_SIZE {
+      if process_whitelists[pid].syscalls[idx] == syscall_nr {
+        return SECCOMP_RET_ALLOW
+      }
     }
     i = i + 1
   }
@@ -437,6 +475,8 @@ export fn seccomp_whitelist_set_audit(pid: u32, enable: u32) {
 
 // Minimal profile: only exit, read, write
 export fn seccomp_apply_minimal_profile(pid: u32): u32 {
+  if pid >= process_whitelists.len { return 0 }
+  if process_whitelists[pid].enabled == 1 { return 0 }
   seccomp_whitelist_init(pid)
   seccomp_whitelist_add(pid, SYS_EXIT)
   seccomp_whitelist_add(pid, SYS_READ)
@@ -452,6 +492,8 @@ export fn seccomp_apply_minimal_profile(pid: u32): u32 {
 
 // Compute profile: exit, read, write, mmap, munmap (for pure computation)
 export fn seccomp_apply_compute_profile(pid: u32): u32 {
+  if pid >= process_whitelists.len { return 0 }
+  if process_whitelists[pid].enabled == 1 { return 0 }
   seccomp_whitelist_init(pid)
   seccomp_whitelist_add(pid, SYS_EXIT)
   seccomp_whitelist_add(pid, SYS_READ)
@@ -469,6 +511,8 @@ export fn seccomp_apply_compute_profile(pid: u32): u32 {
 
 // Filesystem profile: file operations without exec
 export fn seccomp_apply_filesystem_profile(pid: u32): u32 {
+  if pid >= process_whitelists.len { return 0 }
+  if process_whitelists[pid].enabled == 1 { return 0 }
   seccomp_whitelist_init(pid)
   seccomp_whitelist_add(pid, SYS_EXIT)
   seccomp_whitelist_add(pid, SYS_READ)
@@ -492,6 +536,8 @@ export fn seccomp_apply_filesystem_profile(pid: u32): u32 {
 
 // Standard profile: most syscalls except dangerous ones (fork, exec)
 export fn seccomp_apply_standard_profile(pid: u32): u32 {
+  if pid >= process_whitelists.len { return 0 }
+  if process_whitelists[pid].enabled == 1 { return 0 }
   seccomp_whitelist_init(pid)
   seccomp_whitelist_add(pid, SYS_EXIT)
   seccomp_whitelist_add(pid, SYS_READ)
@@ -515,15 +561,12 @@ export fn seccomp_apply_standard_profile(pid: u32): u32 {
   return 1
 }
 
-// Unrestricted profile: disable seccomp
+// Unrestricted profile: refused once any seccomp filter or whitelist is active
 export fn seccomp_apply_unrestricted_profile(pid: u32): u32 {
-  if pid >= process_filters.len { return 0 }
-  seccomp_whitelist_disable(pid)
-  process_filters[pid].mode = SECCOMP_MODE_DISABLED
-
-  foundation.serial_write_string("[Seccomp] Applied unrestricted profile to PID ")
-  foundation.serial_write_hex(pid)
-  foundation.serial_write_string("\n")
+  if pid >= process_filters.len or pid >= process_whitelists.len { return 0 }
+  if process_filters[pid].mode != SECCOMP_MODE_DISABLED or process_whitelists[pid].enabled == 1 {
+    return 0
+  }
   return 1
 }
 
