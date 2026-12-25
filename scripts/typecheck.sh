@@ -60,6 +60,10 @@ fi
 [ -n "$files" ] || { echo "error: no files to check" >&2; exit 2; }
 
 cd "$REPO_ROOT"
+CHECK_FLAGS=()
+if "$HOME_COMPILER" check --kernel kernel/src/os/cpu.home >/dev/null 2>&1; then
+    CHECK_FLAGS=(--kernel)
+fi
 total=0
 clean=0
 detail=""
@@ -78,7 +82,7 @@ while IFS= read -r rel; do
     # beginning "error(DebugAllocator):", and a looser pattern counts those —
     # which is how an earlier version of this script reported every file as
     # having hundreds of type errors.
-    n="$("$HOME_COMPILER" check "$rel" 2>&1 \
+    n="$("$HOME_COMPILER" check "${CHECK_FLAGS[@]}" "$rel" 2>&1 \
         | grep -cE $'^(\x1b\\[[0-9;]*m)?error(\x1b\\[[0-9;]*m)?:' || true)"
     if [ "${n:-0}" -eq 0 ]; then
         clean=$((clean + 1))
