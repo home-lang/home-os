@@ -22,6 +22,9 @@ interface AuditReport {
   readonly appendixAFiles: number;
   readonly kernelHomeFiles: number;
   readonly userlandHomeFiles: number;
+  readonly appsHomeFiles: number;
+  readonly libcHomeFiles: number;
+  readonly installerHomeFiles: number;
   readonly mvkFloor: number;
   readonly typecheckFloor: number;
   readonly verifyFloor: number;
@@ -126,7 +129,19 @@ export function runAudit(repoRoot: string): AuditReport {
   }
 
   const kernelHomePaths = walkHomeFiles(path.join(repoRoot, "kernel", "src"), ".home");
-  for (const kf of kernelHomePaths) {
+  const userlandHomePaths = walkHomeFiles(path.join(repoRoot, "userland", "bin"), ".home");
+  const appsHomePaths = walkHomeFiles(path.join(repoRoot, "apps"), ".home");
+  const libcHomePaths = walkHomeFiles(path.join(repoRoot, "libs", "libc"), ".home");
+  const installerHomePaths = walkHomeFiles(path.join(repoRoot, "installer"), ".home");
+
+  const allHomePaths: string[] = [];
+  for (const group of [kernelHomePaths, userlandHomePaths, appsHomePaths, libcHomePaths, installerHomePaths]) {
+    for (const p of group) {
+      allHomePaths.push(p);
+    }
+  }
+
+  for (const kf of allHomePaths) {
     const seenImports = new Set<string>();
     const lines = fs.readFileSync(kf, "utf8").split("\n");
     for (let idx = 0; idx < lines.length; idx += 1) {
@@ -140,7 +155,7 @@ export function runAudit(repoRoot: string): AuditReport {
         }
         seenImports.add(trimmed);
       }
-      if (/\]\s*\*\*\s*\d+/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /\]\s*\*\*\s*\d+/.test(trimmed)) {
         issues.push({
           code: "REMOVED_ARRAY_REPEAT",
           message: `Removed '**' array repetition in ${path.relative(repoRoot, kf)}:${idx + 1}`,
@@ -153,7 +168,7 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Indexes array before bound check in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
-      if (!trimmed.startsWith("//") && /\[\[[^\]]+;[^\]]+\];/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /:\s*\[\[[^\]]+;[^\]]+\];/.test(trimmed)) {
         issues.push({
           code: "NESTED_2D_ARRAY_SYNTAX",
           message: `Legacy '[[T; N]; M]' array syntax (use '[M][N]T') in ${path.relative(repoRoot, kf)}:${idx + 1}`,
@@ -169,6 +184,12 @@ export function runAudit(repoRoot: string): AuditReport {
         issues.push({
           code: "LEGACY_ATOMIC_BUILTIN",
           message: `Legacy '@atomic*' builtin (use spinlock.atomic_* / arch_atomic_*) in ${path.relative(repoRoot, kf)}:${idx + 1}`,
+        });
+      }
+      if (!trimmed.startsWith("//") && /&\s*!(?:0x[0-9a-fA-F]+|mask|bit)\b/.test(trimmed)) {
+        issues.push({
+          code: "BITWISE_NOT_MASK",
+          message: `Logical '!' used on bitmask (use bitwise '~') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
     }
@@ -192,14 +213,42 @@ export function runAudit(repoRoot: string): AuditReport {
   const verifyFloor = readFloor(path.join(repoRoot, "scripts", "verify-floor.txt"), issues);
   const kernelCleanFloor = readFloor(path.join(repoRoot, "scripts", "kernel-clean-floor.txt"), issues);
 
+  if (mvkFloor <= 0) {
+    issues.push({ code: "FLOOR_BOUNDS", message: `mvkFloor must be positive (got ${mvkFloor})` });
+  }
+  if (typecheckFloor !== appendixA.length) {
+    issues.push({
+      code: "FLOOR_BOUNDS",
+      message: `typecheckFloor (${typecheckFloor}) must equal Appendix A count (${appendixA.length})`,
+    });
+  }
+  if (verifyFloor < 1 || verifyFloor > appendixA.length) {
+    issues.push({
+      code: "FLOOR_BOUNDS",
+      message: `verifyFloor (${verifyFloor}) out of range 1..${appendixA.length}`,
+    });
+  }
+  if (kernelCleanFloor < 1 || kernelCleanFloor > kernelHomePaths.length) {
+    issues.push({
+      code: "FLOOR_BOUNDS",
+      message: `kernelCleanFloor (${kernelCleanFloor}) out of range 1..${kernelHomePaths.length}`,
+    });
+  }
+
   const kernelHomeFiles = kernelHomePaths.length;
-  const userlandHomeFiles = walkHomeFiles(path.join(repoRoot, "userland", "bin"), ".home").length;
+  const userlandHomeFiles = userlandHomePaths.length;
+  const appsHomeFiles = appsHomePaths.length;
+  const libcHomeFiles = libcHomePaths.length;
+  const installerHomeFiles = installerHomePaths.length;
 
   return {
     ok: issues.length === 0,
     appendixAFiles: appendixA.length,
     kernelHomeFiles,
     userlandHomeFiles,
+    appsHomeFiles,
+    libcHomeFiles,
+    installerHomeFiles,
     mvkFloor,
     typecheckFloor,
     verifyFloor,
