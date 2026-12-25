@@ -159,6 +159,12 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Legacy '[[T; N]; M]' array syntax (use '[M][N]T') in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
+      if (!trimmed.startsWith("//") && /(?:==|!=)\s*undefined\b/.test(trimmed)) {
+        issues.push({
+          code: "UNDEFINED_COMPARISON",
+          message: `Invalid comparison against 'undefined' (use null or @ptrFromInt(0)) in ${path.relative(repoRoot, kf)}:${idx + 1}`,
+        });
+      }
     }
   }
 
