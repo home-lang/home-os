@@ -149,7 +149,7 @@ export function runAudit(repoRoot: string): AuditReport {
   }
 
   const kernelHomePaths = walkHomeFiles(path.join(repoRoot, "kernel", "src"), ".home");
-  const userlandHomePaths = walkHomeFiles(path.join(repoRoot, "userland", "bin"), ".home");
+  const userlandHomePaths = walkHomeFiles(path.join(repoRoot, "userland"), ".home");
   const appsHomePaths = walkHomeFiles(path.join(repoRoot, "apps"), ".home");
   const libcHomePaths = walkHomeFiles(path.join(repoRoot, "libs", "libc"), ".home");
   const installerHomePaths = walkHomeFiles(path.join(repoRoot, "installer"), ".home");
@@ -181,7 +181,7 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Removed '**' array repetition in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
-      const oobMatch = /^while\s+[a-zA-Z0-9_.]+\[([a-zA-Z0-9_]+)\]\s*!=\s*0\s*(?:and|&&)\s*([a-zA-Z0-9_]+)\s*</.exec(trimmed);
+      const oobMatch = /^while\s+\(?[a-zA-Z0-9_.]+\[([a-zA-Z0-9_]+)\]\s*!=\s*0\s*(?:and|&&)\s*([a-zA-Z0-9_]+)\s*</.exec(trimmed);
       if (oobMatch !== null && oobMatch[1] === oobMatch[2]) {
         issues.push({
           code: "INVERTED_OOB_LOOP",
@@ -206,7 +206,7 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Legacy '@atomic*' builtin (use spinlock.atomic_* / arch_atomic_*) in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
-      if (!trimmed.startsWith("//") && /&\s*!(?:[A-Z][A-Z0-9_]+|0x[0-9a-fA-F]+|[0-9]+|mask|bit)\b/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /(?<!&)(?:&=|&(?!&))\s*!(?:\(|(?:[A-Z][A-Z0-9_]+|0x[0-9a-fA-F]+|[0-9]+|mask|bit)\b)/.test(trimmed)) {
         issues.push({
           code: "BITWISE_NOT_MASK",
           message: `Logical '!' used on bitmask (use bitwise '~') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
@@ -229,12 +229,20 @@ export function runAudit(repoRoot: string): AuditReport {
   }
 
   const mvkFloor = readFloor(path.join(repoRoot, "scripts", "mvk-floor.txt"), issues);
+  const mvkFloorAarch64 = readFloor(path.join(repoRoot, "scripts", "mvk-floor-aarch64.txt"), issues);
+  const mvkLinksCeiling = readFloor(path.join(repoRoot, "scripts", "mvk-links-ceiling.txt"), issues);
   const typecheckFloor = readFloor(path.join(repoRoot, "scripts", "typecheck-floor.txt"), issues);
   const verifyFloor = readFloor(path.join(repoRoot, "scripts", "verify-floor.txt"), issues);
   const kernelCleanFloor = readFloor(path.join(repoRoot, "scripts", "kernel-clean-floor.txt"), issues);
 
-  if (mvkFloor <= 0) {
-    issues.push({ code: "FLOOR_BOUNDS", message: `mvkFloor must be positive (got ${mvkFloor})` });
+  if (mvkFloor <= 0 || mvkFloor > appendixA.length) {
+    issues.push({ code: "FLOOR_BOUNDS", message: `mvkFloor (${mvkFloor}) out of range 1..${appendixA.length}` });
+  }
+  if (mvkFloorAarch64 <= 0 || mvkFloorAarch64 > appendixA.length) {
+    issues.push({ code: "FLOOR_BOUNDS", message: `mvkFloorAarch64 (${mvkFloorAarch64}) out of range 1..${appendixA.length}` });
+  }
+  if (mvkLinksCeiling < 0) {
+    issues.push({ code: "FLOOR_BOUNDS", message: `mvkLinksCeiling must be non-negative (got ${mvkLinksCeiling})` });
   }
   if (typecheckFloor !== appendixA.length) {
     issues.push({
