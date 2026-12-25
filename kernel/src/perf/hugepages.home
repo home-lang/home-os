@@ -3,6 +3,13 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../arch/x86_64/apic.home" as apic
+
+const TLB_SHOOTDOWN_VECTOR: u32 = 0xFD
+const PTE_PRESENT: u64 = 0x1
+const PTE_WRITABLE: u64 = 0x2
+const PTE_PS: u64 = 1 << 7
+const PTE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
 
 // Page sizes
 const PAGE_SIZE_4K: u32 = 4096
@@ -81,22 +88,55 @@ export fn hugepage_alloc_1g(): u64 {
   return addr
 }
 
+// Walk the 4-level x86-64 page tables from CR3 to locate the PDPE entry address.
+fn walk_to_pdpe_addr(virt: u64): u64 {
+  let pml4_phys: u64 = foundation.read_cr3() & PTE_ADDR_MASK
+  if pml4_phys == 0 { return 0 }
+  let pml4_idx: u64 = (virt >> 39) & 0x1FF
+  let pml4e: u64 = unsafe { @as(*u64, @ptrFromInt(pml4_phys + pml4_idx * 8)).* }
+  if (pml4e & PTE_PRESENT) == 0 { return 0 }
+  let pdpt_phys: u64 = pml4e & PTE_ADDR_MASK
+  let pdpt_idx: u64 = (virt >> 30) & 0x1FF
+  return pdpt_phys + pdpt_idx * 8
+}
+
+// Walk the 4-level x86-64 page tables from CR3 to locate the PDE entry address.
+fn walk_to_pde_addr(virt: u64): u64 {
+  let pdpe_addr: u64 = walk_to_pdpe_addr(virt)
+  if pdpe_addr == 0 { return 0 }
+  let pdpe: u64 = unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* }
+  if (pdpe & PTE_PRESENT) == 0 or (pdpe & PTE_PS) != 0 { return 0 }
+  let pd_phys: u64 = pdpe & PTE_ADDR_MASK
+  let pd_idx: u64 = (virt >> 21) & 0x1FF
+  return pd_phys + pd_idx * 8
+}
+
 fn hugepage_set_pte_2m(addr: u64) {
-  var pte: u64 = memory.memory_get_pte(addr)
-  
-  // Set PS (Page Size) bit in PDE
-  pte = pte | (1 << 7)
-  
-  memory.memory_set_pte(addr, pte)
+  let pde_addr: u64 = walk_to_pde_addr(addr)
+  if pde_addr == 0 { return }
+  let cur_pde: u64 = unsafe { @as(*u64, @ptrFromInt(pde_addr)).* }
+  let base_pte: u64 = memory.memory_get_pte(addr)
+  if (base_pte & PTE_PRESENT) == 0 { return }
+  let phys_2m: u64 = base_pte & 0x000FFFFFFFE00000
+  let flags: u64 = (cur_pde & 0xFFF) & ~PTE_PS
+  unsafe { @as(*u64, @ptrFromInt(pde_addr)).* = phys_2m | flags | PTE_PS | PTE_PRESENT }
+  foundation.memory_barrier()
+  foundation.invlpg(addr)
+  apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
 }
 
 fn hugepage_set_pte_1g(addr: u64) {
-  var pte: u64 = memory.memory_get_pte(addr)
-  
-  // Set PS bit in PDPE
-  pte = pte | (1 << 7)
-  
-  memory.memory_set_pte(addr, pte)
+  let pdpe_addr: u64 = walk_to_pdpe_addr(addr)
+  if pdpe_addr == 0 { return }
+  let cur_pdpe: u64 = unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* }
+  let base_pte: u64 = memory.memory_get_pte(addr)
+  if (base_pte & PTE_PRESENT) == 0 { return }
+  let phys_1g: u64 = base_pte & 0x000FFFFFC0000000
+  let flags: u64 = (cur_pdpe & 0xFFF) & ~PTE_PS
+  unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* = phys_1g | flags | PTE_PS | PTE_PRESENT }
+  foundation.memory_barrier()
+  foundation.invlpg(addr)
+  apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
 }
 
 export fn hugepage_free_2m(addr: u64) {
@@ -160,18 +200,38 @@ fn hugepage_can_collapse(addr: u64, size: u64): u32 {
 
 export fn hugepage_split_2m(addr: u64): u32 {
   if addr == 0 { return 0 }
-  
-  // Split 2MB page into 512 4K pages
-  var pte: u64 = memory.memory_get_pte(addr)
-  
-  // Clear PS bit and flush TLB
-  pte = pte & ~@as(u64, 1 << 7)
-  
-  memory.memory_set_pte(addr, pte)
-  foundation.invlpg(addr)
-  
+  let aligned_addr: u64 = addr & ~@as(u64, PAGE_SIZE_2M - 1)
+  let pde_addr: u64 = walk_to_pde_addr(aligned_addr)
+  if pde_addr == 0 { return 0 }
+
+  let pde: u64 = unsafe { @as(*u64, @ptrFromInt(pde_addr)).* }
+  if (pde & PTE_PRESENT) == 0 or (pde & PTE_PS) == 0 { return 0 }
+
+  // Allocate a fresh 512-entry 4 KiB Page Table and populate all 512 entries
+  // covering [phys_base, phys_base + 2 MiB) BEFORE replacing the 2 MiB PDE.
+  let pt_phys: u64 = memory.pmm_alloc_page()
+  if pt_phys == 0 { return 0 }
+
+  let phys_base: u64 = pde & 0x000FFFFFFFE00000
+  let leaf_flags: u64 = (pde & 0xFFF) & ~PTE_PS
+  var idx: u64 = 0
+  while idx < 512 {
+    let entry_phys: u64 = phys_base + (idx * PAGE_SIZE_4K)
+    unsafe { @as(*u64, @ptrFromInt(pt_phys + idx * 8)).* = entry_phys | leaf_flags | PTE_PRESENT }
+    idx = idx + 1
+  }
+  foundation.memory_barrier()
+
+  // Atomically replace the 2 MiB PDE with a pointer to the new 4 KiB PT
+  let dir_flags: u64 = PTE_PRESENT | PTE_WRITABLE | (pde & 0x04)
+  unsafe { @as(*u64, @ptrFromInt(pde_addr)).* = (pt_phys & PTE_ADDR_MASK) | dir_flags }
+  foundation.memory_barrier()
+
+  // Flush local TLB for the split 2 MiB range and shoot down remote CPUs
+  foundation.invlpg(aligned_addr)
+  apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
+
   if hugepage_2m_count > 0 { hugepage_2m_count = hugepage_2m_count - 1 }
-  
   return 1
 }
 

@@ -28,7 +28,46 @@ const MEMORY_ORDER_SEQ_CST: u32 = 4
 // =============================================================================
 // Treiber Lock-Free Stack
 // =============================================================================
-// Classic lock-free stack using compare-and-swap for thread-safe push/pop
+// Classic lock-free stack using atomic 64-bit tagged-pointer CAS (bits 63:48
+// carry a 16-bit ABA version tag; canonical kernel pointers sign-extend bit 47)
+// plus per-CPU hazard pointers to protect concurrent pop dereferences.
+
+const MAX_HAZARD_SLOTS: u32 = 64
+var treiber_hazards: [64]u64 = [0; 64]
+
+fn treiber_pack(ptr: u64, tag: u64): u64 {
+  return (ptr & 0x0000FFFFFFFFFFFF) | ((tag & 0xFFFF) << 48)
+}
+
+fn treiber_unpack_ptr(tagged: u64): u64 {
+  let low: u64 = tagged & 0x0000FFFFFFFFFFFF
+  if low == 0 { return 0 }
+  if (low & 0x0000800000000000) != 0 {
+    return low | 0xFFFF000000000000
+  }
+  return low
+}
+
+fn treiber_unpack_tag(tagged: u64): u64 {
+  return (tagged >> 48) & 0xFFFF
+}
+
+fn treiber_hazard_slot(): u32 {
+  let cpu: u32 = foundation.get_cpu_id()
+  return cpu % MAX_HAZARD_SLOTS
+}
+
+export fn treiber_is_hazardous(ptr: u64): u32 {
+  if ptr == 0 { return 0 }
+  var i: u32 = 0
+  while i < MAX_HAZARD_SLOTS {
+    if foundation.atomic_load_u64(@intFromPtr(&treiber_hazards[i])) == ptr {
+      return 1
+    }
+    i = i + 1
+  }
+  return 0
+}
 
 struct TreiberStackNode {
   data: u64,
@@ -37,61 +76,74 @@ struct TreiberStackNode {
 }
 
 struct TreiberStack {
-  head: u64,        // Pointer to top node (offset 0)
-  version: u64,     // ABA counter (offset 8)
+  head: u64,        // Tagged top pointer: [63:48]=tag, [47:0]=ptr (offset 0)
+  version: u64,     // Monotonic debug counter (offset 8)
   size: u64,        // Approximate size (offset 16)
   _pad: [u8; 40]    // Padding to 64-byte cache line
 }
 
 export fn treiber_stack_init(stack: u64) {
-  // Initialize head, version, and size to 0
+  // Initialize tagged head, version, and size to 0
   foundation.atomic_store_u64(stack, 0)
   foundation.atomic_store_u64(stack + 8, 0)
   foundation.atomic_store_u64(stack + 16, 0)
 }
 
 export fn treiber_stack_push(stack: u64, node: u64): u32 {
-  // Load current head
-  var current_head: u64 = foundation.atomic_load_u64(stack)
+  if stack == 0 or node == 0 { return 0 }
+  var current_tagged: u64 = foundation.atomic_load_u64(stack)
 
   loop {
-    // Set node's next to current head
-    unsafe { @as(*u64, @ptrFromInt(node + 8)).* = current_head }
+    let cur_ptr: u64 = treiber_unpack_ptr(current_tagged)
+    let next_tag: u64 = (treiber_unpack_tag(current_tagged) + 1) & 0xFFFF
+    let new_tagged: u64 = treiber_pack(node, next_tag)
 
-    // Try to CAS head to point to new node
-    // Use 128-bit CAS with version counter to prevent ABA
-    var version: u64 = foundation.atomic_load_u64(stack + 8)
-    var new_version: u64 = version + 1
+    // Set node's next to current head pointer
+    unsafe { @as(*u64, @ptrFromInt(node + 8)).* = cur_ptr }
+    foundation.memory_barrier()
 
-    if foundation.atomic_cas_u64(stack, current_head, node) == 1 {
-      // Success - increment version and size
-      foundation.atomic_store_u64(stack + 8, new_version)
+    // Single atomic CAS updates both pointer AND ABA version tag simultaneously
+    if foundation.atomic_cas_u64(stack, current_tagged, new_tagged) == 1 {
+      foundation.atomic_add_u64(stack + 8, 1)
       foundation.atomic_add_u64(stack + 16, 1)
       return 1
     }
 
-    // CAS failed, reload head and retry
-    current_head = foundation.atomic_load_u64(stack)
+    current_tagged = foundation.atomic_load_u64(stack)
     foundation.cpu_pause()
   }
 }
 
 export fn treiber_stack_pop(stack: u64): u64 {
+  if stack == 0 { return 0 }
+  let hslot: u32 = treiber_hazard_slot()
+  let haddr: u64 = @intFromPtr(&treiber_hazards[hslot])
+
   loop {
-    var head: u64 = foundation.atomic_load_u64(stack)
+    var cur_tagged: u64 = foundation.atomic_load_u64(stack)
+    var head: u64 = treiber_unpack_ptr(cur_tagged)
 
     if head == 0 {
+      foundation.atomic_store_u64(haddr, 0)
       return 0  // Stack empty
     }
 
-    var next: u64 = unsafe { @as(*u64, @ptrFromInt(head + 8)).* }
-    var version: u64 = foundation.atomic_load_u64(stack + 8)
+    // Publish hazard pointer and re-validate head before dereferencing head+8
+    foundation.atomic_store_u64(haddr, head)
+    foundation.memory_barrier()
+    if foundation.atomic_load_u64(stack) != cur_tagged {
+      continue
+    }
 
-    // Try to CAS head to next node
-    if foundation.atomic_cas_u64(stack, head, next) == 1 {
-      foundation.atomic_store_u64(stack + 8, version + 1)
+    var next: u64 = unsafe { @as(*u64, @ptrFromInt(head + 8)).* }
+    let next_tag: u64 = (treiber_unpack_tag(cur_tagged) + 1) & 0xFFFF
+    let new_tagged: u64 = treiber_pack(next, next_tag)
+
+    // Single atomic CAS updates both pointer AND ABA version tag simultaneously
+    if foundation.atomic_cas_u64(stack, cur_tagged, new_tagged) == 1 {
+      foundation.atomic_store_u64(haddr, 0)
+      foundation.atomic_add_u64(stack + 8, 1)
       foundation.atomic_sub_u64(stack + 16, 1)
-      // Clear next pointer for safety
       unsafe { @as(*u64, @ptrFromInt(head + 8)).* = 0 }
       return head
     }
@@ -101,7 +153,8 @@ export fn treiber_stack_pop(stack: u64): u64 {
 }
 
 export fn treiber_stack_is_empty(stack: u64): u32 {
-  return if foundation.atomic_load_u64(stack) == 0 { 1 } else { 0 }
+  if stack == 0 { return 1 }
+  return if treiber_unpack_ptr(foundation.atomic_load_u64(stack)) == 0 { 1 } else { 0 }
 }
 
 export fn treiber_stack_size(stack: u64): u64 {
