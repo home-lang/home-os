@@ -217,6 +217,8 @@ export function runAudit(repoRoot: string): AuditReport {
 
   for (const kf of allHomePaths) {
     const seenImports = new Set<string>();
+    const seenExports = new Set<string>();
+    const isKernelFile = kf.startsWith(path.join(repoRoot, "kernel", "src") + path.sep);
     const lines = fs.readFileSync(kf, "utf8").split("\n");
     for (let idx = 0; idx < lines.length; idx += 1) {
       const trimmed = (lines[idx] ?? "").trim();
@@ -228,6 +230,25 @@ export function runAudit(repoRoot: string): AuditReport {
           });
         }
         seenImports.add(trimmed);
+      }
+      if (isKernelFile) {
+        const expMatch = /^export\s+fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/.exec(trimmed);
+        if (expMatch !== null) {
+          const fnName = expMatch[1] ?? "";
+          if (seenExports.has(fnName)) {
+            issues.push({
+              code: "DUPLICATE_KERNEL_EXPORT",
+              message: `Duplicate export fn '${fnName}' in ${path.relative(repoRoot, kf)}:${idx + 1}`,
+            });
+          }
+          seenExports.add(fnName);
+        }
+        if (/^const\s+std\s*=\s*@import\("std"\)/.test(trimmed)) {
+          issues.push({
+            code: "LEGACY_ZIG_STD_IMPORT",
+            message: `Legacy Zig std import in ${path.relative(repoRoot, kf)}:${idx + 1}`,
+          });
+        }
       }
       if (!trimmed.startsWith("//") && /\]\s*\*\*\s*\d+/.test(trimmed)) {
         issues.push({
@@ -295,6 +316,20 @@ export function runAudit(repoRoot: string): AuditReport {
         issues.push({
           code: "RUST_REPR_ATTR",
           message: `Legacy Rust '#[repr(...)]' attribute (use 'packed struct') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
+    }
+  }
+
+  // Every standalone binary under userland/bin/*.home must export `_start`.
+  const userlandBinDir = path.join(repoRoot, "userland", "bin");
+  if (fs.existsSync(userlandBinDir)) {
+    for (const binFile of walkHomeFiles(userlandBinDir, ".home")) {
+      const binSrc = fs.readFileSync(binFile, "utf8");
+      if (!/export\s+fn\s+_start\s*\(/.test(binSrc)) {
+        issues.push({
+          code: "USERLAND_MISSING_START",
+          message: `Userland binary missing 'export fn _start': ${path.relative(repoRoot, binFile)}`,
         });
       }
     }
