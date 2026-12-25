@@ -110,6 +110,29 @@ export function runAudit(repoRoot: string): AuditReport {
         issues.push({ code: "PANTRY_FIELD", message: `pantry.jsonc is missing ${key}` });
       }
     }
+    const requiredScripts = [
+      "gate:boot",
+      "gate:arm64",
+      "gate:parse",
+      "gate:typecheck",
+      "gate:corpus",
+      "gate:userland",
+      "gate:verify",
+      "gate:verify-all",
+      "gate:mvk",
+      "gate:stubs",
+      "gate:pi-serial",
+      "audit",
+      "audit:sound",
+    ];
+    for (const scriptName of requiredScripts) {
+      if (!pantryText.includes(`"${scriptName}"`)) {
+        issues.push({
+          code: "PANTRY_REQUIRED_SCRIPT",
+          message: `pantry.jsonc is missing required gate script "${scriptName}"`,
+        });
+      }
+    }
     const verifyAllMatch = /"gate:verify-all"\s*:\s*"[^"]*--floor\s+(\d+)/.exec(pantryText);
     if (verifyAllMatch === null || verifyAllMatch[1] === undefined) {
       issues.push({ code: "PANTRY_VERIFY_ALL_FLOOR", message: "pantry.jsonc gate:verify-all is missing --floor <N>" });
@@ -212,10 +235,44 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Logical '!' used on bitmask (use bitwise '~') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
+      if (!trimmed.startsWith("//") && /\|=\s*!/.test(trimmed)) {
+        issues.push({
+          code: "BITWISE_OR_NOT",
+          message: `Logical '!' used in bitwise-OR assignment (use bitwise '~') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
+      if (!trimmed.startsWith("//") && /@intFromPtr\(\s*0\s*\)/.test(trimmed)) {
+        issues.push({
+          code: "INT_FROM_PTR_ZERO",
+          message: `Invalid '@intFromPtr(0)' (use '@ptrFromInt(0)' or literal 0) in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
+      const codeOnly = trimmed.replace(/"(?:\\.|[^"\\])*"/g, "\"\"");
+      if (!trimmed.startsWith("//") && /(?:<<|>>)\s*64\b/.test(codeOnly)) {
+        issues.push({
+          code: "SHIFT_BY_64",
+          message: `Undefined shift by 64 bits in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
+      if (!trimmed.startsWith("//") && /\*b""/.test(codeOnly)) {
+        issues.push({
+          code: "RUST_BYTE_STRING",
+          message: `Legacy Rust byte-string literal '*b"..."' in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
+      if (/^#\[repr\(/.test(trimmed)) {
+        issues.push({
+          code: "RUST_REPR_ATTR",
+          message: `Legacy Rust '#[repr(...)]' attribute (use 'packed struct') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
     }
   }
 
   for (const gateScript of [
+    "scripts/parse-rate.sh",
+    "scripts/typecheck.sh",
+    "scripts/stub-check.sh",
     "scripts/check-userland.sh",
     "scripts/verify-kernel.sh",
     "scripts/check-kernel-corpus.sh",
