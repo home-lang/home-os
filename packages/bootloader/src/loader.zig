@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const bootloader = @import("bootloader.zig");
+const secure = @import("secure.zig");
 
 /// ELF header (simplified)
 pub const ElfHeader = extern struct {
@@ -116,12 +117,13 @@ pub const KernelLoader = struct {
         var loaded = LoadedKernel.init(self.allocator);
         errdefer loaded.deinit();
 
-        // Parse ELF header
+        // Parse ELF header safely into aligned local struct (no unaligned @alignCast)
         if (kernel_data.len < @sizeOf(ElfHeader)) {
             return error.InvalidKernel;
         }
 
-        const elf_header: *const ElfHeader = @ptrCast(@alignCast(kernel_data.ptr));
+        var elf_header: ElfHeader = undefined;
+        @memcpy(std.mem.asBytes(&elf_header), kernel_data[0..@sizeOf(ElfHeader)]);
 
         if (!elf_header.isValid()) {
             return error.InvalidELF;
@@ -131,31 +133,59 @@ pub const KernelLoader = struct {
             return error.Only64BitSupported;
         }
 
+        if (!elf_header.isLittleEndian()) {
+            return error.UnsupportedEndianness;
+        }
+
         loaded.entry_point = elf_header.entry;
 
-        // Parse program headers
+        // Parse program headers with strict bounds and overflow checks
         const ph_offset = elf_header.phoff;
-        const ph_count = elf_header.phnum;
-        const ph_size = elf_header.phentsize;
+        const ph_count: usize = elf_header.phnum;
+        const ph_size: usize = elf_header.phentsize;
+
+        if (ph_count > 0 and ph_size < @sizeOf(ElfProgramHeader)) {
+            return error.InvalidELF;
+        }
 
         var i: usize = 0;
         while (i < ph_count) : (i += 1) {
-            const ph_ptr = kernel_data.ptr + ph_offset + (i * ph_size);
-            const ph: *const ElfProgramHeader = @ptrCast(@alignCast(ph_ptr));
+            const entry_off = std.math.mul(u64, @as(u64, i), @as(u64, ph_size)) catch return error.InvalidELF;
+            const ph_start_u64 = std.math.add(u64, ph_offset, entry_off) catch return error.InvalidELF;
+            const ph_end_u64 = std.math.add(u64, ph_start_u64, @sizeOf(ElfProgramHeader)) catch return error.InvalidELF;
+            if (ph_end_u64 > kernel_data.len) {
+                return error.InvalidELF;
+            }
+            const ph_start: usize = @intCast(ph_start_u64);
+            const ph_end: usize = @intCast(ph_end_u64);
+
+            var ph: ElfProgramHeader = undefined;
+            @memcpy(std.mem.asBytes(&ph), kernel_data[ph_start..ph_end]);
 
             if (ph.isLoadable()) {
+                if (ph.filesz > ph.memsz) {
+                    return error.InvalidELF;
+                }
+                const file_end = std.math.add(u64, ph.offset, ph.filesz) catch return error.InvalidELF;
+                if (file_end > kernel_data.len) {
+                    return error.InvalidELF;
+                }
+                const seg_end = std.math.add(u64, ph.vaddr, ph.memsz) catch return error.InvalidELF;
+                const seg_size = std.math.cast(usize, ph.memsz) orelse return error.InvalidELF;
+                const seg_end_usize = std.math.cast(usize, seg_end) orelse return error.InvalidELF;
+
                 const segment = LoadedKernel.Segment{
                     .virtual_addr = ph.vaddr,
                     .physical_addr = ph.paddr,
-                    .size = ph.memsz,
+                    .size = seg_size,
                     .flags = ph.flags,
                 };
 
                 try loaded.addSegment(segment);
 
                 // Track total size
-                if (ph.vaddr + ph.memsz > loaded.size) {
-                    loaded.size = ph.vaddr + ph.memsz;
+                if (seg_end_usize > loaded.size) {
+                    loaded.size = seg_end_usize;
                 }
             }
         }
@@ -163,15 +193,15 @@ pub const KernelLoader = struct {
         return loaded;
     }
 
-    /// Verify kernel signature (for secure boot)
-    pub fn verifySignature(self: *KernelLoader, kernel_data: []const u8, signature: []const u8) !bool {
+    /// Verify kernel signature via SecureBootVerifier (fail-closed)
+    pub fn verifySignature(
+        self: *KernelLoader,
+        verifier: *secure.SecureBootVerifier,
+        kernel_data: []const u8,
+        signature: *const secure.Signature,
+    ) !bool {
         _ = self;
-        _ = kernel_data;
-        _ = signature;
-
-        // In production, would verify cryptographic signature
-        // For now, always return true
-        return true;
+        return verifier.verifyBinary(kernel_data, signature);
     }
 };
 

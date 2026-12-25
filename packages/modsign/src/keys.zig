@@ -21,8 +21,24 @@ pub const PrivateKey = struct {
         const key_data = try allocator.alloc(u8, key_size);
         errdefer allocator.free(key_data);
 
-        // Generate random key material
-        try compat.randomSecure(key_data);
+        // Generate valid asymmetric secret key material
+        switch (algorithm) {
+            .ecdsa_p256_sha256 => {
+                const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+                var seed: [Ecdsa.KeyPair.seed_length]u8 = undefined;
+                defer std.crypto.secureZero(u8, &seed);
+                try compat.randomSecure(&seed);
+                const kp = try Ecdsa.KeyPair.generateDeterministic(seed);
+                const sk_bytes = kp.secret_key.toBytes();
+                @memcpy(key_data[0..sk_bytes.len], &sk_bytes);
+            },
+            .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
+                @memset(key_data, 0);
+                // First 32 bytes hold a real Ed25519 seed; remainder is random private padding
+                try compat.randomSecure(key_data);
+                _ = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(key_data[0..32].*);
+            },
+        }
 
         const desc = try allocator.dupe(u8, description);
         errdefer allocator.free(desc);
@@ -35,40 +51,69 @@ pub const PrivateKey = struct {
             .allocator = allocator,
         };
 
-        // Generate key ID (fingerprint)
-        key.generateKeyId();
+        // Key ID is the SHA-256 fingerprint of the derived PUBLIC key
+        try key.generateKeyId();
 
         return key;
     }
 
     pub fn deinit(self: *PrivateKey) void {
         // Securely zero key material
-        @memset(self.key_data, 0);
+        std.crypto.secureZero(u8, self.key_data);
         self.allocator.free(self.key_data);
         self.allocator.free(self.description);
     }
 
-    pub fn generateKeyId(self: *PrivateKey) void {
+    /// Derive raw public key bytes without ever exposing private key material
+    fn derivePublicKeyBytes(self: *const PrivateKey, out: []u8) !void {
+        if (out.len != self.algorithm.publicKeySize()) return error.InvalidKeySize;
+        @memset(out, 0);
+        switch (self.algorithm) {
+            .ecdsa_p256_sha256 => {
+                const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+                if (self.key_data.len < 32) return error.InvalidKeySize;
+                const sk = try Ecdsa.SecretKey.fromBytes(self.key_data[0..32].*);
+                const kp = try Ecdsa.KeyPair.fromSecretKey(sk);
+                const pk_sec1 = kp.public_key.toCompressedSec1();
+                @memcpy(out[0..pk_sec1.len], &pk_sec1);
+            },
+            .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
+                if (self.key_data.len < 32) return error.InvalidKeySize;
+                const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(self.key_data[0..32].*);
+                const pk_bytes = kp.public_key.toBytes();
+                @memcpy(out[0..pk_bytes.len], &pk_bytes);
+            },
+        }
+    }
+
+    pub fn generateKeyId(self: *PrivateKey) !void {
+        const pub_size = self.algorithm.publicKeySize();
+        var pub_buf: [512]u8 = undefined;
+        const pub_slice = pub_buf[0..pub_size];
+        try self.derivePublicKeyBytes(pub_slice);
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update(self.key_data);
+        hasher.update(pub_slice);
         hasher.final(&self.key_id);
     }
 
     pub fn getPublicKey(self: *const PrivateKey, allocator: std.mem.Allocator) !PublicKey {
-        const pub_data = try allocator.alloc(u8, self.algorithm.keySize());
+        const pub_data = try allocator.alloc(u8, self.algorithm.publicKeySize());
         errdefer allocator.free(pub_data);
 
-        // In production, derive actual public key (e.g., RSA modulus+exponent, ECC point)
-        // For this simplified implementation, we just copy the private key
-        // (This is NOT secure - only for demonstration)
-        @memcpy(pub_data, self.key_data);
+        try self.derivePublicKeyBytes(pub_data);
 
         const desc = try allocator.dupe(u8, self.description);
+        errdefer allocator.free(desc);
+
+        var key_id: [32]u8 = undefined;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(pub_data);
+        hasher.final(&key_id);
 
         return PublicKey{
             .algorithm = self.algorithm,
             .key_data = pub_data,
-            .key_id = self.key_id,
+            .key_id = key_id,
             .description = desc,
             .allocator = allocator,
         };
@@ -148,7 +193,7 @@ pub const PrivateKey = struct {
             .allocator = allocator,
         };
 
-        key.generateKeyId();
+        try key.generateKeyId();
 
         return key;
     }

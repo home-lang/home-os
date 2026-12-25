@@ -6,31 +6,35 @@ const std = @import("std");
 /// UEFI Handle (opaque pointer)
 pub const Handle = *anyopaque;
 
+/// UEFI error bit (MSB set per UEFI Spec Appendix D)
+const err_bit: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+
 /// UEFI Status codes
 pub const Status = enum(usize) {
     success = 0,
-    load_error = 1,
-    invalid_parameter = 2,
-    unsupported = 3,
-    bad_buffer_size = 4,
-    buffer_too_small = 5,
-    not_ready = 6,
-    device_error = 7,
-    write_protected = 8,
-    out_of_resources = 9,
-    volume_corrupted = 10,
-    volume_full = 11,
-    no_media = 12,
-    media_changed = 13,
-    not_found = 14,
-    access_denied = 15,
-    no_response = 16,
-    no_mapping = 17,
-    timeout = 18,
-    not_started = 19,
-    already_started = 20,
-    aborted = 21,
-    security_violation = 26,
+    load_error = err_bit | 1,
+    invalid_parameter = err_bit | 2,
+    unsupported = err_bit | 3,
+    bad_buffer_size = err_bit | 4,
+    buffer_too_small = err_bit | 5,
+    not_ready = err_bit | 6,
+    device_error = err_bit | 7,
+    write_protected = err_bit | 8,
+    out_of_resources = err_bit | 9,
+    volume_corrupted = err_bit | 10,
+    volume_full = err_bit | 11,
+    no_media = err_bit | 12,
+    media_changed = err_bit | 13,
+    not_found = err_bit | 14,
+    access_denied = err_bit | 15,
+    no_response = err_bit | 16,
+    no_mapping = err_bit | 17,
+    timeout = err_bit | 18,
+    not_started = err_bit | 19,
+    already_started = err_bit | 20,
+    aborted = err_bit | 21,
+    security_violation = err_bit | 26,
+    _,
 };
 
 /// UEFI GUID
@@ -81,19 +85,19 @@ pub const BootServices = extern struct {
     hdr: TableHeader,
 
     // Memory allocation
-    allocate_pages: *const fn (AllocateType, MemoryType, usize, *u64) callconv(.C) Status,
-    free_pages: *const fn (u64, usize) callconv(.C) Status,
-    get_memory_map: *const fn (*usize, *MemoryDescriptor, *usize, *usize, *u32) callconv(.C) Status,
-    allocate_pool: *const fn (MemoryType, usize, **anyopaque) callconv(.C) Status,
-    free_pool: *const fn (*anyopaque) callconv(.C) Status,
+    allocate_pages: *const fn (AllocateType, MemoryType, usize, *u64) callconv(std.os.uefi.cc) Status,
+    free_pages: *const fn (u64, usize) callconv(std.os.uefi.cc) Status,
+    get_memory_map: *const fn (*usize, *MemoryDescriptor, *usize, *usize, *u32) callconv(std.os.uefi.cc) Status,
+    allocate_pool: *const fn (MemoryType, usize, **anyopaque) callconv(std.os.uefi.cc) Status,
+    free_pool: *const fn (*anyopaque) callconv(std.os.uefi.cc) Status,
 
     // Protocol handler services (placeholder)
     _reserved: [32]*anyopaque,
 
     // Image services
-    load_image: *const fn (bool, Handle, ?*anyopaque, ?*anyopaque, usize, *Handle) callconv(.C) Status,
-    start_image: *const fn (Handle, ?*usize, ?**u16) callconv(.C) Status,
-    exit: *const fn (Handle, Status, usize, ?*u16) callconv(.C) noreturn,
+    load_image: *const fn (bool, Handle, ?*anyopaque, ?*anyopaque, usize, *Handle) callconv(std.os.uefi.cc) Status,
+    start_image: *const fn (Handle, ?*usize, ?**u16) callconv(std.os.uefi.cc) Status,
+    exit: *const fn (Handle, Status, usize, ?*u16) callconv(std.os.uefi.cc) noreturn,
 
     pub const AllocateType = enum(u32) {
         any_pages = 0,
@@ -107,16 +111,16 @@ pub const RuntimeServices = extern struct {
     hdr: TableHeader,
 
     // Time services
-    get_time: *const fn (*Time, ?*TimeCapabilities) callconv(.C) Status,
-    set_time: *const fn (*Time) callconv(.C) Status,
+    get_time: *const fn (*Time, ?*TimeCapabilities) callconv(std.os.uefi.cc) Status,
+    set_time: *const fn (*Time) callconv(std.os.uefi.cc) Status,
 
     // Variable services
-    get_variable: *const fn (*u16, *Guid, ?*u32, *usize, *anyopaque) callconv(.C) Status,
-    get_next_variable_name: *const fn (*usize, *u16, *Guid) callconv(.C) Status,
-    set_variable: *const fn (*u16, *Guid, u32, usize, *anyopaque) callconv(.C) Status,
+    get_variable: *const fn (*u16, *Guid, ?*u32, *usize, *anyopaque) callconv(std.os.uefi.cc) Status,
+    get_next_variable_name: *const fn (*usize, *u16, *Guid) callconv(std.os.uefi.cc) Status,
+    set_variable: *const fn (*u16, *Guid, u32, usize, *anyopaque) callconv(std.os.uefi.cc) Status,
 
     // Reset services
-    reset_system: *const fn (ResetType, Status, usize, ?*anyopaque) callconv(.C) noreturn,
+    reset_system: *const fn (ResetType, Status, usize, ?*anyopaque) callconv(std.os.uefi.cc) noreturn,
 
     pub const ResetType = enum(u32) {
         cold = 0,
@@ -153,15 +157,15 @@ pub const SystemTable = extern struct {
 
 /// UEFI Simple Text Output Protocol
 pub const SimpleTextOutput = extern struct {
-    reset: *const fn (*SimpleTextOutput, bool) callconv(.C) Status,
-    output_string: *const fn (*SimpleTextOutput, [*:0]const u16) callconv(.C) Status,
-    test_string: *const fn (*SimpleTextOutput, [*:0]const u16) callconv(.C) Status,
-    query_mode: *const fn (*SimpleTextOutput, usize, *usize, *usize) callconv(.C) Status,
-    set_mode: *const fn (*SimpleTextOutput, usize) callconv(.C) Status,
-    set_attribute: *const fn (*SimpleTextOutput, usize) callconv(.C) Status,
-    clear_screen: *const fn (*SimpleTextOutput) callconv(.C) Status,
-    set_cursor_position: *const fn (*SimpleTextOutput, usize, usize) callconv(.C) Status,
-    enable_cursor: *const fn (*SimpleTextOutput, bool) callconv(.C) Status,
+    reset: *const fn (*SimpleTextOutput, bool) callconv(std.os.uefi.cc) Status,
+    output_string: *const fn (*SimpleTextOutput, [*:0]const u16) callconv(std.os.uefi.cc) Status,
+    test_string: *const fn (*SimpleTextOutput, [*:0]const u16) callconv(std.os.uefi.cc) Status,
+    query_mode: *const fn (*SimpleTextOutput, usize, *usize, *usize) callconv(std.os.uefi.cc) Status,
+    set_mode: *const fn (*SimpleTextOutput, usize) callconv(std.os.uefi.cc) Status,
+    set_attribute: *const fn (*SimpleTextOutput, usize) callconv(std.os.uefi.cc) Status,
+    clear_screen: *const fn (*SimpleTextOutput) callconv(std.os.uefi.cc) Status,
+    set_cursor_position: *const fn (*SimpleTextOutput, usize, usize) callconv(std.os.uefi.cc) Status,
+    enable_cursor: *const fn (*SimpleTextOutput, bool) callconv(std.os.uefi.cc) Status,
     mode: *SimpleTextOutputMode,
 };
 

@@ -21,6 +21,7 @@ pub const SignatureAlgorithm = enum {
     rsa4096_sha256,
     ecdsa_p256_sha256,
     ecdsa_p384_sha384,
+    ed25519,
 };
 
 /// Certificate
@@ -210,32 +211,71 @@ pub const SecureBootVerifier = struct {
         }
 
         // Check certificate
-        if (signature.certificate) |cert| {
-            if (!self.database.isCertificateAllowed(cert)) {
-                return error.CertificateNotTrusted;
-            }
+        const cert = signature.certificate orelse return error.NoCertificate;
+        if (!self.database.isCertificateAllowed(cert)) {
+            return error.CertificateNotTrusted;
+        }
 
-            if (!cert.isValid(current_time)) {
-                return error.CertificateExpired;
-            }
-        } else {
-            return error.NoCertificate;
+        if (!cert.isValid(current_time)) {
+            return error.CertificateExpired;
+        }
+
+        if (signature.algorithm != cert.algorithm) {
+            return error.AlgorithmMismatch;
         }
 
         // Compute hash of binary
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(binary, &hash, .{});
 
-        // Check if hash is forbidden
+        // Check if hash is forbidden (dbx)
         if (self.database.isHashForbidden(hash)) {
             return error.BinaryForbidden;
         }
 
-        // In production, would verify cryptographic signature
-        // For now, if we got here, consider it valid
-        _ = signature.data;
+        // Cryptographically verify signature against certificate public key (fail closed)
+        if (signature.data.len == 0) {
+            return error.InvalidSignature;
+        }
 
-        return true;
+        switch (signature.algorithm) {
+            .ecdsa_p256_sha256 => {
+                const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+                if (signature.data.len != Ecdsa.Signature.encoded_length) {
+                    return error.InvalidSignature;
+                }
+                const pk = Ecdsa.PublicKey.fromSec1(cert.data) catch return error.InvalidSignature;
+                const sig = Ecdsa.Signature.fromBytes(signature.data[0..Ecdsa.Signature.encoded_length].*);
+                sig.verify(binary, pk) catch return error.InvalidSignature;
+                return true;
+            },
+            .ecdsa_p384_sha384 => {
+                const Ecdsa = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+                if (signature.data.len != Ecdsa.Signature.encoded_length) {
+                    return error.InvalidSignature;
+                }
+                const pk = Ecdsa.PublicKey.fromSec1(cert.data) catch return error.InvalidSignature;
+                const sig = Ecdsa.Signature.fromBytes(signature.data[0..Ecdsa.Signature.encoded_length].*);
+                sig.verify(binary, pk) catch return error.InvalidSignature;
+                return true;
+            },
+            .ed25519 => {
+                const Ed25519 = std.crypto.sign.Ed25519;
+                if (cert.data.len != Ed25519.PublicKey.encoded_length or
+                    signature.data.len != Ed25519.Signature.encoded_length)
+                {
+                    return error.InvalidSignature;
+                }
+                const pk = Ed25519.PublicKey.fromBytes(cert.data[0..Ed25519.PublicKey.encoded_length].*) catch return error.InvalidSignature;
+                const sig = Ed25519.Signature.fromBytes(signature.data[0..Ed25519.Signature.encoded_length].*);
+                sig.verify(binary, pk) catch return error.InvalidSignature;
+                return true;
+            },
+            .rsa2048_sha256, .rsa3072_sha256, .rsa4096_sha256 => {
+                // Fail closed until an RSA PKCS#1 v1.5 / PSS verifier is linked
+                return error.UnsupportedAlgorithm;
+            },
+        }
     }
 
     /// Load UEFI Secure Boot variables
@@ -346,20 +386,25 @@ test "secure boot verifier" {
 
 test "signature verification" {
     const testing = std.testing;
+    const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
     var verifier = SecureBootVerifier.initWithIo(testing.allocator, testing.io);
     defer verifier.deinit();
 
     const binary = "test binary data";
-    const sig_data: [256]u8 = @splat(0x01);
-    var signature = Signature.init(&sig_data, .rsa2048_sha256);
+    const seed: [Ecdsa.KeyPair.seed_length]u8 = @splat(0x42);
+    const kp = try Ecdsa.KeyPair.generateDeterministic(seed);
+    const pk_sec1 = kp.public_key.toCompressedSec1();
+    const raw_sig = try kp.sign(binary, null);
+    const sig_bytes = raw_sig.toBytes();
+
+    var signature = Signature.init(&sig_bytes, .ecdsa_p256_sha256);
 
     // Should succeed when disabled
     const result = try verifier.verifyBinary(binary, &signature);
     try testing.expect(result);
 
-    const cert_data: [64]u8 = @splat(0x02);
-    var cert = Certificate.init(&cert_data, .rsa2048_sha256);
+    var cert = Certificate.init(&pk_sec1, .ecdsa_p256_sha256);
     cert.not_before = 1000;
     cert.not_after = 2000;
     try verifier.database.addCertificate(cert);
@@ -367,6 +412,11 @@ test "signature verification" {
     verifier.enable();
 
     try testing.expect(try verifier.verifyBinaryAt(1500, binary, &signature));
+    // Tampered binary must fail verification
+    try testing.expectError(
+        error.InvalidSignature,
+        verifier.verifyBinaryAt(1500, "tampered binary", &signature),
+    );
     try testing.expectError(
         error.CertificateExpired,
         verifier.verifyBinaryAt(2001, binary, &signature),

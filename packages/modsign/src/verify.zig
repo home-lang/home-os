@@ -27,9 +27,18 @@ pub fn verifySignature(
         return .algorithm_mismatch;
     }
 
-    // Check key ID matches
-    if (!std.mem.eql(u8, &signature.key_id, &public_key.key_id)) {
+    // Check key ID matches (constant-time)
+    if (!std.crypto.timing_safe.eql([32]u8, signature.key_id, public_key.key_id)) {
         return .key_not_found;
+    }
+
+    // Validate hash and signature lengths up front
+    if (signature.hash_len != 32) {
+        return .hash_mismatch;
+    }
+    const expected_sig_len = signature.algorithm.signatureSize();
+    if (signature.signature.len == 0 or signature.signature.len != expected_sig_len) {
+        return .invalid_signature;
     }
 
     // Recompute module hash
@@ -38,13 +47,14 @@ pub fn verifySignature(
     var computed_hash: [32]u8 = undefined;
     hasher.final(&computed_hash);
 
-    // Compare hashes
-    if (!std.mem.eql(u8, &computed_hash, signature.module_hash[0..32])) {
+    // Compare hashes in constant time
+    if (!std.crypto.timing_safe.eql([32]u8, computed_hash, signature.module_hash[0..32].*)) {
         return .hash_mismatch;
     }
 
-    // Verify signature
-    const valid = try verifySignatureData(
+    // Verify asymmetric signature
+    const valid = verifySignatureData(
+        signature.algorithm,
         &computed_hash,
         public_key.key_data,
         signature.signature,
@@ -53,55 +63,36 @@ pub fn verifySignature(
     return if (valid) .valid else .invalid_signature;
 }
 
-/// Verify signature cryptographically
-fn verifySignatureData(hash: []const u8, key: []const u8, signature: []const u8) !bool {
-    // Re-generate expected signature using same algorithm as signing
-    const expected_sig = try std.heap.page_allocator.alloc(u8, signature.len);
-    defer std.heap.page_allocator.free(expected_sig);
+/// Verify asymmetric cryptographic signature against public key
+fn verifySignatureData(
+    algorithm: modsign.SignatureAlgorithm,
+    hash: []const u8,
+    pub_key: []const u8,
+    signature: []const u8,
+) bool {
+    if (hash.len != 32) return false;
+    if (signature.len == 0 or signature.len != algorithm.signatureSize()) return false;
+    if (pub_key.len != algorithm.publicKeySize()) return false;
 
-    try generateSignature(hash, key, expected_sig);
-
-    // Compare signatures
-    return std.mem.eql(u8, signature, expected_sig);
-}
-
-/// Generate signature (same as sign.zig)
-fn generateSignature(hash: []const u8, key: []const u8, sig_out: []u8) !void {
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-
-    var ipad: [64]u8 = @splat(0x36);
-    var opad: [64]u8 = @splat(0x5c);
-
-    const key_len = @min(key.len, 64);
-    for (0..key_len) |i| {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-
-    hasher.update(&ipad);
-    hasher.update(hash);
-    var inner_hash: [32]u8 = undefined;
-    hasher.final(&inner_hash);
-
-    hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&opad);
-    hasher.update(&inner_hash);
-
-    var final_hash: [32]u8 = undefined;
-    hasher.final(&final_hash);
-
-    var i: usize = 0;
-    while (i < sig_out.len) {
-        const copy_len = @min(32, sig_out.len - i);
-        @memcpy(sig_out[i..][0..copy_len], final_hash[0..copy_len]);
-
-        i += copy_len;
-        if (i < sig_out.len) {
-            hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            hasher.update(&final_hash);
-            hasher.update(&[_]u8{@truncate(i)});
-            hasher.final(&final_hash);
-        }
+    switch (algorithm) {
+        .ecdsa_p256_sha256 => {
+            const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+            const pk = Ecdsa.PublicKey.fromSec1(pub_key) catch return false;
+            const sig = Ecdsa.Signature.fromBytes(signature[0..64].*);
+            sig.verify(hash, pk) catch return false;
+            return true;
+        },
+        .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
+            const Ed25519 = std.crypto.sign.Ed25519;
+            // Trailing envelope padding (if any) must be strictly zero
+            for (signature[64..]) |b| {
+                if (b != 0) return false;
+            }
+            const pk = Ed25519.PublicKey.fromBytes(pub_key[0..32].*) catch return false;
+            const sig = Ed25519.Signature.fromBytes(signature[0..64].*);
+            sig.verify(hash, pk) catch return false;
+            return true;
+        },
     }
 }
 
@@ -215,7 +206,7 @@ pub const KeyRing = struct {
                     errdefer self.allocator.free(desc);
 
                     var pub_key = keys.PublicKey{
-                        .algorithm = modsign.SignatureAlgorithm.fromKeySize(key_copy.len) orelse return error.InvalidKeySize,
+                        .algorithm = modsign.SignatureAlgorithm.fromPublicKeySize(key_copy.len) orelse return error.InvalidKeySize,
                         .key_data = key_copy,
                         .key_id = undefined,
                         .description = desc,

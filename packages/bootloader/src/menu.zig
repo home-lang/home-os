@@ -363,7 +363,7 @@ test "boot menu initialization" {
     var config = bootloader.BootConfig.init(testing.allocator);
     defer config.deinit();
 
-    const entry = bootloader.BootEntry.init("Test Entry");
+    const entry = try bootloader.BootEntry.init("Test Entry");
     try config.addEntry(entry);
 
     const menu = BootMenu.init(testing.allocator, &config);
@@ -378,9 +378,9 @@ test "menu navigation" {
     var config = bootloader.BootConfig.init(testing.allocator);
     defer config.deinit();
 
-    const entry1 = bootloader.BootEntry.init("Entry 1");
-    const entry2 = bootloader.BootEntry.init("Entry 2");
-    const entry3 = bootloader.BootEntry.init("Entry 3");
+    const entry1 = try bootloader.BootEntry.init("Entry 1");
+    const entry2 = try bootloader.BootEntry.init("Entry 2");
+    const entry3 = try bootloader.BootEntry.init("Entry 3");
 
     try config.addEntry(entry1);
     try config.addEntry(entry2);
@@ -413,7 +413,7 @@ test "timeout handling" {
     var config = bootloader.BootConfig.init(testing.allocator);
     defer config.deinit();
 
-    const entry = bootloader.BootEntry.init("Test Entry");
+    const entry = try bootloader.BootEntry.init("Test Entry");
     try config.addEntry(entry);
 
     var menu = BootMenu.init(testing.allocator, &config);

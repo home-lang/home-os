@@ -68,8 +68,11 @@ pub const BootEntry = struct {
     cmdline_len: usize,
     default: bool,
 
-    pub fn init(name: []const u8) BootEntry {
+    pub fn init(name: []const u8) !BootEntry {
         var entry: BootEntry = undefined;
+        if (name.len > entry.name.len) {
+            return error.NameTooLong;
+        }
 
         @memset(&entry.name, 0);
         @memcpy(entry.name[0..name.len], name);
@@ -105,17 +108,23 @@ pub const BootEntry = struct {
         return self.cmdline[0..self.cmdline_len];
     }
 
-    pub fn setKernelPath(self: *BootEntry, path: []const u8) void {
+    pub fn setKernelPath(self: *BootEntry, path: []const u8) !void {
+        if (path.len > self.kernel_path.len) return error.PathTooLong;
+        @memset(&self.kernel_path, 0);
         @memcpy(self.kernel_path[0..path.len], path);
         self.kernel_path_len = path.len;
     }
 
-    pub fn setInitrdPath(self: *BootEntry, path: []const u8) void {
+    pub fn setInitrdPath(self: *BootEntry, path: []const u8) !void {
+        if (path.len > self.initrd_path.len) return error.PathTooLong;
+        @memset(&self.initrd_path, 0);
         @memcpy(self.initrd_path[0..path.len], path);
         self.initrd_path_len = path.len;
     }
 
-    pub fn setCmdline(self: *BootEntry, cmdline: []const u8) void {
+    pub fn setCmdline(self: *BootEntry, cmdline: []const u8) !void {
+        if (cmdline.len > self.cmdline.len) return error.CmdlineTooLong;
+        @memset(&self.cmdline, 0);
         @memcpy(self.cmdline[0..cmdline.len], cmdline);
         self.cmdline_len = cmdline.len;
     }
@@ -187,18 +196,18 @@ pub const Bootloader = struct {
         // In production, would parse configuration file
         // For now, create default entries
 
-        var entry = BootEntry.init("Home OS");
-        entry.setKernelPath("/boot/home-kernel");
-        entry.setInitrdPath("/boot/initrd.img");
-        entry.setCmdline("root=/dev/sda1 quiet splash");
+        var entry = try BootEntry.init("Home OS");
+        try entry.setKernelPath("/boot/home-kernel");
+        try entry.setInitrdPath("/boot/initrd.img");
+        try entry.setCmdline("root=/dev/sda1 quiet splash");
         entry.default = true;
 
         try self.config.addEntry(entry);
 
-        var recovery = BootEntry.init("Home OS (Recovery)");
-        recovery.setKernelPath("/boot/home-kernel");
-        recovery.setInitrdPath("/boot/initrd.img");
-        recovery.setCmdline("root=/dev/sda1 single");
+        var recovery = try BootEntry.init("Home OS (Recovery)");
+        try recovery.setKernelPath("/boot/home-kernel");
+        try recovery.setInitrdPath("/boot/initrd.img");
+        try recovery.setCmdline("root=/dev/sda1 single");
 
         try self.config.addEntry(recovery);
     }
@@ -222,10 +231,10 @@ pub const Bootloader = struct {
 test "boot entry" {
     const testing = std.testing;
 
-    var entry = BootEntry.init("Test Entry");
-    entry.setKernelPath("/boot/vmlinuz");
-    entry.setInitrdPath("/boot/initrd");
-    entry.setCmdline("quiet splash");
+    var entry = try BootEntry.init("Test Entry");
+    try entry.setKernelPath("/boot/vmlinuz");
+    try entry.setInitrdPath("/boot/initrd");
+    try entry.setCmdline("quiet splash");
 
     try testing.expectEqualStrings("Test Entry", entry.getName());
     try testing.expectEqualStrings("/boot/vmlinuz", entry.getKernelPath());
@@ -239,11 +248,11 @@ test "boot configuration" {
     var boot_config = BootConfig.init(testing.allocator);
     defer boot_config.deinit();
 
-    var entry1 = BootEntry.init("Entry 1");
-    entry1.setKernelPath("/boot/kernel1");
+    var entry1 = try BootEntry.init("Entry 1");
+    try entry1.setKernelPath("/boot/kernel1");
 
-    var entry2 = BootEntry.init("Entry 2");
-    entry2.setKernelPath("/boot/kernel2");
+    var entry2 = try BootEntry.init("Entry 2");
+    try entry2.setKernelPath("/boot/kernel2");
 
     try boot_config.addEntry(entry1);
     try boot_config.addEntry(entry2);

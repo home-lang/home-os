@@ -413,79 +413,142 @@ pub const Compiler = struct {
     }
 };
 
-/// Compile DTS source to DTB binary
+fn appendBeU32(allocator: std.mem.Allocator, list: *std.ArrayList(u8), value: u32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, value, .big);
+    try list.appendSlice(allocator, &buf);
+}
+
+fn internString(
+    allocator: std.mem.Allocator,
+    strings: *std.ArrayList(u8),
+    name: []const u8,
+) !u32 {
+    // Reuse existing identical NUL-terminated entry in strings block if present
+    var pos: usize = 0;
+    while (pos < strings.items.len) {
+        const end = std.mem.indexOfScalarPos(u8, strings.items, pos, 0) orelse strings.items.len;
+        if (std.mem.eql(u8, strings.items[pos..end], name)) {
+            return @intCast(pos);
+        }
+        pos = end + 1;
+    }
+
+    const offset: u32 = @intCast(strings.items.len);
+    try strings.appendSlice(allocator, name);
+    try strings.append(allocator, 0);
+    return offset;
+}
+
+/// Compile DTS source to spec-compliant big-endian DTB binary
 pub fn compileToDTB(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
     var compiler = try Compiler.init(allocator, source);
     defer compiler.deinit();
 
     const root = try compiler.compile();
 
-    // Serialize to DTB format
-    // This is a simplified version - full implementation would serialize properly
+    var struct_block = std.ArrayList(u8).empty;
+    defer struct_block.deinit(allocator);
+
+    var strings_block = std.ArrayList(u8).empty;
+    defer strings_block.deinit(allocator);
+
+    // Serialize node tree and emit FDT_END token
+    try serializeNode(allocator, &struct_block, &strings_block, root);
+    try appendBeU32(allocator, &struct_block, @intFromEnum(dtb.Token.end));
+
+    // Layout:
+    //   [0..40):   FdtHeader (40 bytes, big-endian)
+    //   [40..48):  8-byte alignment padding for mem_rsvmap
+    //   [48..64):  16-byte zero memory reservation terminator
+    //   [64..):    struct_block, followed by strings_block
+    const header_size: u32 = @sizeOf(dtb.FdtHeader);
+    const off_mem_rsvmap: u32 = std.mem.alignForward(u32, header_size, 8);
+    const mem_rsvmap_size: u32 = @sizeOf(dtb.MemReserveEntry);
+    const off_dt_struct: u32 = off_mem_rsvmap + mem_rsvmap_size;
+    const size_dt_struct: u32 = @intCast(struct_block.items.len);
+    const off_dt_strings: u32 = off_dt_struct + size_dt_struct;
+    const size_dt_strings: u32 = @intCast(strings_block.items.len);
+    const totalsize: u32 = off_dt_strings + size_dt_strings;
+
     var output = std.ArrayList(u8).empty;
     errdefer output.deinit(allocator);
+    try output.ensureTotalCapacity(allocator, totalsize);
 
-    // Write FDT header
-    const header = dtb.FdtHeader{
-        .magic = dtb.MAGIC,
-        .totalsize = 0, // Will be filled later
-        .off_dt_struct = @sizeOf(dtb.FdtHeader),
-        .off_dt_strings = 0, // Will be filled later
-        .off_mem_rsvmap = @sizeOf(dtb.FdtHeader),
-        .version = dtb.VERSION,
-        .last_comp_version = 16,
-        .boot_cpuid_phys = 0,
-        .size_dt_strings = 0,
-        .size_dt_struct = 0,
-    };
+    // Write big-endian FDT header fields
+    try appendBeU32(allocator, &output, dtb.MAGIC);
+    try appendBeU32(allocator, &output, totalsize);
+    try appendBeU32(allocator, &output, off_dt_struct);
+    try appendBeU32(allocator, &output, off_dt_strings);
+    try appendBeU32(allocator, &output, off_mem_rsvmap);
+    try appendBeU32(allocator, &output, dtb.VERSION);
+    try appendBeU32(allocator, &output, 16); // last_comp_version
+    try appendBeU32(allocator, &output, 0); // boot_cpuid_phys
+    try appendBeU32(allocator, &output, size_dt_strings);
+    try appendBeU32(allocator, &output, size_dt_struct);
 
-    try output.appendSlice(allocator, std.mem.asBytes(&header));
+    // Pad header to 8-byte alignment for mem_rsvmap
+    while (output.items.len < off_mem_rsvmap) {
+        try output.append(allocator, 0);
+    }
 
-    // Write structure (simplified)
-    try serializeNode(allocator, &output, root);
+    // Write 16-byte zero memory reservation terminator
+    const zero_rsv: [@sizeOf(dtb.MemReserveEntry)]u8 = @splat(0);
+    try output.appendSlice(allocator, &zero_rsv);
+
+    // Write structure block and strings block
+    try output.appendSlice(allocator, struct_block.items);
+    try output.appendSlice(allocator, strings_block.items);
 
     return try output.toOwnedSlice(allocator);
 }
 
-fn serializeNode(allocator: std.mem.Allocator, output: *std.ArrayList(u8), node: *const dtb.Node) !void {
-    // Write begin_node token
-    const begin_token: u32 = @intFromEnum(dtb.Token.begin_node);
-    try output.appendSlice(allocator, std.mem.asBytes(&begin_token));
+fn serializeNode(
+    allocator: std.mem.Allocator,
+    struct_block: *std.ArrayList(u8),
+    strings_block: *std.ArrayList(u8),
+    node: *const dtb.Node,
+) !void {
+    // Write FDT_BEGIN_NODE token (big-endian)
+    try appendBeU32(allocator, struct_block, @intFromEnum(dtb.Token.begin_node));
 
-    // Write node name
-    try output.appendSlice(allocator, node.name);
-    try output.append(allocator, 0); // Null terminator
+    // Write node name (with @unit_address if present) and NUL terminator
+    try struct_block.appendSlice(allocator, node.name);
+    if (node.unit_address) |addr| {
+        try struct_block.append(allocator, '@');
+        try struct_block.appendSlice(allocator, addr);
+    }
+    try struct_block.append(allocator, 0);
 
     // Align to 4 bytes
-    while (output.items.len % 4 != 0) {
-        try output.append(allocator, 0);
+    while (struct_block.items.len % 4 != 0) {
+        try struct_block.append(allocator, 0);
     }
 
-    // Write properties
+    // Write properties (FDT_PROP | len | nameoff | value | pad)
     var prop_iter = node.properties.iterator();
     while (prop_iter.next()) |entry| {
         const prop = entry.value_ptr.*;
-        const prop_token: u32 = @intFromEnum(dtb.Token.prop);
-        try output.appendSlice(allocator, std.mem.asBytes(&prop_token));
+        const nameoff = try internString(allocator, strings_block, prop.name);
 
-        const len: u32 = @intCast(prop.value.len);
-        try output.appendSlice(allocator, std.mem.asBytes(&len));
+        try appendBeU32(allocator, struct_block, @intFromEnum(dtb.Token.prop));
+        try appendBeU32(allocator, struct_block, @intCast(prop.value.len));
+        try appendBeU32(allocator, struct_block, nameoff);
 
-        try output.appendSlice(allocator, prop.value);
+        try struct_block.appendSlice(allocator, prop.value);
 
-        while (output.items.len % 4 != 0) {
-            try output.append(allocator, 0);
+        while (struct_block.items.len % 4 != 0) {
+            try struct_block.append(allocator, 0);
         }
     }
 
     // Write child nodes
     for (node.children.items) |child| {
-        try serializeNode(allocator, output, child);
+        try serializeNode(allocator, struct_block, strings_block, child);
     }
 
-    // Write end_node token
-    const end_token: u32 = @intFromEnum(dtb.Token.end_node);
-    try output.appendSlice(allocator, std.mem.asBytes(&end_token));
+    // Write FDT_END_NODE token (big-endian)
+    try appendBeU32(allocator, struct_block, @intFromEnum(dtb.Token.end_node));
 }
 
 // Tests

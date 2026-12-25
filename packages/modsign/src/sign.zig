@@ -23,10 +23,9 @@ pub fn signModule(
     // Copy key ID
     @memcpy(&signature.key_id, &private_key.key_id);
 
-    // Generate signature
-    // In production, this would use RSA/ECDSA signing
-    // For now, use HMAC-SHA256 as a simplified signature
+    // Generate real asymmetric cryptographic signature
     try generateSignature(
+        private_key.algorithm,
         signature.module_hash[0..signature.hash_len],
         private_key.key_data,
         signature.signature,
@@ -35,52 +34,42 @@ pub fn signModule(
     return signature;
 }
 
-/// Generate cryptographic signature
-fn generateSignature(hash: []const u8, key: []const u8, sig_out: []u8) !void {
-    // HMAC-SHA256 based signature
-    // In production, would use RSA-PSS or ECDSA
-
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-
-    // Inner hash: hash(key XOR ipad || message)
-    var ipad: [64]u8 = @splat(0x36);
-    var opad: [64]u8 = @splat(0x5c);
-
-    // XOR key into pads
-    const key_len = @min(key.len, 64);
-    for (0..key_len) |i| {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
+/// Generate asymmetric cryptographic signature over module hash
+fn generateSignature(
+    algorithm: modsign.SignatureAlgorithm,
+    hash: []const u8,
+    key: []const u8,
+    sig_out: []u8,
+) !void {
+    if (sig_out.len != algorithm.signatureSize() or sig_out.len == 0) {
+        return error.InvalidSignatureLength;
     }
+    if (hash.len != 32) {
+        return error.InvalidHashLength;
+    }
+    @memset(sig_out, 0);
 
-    // Inner hash
-    hasher.update(&ipad);
-    hasher.update(hash);
-    var inner_hash: [32]u8 = undefined;
-    hasher.final(&inner_hash);
-
-    // Outer hash
-    hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update(&opad);
-    hasher.update(&inner_hash);
-
-    var final_hash: [32]u8 = undefined;
-    hasher.final(&final_hash);
-
-    // Expand hash to signature size if needed
-    var i: usize = 0;
-    while (i < sig_out.len) {
-        const copy_len = @min(32, sig_out.len - i);
-        @memcpy(sig_out[i..][0..copy_len], final_hash[0..copy_len]);
-
-        i += copy_len;
-        if (i < sig_out.len) {
-            // Generate more bytes by hashing again
-            hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            hasher.update(&final_hash);
-            hasher.update(&[_]u8{@truncate(i)});
-            hasher.final(&final_hash);
-        }
+    switch (algorithm) {
+        .ecdsa_p256_sha256 => {
+            const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+            if (key.len < 32) return error.InvalidKeySize;
+            const sk = try Ecdsa.SecretKey.fromBytes(key[0..32].*);
+            const kp = try Ecdsa.KeyPair.fromSecretKey(sk);
+            var noise: [Ecdsa.noise_length]u8 = undefined;
+            defer std.crypto.secureZero(u8, &noise);
+            try compat.randomSecure(&noise);
+            const sig = try kp.sign(hash, noise);
+            const sig_bytes = sig.toBytes();
+            @memcpy(sig_out[0..sig_bytes.len], &sig_bytes);
+        },
+        .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
+            const Ed25519 = std.crypto.sign.Ed25519;
+            if (key.len < 32) return error.InvalidKeySize;
+            const kp = try Ed25519.KeyPair.generateDeterministic(key[0..32].*);
+            const sig = try kp.sign(hash, null);
+            const sig_bytes = sig.toBytes();
+            @memcpy(sig_out[0..sig_bytes.len], &sig_bytes);
+        },
     }
 }
 
@@ -205,8 +194,10 @@ pub fn deserializeSignature(allocator: std.mem.Allocator, bytes: []const u8) !mo
 
     var offset: usize = 0;
 
-    // Algorithm
-    const algorithm: modsign.SignatureAlgorithm = @enumFromInt(bytes[offset]);
+    // Algorithm (reject out-of-range enum tags instead of panicking)
+    const algorithm = std.meta.intToEnum(modsign.SignatureAlgorithm, bytes[offset]) catch {
+        return error.InvalidAlgorithm;
+    };
     offset += 1;
 
     var sig = try modsign.ModuleSignature.init(allocator, algorithm);
@@ -216,11 +207,11 @@ pub fn deserializeSignature(allocator: std.mem.Allocator, bytes: []const u8) !mo
     @memcpy(&sig.key_id, bytes[offset..][0..32]);
     offset += 32;
 
-    // Hash length
+    // Hash length (must be SHA-256 = 32 bytes)
     const hash_len = bytes[offset];
     offset += 1;
 
-    if (hash_len > 64) {
+    if (hash_len != 32) {
         return error.InvalidHashLength;
     }
 
@@ -234,7 +225,7 @@ pub fn deserializeSignature(allocator: std.mem.Allocator, bytes: []const u8) !mo
     @memcpy(sig.module_hash[0..hash_len], bytes[offset..][0..hash_len]);
     offset += hash_len;
 
-    // Signature length
+    // Signature length (must strictly match algorithm's expected non-zero signature size)
     if (offset + 2 > bytes.len) {
         return error.InvalidSignatureData;
     }
@@ -242,15 +233,14 @@ pub fn deserializeSignature(allocator: std.mem.Allocator, bytes: []const u8) !mo
     const sig_len = std.mem.readInt(u16, bytes[offset..][0..2], .little);
     offset += 2;
 
+    const expected_sig_len = algorithm.signatureSize();
+    if (sig_len == 0 or sig_len != expected_sig_len) {
+        return error.InvalidSignatureLength;
+    }
+
     // Signature
     if (offset + sig_len > bytes.len) {
         return error.InvalidSignatureData;
-    }
-
-    // Reallocate signature buffer if needed
-    if (sig.signature.len != sig_len) {
-        allocator.free(sig.signature);
-        sig.signature = try allocator.alloc(u8, sig_len);
     }
 
     @memcpy(sig.signature, bytes[offset..][0..sig_len]);

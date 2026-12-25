@@ -319,12 +319,19 @@ pub const DeviceTree = struct {
         }
 
         var dt = try allocator.create(DeviceTree);
+        errdefer allocator.destroy(dt);
+
+        const root = try Node.init(allocator, "");
         dt.* = .{
             .header = header,
             .data = data,
-            .root = try Node.init(allocator, ""),
+            .root = root,
             .allocator = allocator,
         };
+        errdefer {
+            dt.root.deinit();
+            allocator.destroy(dt.root);
+        }
 
         try dt.parseStructure();
 
@@ -338,11 +345,27 @@ pub const DeviceTree = struct {
     }
 
     fn parseStructure(self: *DeviceTree) !void {
-        const struct_block = self.data[self.header.off_dt_struct..];
+        const struct_off: usize = self.header.off_dt_struct;
+        const struct_size: usize = self.header.size_dt_struct;
+        const strings_off: usize = self.header.off_dt_strings;
+        const strings_size: usize = self.header.size_dt_strings;
+
+        const struct_end = std.math.add(usize, struct_off, struct_size) catch return error.InvalidDeviceTree;
+        const strings_end = std.math.add(usize, strings_off, strings_size) catch return error.InvalidDeviceTree;
+        if (struct_end > self.header.totalsize or struct_end > self.data.len) {
+            return error.TruncatedDeviceTree;
+        }
+        if (strings_end > self.header.totalsize or strings_end > self.data.len) {
+            return error.TruncatedDeviceTree;
+        }
+
+        const struct_block = self.data[struct_off..struct_end];
+        const strings_block = self.data[strings_off..strings_end];
         var offset: usize = 0;
         var current_node = self.root;
 
-        while (offset < self.header.size_dt_struct) {
+        while (offset < struct_block.len) {
+            if (struct_block.len - offset < 4) return error.TruncatedDeviceTree;
             const token_val = std.mem.readInt(u32, struct_block[offset..][0..4], .big);
             offset += 4;
 
@@ -356,14 +379,20 @@ pub const DeviceTree = struct {
                         return error.InvalidNodeName;
 
                     const name = struct_block[name_start..name_end];
-                    offset = name_end + 1;
+                    const after_nul = name_end + 1;
 
-                    // Align to 4-byte boundary
-                    offset = std.mem.alignForward(usize, offset, 4);
+                    // Align to 4-byte boundary safely
+                    const aligned = std.mem.alignForward(usize, after_nul, 4);
+                    if (aligned > struct_block.len) return error.TruncatedDeviceTree;
+                    offset = aligned;
 
                     // Create new node
                     if (name.len > 0) {
                         const new_node = try Node.init(self.allocator, name);
+                        errdefer {
+                            new_node.deinit();
+                            self.allocator.destroy(new_node);
+                        }
                         try current_node.addChild(new_node);
                         current_node = new_node;
                     }
@@ -375,24 +404,27 @@ pub const DeviceTree = struct {
                 },
                 .prop => {
                     // Read property length and name offset
-                    const len = std.mem.readInt(u32, struct_block[offset..][0..4], .big);
+                    if (struct_block.len - offset < 8) return error.TruncatedDeviceTree;
+                    const len: usize = std.mem.readInt(u32, struct_block[offset..][0..4], .big);
                     offset += 4;
-                    const nameoff = std.mem.readInt(u32, struct_block[offset..][0..4], .big);
+                    const nameoff: usize = std.mem.readInt(u32, struct_block[offset..][0..4], .big);
                     offset += 4;
 
-                    // Read property name from strings block
-                    const strings_block = self.data[self.header.off_dt_strings..];
-                    const name_start = nameoff;
-                    const name_end = std.mem.indexOfScalarPos(u8, strings_block, name_start, 0) orelse
+                    // Read property name from bounded strings block
+                    if (nameoff >= strings_block.len) return error.InvalidPropertyName;
+                    const name_end = std.mem.indexOfScalarPos(u8, strings_block, nameoff, 0) orelse
                         return error.InvalidPropertyName;
-                    const prop_name = strings_block[name_start..name_end];
+                    const prop_name = strings_block[nameoff..name_end];
 
-                    // Read property value
-                    const value = struct_block[offset .. offset + len];
-                    offset += len;
+                    // Read property value with checked bounds
+                    const val_end = std.math.add(usize, offset, len) catch return error.TruncatedDeviceTree;
+                    if (val_end > struct_block.len) return error.TruncatedDeviceTree;
+                    const value = struct_block[offset..val_end];
 
-                    // Align to 4-byte boundary
-                    offset = std.mem.alignForward(usize, offset, 4);
+                    // Align to 4-byte boundary safely
+                    const aligned = std.mem.alignForward(usize, val_end, 4);
+                    if (aligned > struct_block.len) return error.TruncatedDeviceTree;
+                    offset = aligned;
 
                     // Add property to current node
                     try current_node.addProperty(prop_name, value);

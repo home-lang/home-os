@@ -68,21 +68,21 @@ pub const ConfigParser = struct {
                 if (name_end <= name_start + 1) continue;
 
                 const name = trimmed[name_start + 1 .. name_end];
-                current_entry = bootloader.BootEntry.init(name);
+                current_entry = try bootloader.BootEntry.init(name);
             } else if (std.mem.startsWith(u8, trimmed, "kernel")) {
                 if (current_entry) |*entry| {
                     const path = std.mem.trim(u8, trimmed[6..], " \t=");
-                    entry.setKernelPath(path);
+                    try entry.setKernelPath(path);
                 }
             } else if (std.mem.startsWith(u8, trimmed, "initrd")) {
                 if (current_entry) |*entry| {
                     const path = std.mem.trim(u8, trimmed[6..], " \t=");
-                    entry.setInitrdPath(path);
+                    try entry.setInitrdPath(path);
                 }
             } else if (std.mem.startsWith(u8, trimmed, "options")) {
                 if (current_entry) |*entry| {
                     const options = std.mem.trim(u8, trimmed[7..], " \t=");
-                    entry.setCmdline(options);
+                    try entry.setCmdline(options);
                 }
             }
         }
@@ -130,7 +130,7 @@ pub const ConfigParser = struct {
                 const name_end = std.mem.indexOfPos(u8, trimmed, name_start + 1, &[_]u8{quote_char}) orelse continue;
 
                 const name = trimmed[name_start + 1 .. name_end];
-                current_entry = bootloader.BootEntry.init(name);
+                current_entry = try bootloader.BootEntry.init(name);
                 in_menuentry = true;
             }
             // Parse linux kernel
@@ -141,7 +141,7 @@ pub const ConfigParser = struct {
                     var parts = std.mem.tokenizeAny(u8, trimmed[linux_pos + 5 ..], " \t");
 
                     if (parts.next()) |kernel_path| {
-                        entry.setKernelPath(kernel_path);
+                        try entry.setKernelPath(kernel_path);
 
                         // Collect remaining as command line options
                         var cmdline_buf: [512]u8 = undefined;
@@ -159,7 +159,7 @@ pub const ConfigParser = struct {
                         }
 
                         if (cmdline_len > 0) {
-                            entry.setCmdline(cmdline_buf[0..cmdline_len]);
+                            try entry.setCmdline(cmdline_buf[0..cmdline_len]);
                         }
                     }
                 }
@@ -170,7 +170,7 @@ pub const ConfigParser = struct {
                 if (current_entry) |*entry| {
                     var parts = std.mem.tokenizeAny(u8, trimmed[initrd_pos + 6 ..], " \t");
                     if (parts.next()) |initrd_path| {
-                        entry.setInitrdPath(initrd_path);
+                        try entry.setInitrdPath(initrd_path);
                     }
                 }
             }
@@ -216,27 +216,27 @@ pub const ConfigParser = struct {
                 }
 
                 const title = std.mem.trim(u8, trimmed[5..], " \t");
-                current_entry = bootloader.BootEntry.init(title);
+                current_entry = try bootloader.BootEntry.init(title);
             }
             // Parse linux kernel
             else if (std.mem.startsWith(u8, trimmed, "linux")) {
                 if (current_entry) |*entry| {
                     const path = std.mem.trim(u8, trimmed[5..], " \t");
-                    entry.setKernelPath(path);
+                    try entry.setKernelPath(path);
                 }
             }
             // Parse initrd
             else if (std.mem.startsWith(u8, trimmed, "initrd")) {
                 if (current_entry) |*entry| {
                     const path = std.mem.trim(u8, trimmed[6..], " \t");
-                    entry.setInitrdPath(path);
+                    try entry.setInitrdPath(path);
                 }
             }
             // Parse options
             else if (std.mem.startsWith(u8, trimmed, "options")) {
                 if (current_entry) |*entry| {
                     const options = std.mem.trim(u8, trimmed[7..], " \t");
-                    entry.setCmdline(options);
+                    try entry.setCmdline(options);
                 }
             }
         }
@@ -404,10 +404,10 @@ test "serialize config" {
     config.timeout_seconds = 5;
     config.default_entry = 0;
 
-    var entry = bootloader.BootEntry.init("Test OS");
-    entry.setKernelPath("/boot/kernel");
-    entry.setInitrdPath("/boot/initrd");
-    entry.setCmdline("root=/dev/sda1");
+    var entry = try bootloader.BootEntry.init("Test OS");
+    try entry.setKernelPath("/boot/kernel");
+    try entry.setInitrdPath("/boot/initrd");
+    try entry.setCmdline("root=/dev/sda1");
 
     try config.addEntry(entry);
 

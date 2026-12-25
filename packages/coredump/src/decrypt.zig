@@ -35,11 +35,13 @@ pub fn loadDump(allocator: std.mem.Allocator, path: []const u8) !encrypt.Encrypt
         return error.UnsupportedVersion;
     }
 
-    // Read algorithm
+    // Read algorithm (reject invalid enum tags instead of panicking)
     var algorithm_byte: [1]u8 = undefined;
     try readExactAt(file, io, &algorithm_byte, offset);
     offset += algorithm_byte.len;
-    const algorithm: coredump.EncryptionAlgorithm = @enumFromInt(algorithm_byte[0]);
+    const algorithm = std.meta.intToEnum(coredump.EncryptionAlgorithm, algorithm_byte[0]) catch {
+        return error.InvalidAlgorithm;
+    };
 
     // Read key ID
     var key_id: [16]u8 = undefined;
@@ -56,14 +58,14 @@ pub fn loadDump(allocator: std.mem.Allocator, path: []const u8) !encrypt.Encrypt
     try readExactAt(file, io, &auth_tag, offset);
     offset += auth_tag.len;
 
-    // Read metadata
-    var metadata: coredump.DumpMetadata = undefined;
-    const metadata_bytes = std.mem.asBytes(&metadata);
-    try readExactAt(file, io, metadata_bytes, offset);
+    // Read metadata using explicit wire format and validate fields
+    var metadata_bytes: [coredump.DumpMetadata.WIRE_SIZE]u8 = undefined;
+    try readExactAt(file, io, &metadata_bytes, offset);
     offset += metadata_bytes.len;
-
-    // Update algorithm from file
-    metadata.algorithm = algorithm;
+    const metadata = try coredump.DumpMetadata.deserialize(&metadata_bytes);
+    if (metadata.algorithm != algorithm) {
+        return error.InvalidMetadata;
+    }
 
     // Read data length
     var encoded_u64: [8]u8 = undefined;
@@ -105,6 +107,8 @@ pub fn decryptDump(
     const plaintext = try allocator.alloc(u8, encrypted.encrypted_data.len);
     errdefer allocator.free(plaintext);
 
+    const aad = encrypted.metadata.serialize();
+
     // Decrypt based on algorithm
     switch (key.algorithm) {
         .aes_256_gcm => {
@@ -112,7 +116,7 @@ pub fn decryptDump(
                 plaintext,
                 encrypted.encrypted_data,
                 encrypted.auth_tag,
-                &std.mem.toBytes(encrypted.metadata),
+                &aad,
                 encrypted.nonce,
                 key.key_data[0..32].*,
             );
@@ -122,7 +126,7 @@ pub fn decryptDump(
                 plaintext,
                 encrypted.encrypted_data,
                 encrypted.auth_tag,
-                &std.mem.toBytes(encrypted.metadata),
+                &aad,
                 encrypted.nonce,
                 key.key_data[0..32].*,
             );
@@ -221,14 +225,13 @@ pub fn extractMetadata(path: []const u8) !coredump.DumpMetadata {
         return error.InvalidDumpFile;
     }
 
-    // Read metadata
-    var metadata: coredump.DumpMetadata = undefined;
+    // Read metadata using explicit wire format
+    var metadata_bytes: [coredump.DumpMetadata.WIRE_SIZE]u8 = undefined;
     const metadata_offset = 8 + 2 + 1 + 16 + 12 + 16;
-    const metadata_bytes = std.mem.asBytes(&metadata);
-    if (try file.readPositionalAll(io, metadata_bytes, metadata_offset) != metadata_bytes.len)
+    if (try file.readPositionalAll(io, &metadata_bytes, metadata_offset) != metadata_bytes.len)
         return error.UnexpectedEof;
 
-    return metadata;
+    return try coredump.DumpMetadata.deserialize(&metadata_bytes);
 }
 
 test "encrypt and decrypt roundtrip" {

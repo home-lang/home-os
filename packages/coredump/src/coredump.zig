@@ -69,28 +69,104 @@ pub const DumpMetadata = struct {
     /// Group ID
     gid: u32,
 
+    pub const WIRE_SIZE: usize = 4 + 256 + 4 + 4 + 8 + 1 + 4 + 4;
+
     pub fn init(pid: u32, process_name: []const u8, signal: u32) !DumpMetadata {
         if (process_name.len > 255) {
             return error.ProcessNameTooLong;
         }
 
-        var metadata: DumpMetadata = undefined;
-        metadata.pid = pid;
-        metadata.process_name = @splat(0);
-        metadata.process_name_len = process_name.len;
-        metadata.signal = signal;
-        metadata.timestamp = getUnixTimestamp();
-        metadata.algorithm = .aes_256_gcm;
-        metadata.uid = 0;
-        metadata.gid = 0;
+        var metadata = DumpMetadata{
+            .pid = pid,
+            .process_name = @splat(0),
+            .process_name_len = process_name.len,
+            .signal = signal,
+            .timestamp = getUnixTimestamp(),
+            .algorithm = .aes_256_gcm,
+            .uid = 0,
+            .gid = 0,
+        };
 
         @memcpy(metadata.process_name[0..process_name.len], process_name);
 
         return metadata;
     }
 
+    pub fn serialize(self: *const DumpMetadata) [WIRE_SIZE]u8 {
+        var out: [WIRE_SIZE]u8 = @splat(0);
+        var off: usize = 0;
+
+        std.mem.writeInt(u32, out[off..][0..4], self.pid, .little);
+        off += 4;
+
+        const name_len = @min(self.process_name_len, 255);
+        @memcpy(out[off..][0..name_len], self.process_name[0..name_len]);
+        off += 256;
+
+        std.mem.writeInt(u32, out[off..][0..4], @intCast(name_len), .little);
+        off += 4;
+
+        std.mem.writeInt(u32, out[off..][0..4], self.signal, .little);
+        off += 4;
+
+        std.mem.writeInt(i64, out[off..][0..8], self.timestamp, .little);
+        off += 8;
+
+        out[off] = @intFromEnum(self.algorithm);
+        off += 1;
+
+        std.mem.writeInt(u32, out[off..][0..4], self.uid, .little);
+        off += 4;
+
+        std.mem.writeInt(u32, out[off..][0..4], self.gid, .little);
+        return out;
+    }
+
+    pub fn deserialize(bytes: *const [WIRE_SIZE]u8) !DumpMetadata {
+        var off: usize = 0;
+
+        const pid = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        off += 4;
+
+        var process_name: [256]u8 = @splat(0);
+        @memcpy(&process_name, bytes[off..][0..256]);
+        off += 256;
+
+        const name_len = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        off += 4;
+        if (name_len > 255) return error.InvalidMetadata;
+
+        const signal = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        off += 4;
+
+        const timestamp = std.mem.readInt(i64, bytes[off..][0..8], .little);
+        off += 8;
+
+        const algorithm = std.meta.intToEnum(EncryptionAlgorithm, bytes[off]) catch {
+            return error.InvalidAlgorithm;
+        };
+        off += 1;
+
+        const uid = std.mem.readInt(u32, bytes[off..][0..4], .little);
+        off += 4;
+
+        const gid = std.mem.readInt(u32, bytes[off..][0..4], .little);
+
+        return DumpMetadata{
+            .pid = pid,
+            .process_name = process_name,
+            .process_name_len = name_len,
+            .signal = signal,
+            .timestamp = timestamp,
+            .algorithm = algorithm,
+            .uid = uid,
+            .gid = gid,
+        };
+    }
+
     pub fn getProcessName(self: *const DumpMetadata) []const u8 {
-        return self.process_name[0..self.process_name_len];
+        const len = @min(self.process_name_len, self.process_name.len);
+        return self.process_name[0..len];
     }
 
     pub fn format(

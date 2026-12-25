@@ -40,6 +40,11 @@ pub fn encryptDump(
 
     var auth_tag: [16]u8 = undefined;
 
+    // Bind key algorithm into metadata before deterministic wire serialization (AAD)
+    var bound_metadata = metadata;
+    bound_metadata.algorithm = key.algorithm;
+    const aad = bound_metadata.serialize();
+
     // Encrypt based on algorithm
     switch (key.algorithm) {
         .aes_256_gcm => {
@@ -47,7 +52,7 @@ pub fn encryptDump(
                 encrypted_data,
                 &auth_tag,
                 dump_data,
-                &std.mem.toBytes(metadata),
+                &aad,
                 nonce,
                 key.key_data[0..32].*,
             );
@@ -57,7 +62,7 @@ pub fn encryptDump(
                 encrypted_data,
                 &auth_tag,
                 dump_data,
-                &std.mem.toBytes(metadata),
+                &aad,
                 nonce,
                 key.key_data[0..32].*,
             );
@@ -65,7 +70,7 @@ pub fn encryptDump(
     }
 
     return .{
-        .metadata = metadata,
+        .metadata = bound_metadata,
         .key_id = key.key_id,
         .nonce = nonce,
         .encrypted_data = encrypted_data,
@@ -104,8 +109,9 @@ pub fn saveDump(dump: *const EncryptedDump, path: []const u8) !void {
     // Auth tag
     try file.writeStreamingAll(io, &dump.auth_tag);
 
-    // Metadata
-    try file.writeStreamingAll(io, &std.mem.toBytes(dump.metadata));
+    // Metadata (explicit little-endian wire format, no stack padding leakage)
+    const serialized_meta = dump.metadata.serialize();
+    try file.writeStreamingAll(io, &serialized_meta);
 
     // Data length
     var encoded_u64: [8]u8 = undefined;
@@ -149,8 +155,8 @@ fn compress(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
             count += 1;
         }
 
-        if (count > 3) {
-            // Emit run
+        if (count > 3 or byte == 0xFF) {
+            // Always escape 0xFF marker bytes so literal 0xFF never corrupts decompression
             try compressed.append(allocator, 0xFF); // Marker
             try compressed.append(allocator, @truncate(count));
             try compressed.append(allocator, byte);
@@ -175,27 +181,36 @@ pub fn redactSensitive(allocator: std.mem.Allocator, dump_data: []const u8) ![]u
     // - API keys (api_key=, token=)
     // - Credit cards (16 digits)
 
+    const prefixes = [_][]const u8{
+        "password=",
+        "pwd=",
+        "api_key=",
+        "token=",
+    };
+
     var i: usize = 0;
-    while (i < redacted.len) : (i += 1) {
-        // Look for "password=" or "pwd="
-        if (i + 9 < redacted.len) {
-            if (std.mem.eql(u8, redacted[i..][0..9], "password=") or
-                std.mem.eql(u8, redacted[i..][0..4], "pwd="))
-            {
-                // Redact next 32 bytes
-                const end = @min(i + 9 + 32, redacted.len);
-                @memset(redacted[i + 9 .. end], 'X');
+    while (i < redacted.len) {
+        var matched_len: usize = 0;
+        for (prefixes) |prefix| {
+            if (i + prefix.len <= redacted.len and std.mem.eql(u8, redacted[i..][0..prefix.len], prefix)) {
+                matched_len = prefix.len;
+                break;
             }
         }
-
-        // Look for "api_key=" or "token="
-        if (i + 8 < redacted.len) {
-            if (std.mem.eql(u8, redacted[i..][0..8], "api_key=") or
-                std.mem.eql(u8, redacted[i..][0..6], "token="))
-            {
-                const end = @min(i + 8 + 32, redacted.len);
-                @memset(redacted[i + 8 .. end], 'X');
+        if (matched_len > 0) {
+            const val_start = i + matched_len;
+            var val_end = val_start;
+            while (val_end < redacted.len and val_end - val_start < 64) {
+                const c = redacted[val_end];
+                if (c == '&' or c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '"' or c == '\'' or c == 0) {
+                    break;
+                }
+                val_end += 1;
             }
+            @memset(redacted[val_start..val_end], 'X');
+            i = val_end;
+        } else {
+            i += 1;
         }
     }
 

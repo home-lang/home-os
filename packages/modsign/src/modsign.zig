@@ -15,12 +15,14 @@ pub const SignatureAlgorithm = enum(u8) {
     rsa_2048_sha256 = 0,
     rsa_4096_sha256 = 1,
     ecdsa_p256_sha256 = 2,
+    ed25519 = 3,
 
     pub fn name(self: SignatureAlgorithm) []const u8 {
         return switch (self) {
             .rsa_2048_sha256 => "RSA-2048-SHA256",
             .rsa_4096_sha256 => "RSA-4096-SHA256",
             .ecdsa_p256_sha256 => "ECDSA-P256-SHA256",
+            .ed25519 => "ED25519",
         };
     }
 
@@ -29,6 +31,16 @@ pub const SignatureAlgorithm = enum(u8) {
             .rsa_2048_sha256 => 2048 / 8,
             .rsa_4096_sha256 => 4096 / 8,
             .ecdsa_p256_sha256 => 32,
+            .ed25519 => 32,
+        };
+    }
+
+    pub fn publicKeySize(self: SignatureAlgorithm) usize {
+        return switch (self) {
+            .rsa_2048_sha256 => 2048 / 8,
+            .rsa_4096_sha256 => 4096 / 8,
+            .ecdsa_p256_sha256 => 33, // Compressed SEC1 P-256 point
+            .ed25519 => 32,
         };
     }
 
@@ -41,11 +53,22 @@ pub const SignatureAlgorithm = enum(u8) {
         };
     }
 
+    pub fn fromPublicKeySize(size: usize) ?SignatureAlgorithm {
+        return switch (size) {
+            2048 / 8 => .rsa_2048_sha256,
+            4096 / 8 => .rsa_4096_sha256,
+            33 => .ecdsa_p256_sha256,
+            32 => .ed25519,
+            else => null,
+        };
+    }
+
     pub fn signatureSize(self: SignatureAlgorithm) usize {
         return switch (self) {
             .rsa_2048_sha256 => 256,
             .rsa_4096_sha256 => 512,
             .ecdsa_p256_sha256 => 64,
+            .ed25519 => 64,
         };
     }
 };

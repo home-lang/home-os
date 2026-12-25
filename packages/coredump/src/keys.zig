@@ -69,9 +69,13 @@ pub const EncryptionKey = struct {
         const file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = private_permissions });
         defer file.close(io);
 
-        // Derive key from password
+        // Generate per-file random 16-byte salt and derive key via PBKDF2-HMAC-SHA256
+        var salt: [16]u8 = undefined;
+        try compat.randomSecure(&salt);
+
         var derived_key: [32]u8 = undefined;
-        try deriveKeyFromPassword(password, &derived_key);
+        defer std.crypto.secureZero(u8, &derived_key);
+        try deriveKeyFromPassword(password, &salt, &derived_key);
 
         // Encrypt key data
         var nonce: [12]u8 = undefined;
@@ -83,8 +87,9 @@ pub const EncryptionKey = struct {
 
         try encryptData(self.key_data, encrypted, &derived_key, &nonce);
 
-        // Write header
-        try file.writeStreamingAll(io, "HOMEKEY\x00");
+        // Write header (v2 includes per-file 16-byte salt)
+        try file.writeStreamingAll(io, "HOMEKEY2");
+        try file.writeStreamingAll(io, &salt);
         try file.writeStreamingAll(io, &.{@intFromEnum(self.algorithm)});
         try file.writeStreamingAll(io, &self.key_id);
         var encoded_int: [8]u8 = undefined;
@@ -104,12 +109,16 @@ pub const EncryptionKey = struct {
 
         // Read and verify header
         const magic = try reader.takeArray(8);
-
-        if (!std.mem.eql(u8, magic, "HOMEKEY\x00")) {
+        if (!std.mem.eql(u8, magic, "HOMEKEY2")) {
             return error.InvalidKeyFile;
         }
 
-        const algorithm: coredump.EncryptionAlgorithm = @enumFromInt(try reader.takeByte());
+        var salt: [16]u8 = undefined;
+        try reader.readSliceAll(&salt);
+
+        const algorithm = std.meta.intToEnum(coredump.EncryptionAlgorithm, try reader.takeByte()) catch {
+            return error.InvalidAlgorithm;
+        };
 
         var key_id: [16]u8 = undefined;
         try reader.readSliceAll(&key_id);
@@ -128,9 +137,10 @@ pub const EncryptionKey = struct {
 
         try reader.readSliceAll(encrypted);
 
-        // Derive decryption key
+        // Derive decryption key with per-file salt
         var derived_key: [32]u8 = undefined;
-        try deriveKeyFromPassword(password, &derived_key);
+        defer std.crypto.secureZero(u8, &derived_key);
+        try deriveKeyFromPassword(password, &salt, &derived_key);
 
         // Decrypt key data
         const key_data = try allocator.alloc(u8, key_size);
@@ -149,19 +159,16 @@ pub const EncryptionKey = struct {
     }
 };
 
-/// Derive key from password using PBKDF2
-fn deriveKeyFromPassword(password: []const u8, key_out: *[32]u8) !void {
-    const salt = "home_coredump_v1"; // In production, use random salt per file
-    const iterations = 100000;
-
-    // Simplified key derivation (production would use proper PBKDF2)
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    var i: usize = 0;
-    while (i < iterations) : (i += 1) {
-        hasher.update(password);
-        hasher.update(salt);
-    }
-    hasher.final(key_out);
+/// Derive key from password using PBKDF2-HMAC-SHA256 with a per-file random salt
+fn deriveKeyFromPassword(password: []const u8, salt: []const u8, key_out: *[32]u8) !void {
+    const iterations: u32 = 100_000;
+    try std.crypto.pwhash.pbkdf2(
+        key_out,
+        password,
+        salt,
+        iterations,
+        std.crypto.auth.hmac.sha2.HmacSha256,
+    );
 }
 
 /// Encrypt data using ChaCha20-Poly1305

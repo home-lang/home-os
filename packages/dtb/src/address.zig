@@ -11,13 +11,14 @@ pub const AddressRange = struct {
     size: u64,
 
     pub fn contains(self: AddressRange, addr: u64) bool {
-        return addr >= self.child_address and addr < self.child_address + self.size;
+        if (addr < self.child_address) return false;
+        return (addr - self.child_address) < self.size;
     }
 
     pub fn translate(self: AddressRange, addr: u64) ?u64 {
         if (!self.contains(addr)) return null;
         const offset = addr - self.child_address;
-        return self.parent_address + offset;
+        return std.math.add(u64, self.parent_address, offset) catch null;
     }
 };
 
@@ -30,10 +31,13 @@ pub fn parseReg(node: *const dtb.Node, allocator: std.mem.Allocator) ![]AddressR
     const address_cells = parent.getAddressCells();
     const size_cells = parent.getSizeCells();
 
-    const cell_size = 4; // Each cell is 4 bytes
-    const entry_size = (address_cells + size_cells) * cell_size;
+    if (address_cells == 0 or address_cells > 2 or size_cells > 2) {
+        return error.InvalidCellCount;
+    }
 
-    if (reg_prop.value.len % entry_size != 0) {
+    const cell_size: usize = 4; // Each cell is 4 bytes
+    const entry_size: usize = (@as(usize, address_cells) + @as(usize, size_cells)) * cell_size;
+    if (entry_size == 0 or reg_prop.value.len % entry_size != 0) {
         return error.InvalidRegSize;
     }
 
@@ -71,18 +75,26 @@ pub fn parseRanges(node: *const dtb.Node, allocator: std.mem.Allocator) ![]Addre
     const ranges_prop = node.getProperty("ranges") orelse return error.NoRangesProperty;
 
     const child_address_cells = node.getAddressCells();
-    const address_cells = node.getAddressCells(); // Parent address cells
+    // Per Devicetree Spec v0.4 §2.3.8, parent-bus-address uses the parent node's #address-cells
+    const parent_address_cells = if (node.parent) |p| p.getAddressCells() else 2;
     const size_cells = node.getSizeCells();
 
-    const cell_size = 4;
-    const entry_size = (child_address_cells + address_cells + size_cells) * cell_size;
+    if (child_address_cells == 0 or child_address_cells > 2 or
+        parent_address_cells == 0 or parent_address_cells > 2 or
+        size_cells == 0 or size_cells > 2)
+    {
+        return error.InvalidCellCount;
+    }
+
+    const cell_size: usize = 4;
+    const entry_size: usize = (@as(usize, child_address_cells) + @as(usize, parent_address_cells) + @as(usize, size_cells)) * cell_size;
 
     // Empty ranges means 1:1 mapping
     if (ranges_prop.value.len == 0) {
-        return &[_]AddressRange{};
+        return try allocator.alloc(AddressRange, 0);
     }
 
-    if (ranges_prop.value.len % entry_size != 0) {
+    if (entry_size == 0 or ranges_prop.value.len % entry_size != 0) {
         return error.InvalidRangesSize;
     }
 
@@ -100,7 +112,7 @@ pub fn parseRanges(node: *const dtb.Node, allocator: std.mem.Allocator) ![]Addre
 
         // Read parent address
         var parent_addr: u64 = 0;
-        for (0..address_cells) |_| {
+        for (0..parent_address_cells) |_| {
             parent_addr = (parent_addr << 32) | std.mem.readInt(u32, ranges_prop.value[offset..][0..4], .big);
             offset += 4;
         }
@@ -214,16 +226,26 @@ pub fn parseInterrupts(node: *const dtb.Node, allocator: std.mem.Allocator) ![]I
     // Get #interrupt-cells from parent
     const int_cells_prop = int_parent.getProperty("#interrupt-cells") orelse return error.NoInterruptCells;
     const int_cells = int_cells_prop.asU32() orelse return error.InvalidInterruptCells;
+    if (int_cells == 0) {
+        return error.InvalidInterruptCells;
+    }
 
-    const cell_size = 4;
-    const entry_size = int_cells * cell_size;
+    const cell_size: usize = 4;
+    const entry_size = std.math.mul(usize, @as(usize, int_cells), cell_size) catch return error.InvalidInterruptCells;
 
-    if (interrupts_prop.value.len % entry_size != 0) {
+    if (entry_size == 0 or interrupts_prop.value.len % entry_size != 0) {
         return error.InvalidInterruptsSize;
     }
 
     const num_interrupts = interrupts_prop.value.len / entry_size;
     var interrupts = try allocator.alloc(InterruptSpecifier, num_interrupts);
+    var initialized: usize = 0;
+    errdefer {
+        for (interrupts[0..initialized]) |*spec| {
+            spec.deinit(allocator);
+        }
+        allocator.free(interrupts);
+    }
 
     var offset: usize = 0;
     for (0..num_interrupts) |i| {
@@ -238,6 +260,7 @@ pub fn parseInterrupts(node: *const dtb.Node, allocator: std.mem.Allocator) ![]I
             .interrupt_controller = int_parent,
             .cells = cells,
         };
+        initialized += 1;
     }
 
     return interrupts;
