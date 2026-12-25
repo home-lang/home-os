@@ -24,6 +24,18 @@ if [ -z "$HOME_COMPILER" ]; then
 fi
 [ -x "$HOME_COMPILER" ] || { echo "error: home compiler not found (set HOME_COMPILER)" >&2; exit 2; }
 
+ZIG="${ZIG:-}"
+if [ -z "$ZIG" ]; then
+    if command -v zig >/dev/null 2>&1; then
+        ZIG="zig"
+    else
+        for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
+            [ -z "$root" ] && continue
+            if [ -x "$root/pantry/.bin/zig" ]; then ZIG="$root/pantry/.bin/zig"; break; fi
+        done
+    fi
+fi
+
 cd "$REPO_ROOT"
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
@@ -35,9 +47,13 @@ failed=""
 while IFS= read -r rel; do
     [ -z "$rel" ] && continue
     total=$((total + 1))
-    if "$HOME_COMPILER" build "$rel" --kernel -o "$tmpdir/out.s" >"$tmpdir/out.log" 2>&1 &&
+    check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1 || true)"
+    check_errs="$(printf '%s\n' "$check_out" | grep -cE '^error:|^[^[:space:]].*:[0-9]+:[0-9]+: error:' || true)"
+    if [ "${check_errs:-0}" -eq 0 ] &&
+       "$HOME_COMPILER" build "$rel" --kernel -o "$tmpdir/out.s" >"$tmpdir/out.log" 2>&1 &&
        [ -s "$tmpdir/out.s" ] &&
-       ! grep -qE '# (ERROR|unsupported)' "$tmpdir/out.s"; then
+       ! grep -qE '# (ERROR|unsupported)' "$tmpdir/out.s" &&
+       { [ -z "$ZIG" ] || "$ZIG" cc -c -x assembler -target x86_64-freestanding "$tmpdir/out.s" -o "$tmpdir/out.o" >"$tmpdir/as.log" 2>&1; }; then
         ok=$((ok + 1))
         [ "$LIST" = 1 ] && echo "PASS $rel"
     else

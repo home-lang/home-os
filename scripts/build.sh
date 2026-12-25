@@ -264,6 +264,11 @@ cmd_mvk() {
     log_info "[1/2] Compiling $MVK_ENTRY -> x86-64 assembly..."
     "$HOME_COMPILER" build "$MVK_ENTRY" --kernel -o "$BUILD_DIR/mvk.s"
     require_file "$BUILD_DIR/mvk.s"
+    if grep -qE '# (ERROR|unsupported)' "$BUILD_DIR/mvk.s"; then
+        log_error "Home compiler emitted unlowered markers in $BUILD_DIR/mvk.s:"
+        grep -m5 -E '# (ERROR|unsupported)' "$BUILD_DIR/mvk.s" >&2
+        exit 1
+    fi
 
     log_info "[2/2] Assembling + linking multiboot2 ELF..."
     cd "$KERNEL_DIR"
@@ -360,9 +365,13 @@ cmd_home_zig() {
 
     log_info "Step 1: Compiling kernel_simple.home with Home compiler..."
     "$HOME_COMPILER" build src/kernel_simple.home --kernel -o "$BUILD_DIR/kernel_main.s"
+    if grep -qE '# (ERROR|unsupported)' "$BUILD_DIR/kernel_main.s"; then
+        log_error "Home compiler emitted unlowered markers in $BUILD_DIR/kernel_main.s"
+        exit 1
+    fi
 
     log_info "Step 2: Assembling + linking with Zig..."
-    zig build-exe \
+    "$ZIG" build-exe \
         src/boot.s \
         "$BUILD_DIR/kernel_main.s" \
         -target x86_64-freestanding \
@@ -436,6 +445,10 @@ cmd_standalone() {
 
     log_info "Step 1: Compiling $kernel_entry with Home compiler..."
     "$HOME_COMPILER" build "$kernel_entry" --kernel -o "$BUILD_DIR/kernel_main.s"
+    if grep -qE '# (ERROR|unsupported)' "$BUILD_DIR/kernel_main.s"; then
+        log_error "Home compiler emitted unlowered markers in $BUILD_DIR/kernel_main.s"
+        exit 1
+    fi
     log_success "Home compilation complete"
 
     echo "Generated assembly (first 50 lines):"
@@ -444,7 +457,7 @@ cmd_standalone() {
     echo ""
 
     log_info "Step 2: Assembling + linking with Zig..."
-    zig build-exe \
+    "$ZIG" build-exe \
         src/boot.s \
         "$BUILD_DIR/kernel_main.s" \
         -target x86_64-freestanding \
@@ -1850,46 +1863,18 @@ EOF
     }
 
     unified_build_arm64() {
-        log_info "Building for ARM64..."
-        local target_dir
-        target_dir=$(unified_prep_dir)
-        cd "$KERNEL_DIR"
-
-        local opt_flag="-O Debug"
-        [ "$optimize" = "Release" ] && opt_flag="-O ReleaseSmall"
-
-        if [ -f "$HOME_REPO/packages/kernel/src/arm64/boot.s" ]; then
-            cp "$HOME_REPO/packages/kernel/src/arm64/boot.s" "$target_dir/boot.s"
-        fi
-
-        log_info "ARM64 kernel build configured"
-        log_success "Target directory: $target_dir"
+        log_error "unified arm64 build is not implemented; use './scripts/boot-gate-aarch64.sh' or './scripts/build.sh rpi5 --profile=serial'."
+        exit 1
     }
 
     unified_build_rpi3() {
-        log_info "Building for Raspberry Pi 3..."
-        target="rpi3"
-        unified_build_arm64
-        local target_dir="$unified_build_dir/$target"
-        log_info "Configuring for BCM2837 (Cortex-A53)"
-        {
-            echo "kernel=home-kernel.img"
-            echo "arm_64bit=1"
-            echo "core_freq=250"
-        } > "$target_dir/config.txt"
+        log_error "unified rpi3 build is not implemented; use './scripts/build.sh pi3-minimal'."
+        exit 1
     }
 
     unified_build_rpi4() {
-        log_info "Building for Raspberry Pi 4..."
-        target="rpi4"
-        unified_build_arm64
-        local target_dir="$unified_build_dir/$target"
-        log_info "Configuring for BCM2711 (Cortex-A72)"
-        {
-            echo "kernel=home-kernel.img"
-            echo "arm_64bit=1"
-            echo "enable_uart=1"
-        } > "$target_dir/config.txt"
+        log_error "unified rpi4 build is not implemented; use './scripts/build.sh rpi5 --profile=serial' for supported Pi bring-up."
+        exit 1
     }
 
     unified_build_rpi5() {

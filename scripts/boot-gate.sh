@@ -110,11 +110,17 @@ MONITOR_PORT=$(( 24000 + ($$ % 1000) ))
 
 workdir="$(mktemp -d)"
 cleanup() {
-    [ -n "${echo_srv_pid:-}" ] && kill "$echo_srv_pid" 2>/dev/null
-    [ -n "${echo_client_pid:-}" ] && kill "$echo_client_pid" 2>/dev/null
+    local p
+    for p in "${qemu_pid:-}" "${keypress_pid:-}" "${kbd_pid:-}" "${ps2_pid:-}" "${s3_pid:-}" "${echo_srv_pid:-}" "${echo_client_pid:-}"; do
+        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            kill "$p" 2>/dev/null || true
+            sleep 0.1
+            kill -9 "$p" 2>/dev/null || true
+        fi
+    done
     [ "$KEEP" = 1 ] || rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 cd "$REPO_ROOT"
 failed_modules=0
@@ -652,7 +658,7 @@ sed 's/^/boot-gate: fsck /' "$workdir/fsck.out"
 # the host says it was written. Hence cache=writethrough on that drive — with
 # QEMU's default host page cache the bytes can sit in memory and the image
 # below still show the block the harness laid down.
-if ! python3 - "$usbdisk" <<'USBCHECK'
+if ! python3 - "$usbdisk" > "$workdir/usbcheck.out" 2>&1 <<'USBCHECK'
 import sys
 want = b"HOMEOS-USB-WRITE1"
 with open(sys.argv[1], "rb") as f:
@@ -672,8 +678,10 @@ USBCHECK
 then
     echo "" >&2
     echo "RATCHET BROKEN: the USB write did not reach the disk image." >&2
+    cat "$workdir/usbcheck.out" >&2
     exit 1
-fi | sed 's/^/boot-gate: /'
+fi
+sed 's/^/boot-gate: /' "$workdir/usbcheck.out"
 
 # A second run, with a USB keyboard in place of the mouse.
 #

@@ -80,9 +80,12 @@ fi
 if [ -n "$ZIG" ] && command -v "$ZIG" >/dev/null 2>&1; then
     ASSEMBLER="$ZIG"
     ASSEMBLER_ARGS="cc -c -x assembler -target ${ARCH}-freestanding"
+elif [ "$ARCH" = "x86_64" ] && command -v cc >/dev/null 2>&1; then
+    ASSEMBLER="cc"
+    ASSEMBLER_ARGS="-c -x assembler"
 elif [ "$ARCH" = "x86_64" ] && command -v as >/dev/null 2>&1; then
     ASSEMBLER="as"
-    ASSEMBLER_ARGS="-c"
+    ASSEMBLER_ARGS=""
 else
     # The host assembler only assembles for the host. Cross-assembling needs
     # zig, so say that rather than failing later with a confusing error.

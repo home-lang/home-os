@@ -66,6 +66,15 @@ echo "  expect:  $EXPECT"
 echo "  timeout: ${TIMEOUT}s"
 echo ""
 
+cleanup_boot_test() {
+    if [ -n "${qemu_pid:-}" ] && kill -0 "$qemu_pid" 2>/dev/null; then
+        kill "$qemu_pid" 2>/dev/null || true
+        sleep 0.1
+        kill -9 "$qemu_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup_boot_test EXIT INT TERM
+
 # -kernel takes the multiboot2 ELF directly; -display none keeps CI headless;
 # -no-reboot makes a triple fault terminate instead of looping forever.
 "$QEMU" \
@@ -92,8 +101,11 @@ while [ "$SECONDS" -lt "$deadline" ]; do
     sleep 0.25
 done
 
-kill "$qemu_pid" 2>/dev/null
-wait "$qemu_pid" 2>/dev/null
+kill "$qemu_pid" 2>/dev/null || true
+sleep 0.1
+kill -9 "$qemu_pid" 2>/dev/null || true
+wait "$qemu_pid" 2>/dev/null || true
+qemu_pid=""
 
 # The guest's serial console, and only that.
 #

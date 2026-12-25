@@ -87,10 +87,14 @@ fi
 
 workdir="$(mktemp -d)"
 cleanup() {
-    [ -n "${qemu_pid:-}" ] && kill "$qemu_pid" 2>/dev/null
+    if [ -n "${qemu_pid:-}" ] && kill -0 "$qemu_pid" 2>/dev/null; then
+        kill "$qemu_pid" 2>/dev/null || true
+        sleep 0.1
+        kill -9 "$qemu_pid" 2>/dev/null || true
+    fi
     [ "$KEEP" = 1 ] || rm -rf "$workdir"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 [ "$KEEP" = 1 ] && echo "den-conform: keeping $workdir"
 
 # One kernel, built the same way the boot gate builds it, so the shell under

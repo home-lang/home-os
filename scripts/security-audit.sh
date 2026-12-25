@@ -14,10 +14,11 @@ echo "=========================================="
 echo ""
 
 # Initialize report
-cat > "$REPORT_FILE" << 'EOF'
+AUDIT_TIMESTAMP="$(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+cat > "$REPORT_FILE" << EOF
 # home-os Security Audit Report
 
-Generated: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+Generated: $AUDIT_TIMESTAMP
 
 ## Executive Summary
 
@@ -110,7 +111,7 @@ add_section "Null Pointer Analysis"
 NULL_CHECKS=$(grep -rE "if .* (==|!=) 0 \{" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
 POINTER_DEREFS=$(grep -rE "\*[a-zA-Z_]+" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
 
-CHECK_RATIO=$(echo "scale=2; $NULL_CHECKS * 100 / $POINTER_DEREFS" | bc)
+CHECK_RATIO=$(awk -v n="$NULL_CHECKS" -v p="$POINTER_DEREFS" 'BEGIN { if (p > 0) printf "%.2f", (n * 100.0) / p; else print "0.00" }')
 add_finding "INFO" "Null Pointer Checking" \
   "Found $NULL_CHECKS null checks for $POINTER_DEREFS pointer dereferences (${CHECK_RATIO}% check ratio)."
 
@@ -196,42 +197,42 @@ HARDENING_FEATURES=0
 
 if grep -qr "stack_canary" "$KERNEL_SRC"; then
   echo "- ✅ Stack canaries" >> "$REPORT_FILE"
-  ((HARDENING_FEATURES++))
+  HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Stack canaries" >> "$REPORT_FILE"
 fi
 
 if grep -qr "kaslr" "$KERNEL_SRC"; then
   echo "- ✅ KASLR" >> "$REPORT_FILE"
-  ((HARDENING_FEATURES++))
+  HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ KASLR" >> "$REPORT_FILE"
 fi
 
 if grep -qr "smep\|smap\|pxn\|pan" "$KERNEL_SRC"; then
   echo "- ✅ Privileged execute protection" >> "$REPORT_FILE"
-  ((HARDENING_FEATURES++))
+  HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Privileged execute protection" >> "$REPORT_FILE"
 fi
 
 if grep -qr "seccomp" "$KERNEL_SRC"; then
   echo "- ✅ Seccomp filtering" >> "$REPORT_FILE"
-  ((HARDENING_FEATURES++))
+  HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Seccomp filtering" >> "$REPORT_FILE"
 fi
 
 if grep -qr "kasan\|asan" "$KERNEL_SRC"; then
   echo "- ✅ Address sanitizer" >> "$REPORT_FILE"
-  ((HARDENING_FEATURES++))
+  HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Address sanitizer" >> "$REPORT_FILE"
 fi
 
 if grep -qr "write_protect\|ro_after_init" "$KERNEL_SRC"; then
   echo "- ✅ Write protection" >> "$REPORT_FILE"
-  ((HARDENING_FEATURES++))
+  HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Write protection" >> "$REPORT_FILE"
 fi
@@ -292,8 +293,10 @@ echo "Report saved to: $REPORT_FILE"
 echo ""
 
 # Display critical/high findings
-CRITICAL_COUNT=$(grep -c "🔴 \*\*\[CRITICAL\]" "$REPORT_FILE" || echo 0)
-HIGH_COUNT=$(grep -c "🟠 \*\*\[HIGH\]" "$REPORT_FILE" || echo 0)
+CRITICAL_COUNT=$(grep -c "🔴 \*\*\[CRITICAL\]" "$REPORT_FILE" || true)
+HIGH_COUNT=$(grep -c "🟠 \*\*\[HIGH\]" "$REPORT_FILE" || true)
+CRITICAL_COUNT="${CRITICAL_COUNT:-0}"
+HIGH_COUNT="${HIGH_COUNT:-0}"
 
 if [ "$CRITICAL_COUNT" -gt 0 ] || [ "$HIGH_COUNT" -gt 0 ]; then
   echo "⚠️  Security Issues Found:"

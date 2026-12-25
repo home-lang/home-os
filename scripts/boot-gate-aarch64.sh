@@ -165,6 +165,16 @@ echo "==> assembling boot code and linking"
 "$ZIG" ld.lld -T "$LINKER" -o "$BUILD/kernel.elf" "$BUILD/boot.o" $OBJECTS \
     || fail "link failed"
 
+ACTIVE_QPID=""
+cleanup_aarch64_boot() {
+    if [ -n "${ACTIVE_QPID:-}" ] && kill -0 "$ACTIVE_QPID" 2>/dev/null; then
+        kill "$ACTIVE_QPID" 2>/dev/null || true
+        sleep 0.1
+        kill -9 "$ACTIVE_QPID" 2>/dev/null || true
+    fi
+}
+trap cleanup_aarch64_boot EXIT INT TERM
+
 # --- boot --------------------------------------------------------------------
 boot() {
     local LOG="$1" QPID deadline last_needed rc pos missing line found
@@ -172,6 +182,7 @@ boot() {
     echo "==> booting on qemu virt (cortex-a76, timeout ${BOOT_TIMEOUT}s, $(basename "$LOG"))"
     "$QEMU" -cpu cortex-a76 -m 512M -nographic -serial mon:stdio "$@" >"$LOG" 2>&1 &
     QPID=$!
+    ACTIVE_QPID="$QPID"
 
     # Poll rather than sleeping the whole timeout: a passing run should finish in
     # well under a second, and a CI job should not pay 30s for it.
@@ -184,8 +195,11 @@ boot() {
         kill -0 "$QPID" 2>/dev/null || break
         sleep 0.2
     done
-    kill "$QPID" 2>/dev/null
-    wait "$QPID" 2>/dev/null
+    kill "$QPID" 2>/dev/null || true
+    sleep 0.1
+    kill -9 "$QPID" 2>/dev/null || true
+    wait "$QPID" 2>/dev/null || true
+    ACTIVE_QPID=""
 
     # --- assert ------------------------------------------------------------------
     # Order matters: a milestone appearing before the one that must precede it means

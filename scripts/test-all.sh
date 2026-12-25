@@ -49,8 +49,8 @@ test_module() {
     fi
 
     if [ -z "${HOME_COMPILER:-}" ] || [ ! -x "${HOME_COMPILER:-}" ]; then
-        echo -e "${YELLOW}SKIP${NC} (set HOME_COMPILER to compile)"
-        TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
+        echo -e "${RED}FAIL${NC} (HOME_COMPILER not found)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
         return
     fi
 
@@ -272,9 +272,12 @@ else
 fi
 echo ""
 
-if [ $TESTS_FAILED -eq 0 ]; then
+if [ $TESTS_FAILED -eq 0 ] && [ $TESTS_PASSED -gt 0 ]; then
     echo -e "${GREEN}✓ All tests passed!${NC}"
     exit 0
+elif [ $TESTS_PASSED -eq 0 ]; then
+    echo -e "${RED}✗ No tests passed (passed=0, skipped=${TESTS_SKIPPED})${NC}"
+    exit 1
 else
     echo -e "${RED}✗ Some tests failed${NC}"
     exit 1

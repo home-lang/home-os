@@ -12,8 +12,8 @@ ISO="$BUILD_DIR/home-os.iso"
 
 # Check if ISO exists
 if [ ! -f "$ISO" ]; then
-    echo "ISO not found. Building first..."
-    "$SCRIPT_DIR/build.sh"
+    echo "ISO not found. Building standalone ISO first..."
+    "$SCRIPT_DIR/build.sh" standalone
 fi
 
 # Check for QEMU
