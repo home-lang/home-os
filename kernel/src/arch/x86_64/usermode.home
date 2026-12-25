@@ -237,6 +237,12 @@ fn do_signal(sig: u64, handler: u64, trampoline: u64): u64 {
   // SIGKILL cannot be caught. A program that could catch it could refuse to
   // die, and then nothing could stop it.
   if sig == @as(u64, SIGKILL) { return 0xFFFFFFFFFFFFFFFF }
+  // Reject non-user handler or trampoline addresses so deliver_signals can
+  // never iretq into kernel space or push a bogus return address.
+  if handler != 0 {
+    if handler < USER_ADDR_MIN or handler >= USER_ADDR_MAX { return USER_EFAULT }
+    if trampoline < USER_ADDR_MIN or trampoline >= USER_ADDR_MAX { return USER_EFAULT }
+  }
   let task: u32 = current_task
   if task >= MAX_TASKS or task >= task_trampoline.len { return 0xFFFFFFFFFFFFFFFF }
   let idx: u32 = task * MAX_SIGNALS + @as(u32, sig)
@@ -325,10 +331,17 @@ fn deliver_signals(frame: u64, result: u64): u32 {
     task_sigframe[base_fidx] = result
   }
 
-  // The handler's return address goes on the task's own stack, which is
-  // mapped in the address space in force right now — this runs inside that
-  // task's syscall.
+  // The handler's return address goes on the task's own stack. Validate
+  // user_rsp and handler/trampoline strictly before writing from ring 0;
+  // an invalid user stack terminates the task with SIGSEGV (11).
   var user_rsp: u64 = unsafe { @as(*u64, @ptrFromInt(frame + 13 * 8)).* }
+  if user_rsp < USER_ADDR_MIN + 8 or user_rsp > USER_ADDR_MAX or
+     user_range_ok(user_rsp - 8, 8) == 0 or
+     handler < USER_ADDR_MIN or handler >= USER_ADDR_MAX {
+    task_state[task] = TASK_DONE
+    task_exit[task] = 128 + 11
+    return 1
+  }
   user_rsp = user_rsp - 8
   @as(*u64, @ptrFromInt(user_rsp)).* = task_trampoline[task]
 
@@ -505,6 +518,15 @@ const USER_ADDR_MAX: u64 = 0x0000_0000_5000_0000
 // tables for a very long time before failing.
 const USER_XFER_MAX: u64 = 0x0010_0000
 
+fn user_page_mapped(page: u64): u32 {
+  if current_space != 0 {
+    if memory.vmm_space_physical(current_space, page) != 0 { return 1 }
+    return 0
+  }
+  if memory.vmm_get_kernel_physical(page) != 0 { return 1 }
+  return 0
+}
+
 // Whether every page of [addr, addr + len) is mapped. Checked a page at a
 // time rather than at the ends: a buffer may span an unmapped hole.
 fn user_range_ok(addr: u64, len: u64): u32 {
@@ -520,7 +542,7 @@ fn user_range_ok(addr: u64, len: u64): u32 {
 
   var page: u64 = addr & 0xFFFF_FFFF_FFFF_F000
   while page < end {
-    if memory.vmm_get_kernel_physical(page) == 0 { return 0 }
+    if user_page_mapped(page) == 0 { return 0 }
     page = page + 4096
   }
   return 1
@@ -540,7 +562,7 @@ fn user_cstr_ok(addr: u64, max: u64): u32 {
     let page: u64 = at & 0xFFFF_FFFF_FFFF_F000
     // One page-table walk per page, not per byte.
     if page != checked_page {
-      if memory.vmm_get_kernel_physical(page) == 0 { return 0 }
+      if user_page_mapped(page) == 0 { return 0 }
       checked_page = page
     }
     if unsafe { @as(*u8, @ptrFromInt(at)).* } == 0 { return 1 }
@@ -592,6 +614,7 @@ const USER_EINVAL: u64 = 0xFFFF_FFFF_FFFF_FFEA
 // -1, EPERM: the call was understood and refused. What a task's own seccomp
 // filter returns for a call it does not permit.
 const USER_EPERM: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const USER_ENOSYS: u64 = 0xFFFF_FFFF_FFFF_FFDA
 
 // The longest whitelist a task may install, matching MAX_WHITELIST_SIZE in
 // security/seccomp.home. A length is as untrusted as the pointer beside it.
@@ -758,6 +781,7 @@ fn do_fork(frame: u64): u64 {
   }
   if copy_user_pages(current_space, space) == 0 {
     foundation.serial_write_string("[fork] could not copy the parent's pages\n")
+    memory.vmm_destroy_user_space(space)
     return 0xFFFFFFFFFFFFFFFF
   }
 
@@ -875,10 +899,8 @@ fn do_wait(pid: u64): u64 {
 // refusing either turns a filter into a hang rather than a denial.
 fn seccomp_permits_call(nr: u64): u32 {
   if nr == SYS_EXIT or nr == SYS_SIGRETURN { return 1 }
-  // A number too large to be a syscall is not one this filter has an opinion
-  // about; syscall_body answers it, and the table below it rejects anything
-  // above its own ceiling.
-  if nr > 0xFFFF_FFFF { return 1 }
+  // Reject any out-of-range syscall number (preventing 64->32 truncation bypasses).
+  if nr > 0xFFFF_FFFF { return 0 }
   return seccomp.seccomp_permits(current_task, @as(u32, nr))
 }
 
@@ -887,7 +909,9 @@ export fn syscall_entry_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64)
   // that arrived while the task was inside a denied call is still pending,
   // and delivery happens on the way out of a syscall or not at all.
   var result: u64 = USER_EPERM
-  if seccomp_permits_call(nr) == 1 {
+  if nr > 0xFFFF_FFFF {
+    result = USER_ENOSYS
+  } else if seccomp_permits_call(nr) == 1 {
     result = syscall_body(nr, a1, a2, a3, frame)
   }
 
@@ -1372,12 +1396,21 @@ fn build_argv(line: u64): u64 {
       while unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* } == 32 { i = i + 1 }
       if unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* } == 0 { break }
 
+      if written + 1 >= ARGV_BYTES_MAX { break }
       // The word starts here; copy it, terminator included.
       let word_at: u64 = strings_at + @as(u64, written)
       loop {
         let c: u8 = unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* }
         if c == 0 or c == 32 { break }
-        if written + 1 >= ARGV_BYTES_MAX { break }
+        if written + 1 >= ARGV_BYTES_MAX {
+          // Skip the remainder of this truncated word so the next iteration
+          // does not loop on the same bytes or overflow ARGV_BYTES_MAX.
+          while unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* } != 0 and
+                unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* } != 32 {
+            i = i + 1
+          }
+          break
+        }
         @as(*u8, @ptrFromInt(strings_at + @as(u64, written))).* = c
         written = written + 1
         i = i + 1
@@ -1387,6 +1420,7 @@ fn build_argv(line: u64): u64 {
 
       @as(*u64, @ptrFromInt(array_at + @as(u64, count) * 8)).* = word_at
       count = count + 1
+      if written + 1 >= ARGV_BYTES_MAX { break }
     }
   }
 
@@ -1505,8 +1539,12 @@ export fn spawn_background(path: u64, command_line: u64 = 0): u32 {
   task_frame[slot] = @intFromPtr(&child_frame[cslot])
   task_state[slot] = TASK_RUNNABLE
   task_exit[slot] = 0
+  if slot < task_parent.len { task_parent[slot] = 0 }
+  if slot < task_stdin.len { task_stdin[slot] = 0 }
+  if slot < task_stdout.len { task_stdout[slot] = 0 }
   child_space[cslot] = space
   signals_reset(slot)
+  seccomp.seccomp_task_reset(slot)
   if task_count <= slot { task_count = slot + 1 }
   if child_count <= cslot { child_count = slot }
 
@@ -1545,6 +1583,7 @@ fn do_nanosleep(req: u64, rem: u64): u64 {
   let sec: u64 = unsafe { @as(*u64, @ptrFromInt(req)).* }
   let nsec: u64 = unsafe { @as(*u64, @ptrFromInt(req + 8)).* }
   if nsec >= 1_000_000_000 { return USER_EINVAL }
+  if sec > 18_000_000_000_000_000 { return USER_EINVAL }
 
   let want_ms: u64 = sec * 1000 + nsec / 1_000_000
   if want_ms == 0 { return 0 }
