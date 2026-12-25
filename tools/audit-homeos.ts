@@ -25,6 +25,7 @@ interface AuditReport {
   readonly mvkFloor: number;
   readonly typecheckFloor: number;
   readonly verifyFloor: number;
+  readonly kernelCleanFloor: number;
   readonly issues: readonly AuditIssue[];
 }
 
@@ -148,7 +149,11 @@ export function runAudit(repoRoot: string): AuditReport {
     }
   }
 
-  for (const gateScript of ["scripts/check-userland.sh", "scripts/verify-kernel.sh"]) {
+  for (const gateScript of [
+    "scripts/check-userland.sh",
+    "scripts/verify-kernel.sh",
+    "scripts/check-kernel-corpus.sh",
+  ]) {
     if (!fs.existsSync(path.join(repoRoot, gateScript))) {
       issues.push({ code: "GATE_MISSING", message: `Missing gate script: ${gateScript}` });
     }
@@ -157,6 +162,7 @@ export function runAudit(repoRoot: string): AuditReport {
   const mvkFloor = readFloor(path.join(repoRoot, "scripts", "mvk-floor.txt"), issues);
   const typecheckFloor = readFloor(path.join(repoRoot, "scripts", "typecheck-floor.txt"), issues);
   const verifyFloor = readFloor(path.join(repoRoot, "scripts", "verify-floor.txt"), issues);
+  const kernelCleanFloor = readFloor(path.join(repoRoot, "scripts", "kernel-clean-floor.txt"), issues);
 
   const kernelHomeFiles = kernelHomePaths.length;
   const userlandHomeFiles = walkHomeFiles(path.join(repoRoot, "userland", "bin"), ".home").length;
@@ -169,6 +175,7 @@ export function runAudit(repoRoot: string): AuditReport {
     mvkFloor,
     typecheckFloor,
     verifyFloor,
+    kernelCleanFloor,
     issues,
   };
 }
