@@ -167,20 +167,44 @@ fn create_root_cgroup() void {
 // Cgroup Management
 // ============================================================================
 
+fn memcg_exceeds(current: u64, size: u64, limit: u64): bool {
+    return size > limit or current > limit - size
+}
+
 export fn memcg_create(name: u64, parent_id: u32) u32 {
-    if (memcg_count >= memcgroups.len) {
-        serial.write_string("[MEMCG] Error: Max cgroups reached\n")
-        return 0xFFFFFFFF
+    // Validate parent (must exist and be in_use)
+    if (parent_id != 0xFFFFFFFF) {
+        if (parent_id >= memcg_count or parent_id >= memcgroups.len) {
+            return 0xFFFFFFFF
+        }
+        if (memcgroups[parent_id].in_use == 0) {
+            return 0xFFFFFFFF
+        }
     }
 
-    // Validate parent
-    if (parent_id >= memcg_count and parent_id != 0xFFFFFFFF) {
-        return 0xFFFFFFFF
+    // Reuse a previously destroyed cgroup slot before appending
+    var id: u32 = 0xFFFFFFFF
+    var s: u32 = 1
+    while (s < memcg_count and s < memcgroups.len) {
+        let sidx: u32 = s
+        if (memcgroups[sidx].in_use == 0) {
+            id = sidx
+            break
+        }
+        s += 1
+    }
+    if (id == 0xFFFFFFFF) {
+        if (memcg_count >= memcgroups.len) {
+            serial.write_string("[MEMCG] Error: Max cgroups reached\n")
+            return 0xFFFFFFFF
+        }
+        id = memcg_count
+        memcg_count += 1
     }
 
-    let id: u32 = memcg_count
-    if id >= memcgroups.len { return 0xFFFFFFFF }
-    var cg: *MemoryCgroup = &memcgroups[id]
+    let slot: u32 = id
+    if slot >= memcgroups.len { return 0xFFFFFFFF }
+    var cg: *MemoryCgroup = &memcgroups[slot]
 
     // Copy name
     var i: u32 = 0
@@ -233,13 +257,11 @@ export fn memcg_create(name: u64, parent_id: u32) u32 {
     cg.reclaim_enabled = 1
     cg.in_use = 1
 
-    memcg_count += 1
-
     serial.write_string("[MEMCG] Created cgroup: ")
-    serial.write_u32(id)
+    serial.write_u32(slot)
     serial.write_string("\n")
 
-    return id
+    return slot
 }
 
 export fn memcg_destroy(cgroup_id: u32) u32 {
@@ -283,6 +305,7 @@ export fn memcg_attach_process(cgroup_id: u32, pid: u32) u32 {
     if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
+    if (cg.in_use == 0) { return 1 }
 
     if (cg.pid_count >= MAX_PROCESSES_PER_CG) {
         return 1
@@ -357,19 +380,17 @@ export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
     if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
+    if (cg.in_use == 0) { return 1 }
 
-    // Check hard limit
-    if (cg.usage.current + size > cg.limits.hard) {
+    // Overflow-safe hard limit check
+    if (memcg_exceeds(cg.usage.current, size, cg.limits.hard)) {
         cg.usage.failcnt += 1
         cg.usage.events_max += 1
 
         // Try swap if enabled
         if (cg.swap_enabled == 1) {
             var swap_result: u32 = try_swap_out(cgroup_id, size)
-            if (swap_result == 0) {
-                // Swap succeeded, continue with charge
-            } else {
-                // Swap failed, update pressure and potentially OOM
+            if (swap_result != 0) {
                 update_pressure(cgroup_id, PRESSURE_CRITICAL)
                 notify_pressure_change(cgroup_id)
 
@@ -385,8 +406,32 @@ export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
         }
     }
 
+    // Pre-check all ancestor hard limits before mutating any counter so a parent
+    // breach fails cleanly without bypassing hierarchy limits or desyncing stats.
+    const MAX_CGROUP_DEPTH: u32 = 32
+    var check_id: u32 = cg.parent_id
+    var check_depth: u32 = 0
+    while (check_id < memcg_count and check_id != cgroup_id and check_depth < MAX_CGROUP_DEPTH) {
+        let pidx: u32 = check_id
+        if (pidx < memcgroups.len) {
+            var parent: *MemoryCgroup = &memcgroups[pidx]
+            if (parent.limits.hard > 0 and memcg_exceeds(parent.usage.current, size, parent.limits.hard)) {
+                parent.usage.failcnt += 1
+                parent.usage.events_max += 1
+                update_pressure(pidx, PRESSURE_CRITICAL)
+                notify_pressure_change(pidx)
+                return 1
+            }
+            if (parent.parent_id == pidx) { break }
+            check_id = parent.parent_id
+        } else {
+            break
+        }
+        check_depth = check_depth + 1
+    }
+
     // Check high threshold (throttle but don't fail)
-    if (cg.usage.current + size > cg.limits.high) {
+    if (memcg_exceeds(cg.usage.current, size, cg.limits.high)) {
         cg.usage.events_high += 1
         update_pressure(cgroup_id, PRESSURE_MEDIUM)
 
@@ -397,7 +442,7 @@ export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
     }
 
     // Check soft limit
-    if (cg.usage.current + size > cg.limits.soft) {
+    if (memcg_exceeds(cg.usage.current, size, cg.limits.soft)) {
         update_pressure(cgroup_id, PRESSURE_LOW)
     }
 
@@ -409,27 +454,21 @@ export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
         cg.usage.peak = cg.usage.current
     }
 
-    // Propagate to parent (iteratively to prevent stack overflow on deep hierarchies)
+    // Propagate to ancestors (iteratively to prevent stack overflow)
     var parent_id: u32 = cg.parent_id
     var depth: u32 = 0
-    const MAX_CGROUP_DEPTH: u32 = 32
-    while parent_id < memcg_count and depth < MAX_CGROUP_DEPTH {
+    while (parent_id < memcg_count and parent_id != cgroup_id and depth < MAX_CGROUP_DEPTH) {
         let pidx: u32 = parent_id
-        if pidx < memcgroups.len {
+        if (pidx < memcgroups.len) {
             var parent: *MemoryCgroup = &memcgroups[pidx]
-
-            // Check parent hard limit
-            if (parent.usage.current + size > parent.limits.hard and parent.limits.hard > 0) {
-                break  // Parent at limit
-            }
-            if (parent.usage.current + size > parent.limits.soft) {
+            if (memcg_exceeds(parent.usage.current, size, parent.limits.soft)) {
                 update_pressure(pidx, PRESSURE_LOW)
             }
             parent.usage.current += size
             if (parent.usage.current > parent.usage.peak) {
                 parent.usage.peak = parent.usage.current
             }
-
+            if (parent.parent_id == pidx) { break }
             parent_id = parent.parent_id
         } else {
             break
@@ -446,7 +485,8 @@ export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
 export fn memcg_try_charge(cgroup_id: u32, size: u64) u32 {
     if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
-    if (cg.usage.current + size > cg.limits.hard) {
+    if (cg.in_use == 0) { return 1 }
+    if (memcg_exceeds(cg.usage.current, size, cg.limits.hard)) {
         cg.usage.failcnt += 1
         return 1
     }
@@ -528,10 +568,9 @@ export fn memcg_charge_swap(cgroup_id: u32, size: u64) u32 {
     if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
+    if (cg.in_use == 0 or cg.swap_enabled == 0) { return 1 }
 
-    if (cg.swap_enabled == 0) { return 1 }
-
-    if (cg.usage.swap + size > cg.limits.swap_max) {
+    if (memcg_exceeds(cg.usage.swap, size, cg.limits.swap_max)) {
         return 1
     }
 
@@ -556,40 +595,18 @@ export fn memcg_uncharge_swap(cgroup_id: u32, size: u64) void {
 // ============================================================================
 
 fn try_swap_out(cgroup_id: u32, bytes_needed: u64) u32 {
-    // This integrates with swap.home
-    // Returns 0 on success, 1 on failure
     if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
+    if (cg.in_use == 0 or cg.swap_enabled == 0) { return 1 }
 
-    // Check if we can use more swap
-    if (cg.usage.swap + bytes_needed > cg.limits.swap_max) {
+    if (memcg_exceeds(cg.usage.swap, bytes_needed, cg.limits.swap_max)) {
         return 1  // At swap limit
     }
 
-    // Find pages to swap out (simplified)
-    // In real implementation, this would:
-    // 1. Find least recently used pages in this cgroup
-    // 2. Write them to swap device
-    // 3. Free the physical pages
-
-    // Charge swap
-    cg.usage.swap += bytes_needed
-
-    // Uncharge memory (we freed the pages)
-    if (cg.usage.current >= bytes_needed) {
-        cg.usage.current -= bytes_needed
-    }
-
-    total_reclaim_bytes += bytes_needed
-
-    serial.write_string("[MEMCG] Swapped out ")
-    serial.write_u64(bytes_needed)
-    serial.write_string(" bytes from cgroup ")
-    serial.write_u32(cgroup_id)
-    serial.write_string("\n")
-
-    return 0
+    // Fail closed until real page-reclaim/swap-out backing is wired so a cgroup
+    // cannot convert RAM usage into phantom swap without freeing physical pages.
+    return 1
 }
 
 fn proactive_reclaim(cgroup_id: u32, bytes_needed: u64) void {
