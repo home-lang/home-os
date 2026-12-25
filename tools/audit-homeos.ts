@@ -146,6 +146,13 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Removed '**' array repetition in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
+      const oobMatch = /^while\s+[a-zA-Z0-9_.]+\[([a-zA-Z0-9_]+)\]\s*!=\s*0\s*(?:and|&&)\s*([a-zA-Z0-9_]+)\s*</.exec(trimmed);
+      if (oobMatch !== null && oobMatch[1] === oobMatch[2]) {
+        issues.push({
+          code: "INVERTED_OOB_LOOP",
+          message: `Indexes array before bound check in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
     }
   }
 
@@ -154,8 +161,11 @@ export function runAudit(repoRoot: string): AuditReport {
     "scripts/verify-kernel.sh",
     "scripts/check-kernel-corpus.sh",
   ]) {
-    if (!fs.existsSync(path.join(repoRoot, gateScript))) {
+    const fullGate = path.join(repoRoot, gateScript);
+    if (!fs.existsSync(fullGate)) {
       issues.push({ code: "GATE_MISSING", message: `Missing gate script: ${gateScript}` });
+    } else if ((fs.statSync(fullGate).mode & 0o111) === 0) {
+      issues.push({ code: "GATE_NOT_EXECUTABLE", message: `Gate script is not executable: ${gateScript}` });
     }
   }
 
