@@ -124,11 +124,41 @@ export function runAudit(repoRoot: string): AuditReport {
     }
   }
 
+  const kernelHomePaths = walkHomeFiles(path.join(repoRoot, "kernel", "src"), ".home");
+  for (const kf of kernelHomePaths) {
+    const seenImports = new Set<string>();
+    const lines = fs.readFileSync(kf, "utf8").split("\n");
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const trimmed = (lines[idx] ?? "").trim();
+      if (trimmed.startsWith("import ")) {
+        if (seenImports.has(trimmed)) {
+          issues.push({
+            code: "DUPLICATE_IMPORT",
+            message: `Duplicate import in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+          });
+        }
+        seenImports.add(trimmed);
+      }
+      if (/\]\s*\*\*\s*\d+/.test(trimmed)) {
+        issues.push({
+          code: "REMOVED_ARRAY_REPEAT",
+          message: `Removed '**' array repetition in ${path.relative(repoRoot, kf)}:${idx + 1}`,
+        });
+      }
+    }
+  }
+
+  for (const gateScript of ["scripts/check-userland.sh", "scripts/verify-kernel.sh"]) {
+    if (!fs.existsSync(path.join(repoRoot, gateScript))) {
+      issues.push({ code: "GATE_MISSING", message: `Missing gate script: ${gateScript}` });
+    }
+  }
+
   const mvkFloor = readFloor(path.join(repoRoot, "scripts", "mvk-floor.txt"), issues);
   const typecheckFloor = readFloor(path.join(repoRoot, "scripts", "typecheck-floor.txt"), issues);
   const verifyFloor = readFloor(path.join(repoRoot, "scripts", "verify-floor.txt"), issues);
 
-  const kernelHomeFiles = walkHomeFiles(path.join(repoRoot, "kernel", "src"), ".home").length;
+  const kernelHomeFiles = kernelHomePaths.length;
   const userlandHomeFiles = walkHomeFiles(path.join(repoRoot, "userland", "bin"), ".home").length;
 
   return {
