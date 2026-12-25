@@ -215,6 +215,13 @@ fn nvme_wait_completion(queue: *NvmeQueue, cid: u16): u32 {
       // Ensure we observed the completion fully before advancing.
       foundation.memory_barrier()
 
+      // Advance submission queue head from the controller's completion entry
+      // so nvme_submit_command does not believe the SQ is permanently full.
+      let new_sq_head: u16 = unsafe { @as(*volatile u16, @ptrFromInt(cq_entry + 8)).* }
+      if new_sq_head < qsize {
+        queue.sq_head = new_sq_head
+      }
+
       // Update completion queue head
       queue.cq_head = (queue.cq_head + 1) % qsize
       if queue.cq_head == 0 {
@@ -241,6 +248,7 @@ fn nvme_wait_completion(queue: *NvmeQueue, cid: u16): u32 {
 // best-effort recovery and may need to re-issue failed commands.
 fn nvme_reset_queue(queue: *NvmeQueue) {
   foundation.serial_write_string("[NVMe] Resetting queue after timeout\n")
+  queue.sq_head = 0
   queue.sq_tail = 0
   queue.cq_head = 0
   queue.cq_phase = 1  // Initial phase
@@ -264,6 +272,7 @@ fn nvme_admin_identify_controller(): u32 {
   cmd.cdw10 = 1  // Controller identify
 
   var cid: u16 = nvme_submit_command(&nvme_controller.admin_queue, &cmd)
+  if cid == 0xFFFF { return 1 }
   return nvme_wait_completion(&nvme_controller.admin_queue, cid)
 }
 
@@ -277,6 +286,7 @@ fn nvme_admin_identify_namespace(nsid: u32): u32 {
   cmd.cdw10 = 0  // Namespace identify
 
   var cid: u16 = nvme_submit_command(&nvme_controller.admin_queue, &cmd)
+  if cid == 0xFFFF { return 1 }
   return nvme_wait_completion(&nvme_controller.admin_queue, cid)
 }
 
@@ -290,6 +300,7 @@ fn nvme_admin_create_io_cq(qid: u16, size: u16, cq_addr: u64): u32 {
   cmd.cdw11 = 1  // Physically contiguous, interrupts enabled
 
   var cid: u16 = nvme_submit_command(&nvme_controller.admin_queue, &cmd)
+  if cid == 0xFFFF { return 1 }
   return nvme_wait_completion(&nvme_controller.admin_queue, cid)
 }
 
@@ -303,6 +314,7 @@ fn nvme_admin_create_io_sq(qid: u16, size: u16, sq_addr: u64, cqid: u16): u32 {
   cmd.cdw11 = (cqid as u32 << 16) | 1  // Physically contiguous
 
   var cid: u16 = nvme_submit_command(&nvme_controller.admin_queue, &cmd)
+  if cid == 0xFFFF { return 1 }
   return nvme_wait_completion(&nvme_controller.admin_queue, cid)
 }
 
@@ -513,9 +525,16 @@ export fn nvme_init() {
 // discarded on the way in.
 export fn nvme_read(index: u32, lba: u64, count: u32, buffer: u64): u32 {
   if nvme_initialized == 0 { return 1 }
-  if count == 0 { return 1 }
+  if count == 0 or buffer == 0 { return 1 }
   if index >= nvme_controller.namespace_count { return 1 }
   if nvme_controller.namespaces[index].active == 0 { return 1 }
+
+  // A single 4 KiB PRP list page holds 512 entries (plus PRP1 = 513 pages).
+  let blk_sz: u64 = @as(u64, nvme_controller.namespaces[index].block_size)
+  if blk_sz == 0 { return 1 }
+  let total_bytes: u64 = @as(u64, count) * blk_sz
+  let num_pages: u64 = (total_bytes + 4095) / 4096
+  if num_pages == 0 or num_pages > 513 { return 1 }
 
   var cmd: NvmeCommand = undefined
   memory.memset(@ptrFromInt(&cmd), 0, 64)
@@ -524,19 +543,18 @@ export fn nvme_read(index: u32, lba: u64, count: u32, buffer: u64): u32 {
   cmd.nsid = nvme_controller.namespaces[index].nsid
   cmd.prp1 = buffer
 
-  // For transfers > 4KB, need PRP2 (simplified: assume single page)
   var prp_list: u64 = 0
-  if count > 8 {
+  if num_pages > 2 {
     prp_list = memory.pmm_alloc_pages(1)
     if prp_list == 0 { return 1 }
 
-    var i: u32 = 1
-    while i < (count + 7) / 8 {
+    var i: u64 = 1
+    while i < num_pages {
       @as(*u64, @ptrFromInt(prp_list + (i - 1) * 8)).* = buffer + i * 4096
       i = i + 1
     }
     cmd.prp2 = prp_list
-  } else if count > 1 {
+  } else if num_pages == 2 {
     cmd.prp2 = buffer + 4096
   }
 
@@ -545,6 +563,10 @@ export fn nvme_read(index: u32, lba: u64, count: u32, buffer: u64): u32 {
   cmd.cdw12 = count - 1
 
   var cid: u16 = nvme_submit_command(&nvme_controller.io_queue, &cmd)
+  if cid == 0xFFFF {
+    if prp_list != 0 { memory.pmm_free_pages(prp_list, 1) }
+    return 1
+  }
   var status: u32 = nvme_wait_completion(&nvme_controller.io_queue, cid)
 
   // On timeout, reset the queue so subsequent I/O has a chance of
@@ -567,9 +589,15 @@ export fn nvme_read(index: u32, lba: u64, count: u32, buffer: u64): u32 {
 // discarded on the way in.
 export fn nvme_write(index: u32, lba: u64, count: u32, buffer: u64): u32 {
   if nvme_initialized == 0 { return 1 }
-  if count == 0 { return 1 }
+  if count == 0 or buffer == 0 { return 1 }
   if index >= nvme_controller.namespace_count { return 1 }
   if nvme_controller.namespaces[index].active == 0 { return 1 }
+
+  let blk_sz: u64 = @as(u64, nvme_controller.namespaces[index].block_size)
+  if blk_sz == 0 { return 1 }
+  let total_bytes: u64 = @as(u64, count) * blk_sz
+  let num_pages: u64 = (total_bytes + 4095) / 4096
+  if num_pages == 0 or num_pages > 513 { return 1 }
 
   var cmd: NvmeCommand = undefined
   memory.memset(@ptrFromInt(&cmd), 0, 64)
@@ -579,17 +607,17 @@ export fn nvme_write(index: u32, lba: u64, count: u32, buffer: u64): u32 {
   cmd.prp1 = buffer
 
   var prp_list: u64 = 0
-  if count > 8 {
+  if num_pages > 2 {
     prp_list = memory.pmm_alloc_pages(1)
     if prp_list == 0 { return 1 }
 
-    var i: u32 = 1
-    while i < (count + 7) / 8 {
+    var i: u64 = 1
+    while i < num_pages {
       @as(*u64, @ptrFromInt(prp_list + (i - 1) * 8)).* = buffer + i * 4096
       i = i + 1
     }
     cmd.prp2 = prp_list
-  } else if count > 1 {
+  } else if num_pages == 2 {
     cmd.prp2 = buffer + 4096
   }
 
@@ -598,7 +626,17 @@ export fn nvme_write(index: u32, lba: u64, count: u32, buffer: u64): u32 {
   cmd.cdw12 = count - 1
 
   var cid: u16 = nvme_submit_command(&nvme_controller.io_queue, &cmd)
+  if cid == 0xFFFF {
+    if prp_list != 0 { memory.pmm_free_pages(prp_list, 1) }
+    return 1
+  }
   var status: u32 = nvme_wait_completion(&nvme_controller.io_queue, cid)
+
+  if status == 0xFFFFFFFF {
+    nvme_reset_queue(&nvme_controller.io_queue)
+    if prp_list != 0 { memory.pmm_free_pages(prp_list, 1) }
+    return 1
+  }
 
   if prp_list != 0 { memory.pmm_free_pages(prp_list, 1) }
 
@@ -619,7 +657,13 @@ export fn nvme_flush(index: u32 = 0): u32 {
   cmd.nsid = nvme_controller.namespaces[index].nsid
 
   var cid: u16 = nvme_submit_command(&nvme_controller.io_queue, &cmd)
-  return nvme_wait_completion(&nvme_controller.io_queue, cid)
+  if cid == 0xFFFF { return 1 }
+  let status: u32 = nvme_wait_completion(&nvme_controller.io_queue, cid)
+  if status == 0xFFFFFFFF {
+    nvme_reset_queue(&nvme_controller.io_queue)
+    return 1
+  }
+  return status
 }
 
 export fn nvme_get_block_count(): u64 {

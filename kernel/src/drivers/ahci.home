@@ -95,9 +95,11 @@ struct HbaPort {
   fbs: u32            // FIS-based switching
 }
 
+// AHCI spec §4.2.2: Command Header is exactly 32 bytes (DW0 packs flags/CFL in
+// the low 16 bits and PRDTL in the upper 16 bits).
 struct HbaCommandHeader {
-  dw0: u32,           // Command FIS length, ATAPI, Write, Prefetch
-  prdtl: u32,         // PRDT length (entries)
+  flags_cfl: u16,     // Command FIS length, ATAPI, Write, Prefetch
+  prdtl: u16,         // PRDT length (entries)
   prdbc: u32,         // PRD byte count transferred
   ctba: u32,          // Command table base address (lower)
   ctbau: u32,         // Command table base address (upper)
@@ -237,11 +239,12 @@ fn ahci_start_cmd(port: u32): u32 {
   return 0
 }
 
-fn ahci_port_rebase(port: u32) {
-  ahci_stop_cmd(port)
+fn ahci_port_rebase(port: u32): u32 {
+  if ahci_stop_cmd(port) != 0 { return 1 }
 
   // Allocate command list (1KB, 1024-byte aligned)
   var clb: u64 = memory.pmm_alloc_pages(1)
+  if clb == 0 { return 1 }
   memory.memset(clb, 0, 4096)
 
   port_write32(port, PORT_CLB, clb & 0xFFFFFFFF)
@@ -250,6 +253,11 @@ fn ahci_port_rebase(port: u32) {
 
   // Allocate FIS (256 bytes, 256-byte aligned)
   var fb: u64 = memory.pmm_alloc_pages(1)
+  if fb == 0 {
+    memory.pmm_free_pages(clb, 1)
+    ahci_ports[port].clb = 0
+    return 1
+  }
   memory.memset(fb, 0, 4096)
 
   port_write32(port, PORT_FB, fb & 0xFFFFFFFF)
@@ -262,6 +270,19 @@ fn ahci_port_rebase(port: u32) {
   while i < 32 {
     // Allocate command table (256 bytes minimum)
     var ctba: u64 = memory.pmm_alloc_pages(1)
+    if ctba == 0 {
+      var k: u32 = 0
+      while k < i {
+        memory.pmm_free_pages(ahci_ports[port].ctba[k], 1)
+        ahci_ports[port].ctba[k] = 0
+        k = k + 1
+      }
+      memory.pmm_free_pages(fb, 1)
+      memory.pmm_free_pages(clb, 1)
+      ahci_ports[port].fb = 0
+      ahci_ports[port].clb = 0
+      return 1
+    }
     memory.memset(ctba, 0, 4096)
 
     // Set command header
@@ -280,7 +301,7 @@ fn ahci_port_rebase(port: u32) {
   // Enable interrupts
   port_write32(port, PORT_IE, 0xFFFFFFFF)
 
-  ahci_start_cmd(port)
+  return ahci_start_cmd(port)
 }
 
 fn ahci_check_port_type(port: u32): u32 {
@@ -319,6 +340,9 @@ fn ahci_find_cmdslot(port: u32): i32 {
 }
 
 fn ahci_issue_command(port: u32, slot: u32, lba: u64, count: u32, buffer: u64, write: u32): u32 {
+  // Single PRDT entry holds at most 4 MiB (8192 × 512-byte sectors).
+  if count == 0 or count > 8192 or buffer == 0 { return 1 }
+
   // Clear interrupt status
   port_write32(port, PORT_IS, 0xFFFFFFFF)
 
@@ -326,13 +350,14 @@ fn ahci_issue_command(port: u32, slot: u32, lba: u64, count: u32, buffer: u64, w
   var cmd_header: *HbaCommandHeader = @ptrFromInt(ahci_ports[port].clb + slot * 32)
 
   // Setup command header
-  var cfl: u32 = 5  // FIS length in DWORDs (20 bytes / 4)
+  var cfl: u16 = 5  // FIS length in DWORDs (20 bytes / 4)
   if write != 0 {
-    cmd_header.dw0 = cfl | (1 << 6)  // Write bit
+    cmd_header.flags_cfl = cfl | (1 << 6)  // Write bit
   } else {
-    cmd_header.dw0 = cfl
+    cmd_header.flags_cfl = cfl
   }
   cmd_header.prdtl = 1  // 1 PRDT entry
+  cmd_header.prdbc = 0
 
   // Get command table
   var cmd_tbl: *HbaCommandTable = @ptrFromInt(ahci_ports[port].ctba[slot])
@@ -347,12 +372,6 @@ fn ahci_issue_command(port: u32, slot: u32, lba: u64, count: u32, buffer: u64, w
   var fis: *FisRegH2D = @ptrFromInt(@ptrFromInt(cmd_tbl))
   fis.fis_type = FIS_TYPE_REG_H2D
   fis.pmport_c = 0x80  // Command bit set
-
-  // Force a memory barrier before we tell the controller to read this
-  // command table via PORT_CI. Without it, the FIS/PRDT writes may
-  // arrive at the controller after the doorbell, so it fetches a
-  // half-built command.
-  foundation.memory_barrier()
 
   if write != 0 {
     fis.command = ATA_CMD_WRITE_DMA_EX
@@ -371,6 +390,10 @@ fn ahci_issue_command(port: u32, slot: u32, lba: u64, count: u32, buffer: u64, w
 
   fis.count_low = (count & 0xFF) as u8
   fis.count_high = ((count >> 8) & 0xFF) as u8
+
+  // Barrier directly before ringing PORT_CI so every header, PRDT, and FIS
+  // store is globally visible to the controller before it fetches the command.
+  foundation.memory_barrier()
 
   // Issue command
   port_write32(port, PORT_CI, 1 << slot)
@@ -465,17 +488,19 @@ export fn ahci_init() {
         foundation.serial_write_u64(i)
         foundation.serial_write_string(": SATA drive\n")
 
-        ahci_port_rebase(i)
-        ahci_ports[i].active = 1
-        ahci_port_count = ahci_port_count + 1
+        if ahci_port_rebase(i) == 0 {
+          ahci_ports[i].active = 1
+          ahci_port_count = ahci_port_count + 1
+        }
       } else if port_type == 2 {
         foundation.serial_write_string("[AHCI] Port ")
         foundation.serial_write_u64(i)
         foundation.serial_write_string(": SATAPI drive\n")
 
-        ahci_port_rebase(i)
-        ahci_ports[i].active = 1
-        ahci_port_count = ahci_port_count + 1
+        if ahci_port_rebase(i) == 0 {
+          ahci_ports[i].active = 1
+          ahci_port_count = ahci_port_count + 1
+        }
       }
     }
     i = i + 1
@@ -546,8 +571,11 @@ export fn ahci_flush(port: u32): u32 {
 
   // Get command header
   var cmd_header: *HbaCommandHeader = @ptrFromInt(ahci_ports[port].clb + slot as u32 * 32)
-  cmd_header.dw0 = 5  // FIS length
+  cmd_header.flags_cfl = 5  // FIS length
   cmd_header.prdtl = 0
+  cmd_header.prdbc = 0
+
+  foundation.memory_barrier()
 
   // Issue command
   port_write32(port, PORT_CI, 1 << slot as u32)
