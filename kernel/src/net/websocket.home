@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../security/random.home" as random
 import "http.home" as http
 import "tcp.home" as tcp
 
@@ -59,7 +60,7 @@ struct WebSocketFrame {
 
 struct WebSocketMessage {
   opcode: u8,
-  data: [u8; 65536],
+  data: u64,                  // Heap-allocated payload buffer (avoids 270 MB static BSS)
   length: u32,
   timestamp: u64
 }
@@ -85,8 +86,8 @@ struct WebSocketConnection {
   tx_tail: u32,
   tx_count: u32,
 
-  // Fragment reassembly
-  fragment_buffer: [u8; 65536],
+  // Fragment reassembly (allocated lazily on heap)
+  fragment_buffer: u64,
   fragment_length: u32,
   fragment_opcode: u8,
 
@@ -124,12 +125,29 @@ var ws_random_seed: u64 = 0
 var ws_random_initialized: u32 = 0
 
 fn ws_random_u8(): u8 {
-  if ws_random_initialized == 0 {
-    ws_random_seed = foundation.rdtsc() ^ 0x987654321FEDCBA
-    ws_random_initialized = 1
+  return @truncate(random.random_get_u32() & 0xFF, u8)
+}
+
+fn ws_free_queues(conn_id: u32) {
+  var q: u32 = 0
+  while q < MAX_MESSAGE_QUEUE {
+    if ws_connections[conn_id].rx_queue[q].data != 0 {
+      memory.kfree(ws_connections[conn_id].rx_queue[q].data)
+      ws_connections[conn_id].rx_queue[q].data = 0
+      ws_connections[conn_id].rx_queue[q].length = 0
+    }
+    if ws_connections[conn_id].tx_queue[q].data != 0 {
+      memory.kfree(ws_connections[conn_id].tx_queue[q].data)
+      ws_connections[conn_id].tx_queue[q].data = 0
+      ws_connections[conn_id].tx_queue[q].length = 0
+    }
+    q = q + 1
   }
-  ws_random_seed = ws_random_seed * 6364136223846793005 + 1442695040888963407
-  return @truncate((ws_random_seed >> 33) & 0xFF, u8)
+  if ws_connections[conn_id].fragment_buffer != 0 {
+    memory.kfree(ws_connections[conn_id].fragment_buffer)
+    ws_connections[conn_id].fragment_buffer = 0
+    ws_connections[conn_id].fragment_length = 0
+  }
 }
 
 // ============================================================================
@@ -317,10 +335,10 @@ export fn websocket_close_with_code(connection_id: u32, code: u16, reason: u64):
   // Send close frame
   ws_send_close_frame(connection_id, code, reason)
 
-  // Close TCP connection
+  // Close TCP connection and free queued message buffers
   tcp.tcp_close(ws_connections[connection_id].socket_fd)
+  ws_free_queues(connection_id)
 
-  ws_connections[connection_id].state = WS_STATE_CLOSED
   ws_connections[connection_id].state = WS_STATE_IDLE
 
   ws_connection_count = ws_connection_count - 1
@@ -400,31 +418,55 @@ fn ws_send_upgrade_request(conn_idx: u32): u32 {
     i = i + 1
   }
 
-  // Sec-WebSocket-Key (simplified - random base64)
-  var ws_key: [u8; 42] = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+  // Sec-WebSocket-Key: CSPRNG 16-byte nonce base64-encoded (24 chars)
+  var key_hdr: [u8; 20] = "Sec-WebSocket-Key: "
   i = 0
-  while i < 41 {
-    buffer[offset] = ws_key[i]
+  while i < 19 and offset < 1024 {
+    buffer[offset] = key_hdr[i]
     offset = offset + 1
     i = i + 1
+  }
+  var nonce: [u8; 16] = [0; 16]
+  random.random_get_bytes(@intFromPtr(&nonce[0]), 16)
+  let b64_alphabet: [u8; 64] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  var ni: u32 = 0
+  while ni < 15 and offset + 4 <= 1024 {
+    let v: u32 = (@as(u32, nonce[ni]) << 16) | (@as(u32, nonce[ni + 1]) << 8) | @as(u32, nonce[ni + 2])
+    buffer[offset]     = b64_alphabet[(v >> 18) & 63]
+    buffer[offset + 1] = b64_alphabet[(v >> 12) & 63]
+    buffer[offset + 2] = b64_alphabet[(v >> 6) & 63]
+    buffer[offset + 3] = b64_alphabet[v & 63]
+    offset = offset + 4
+    ni = ni + 3
+  }
+  if offset + 6 <= 1024 {
+    let last_v: u32 = @as(u32, nonce[15]) << 16
+    buffer[offset]     = b64_alphabet[(last_v >> 18) & 63]
+    buffer[offset + 1] = b64_alphabet[(last_v >> 12) & 63]
+    buffer[offset + 2] = 61  // '='
+    buffer[offset + 3] = 61  // '='
+    buffer[offset + 4] = 13  // '\r'
+    buffer[offset + 5] = 10  // '\n'
+    offset = offset + 6
   }
 
   // Sec-WebSocket-Version
   var ws_ver: [u8; 26] = "Sec-WebSocket-Version: 13\r\n"
   i = 0
-  while i < 25 {
+  while i < 25 and offset < 1024 {
     buffer[offset] = ws_ver[i]
     offset = offset + 1
     i = i + 1
   }
 
   // Empty line
+  if offset + 2 > 1024 { return 1 }
   buffer[offset] = 13
   buffer[offset + 1] = 10
   offset = offset + 2
 
   // Send via TCP
-  var sent: u32 = tcp.tcp_send(ws_connections[conn_idx].socket_fd, @ptrFromInt(buffer), offset)
+  var sent: u32 = tcp.tcp_send(ws_connections[conn_idx].socket_fd, @intFromPtr(&buffer[0]), offset)
   if sent != offset {
     return 1
   }
@@ -433,7 +475,37 @@ fn ws_send_upgrade_request(conn_idx: u32): u32 {
   foundation.serial_write_u64(offset)
   foundation.serial_write_string(" bytes)\n")
 
-  // For this simplified implementation, assume handshake succeeds
+  // Wait for HTTP 101 Switching Protocols response and verify Sec-WebSocket-Accept header.
+  var resp: [u8; 1024] = [0; 1024]
+  var got: u32 = tcp.tcp_receive(ws_connections[conn_idx].socket_fd, @intFromPtr(&resp[0]), 1023)
+  if got < 12 or got > 1023 {
+    return 1
+  }
+  // Verify status line begins with "HTTP/1.1 101"
+  if resp[0] != 72 or resp[1] != 84 or resp[2] != 84 or resp[3] != 80 or
+     resp[9] != 49 or resp[10] != 48 or resp[11] != 49 {
+    return 1
+  }
+  // Verify Sec-WebSocket-Accept header is present (case-insensitive check for "websocket-accept:")
+  var found_accept: u32 = 0
+  var ri: u32 = 12
+  while ri + 17 <= got {
+    let c0: u8 = resp[ri] | 32
+    let c1: u8 = resp[ri + 1] | 32
+    let c2: u8 = resp[ri + 2] | 32
+    let c3: u8 = resp[ri + 3] | 32
+    let c10: u8 = resp[ri + 10] | 32
+    let c16: u8 = resp[ri + 16]
+    if c0 == 119 and c1 == 101 and c2 == 98 and c3 == 115 and c10 == 97 and c16 == 58 {
+      found_accept = 1
+      break
+    }
+    ri = ri + 1
+  }
+  if found_accept == 0 {
+    return 1
+  }
+
   ws_connections[conn_idx].state = WS_STATE_OPEN
 
   return 0
@@ -637,12 +709,17 @@ fn ws_send_frame(conn_id: u32, opcode: u8, data: u64, length: u32): u32 {
     frame.masking_key[3] = ws_random_u8()
   }
 
-  // Encode frame
-  var frame_buffer: [u8; 65550]  // Header (14 max) + payload (65536 max)
-  var frame_len: u32 = ws_encode_frame(@ptrFromInt(frame), @ptrFromInt(frame_buffer))
+  // Encode frame into heap-allocated buffer (never place 65 KB on kernel stack)
+  let frame_buffer: u64 = memory.kmalloc(65550)
+  if frame_buffer == 0 {
+    ws_stats.errors = ws_stats.errors + 1
+    return 1
+  }
+  var frame_len: u32 = ws_encode_frame(@intFromPtr(&frame), frame_buffer)
 
   // Send via TCP
-  var sent: u32 = tcp.tcp_send(ws_connections[conn_id].socket_fd, @ptrFromInt(frame_buffer), frame_len)
+  var sent: u32 = tcp.tcp_send(ws_connections[conn_id].socket_fd, frame_buffer, frame_len)
+  memory.kfree(frame_buffer)
   if sent != frame_len {
     ws_stats.errors = ws_stats.errors + 1
     return 1
@@ -674,12 +751,21 @@ export fn websocket_receive(connection_id: u32, buffer: u64, max_length: u32): u
 
   // Pop message from queue
   if ws_connections[connection_id].rx_count > 0 {
-    var msg: *WebSocketMessage = @ptrFromInt(ws_connections[connection_id].rx_queue[ws_connections[connection_id].rx_tail])
-    var copy_len: u32 = if msg.length < max_length then msg.length else max_length
+    let tail: u32 = ws_connections[connection_id].rx_tail
+    let msg_len: u32 = ws_connections[connection_id].rx_queue[tail].length
+    let msg_data: u64 = ws_connections[connection_id].rx_queue[tail].data
+    var copy_len: u32 = if msg_len < max_length then msg_len else max_length
 
-    mem_copy(buffer, @ptrFromInt(msg.data), copy_len)
+    if msg_data != 0 and copy_len > 0 {
+      mem_copy(buffer, msg_data, copy_len)
+    }
+    if msg_data != 0 {
+      memory.kfree(msg_data)
+      ws_connections[connection_id].rx_queue[tail].data = 0
+    }
+    ws_connections[connection_id].rx_queue[tail].length = 0
 
-    ws_connections[connection_id].rx_tail = (ws_connections[connection_id].rx_tail + 1) % MAX_MESSAGE_QUEUE
+    ws_connections[connection_id].rx_tail = (tail + 1) % MAX_MESSAGE_QUEUE
     ws_connections[connection_id].rx_count = ws_connections[connection_id].rx_count - 1
 
     return copy_len
@@ -689,11 +775,13 @@ export fn websocket_receive(connection_id: u32, buffer: u64, max_length: u32): u
 }
 
 fn ws_process_incoming_frames(conn_id: u32) {
-  // Receive data from TCP
-  var recv_buffer: [u8; 65550]
-  var received: u32 = tcp.tcp_receive(ws_connections[conn_id].socket_fd, @ptrFromInt(recv_buffer), 65550)
+  // Receive data from TCP into heap buffer (avoids 65 KB kernel stack frame)
+  let recv_buffer: u64 = memory.kmalloc(65550)
+  if recv_buffer == 0 { return }
+  var received: u32 = tcp.tcp_receive(ws_connections[conn_id].socket_fd, recv_buffer, 65550)
 
-  if received == 0 {
+  if received == 0 or received == 0xFFFFFFFF {
+    memory.kfree(recv_buffer)
     return
   }
   if received > 65550 {
@@ -702,9 +790,10 @@ fn ws_process_incoming_frames(conn_id: u32) {
 
   // Decode frame
   var frame: WebSocketFrame
-  var bytes_consumed: u32 = ws_decode_frame(@ptrFromInt(recv_buffer), received, @ptrFromInt(frame))
+  var bytes_consumed: u32 = ws_decode_frame(recv_buffer, received, @intFromPtr(&frame))
 
   if bytes_consumed == 0 {
+    memory.kfree(recv_buffer)
     return  // Incomplete frame
   }
 
@@ -712,31 +801,42 @@ fn ws_process_incoming_frames(conn_id: u32) {
 
   // Handle frame based on opcode
   if frame.opcode == WS_OPCODE_TEXT or frame.opcode == WS_OPCODE_BINARY {
-    // Bound payload length against WebSocketMessage.data ([u8; 65536])
+    // Bound payload length against MAX_FRAME_SIZE (65536)
     if frame.payload_length > MAX_FRAME_SIZE {
       ws_stats.errors = ws_stats.errors + 1
+      memory.kfree(recv_buffer)
       return
     }
     // Add to RX queue
     if ws_connections[conn_id].rx_count < MAX_MESSAGE_QUEUE {
-      var msg: *WebSocketMessage = @ptrFromInt(ws_connections[conn_id].rx_queue[ws_connections[conn_id].rx_head])
-      msg.opcode = frame.opcode
-      msg.length = @intCast(frame.payload_length, u32)
-      msg.timestamp = foundation.get_timestamp()
-
-      // Unmask payload if masked
-      var payload_ptr: *u8 = @ptrFromInt(frame.payload)
-      var i: u32 = 0
-      while i < msg.length {
-        if frame.mask == 1 {
-          msg.data[i] = payload_ptr[i] ^ frame.masking_key[i % 4]
-        } else {
-          msg.data[i] = payload_ptr[i]
+      let head: u32 = ws_connections[conn_id].rx_head
+      let msg_len: u32 = @intCast(frame.payload_length, u32)
+      var msg_buf: u64 = 0
+      if msg_len > 0 {
+        msg_buf = memory.kmalloc(@as(u64, msg_len))
+        if msg_buf == 0 {
+          ws_stats.errors = ws_stats.errors + 1
+          memory.kfree(recv_buffer)
+          return
         }
-        i = i + 1
+        var payload_ptr: *u8 = @ptrFromInt(frame.payload)
+        var dst_ptr: *u8 = @ptrFromInt(msg_buf)
+        var i: u32 = 0
+        while i < msg_len {
+          if frame.mask == 1 {
+            dst_ptr[i] = payload_ptr[i] ^ frame.masking_key[i % 4]
+          } else {
+            dst_ptr[i] = payload_ptr[i]
+          }
+          i = i + 1
+        }
       }
+      ws_connections[conn_id].rx_queue[head].opcode = frame.opcode
+      ws_connections[conn_id].rx_queue[head].data = msg_buf
+      ws_connections[conn_id].rx_queue[head].length = msg_len
+      ws_connections[conn_id].rx_queue[head].timestamp = foundation.get_timestamp()
 
-      ws_connections[conn_id].rx_head = (ws_connections[conn_id].rx_head + 1) % MAX_MESSAGE_QUEUE
+      ws_connections[conn_id].rx_head = (head + 1) % MAX_MESSAGE_QUEUE
       ws_connections[conn_id].rx_count = ws_connections[conn_id].rx_count + 1
 
       ws_stats.bytes_received = ws_stats.bytes_received + frame.payload_length
@@ -757,7 +857,7 @@ fn ws_process_incoming_frames(conn_id: u32) {
         pi = pi + 1
       }
     }
-    ws_send_frame(conn_id, WS_OPCODE_PONG, @intFromPtr(&pong_buf), ping_len)
+    ws_send_frame(conn_id, WS_OPCODE_PONG, @intFromPtr(&pong_buf[0]), ping_len)
   } else if frame.opcode == WS_OPCODE_PONG {
     ws_connections[conn_id].last_pong = foundation.get_timestamp()
     ws_stats.pongs_received = ws_stats.pongs_received + 1
@@ -765,6 +865,7 @@ fn ws_process_incoming_frames(conn_id: u32) {
     // Handle close
     ws_connections[conn_id].state = WS_STATE_CLOSING
   }
+  memory.kfree(recv_buffer)
 }
 
 // ============================================================================
@@ -856,6 +957,16 @@ export fn websocket_init() {
   while i < MAX_WS_CONNECTIONS {
     ws_connections[i].state = WS_STATE_IDLE
     ws_connections[i].id = i
+    ws_connections[i].fragment_buffer = 0
+    ws_connections[i].fragment_length = 0
+    var q: u32 = 0
+    while q < MAX_MESSAGE_QUEUE {
+      ws_connections[i].rx_queue[q].data = 0
+      ws_connections[i].rx_queue[q].length = 0
+      ws_connections[i].tx_queue[q].data = 0
+      ws_connections[i].tx_queue[q].length = 0
+      q = q + 1
+    }
     i = i + 1
   }
 
