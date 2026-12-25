@@ -122,9 +122,9 @@ Subcommands (extras):
                                --target={x86-64|rpi3|rpi4|rpi5}
                                --compress={none|gzip|lz4|xz}
                                --no-strip --no-modules
-  all [target] [opt]  Compile every kernel module (210+).
-                      target: x86_64 (default) | arm64
-                      opt:    Debug (default)  | Release
+  all [target]        Build the declared target file set.
+                      x86_64 (default): Appendix A kernel
+                      arm64: Pi 5 serial kernel and boot files
   unified [args]      Run the multi-target unified build (formerly
                       build-unified.sh). Accepts every flag the old
                       script accepted. Run "./scripts/build.sh unified
@@ -1597,174 +1597,31 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# Subcommand: all (compile every kernel module placeholder)
-# Replaces: scripts/build-all.sh
+# Subcommand: all (build the target's complete declared module set)
 # ---------------------------------------------------------------------------
 cmd_all() {
     local target="${1:-x86_64}"
-    local optimize="${2:-Debug}"
-    local all_build_dir="$PROJECT_BUILD_DIR/all"
-
-    echo "╔════════════════════════════════════════╗"
-    echo "║     HomeOS Complete Build System      ║"
-    echo "║      Building 210+ Kernel Modules      ║"
-    echo "╚════════════════════════════════════════╝"
-    echo ""
-
-    require_home_compiler
-    log_success "Home compiler found"
-
-    log_info "Creating build directory..."
-    mkdir -p "$all_build_dir/obj" "$all_build_dir/x86_64" "$all_build_dir/arm64"
-
-    local total_files
-    total_files=$(find "$KERNEL_DIR/src" -name "*.home" 2>/dev/null | wc -l | tr -d ' ')
-    log_success "Found $total_files .home files to compile"
-    echo ""
-
-    log_info "Build configuration:"
-    echo "  Target: $target"
-    echo "  Optimization: $optimize"
-    echo ""
-
-    compile_module() {
-        local module="$1"
-        local category="$2"
-        printf '  [%s] %s... ' "$category" "$module"
-        # Placeholder until Home compiler self-hosts.
-        printf '%bOK%b (pending compiler)\n' "$C_GREEN" "$C_RESET"
-    }
-
-    log_warn "=== Phase 1: Core Modules ==="
-    compile_module "core/foundation" "CORE"
-    compile_module "core/memory" "CORE"
-    compile_module "core/process" "CORE"
-    compile_module "core/filesystem" "CORE"
-    echo ""
-
-    log_warn "=== Phase 2: Memory Management ==="
-    compile_module "mm/slab" "MM"
-    compile_module "mm/vmalloc" "MM"
-    compile_module "mm/swap" "MM"
-    compile_module "mm/oom" "MM"
-    compile_module "mm/memcg" "MM"
-    compile_module "heap" "MM"
-    compile_module "pmm" "MM"
-    compile_module "vmm" "MM"
-    echo ""
-
-    log_warn "=== Phase 3: Process & Scheduling ==="
-    compile_module "sched/cfs" "SCHED"
-    compile_module "sched/rt" "SCHED"
-    compile_module "sys/syscall" "SYS"
-    compile_module "ipc/pipe" "IPC"
-    compile_module "ipc/msgqueue" "IPC"
-    compile_module "ipc/shm" "IPC"
-    echo ""
-
-    log_warn "=== Phase 4: File Systems ==="
-    local fs
-    for fs in fat32 ext2 ntfs btrfs exfat iso9660 procfs sysfs tmpfs devfs; do
-        compile_module "fs/$fs" "FS"
-    done
-    echo ""
-
-    log_warn "=== Phase 5: Networking ==="
-    local net
-    for net in tcp udp ipv6 icmp arp dhcp dns http tls websocket smb nfs mqtt coap nfc qos netfilter; do
-        compile_module "net/$net" "NET"
-    done
-    echo ""
-
-    log_warn "=== Phase 6: Hardware Drivers ==="
-    local drv
-    for drv in ata ahci nvme raid ramdisk cdrom floppy nvdimm; do
-        compile_module "drivers/$drv" "DRV-STOR"
-    done
-    for drv in keyboard mouse touchpad touchscreen gamepad; do
-        compile_module "drivers/$drv" "DRV-INP"
-    done
-    for drv in e1000 rtl8139 virtio_net wifi bluetooth bluetooth_hci; do
-        compile_module "drivers/$drv" "DRV-NET"
-    done
-    for drv in usb uhci ehci xhci usb_hub; do
-        compile_module "drivers/$drv" "DRV-USB"
-    done
-    for drv in vga_graphics framebuffer gpu backlight; do
-        compile_module "drivers/$drv" "DRV-VID"
-    done
-    for drv in pci pcie_extended acpi acpi_pm rtc timer dma serial virtio; do
-        compile_module "drivers/$drv" "DRV-SYS"
-    done
-    for drv in gpio i2c spi pwm audio sound camera printer scanner; do
-        compile_module "drivers/$drv" "DRV-PER"
-    done
-    for drv in battery watchdog sensors hwmon lid; do
-        compile_module "drivers/$drv" "DRV-PWR"
-    done
-    for drv in tpm fingerprint smartcard; do
-        compile_module "drivers/$drv" "DRV-SEC"
-    done
-    for drv in led buzzer msi; do
-        compile_module "drivers/$drv" "DRV-MISC"
-    done
-    echo ""
-
-    log_warn "=== Phase 7: Advanced Features ==="
-    compile_module "crypto/aes" "CRYPTO"
-    compile_module "crypto/rsa" "CRYPTO"
-    compile_module "crypto/sha256" "CRYPTO"
-    compile_module "video/opengl" "VIDEO"
-    compile_module "video/vulkan" "VIDEO"
-    compile_module "video/compositor" "VIDEO"
-    compile_module "power/pm" "POWER"
-    compile_module "ui/theme_manager" "UI"
-    compile_module "ui/wallpaper" "UI"
-    compile_module "gaming/compatibility" "GAMING"
-    echo ""
-
-    log_warn "=== Phase 8: Integration Module ==="
-    compile_module "kernel_main" "MAIN"
-    compile_module "integration" "MAIN"
-    if [ "$target" = "arm64" ]; then
-        compile_module "rpi5_main" "MAIN"
-    else
-        compile_module "main" "MAIN"
-        compile_module "multiboot2" "BOOT"
-        compile_module "idt" "BOOT"
-        compile_module "serial" "BOOT"
-        compile_module "vga" "BOOT"
+    if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != Release ]; }; then
+        log_error "Usage: ./scripts/build.sh all [x86_64|arm64] [Release]. Debug builds are unavailable."
+        return 2
     fi
-    echo ""
-
-    log_warn "=== Linking Kernel ==="
-    local linker_script output
-    if [ "$target" = "arm64" ]; then
-        linker_script="$KERNEL_DIR/linker-rpi5.ld"
-        output="$all_build_dir/arm64/home-kernel.elf"
-        log_info "Linking for ARM64 (Raspberry Pi 5)..."
-    else
-        linker_script="$KERNEL_DIR/linker.ld"
-        output="$all_build_dir/x86_64/home-kernel.elf"
-        log_info "Linking for x86-64..."
-    fi
-    log_success "Link configuration ready"
-    echo "  Output: $output"
-    echo "  Linker script: $linker_script"
-
-    echo ""
-    echo "╔════════════════════════════════════════╗"
-    echo "║        Build Complete!                 ║"
-    echo "╚════════════════════════════════════════╝"
-    echo ""
-    echo "Build summary:"
-    echo "  Total modules compiled: $total_files"
-    echo "  Target architecture: $target"
-    echo "  Optimization level: $optimize"
-    echo "  Output directory: $all_build_dir"
-    echo ""
-    log_warn "Note: full compilation pending Home compiler self-hosting"
-    echo "      Current build system prepares all modules for compilation"
+    case "$target" in
+        x86_64)
+            require_home_compiler
+            require_zig
+            local output="$PROJECT_BUILD_DIR/all/x86_64"
+            mkdir -p "$output"
+            HOME_COMPILER="$HOME_COMPILER" ZIG="$ZIG" BUILD_OUT="$output/home-kernel.bin" \
+                "$SCRIPT_DIR/boot-gate.sh" --build-only
+            ;;
+        arm64)
+            cmd_rpi5 --profile=serial
+            ;;
+        *)
+            log_error "Unknown all target: $target (expected x86_64 or arm64)"
+            return 2
+            ;;
+    esac
 }
 
 # ---------------------------------------------------------------------------

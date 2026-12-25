@@ -88,7 +88,10 @@ if [ -z "$QEMU" ]; then
         QEMU="$REPO_ROOT/pantry/.bin/qemu-system-x86_64"
     fi
 fi
-command -v "$QEMU" >/dev/null 2>&1 || { echo "error: qemu-system-x86_64 not found (set QEMU)" >&2; exit 2; }
+if [ "$BUILD_ONLY" != 1 ] && ! command -v "$QEMU" >/dev/null 2>&1; then
+    echo "error: qemu-system-x86_64 not found (set QEMU)" >&2
+    exit 2
+fi
 
 [ -f "$MILESTONES" ] || { echo "error: $MILESTONES not found" >&2; exit 2; }
 
@@ -114,14 +117,28 @@ cleanup() {
 trap cleanup EXIT
 
 cd "$REPO_ROOT"
+failed_modules=0
 while IFS= read -r rel; do
     [ -z "$rel" ] && continue
     base="$(echo "$rel" | sed 's|/|_|g; s|\.home$||')"
-    "$HOME_COMPILER" build "$rel" --kernel -o "$workdir/$base.s" >/dev/null 2>&1 || continue
-    [ -s "$workdir/$base.s" ] || continue
-    "$ZIG" cc -c -x assembler -target x86_64-freestanding \
-        "$workdir/$base.s" -o "$workdir/$base.o" >/dev/null 2>&1 || true
+    if ! "$HOME_COMPILER" build "$rel" --kernel -o "$workdir/$base.s" >"$workdir/$base.log" 2>&1 ||
+        [ ! -s "$workdir/$base.s" ]; then
+        echo "boot-gate: failed to compile $rel" >&2
+    elif ! "$ZIG" cc -c -x assembler -target x86_64-freestanding \
+        "$workdir/$base.s" -o "$workdir/$base.o" >"$workdir/$base.log" 2>&1 ||
+        [ ! -s "$workdir/$base.o" ]; then
+        echo "boot-gate: failed to assemble $rel" >&2
+    else
+        continue
+    fi
+    head -25 "$workdir/$base.log" >&2
+    failed_modules=$((failed_modules + 1))
 done <<< "$files"
+
+if [ "$failed_modules" -gt 0 ]; then
+    echo "boot-gate: $failed_modules Appendix A module(s) failed, refusing a partial link" >&2
+    exit 1
+fi
 
 if ! "$ZIG" build-exe "$REPO_ROOT/kernel/src/boot.s" "$REPO_ROOT/kernel/src/idt_stubs.s" \
         "$REPO_ROOT/kernel/src/arch/x86_64/s3.s" "$workdir"/*.o \
@@ -132,7 +149,11 @@ if ! "$ZIG" build-exe "$REPO_ROOT/kernel/src/boot.s" "$REPO_ROOT/kernel/src/idt_
     tail -20 "$workdir/link.log" >&2
     exit 1
 fi
-"$ZIG" objcopy -O binary "$workdir/boot-gate.elf" "$workdir/boot-gate.bin"
+if ! "$ZIG" objcopy -O binary "$workdir/boot-gate.elf" "$workdir/boot-gate.bin" ||
+    [ ! -s "$workdir/boot-gate.bin" ]; then
+    echo "boot-gate: failed to emit a kernel binary" >&2
+    exit 1
+fi
 
 # Hand the image to the caller if it asked for one.
 #
@@ -142,7 +163,7 @@ fi
 # either gate and invites the two builds to differ. The workdir is removed on
 # exit, so a copy is the only way out.
 if [ -n "${BUILD_OUT:-}" ]; then
-    cp "$workdir/boot-gate.bin" "$BUILD_OUT"
+    cp "$workdir/boot-gate.bin" "$BUILD_OUT" || exit 1
 fi
 
 if [ "$BUILD_ONLY" = 1 ]; then
