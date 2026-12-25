@@ -2,6 +2,7 @@
 // CPU thermal monitoring, throttling, and cooling control
 
 import "../sync/spinlock.home" as spinlock
+import "./cpufreq_x86.home" as cpufreq
 
 // =============================================================================
 // Thermal MSRs
@@ -53,7 +54,7 @@ const TEMP_EMERGENCY: i32 = 100
 // Thermal Zones
 // =============================================================================
 
-enum ThermalZone {
+export enum ThermalZone {
     Normal,
     Warning,
     High,
@@ -65,7 +66,7 @@ enum ThermalZone {
 // Cooling Policies
 // =============================================================================
 
-enum CoolingPolicy {
+export enum CoolingPolicy {
     Passive,        // Throttle CPU
     Active,         // Increase fan speed
     Hybrid,         // Both
@@ -83,9 +84,51 @@ const THROTTLE_EXTREME: u8 = 20
 // =============================================================================
 
 const MAX_CPUS: usize = 256
-const MAX_THERMAL_ZONES: usize = 8
+const MAX_PACKAGES: usize = 8
 const MAX_COOLING_DEVICES: usize = 16
 const TEMP_HISTORY_SIZE: usize = 16
+
+struct CpuidResult {
+    eax: u32,
+    ebx: u32,
+    ecx: u32,
+    edx: u32,
+}
+
+struct CoreTempReading {
+    temp: i32,
+    prochot: bool,
+    critical: bool,
+}
+
+struct PackageTempReading {
+    temp: i32,
+    power_limit: bool,
+}
+
+struct Spinlock {
+    locked: u32,
+}
+
+impl Spinlock {
+    fn new(): Spinlock {
+        return Spinlock { locked: 0 }
+    }
+
+    fn init(&mut self) {
+        self.locked = 0
+    }
+
+    fn lock(&mut self) {
+        while spinlock.atomic_cmpxchg_u32(&self.locked, 0, 1) != 0 {
+            asm!("pause")
+        }
+    }
+
+    fn unlock(&mut self) {
+        spinlock.atomic_store_u32(&self.locked, 0)
+    }
+}
 
 struct ThermalSensor {
     cpu_id: u32,
@@ -100,6 +143,21 @@ struct ThermalSensor {
     critical_logged: bool,
 }
 
+fn empty_sensor(): ThermalSensor {
+    return ThermalSensor {
+        cpu_id: 0,
+        tj_max: TEMP_TARGET_DEFAULT,
+        current_temp: 0,
+        current_zone: ThermalZone::Normal,
+        throttled: false,
+        throttle_level: THROTTLE_NONE,
+        temp_history: [0; TEMP_HISTORY_SIZE],
+        history_index: 0,
+        prochot_active: false,
+        critical_logged: false,
+    }
+}
+
 struct PackageThermal {
     package_id: u32,
     tj_max: i32,
@@ -108,7 +166,17 @@ struct PackageThermal {
     power_limit_throttled: bool,
 }
 
-enum CoolingDeviceType {
+fn empty_package(): PackageThermal {
+    return PackageThermal {
+        package_id: 0,
+        tj_max: TEMP_TARGET_DEFAULT,
+        current_temp: 0,
+        current_zone: ThermalZone::Normal,
+        power_limit_throttled: false,
+    }
+}
+
+export enum CoolingDeviceType {
     Fan,
     Peltier,
     LiquidCooling,
@@ -123,17 +191,30 @@ struct CoolingDevice {
     enabled: bool,
 }
 
+fn empty_cooling_device(): CoolingDevice {
+    return CoolingDevice {
+        id: 0,
+        device_type: CoolingDeviceType::Passive,
+        max_state: 0,
+        current_state: 0,
+        enabled: false,
+    }
+}
+
 struct ThermalState {
     // Per-CPU thermal sensors
-    sensors: [Option<ThermalSensor>; MAX_CPUS],
+    sensors: [ThermalSensor; MAX_CPUS],
+    sensor_active: [bool; MAX_CPUS],
     sensor_count: usize,
 
     // Package thermal
-    packages: [Option<PackageThermal>; 8],
+    packages: [PackageThermal; MAX_PACKAGES],
+    package_active: [bool; MAX_PACKAGES],
     package_count: usize,
 
     // Cooling devices
-    cooling_devices: [Option<CoolingDevice>; MAX_COOLING_DEVICES],
+    cooling_devices: [CoolingDevice; MAX_COOLING_DEVICES],
+    cooling_active: [bool; MAX_COOLING_DEVICES],
     cooling_device_count: usize,
 
     // Global settings
@@ -150,12 +231,15 @@ struct ThermalState {
     lock: Spinlock,
 }
 
-static mut THERMAL: ThermalState = ThermalState {
-    sensors: [None; MAX_CPUS],
+var THERMAL: ThermalState = ThermalState {
+    sensors: [empty_sensor(); MAX_CPUS],
+    sensor_active: [false; MAX_CPUS],
     sensor_count: 0,
-    packages: [None; 8],
+    packages: [empty_package(); MAX_PACKAGES],
+    package_active: [false; MAX_PACKAGES],
     package_count: 0,
-    cooling_devices: [None; MAX_COOLING_DEVICES],
+    cooling_devices: [empty_cooling_device(); MAX_COOLING_DEVICES],
+    cooling_active: [false; MAX_COOLING_DEVICES],
     cooling_device_count: 0,
     policy: CoolingPolicy::Hybrid,
     warning_threshold: TEMP_WARNING,
@@ -172,25 +256,25 @@ static mut THERMAL: ThermalState = ThermalState {
 // =============================================================================
 
 fn rdmsr(msr: u32): u64 {
-    let lo: u32
-    let hi: u32
+    var lo: u32 = 0
+    var hi: u32 = 0
     asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi)
-    return ((hi as u64) << 32) | (lo as u64)
+    return (@as(u64, hi) << 32) | @as(u64, lo)
 }
 
 fn wrmsr(msr: u32, value: u64) {
-    let lo = value as u32
-    let hi = (value >> 32) as u32
+    let lo: u32 = @as(u32, value)
+    let hi: u32 = @as(u32, value >> 32)
     asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi)
 }
 
-fn cpuid(leaf: u32): (u32, u32, u32, u32) {
-    let eax: u32
-    let ebx: u32
-    let ecx: u32
-    let edx: u32
+fn cpuid(leaf: u32): CpuidResult {
+    var eax: u32 = 0
+    var ebx: u32 = 0
+    var ecx: u32 = 0
+    var edx: u32 = 0
     asm!("cpuid", inout("eax") leaf => eax, out("ebx") ebx, lateout("ecx") ecx, out("edx") edx)
-    return (eax, ebx, ecx, edx)
+    return CpuidResult { eax: eax, ebx: ebx, ecx: ecx, edx: edx }
 }
 
 // =============================================================================
@@ -198,23 +282,23 @@ fn cpuid(leaf: u32): (u32, u32, u32, u32) {
 // =============================================================================
 
 fn is_intel(): bool {
-    let (_, ebx, ecx, edx) = cpuid(0)
-    return ebx == 0x756E6547 && edx == 0x49656E69 && ecx == 0x6C65746E
+    let res = cpuid(0)
+    return res.ebx == 0x756E6547 and res.edx == 0x49656E69 and res.ecx == 0x6C65746E
 }
 
 fn is_amd(): bool {
-    let (_, ebx, ecx, edx) = cpuid(0)
-    return ebx == 0x68747541 && edx == 0x69746E65 && ecx == 0x444D4163
+    let res = cpuid(0)
+    return res.ebx == 0x68747541 and res.edx == 0x69746E65 and res.ecx == 0x444D4163
 }
 
 fn has_digital_thermal_sensor(): bool {
-    let (eax, _, _, _) = cpuid(6)
-    return (eax & 1) != 0
+    let res = cpuid(6)
+    return (res.eax & 1) != 0
 }
 
 fn has_package_thermal(): bool {
-    let (eax, _, _, _) = cpuid(6)
-    return (eax & (1 << 6)) != 0
+    let res = cpuid(6)
+    return (res.eax & (1 << 6)) != 0
 }
 
 // =============================================================================
@@ -223,53 +307,49 @@ fn has_package_thermal(): bool {
 
 fn get_tj_max(): i32 {
     if is_intel() {
-        let target = rdmsr(MSR_TEMPERATURE_TARGET)
-        let tj_max = ((target >> 16) & 0xFF) as i32
-        if tj_max > 0 && tj_max <= 120 {
+        let target: u64 = rdmsr(MSR_TEMPERATURE_TARGET)
+        let tj_max: i32 = @as(i32, (target >> 16) & 0xFF)
+        if tj_max > 0 and tj_max <= 120 {
             return tj_max
         }
     }
     return TEMP_TARGET_DEFAULT
 }
 
-fn read_intel_core_temp(tj_max: i32): (i32, bool, bool) {
-    let status = rdmsr(MSR_IA32_THERM_STATUS) as u32
+fn read_intel_core_temp(tj_max: i32): CoreTempReading {
+    let status: u32 = @as(u32, rdmsr(MSR_IA32_THERM_STATUS))
 
-    let valid = (status & THERM_STATUS_READING_VALID) != 0
+    let valid: bool = (status & THERM_STATUS_READING_VALID) != 0
     if !valid {
-        return (0, false, false)
+        return CoreTempReading { temp: 0, prochot: false, critical: false }
     }
 
-    let offset = ((status >> 16) & 0x7F) as i32
-    let temp = tj_max - offset
+    let offset: i32 = @as(i32, (status >> 16) & 0x7F)
+    let temp: i32 = tj_max - offset
+    let prochot: bool = (status & THERM_STATUS_PROCHOT) != 0
+    let critical: bool = (status & THERM_STATUS_CRIT_TEMP) != 0
 
-    let prochot = (status & THERM_STATUS_PROCHOT) != 0
-    let critical = (status & THERM_STATUS_CRIT_TEMP) != 0
-
-    return (temp, prochot, critical)
+    return CoreTempReading { temp: temp, prochot: prochot, critical: critical }
 }
 
-fn read_intel_package_temp(tj_max: i32): (i32, bool) {
-    let status = rdmsr(MSR_IA32_PACKAGE_THERM_STATUS) as u32
+fn read_intel_package_temp(tj_max: i32): PackageTempReading {
+    let status: u32 = @as(u32, rdmsr(MSR_IA32_PACKAGE_THERM_STATUS))
 
-    let valid = (status & THERM_STATUS_READING_VALID) != 0
+    let valid: bool = (status & THERM_STATUS_READING_VALID) != 0
     if !valid {
-        return (0, false)
+        return PackageTempReading { temp: 0, power_limit: false }
     }
 
-    let offset = ((status >> 16) & 0x7F) as i32
-    let temp = tj_max - offset
+    let offset: i32 = @as(i32, (status >> 16) & 0x7F)
+    let temp: i32 = tj_max - offset
+    let power_limit: bool = (status & THERM_STATUS_POWER_LIMIT) != 0
 
-    let power_limit = (status & THERM_STATUS_POWER_LIMIT) != 0
-
-    return (temp, power_limit)
+    return PackageTempReading { temp: temp, power_limit: power_limit }
 }
 
 fn read_amd_temp(): i32 {
-    // AMD uses different method depending on family
-    let status = rdmsr(MSR_AMD_REPORTED_TEMP_CTRL)
-    let temp = ((status >> 21) & 0x7FF) as i32
-
+    let status: u64 = rdmsr(MSR_AMD_REPORTED_TEMP_CTRL)
+    let temp: i32 = @as(i32, (status >> 21) & 0x7FF)
     // Temperature is in 0.125°C increments
     return temp / 8
 }
@@ -279,26 +359,27 @@ fn read_amd_temp(): i32 {
 // =============================================================================
 
 fn determine_zone(temp: i32): ThermalZone {
-    unsafe {
-        if temp >= THERMAL.critical_threshold {
-            return ThermalZone::Critical
-        } else if temp >= THERMAL.high_threshold {
-            return ThermalZone::High
-        } else if temp >= THERMAL.warning_threshold {
-            return ThermalZone::Warning
-        }
-        return ThermalZone::Normal
+    if temp >= THERMAL.critical_threshold {
+        return ThermalZone::Critical
+    } else if temp >= THERMAL.high_threshold {
+        return ThermalZone::High
+    } else if temp >= THERMAL.warning_threshold {
+        return ThermalZone::Warning
     }
+    return ThermalZone::Normal
 }
 
 fn get_throttle_level(zone: ThermalZone): u8 {
-    match zone {
-        ThermalZone::Normal => THROTTLE_NONE,
-        ThermalZone::Warning => THROTTLE_LIGHT,
-        ThermalZone::High => THROTTLE_MEDIUM,
-        ThermalZone::Critical => THROTTLE_HEAVY,
-        ThermalZone::Emergency => THROTTLE_EXTREME,
+    if zone == ThermalZone::Warning {
+        return THROTTLE_LIGHT
+    } else if zone == ThermalZone::High {
+        return THROTTLE_MEDIUM
+    } else if zone == ThermalZone::Critical {
+        return THROTTLE_HEAVY
+    } else if zone == ThermalZone::Emergency {
+        return THROTTLE_EXTREME
     }
+    return THROTTLE_NONE
 }
 
 // =============================================================================
@@ -306,41 +387,30 @@ fn get_throttle_level(zone: ThermalZone): u8 {
 // =============================================================================
 
 export fn thermal_init(): i32 {
-    unsafe { THERMAL.lock.init() }
+    THERMAL.lock.init()
 
     if !has_digital_thermal_sensor() {
         return -1  // No thermal sensor support
     }
 
-    let tj_max = get_tj_max()
+    let tj_max: i32 = get_tj_max()
 
     // Initialize per-CPU sensors (for CPU 0)
-    unsafe {
-        THERMAL.sensors[0] = Some(ThermalSensor {
-            cpu_id: 0,
-            tj_max: tj_max,
-            current_temp: 0,
-            current_zone: ThermalZone::Normal,
-            throttled: false,
-            throttle_level: THROTTLE_NONE,
-            temp_history: [0i32; TEMP_HISTORY_SIZE],
-            history_index: 0,
-            prochot_active: false,
-            critical_logged: false,
-        })
-        THERMAL.sensor_count = 1
+    var s0: ThermalSensor = empty_sensor()
+    s0.cpu_id = 0
+    s0.tj_max = tj_max
+    THERMAL.sensors[0] = s0
+    THERMAL.sensor_active[0] = true
+    THERMAL.sensor_count = 1
 
-        // Initialize package thermal if supported
-        if has_package_thermal() {
-            THERMAL.packages[0] = Some(PackageThermal {
-                package_id: 0,
-                tj_max: tj_max,
-                current_temp: 0,
-                current_zone: ThermalZone::Normal,
-                power_limit_throttled: false,
-            })
-            THERMAL.package_count = 1
-        }
+    // Initialize package thermal if supported
+    if has_package_thermal() {
+        var p0: PackageThermal = empty_package()
+        p0.package_id = 0
+        p0.tj_max = tj_max
+        THERMAL.packages[0] = p0
+        THERMAL.package_active[0] = true
+        THERMAL.package_count = 1
     }
 
     // Enable thermal interrupts
@@ -350,20 +420,21 @@ export fn thermal_init(): i32 {
 }
 
 fn enable_thermal_interrupts() {
-    // Set threshold temperatures
-    let tj_max = get_tj_max()
-    let threshold1_offset = tj_max - TEMP_WARNING
-    let threshold2_offset = tj_max - TEMP_HIGH
+    let tj_max: i32 = get_tj_max()
+    var threshold1_offset: i32 = tj_max - TEMP_WARNING
+    var threshold2_offset: i32 = tj_max - TEMP_HIGH
+    if threshold1_offset < 0 { threshold1_offset = 0 }
+    if threshold2_offset < 0 { threshold2_offset = 0 }
 
-    // Configure thermal interrupt
-    let mut int_config = rdmsr(MSR_IA32_THERM_INTERRUPT)
+    var int_config: u64 = rdmsr(MSR_IA32_THERM_INTERRUPT)
 
     // Enable high temp and threshold interrupts
-    int_config |= (THERM_INT_HIGH_TEMP | THERM_INT_THRESHOLD1 | THERM_INT_THRESHOLD2 | THERM_INT_CRITICAL) as u64
+    int_config = int_config | @as(u64, THERM_INT_HIGH_TEMP | THERM_INT_THRESHOLD1 | THERM_INT_THRESHOLD2 | THERM_INT_CRITICAL)
 
     // Set thresholds
-    int_config &= ~((@as(u64, 0x7F) << 8) | (@as(u64, 0x7F) << 16))
-    int_config |= ((threshold1_offset as u64) << 8) | ((threshold2_offset as u64) << 16)
+    let thresh_mask: u64 = (@as(u64, 0x7F) << 8) | (@as(u64, 0x7F) << 16)
+    int_config = int_config & ~thresh_mask
+    int_config = int_config | ((@as(u64, threshold1_offset) & 0x7F) << 8) | ((@as(u64, threshold2_offset) & 0x7F) << 16)
 
     wrmsr(MSR_IA32_THERM_INTERRUPT, int_config)
 }
@@ -372,116 +443,134 @@ fn enable_thermal_interrupts() {
 // Thermal Monitoring
 // =============================================================================
 
-// Called periodically to update thermal state
 export fn thermal_update(): i32 {
-    unsafe {
-        THERMAL.lock.lock()
+    THERMAL.lock.lock()
 
-        // Update per-CPU temperatures
-        for i in 0..THERMAL.sensor_count {
-            if let Some(ref mut sensor) = THERMAL.sensors[i] {
-                let (temp, prochot, critical) = if is_intel() {
-                    read_intel_core_temp(sensor.tj_max)
+    // Update per-CPU temperatures
+    var s_limit: usize = THERMAL.sensor_count
+    if s_limit > MAX_CPUS { s_limit = MAX_CPUS }
+    var i: usize = 0
+    while i < s_limit {
+        let idx: usize = i
+        if idx < MAX_CPUS {
+            if THERMAL.sensor_active[idx] {
+                var reading: CoreTempReading = CoreTempReading { temp: 0, prochot: false, critical: false }
+                if is_intel() {
+                    reading = read_intel_core_temp(THERMAL.sensors[idx].tj_max)
                 } else if is_amd() {
-                    (read_amd_temp(), false, false)
-                } else {
-                    (0, false, false)
+                    reading = CoreTempReading { temp: read_amd_temp(), prochot: false, critical: false }
                 }
 
-                sensor.current_temp = temp
-                sensor.prochot_active = prochot
+                THERMAL.sensors[idx].current_temp = reading.temp
+                THERMAL.sensors[idx].prochot_active = reading.prochot
 
-                // Update history
-                sensor.temp_history[sensor.history_index] = temp
-                sensor.history_index = (sensor.history_index + 1) % TEMP_HISTORY_SIZE
+                // Update ring history (TEMP_HISTORY_SIZE = 16, power of two)
+                let h_idx: usize = THERMAL.sensors[idx].history_index & (TEMP_HISTORY_SIZE - 1)
+                if h_idx < TEMP_HISTORY_SIZE {
+                    THERMAL.sensors[idx].temp_history[h_idx] = reading.temp
+                }
+                THERMAL.sensors[idx].history_index = (h_idx + 1) & (TEMP_HISTORY_SIZE - 1)
 
                 // Update zone and throttle
-                let old_zone = sensor.current_zone
-                sensor.current_zone = determine_zone(temp)
+                THERMAL.sensors[idx].current_zone = determine_zone(reading.temp)
 
-                let new_throttle = get_throttle_level(sensor.current_zone)
-                if new_throttle != sensor.throttle_level {
-                    apply_throttle(sensor.cpu_id, new_throttle)
-                    sensor.throttle_level = new_throttle
-                    sensor.throttled = new_throttle < THROTTLE_NONE
+                let new_throttle: u8 = get_throttle_level(THERMAL.sensors[idx].current_zone)
+                if new_throttle != THERMAL.sensors[idx].throttle_level {
+                    apply_throttle(THERMAL.sensors[idx].cpu_id, new_throttle)
+                    THERMAL.sensors[idx].throttle_level = new_throttle
+                    THERMAL.sensors[idx].throttled = new_throttle < THROTTLE_NONE
 
-                    if sensor.throttled {
+                    if THERMAL.sensors[idx].throttled {
                         THERMAL.total_throttle_events += 1
                     }
                 }
 
                 // Update max temp
-                if temp > THERMAL.max_temp_seen {
-                    THERMAL.max_temp_seen = temp
+                if reading.temp > THERMAL.max_temp_seen {
+                    THERMAL.max_temp_seen = reading.temp
                 }
 
                 // Handle critical temperature
-                if critical && !sensor.critical_logged {
-                    sensor.critical_logged = true
-                    // Log critical temperature event
+                if reading.critical and !THERMAL.sensors[idx].critical_logged {
+                    THERMAL.sensors[idx].critical_logged = true
                 }
             }
         }
-
-        // Update package temperature
-        for i in 0..THERMAL.package_count {
-            if let Some(ref mut pkg) = THERMAL.packages[i] {
-                let (temp, power_limit) = read_intel_package_temp(pkg.tj_max)
-                pkg.current_temp = temp
-                pkg.power_limit_throttled = power_limit
-                pkg.current_zone = determine_zone(temp)
-            }
-        }
-
-        // Update cooling devices based on temperature
-        update_cooling()
-
-        THERMAL.lock.unlock()
+        i += 1
     }
 
+    // Update package temperature
+    var p_limit: usize = THERMAL.package_count
+    if p_limit > MAX_PACKAGES { p_limit = MAX_PACKAGES }
+    var p: usize = 0
+    while p < p_limit {
+        let p_idx: usize = p
+        if p_idx < MAX_PACKAGES {
+            if THERMAL.package_active[p_idx] {
+                let pkg_read = read_intel_package_temp(THERMAL.packages[p_idx].tj_max)
+                THERMAL.packages[p_idx].current_temp = pkg_read.temp
+                THERMAL.packages[p_idx].power_limit_throttled = pkg_read.power_limit
+                THERMAL.packages[p_idx].current_zone = determine_zone(pkg_read.temp)
+            }
+        }
+        p += 1
+    }
+
+    // Update cooling devices based on temperature
+    update_cooling()
+
+    THERMAL.lock.unlock()
     return 0
 }
 
 fn apply_throttle(cpu: u32, level: u8) {
-    // Use cpufreq to set frequency limit
-    // level is percentage of max frequency
-    extern fn cpufreq_x86_get_limits(cpu: u32): (u64, u64)
-    extern fn cpufreq_x86_set_freq(cpu: u32, freq: u64): i32
-
-    let (min_freq, max_freq) = cpufreq_x86_get_limits(cpu)
-    let target_freq = min_freq + (max_freq - min_freq) * level as u64 / 100
-
-    cpufreq_x86_set_freq(cpu, target_freq)
+    let limits = cpufreq.cpufreq_x86_get_limits(cpu)
+    var target_freq: u64 = limits.min_freq
+    if limits.max_freq >= limits.min_freq {
+        target_freq = limits.min_freq + ((limits.max_freq - limits.min_freq) * @as(u64, level)) / 100
+    }
+    cpufreq.cpufreq_x86_set_freq(cpu, target_freq)
 }
 
 fn update_cooling() {
-    // Get max temperature across all sensors
-    let mut max_temp: i32 = 0
+    var max_temp: i32 = 0
 
-    unsafe {
-        for i in 0..THERMAL.sensor_count {
-            if let Some(ref sensor) = THERMAL.sensors[i] {
-                if sensor.current_temp > max_temp {
-                    max_temp = sensor.current_temp
+    var s_limit: usize = THERMAL.sensor_count
+    if s_limit > MAX_CPUS { s_limit = MAX_CPUS }
+    var i: usize = 0
+    while i < s_limit {
+        let idx: usize = i
+        if idx < MAX_CPUS {
+            if THERMAL.sensor_active[idx] {
+                if THERMAL.sensors[idx].current_temp > max_temp {
+                    max_temp = THERMAL.sensors[idx].current_temp
                 }
             }
         }
+        i += 1
+    }
 
-        // Adjust cooling devices based on temperature
-        for i in 0..THERMAL.cooling_device_count {
-            if let Some(ref mut device) = THERMAL.cooling_devices[i] {
-                if !device.enabled {
-                    continue
-                }
+    let temp_range: i32 = THERMAL.critical_threshold - THERMAL.warning_threshold
+    if temp_range <= 0 { return }
 
-                // Calculate target state based on temperature
-                let temp_range = THERMAL.critical_threshold - THERMAL.warning_threshold
-                let temp_above_warning = (max_temp - THERMAL.warning_threshold).max(0)
-                let ratio = (temp_above_warning * device.max_state as i32 / temp_range).min(device.max_state as i32) as u32
+    var temp_above_warning: i32 = max_temp - THERMAL.warning_threshold
+    if temp_above_warning < 0 { temp_above_warning = 0 }
 
-                device.current_state = ratio
+    var d_limit: usize = THERMAL.cooling_device_count
+    if d_limit > MAX_COOLING_DEVICES { d_limit = MAX_COOLING_DEVICES }
+    var d: usize = 0
+    while d < d_limit {
+        let d_idx: usize = d
+        if d_idx < MAX_COOLING_DEVICES {
+            if THERMAL.cooling_active[d_idx] and THERMAL.cooling_devices[d_idx].enabled {
+                let max_st: i32 = @as(i32, THERMAL.cooling_devices[d_idx].max_state)
+                var ratio: i32 = (temp_above_warning * max_st) / temp_range
+                if ratio > max_st { ratio = max_st }
+                if ratio < 0 { ratio = 0 }
+                THERMAL.cooling_devices[d_idx].current_state = @as(u32, ratio)
             }
         }
+        d += 1
     }
 }
 
@@ -490,11 +579,8 @@ fn update_cooling() {
 // =============================================================================
 
 export fn thermal_interrupt_handler() {
-    // Clear interrupt status
-    let status = rdmsr(MSR_IA32_THERM_STATUS)
+    let status: u64 = rdmsr(MSR_IA32_THERM_STATUS)
     wrmsr(MSR_IA32_THERM_STATUS, status)
-
-    // Update thermal state
     thermal_update()
 }
 
@@ -506,38 +592,37 @@ export fn thermal_register_cooling_device(
     device_type: CoolingDeviceType,
     max_state: u32
 ): i32 {
-    unsafe {
-        if THERMAL.cooling_device_count >= MAX_COOLING_DEVICES {
-            return -1
-        }
-
-        let id = THERMAL.cooling_device_count as u32
-
-        THERMAL.cooling_devices[THERMAL.cooling_device_count] = Some(CoolingDevice {
-            id: id,
-            device_type: device_type,
-            max_state: max_state,
-            current_state: 0,
-            enabled: true,
-        })
-
-        THERMAL.cooling_device_count += 1
-        return id as i32
+    let slot: usize = THERMAL.cooling_device_count
+    if slot >= MAX_COOLING_DEVICES {
+        return -1
     }
+
+    let id: u32 = @as(u32, slot)
+    THERMAL.cooling_devices[slot] = CoolingDevice {
+        id: id,
+        device_type: device_type,
+        max_state: max_state,
+        current_state: 0,
+        enabled: true,
+    }
+    THERMAL.cooling_active[slot] = true
+    THERMAL.cooling_device_count = slot + 1
+    return @as(i32, id)
 }
 
 export fn thermal_set_cooling_state(device_id: u32, state: u32): i32 {
-    unsafe {
-        if device_id as usize >= THERMAL.cooling_device_count {
-            return -1
-        }
-
-        if let Some(ref mut device) = THERMAL.cooling_devices[device_id as usize] {
-            device.current_state = state.min(device.max_state)
-            return 0
-        }
+    let idx: usize = @as(usize, device_id)
+    if idx >= THERMAL.cooling_device_count or idx >= MAX_COOLING_DEVICES {
         return -1
     }
+    if !THERMAL.cooling_active[idx] { return -1 }
+
+    var clamped: u32 = state
+    if clamped > THERMAL.cooling_devices[idx].max_state {
+        clamped = THERMAL.cooling_devices[idx].max_state
+    }
+    THERMAL.cooling_devices[idx].current_state = clamped
+    return 0
 }
 
 // =============================================================================
@@ -545,71 +630,46 @@ export fn thermal_set_cooling_state(device_id: u32, state: u32): i32 {
 // =============================================================================
 
 export fn thermal_get_temp(cpu: u32): i32 {
-    unsafe {
-        if cpu as usize >= THERMAL.sensor_count {
-            return 0
-        }
-        match &THERMAL.sensors[cpu as usize] {
-            Some(s) => s.current_temp,
-            None => 0,
-        }
-    }
+    let idx: usize = @as(usize, cpu)
+    if idx >= THERMAL.sensor_count or idx >= MAX_CPUS { return 0 }
+    if !THERMAL.sensor_active[idx] { return 0 }
+    return THERMAL.sensors[idx].current_temp
 }
 
 export fn thermal_get_zone(cpu: u32): ThermalZone {
-    unsafe {
-        if cpu as usize >= THERMAL.sensor_count {
-            return ThermalZone::Normal
-        }
-        match &THERMAL.sensors[cpu as usize] {
-            Some(s) => s.current_zone,
-            None => ThermalZone::Normal,
-        }
-    }
+    let idx: usize = @as(usize, cpu)
+    if idx >= THERMAL.sensor_count or idx >= MAX_CPUS { return ThermalZone::Normal }
+    if !THERMAL.sensor_active[idx] { return ThermalZone::Normal }
+    return THERMAL.sensors[idx].current_zone
 }
 
 export fn thermal_get_package_temp(package: u32): i32 {
-    unsafe {
-        if package as usize >= THERMAL.package_count {
-            return 0
-        }
-        match &THERMAL.packages[package as usize] {
-            Some(p) => p.current_temp,
-            None => 0,
-        }
-    }
+    let idx: usize = @as(usize, package)
+    if idx >= THERMAL.package_count or idx >= MAX_PACKAGES { return 0 }
+    if !THERMAL.package_active[idx] { return 0 }
+    return THERMAL.packages[idx].current_temp
 }
 
 export fn thermal_is_throttled(cpu: u32): bool {
-    unsafe {
-        if cpu as usize >= THERMAL.sensor_count {
-            return false
-        }
-        match &THERMAL.sensors[cpu as usize] {
-            Some(s) => s.throttled,
-            None => false,
-        }
-    }
+    let idx: usize = @as(usize, cpu)
+    if idx >= THERMAL.sensor_count or idx >= MAX_CPUS { return false }
+    if !THERMAL.sensor_active[idx] { return false }
+    return THERMAL.sensors[idx].throttled
 }
 
 export fn thermal_get_throttle_count(): u64 {
-    unsafe { THERMAL.total_throttle_events }
+    return THERMAL.total_throttle_events
 }
 
 export fn thermal_get_max_temp(): i32 {
-    unsafe { THERMAL.max_temp_seen }
+    return THERMAL.max_temp_seen
 }
 
 export fn thermal_get_tj_max(cpu: u32): i32 {
-    unsafe {
-        if cpu as usize >= THERMAL.sensor_count {
-            return TEMP_TARGET_DEFAULT
-        }
-        match &THERMAL.sensors[cpu as usize] {
-            Some(s) => s.tj_max,
-            None => TEMP_TARGET_DEFAULT,
-        }
-    }
+    let idx: usize = @as(usize, cpu)
+    if idx >= THERMAL.sensor_count or idx >= MAX_CPUS { return TEMP_TARGET_DEFAULT }
+    if !THERMAL.sensor_active[idx] { return TEMP_TARGET_DEFAULT }
+    return THERMAL.sensors[idx].tj_max
 }
 
 // =============================================================================
@@ -617,52 +677,52 @@ export fn thermal_get_tj_max(cpu: u32): i32 {
 // =============================================================================
 
 export fn thermal_set_policy(policy: CoolingPolicy) {
-    unsafe { THERMAL.policy = policy }
+    THERMAL.policy = policy
 }
 
 export fn thermal_set_thresholds(warning: i32, high: i32, critical: i32) {
-    unsafe {
-        THERMAL.warning_threshold = warning
-        THERMAL.high_threshold = high
-        THERMAL.critical_threshold = critical
-    }
+    THERMAL.warning_threshold = warning
+    THERMAL.high_threshold = high
+    THERMAL.critical_threshold = critical
 }
 
-export fn thermal_get_temp_history(cpu: u32): &[i32; TEMP_HISTORY_SIZE] {
-    unsafe {
-        static DEFAULT: [i32; TEMP_HISTORY_SIZE] = [0i32; TEMP_HISTORY_SIZE]
-        if cpu as usize >= THERMAL.sensor_count {
-            return &DEFAULT
-        }
-        match &THERMAL.sensors[cpu as usize] {
-            Some(s) => &s.temp_history,
-            None => &DEFAULT,
-        }
-    }
+export fn thermal_get_temp_history_sample(cpu: u32, sample_idx: usize): i32 {
+    let idx: usize = @as(usize, cpu)
+    if idx >= THERMAL.sensor_count or idx >= MAX_CPUS { return 0 }
+    if !THERMAL.sensor_active[idx] { return 0 }
+    let s_idx: usize = sample_idx
+    if s_idx >= TEMP_HISTORY_SIZE { return 0 }
+    return THERMAL.sensors[idx].temp_history[s_idx]
 }
 
 // =============================================================================
 // Average Temperature
 // =============================================================================
 
+fn safe_div_i32(num: i32, den: i32): i32 {
+    if den <= 0 { return 0 }
+    return num / den
+}
+
 export fn thermal_get_avg_temp(cpu: u32): i32 {
-    unsafe {
-        if cpu as usize >= THERMAL.sensor_count {
-            return 0
+    let idx: usize = @as(usize, cpu)
+    if idx >= THERMAL.sensor_count or idx >= MAX_CPUS { return 0 }
+    if !THERMAL.sensor_active[idx] { return 0 }
+
+    var sum: i32 = 0
+    var count: i32 = 0
+    var i: usize = 0
+    while i < TEMP_HISTORY_SIZE {
+        let hi: usize = i
+        if hi < TEMP_HISTORY_SIZE {
+            let t: i32 = THERMAL.sensors[idx].temp_history[hi]
+            if t > 0 {
+                sum += t
+                count += 1
+            }
         }
-        match &THERMAL.sensors[cpu as usize] {
-            Some(s) => {
-                let mut sum: i32 = 0
-                let mut count = 0
-                for t in &s.temp_history {
-                    if *t > 0 {
-                        sum += *t
-                        count += 1
-                    }
-                }
-                if count > 0 { sum / count } else { 0 }
-            },
-            None => 0,
-        }
+        i += 1
     }
+
+    return safe_div_i32(sum, count)
 }
