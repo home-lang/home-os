@@ -4,6 +4,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 
 // Mailbox base addresses for BCM2711
 const MAILBOX_BASE: u64 = 0xFE00B880
@@ -131,9 +132,46 @@ const POWER_I2C2: u32 = 0x00000006
 const POWER_SPI: u32 = 0x00000007
 const POWER_CCP2TX: u32 = 0x00000008
 
-// Mailbox buffer (16-byte aligned)
+// Mailbox buffer (16-byte aligned) and IRQ-safe serialization lock
 const MAILBOX_BUFFER_SIZE: u32 = 1024
 var mailbox_buffer: [MAILBOX_BUFFER_SIZE]u8 align(16) = undefined
+var mailbox_lock: spinlock.Spinlock = undefined
+var mailbox_lock_init: u32 = 0
+
+fn ensure_mailbox_lock() {
+  if mailbox_lock_init == 0 {
+    spinlock.spinlock_init(&mailbox_lock)
+    mailbox_lock_init = 1
+  }
+}
+
+fn mailbox_dcache_clean(addr: u64, size: u32) {
+  if @targetIs("aarch64") {
+    var line: u64 = addr & ~@as(u64, 63)
+    let end: u64 = addr + @as(u64, size)
+    while line < end {
+      asm volatile ("dc cvac, %[p]" : : [p] "r" (line) : "memory")
+      line = line + 64
+    }
+    asm volatile ("dsb sy" : : : "memory")
+  } else {
+    foundation.memory_barrier()
+  }
+}
+
+fn mailbox_dcache_invalidate(addr: u64, size: u32) {
+  if @targetIs("aarch64") {
+    var line: u64 = addr & ~@as(u64, 63)
+    let end: u64 = addr + @as(u64, size)
+    while line < end {
+      asm volatile ("dc ivac, %[p]" : : [p] "r" (line) : "memory")
+      line = line + 64
+    }
+    asm volatile ("dsb sy" : : : "memory")
+  } else {
+    foundation.memory_barrier()
+  }
+}
 
 // Statistics
 var mailbox_calls: u64 = 0
@@ -211,11 +249,12 @@ fn mailbox_send(channel: u32, data: u64): u32 {
   return 0
 }
 
-// Receive message from mailbox
+// Receive message from mailbox (bounded to prevent infinite loop on other-channel traffic)
 fn mailbox_receive(channel: u32): u32 {
   if channel >= 16 { return 0 }
 
-  loop {
+  var attempts: u32 = 0
+  while attempts < 1024 {
     // Wait for data
     if mailbox_wait_read() != 0 {
       return 0
@@ -227,48 +266,58 @@ fn mailbox_receive(channel: u32): u32 {
 
     // Check if it's for our channel
     if msg_channel == channel {
+      foundation.memory_barrier()
       return msg & 0xFFFFFFF0
     }
+    attempts = attempts + 1
   }
 
+  mailbox_timeouts = mailbox_timeouts + 1
   return 0
 }
 
-// Make mailbox property call
+// Make mailbox property call (serialized with IRQ-safe lock + ARM64 D-cache maintenance)
 export fn mailbox_property_call(buffer: *u8, size: u32): u32 {
-  if size > MAILBOX_BUFFER_SIZE { return 1 }
+  if buffer == null or size < 12 or size > MAILBOX_BUFFER_SIZE { return 1 }
+
+  ensure_mailbox_lock()
+  spinlock.spinlock_acquire_irq(&mailbox_lock)
 
   mailbox_calls = mailbox_calls + 1
 
-  // Copy buffer to aligned mailbox buffer
+  // Copy buffer to aligned mailbox buffer and flush CPU D-cache to RAM before GPU DMA
   memory.memcpy(&mailbox_buffer[0], buffer, size)
-
-  // Get physical address of buffer
   let buffer_addr: u64 = &mailbox_buffer[0] as u64
+  mailbox_dcache_clean(buffer_addr, size)
 
   // Send via property channel
   if mailbox_send(MBOX_CH_PROPERTY, buffer_addr) != 0 {
     mailbox_errors = mailbox_errors + 1
+    spinlock.spinlock_release_irq(&mailbox_lock)
     return 1
   }
 
-  // Wait for response
+  // Wait for response and invalidate CPU D-cache before reading GPU response
   let response: u32 = mailbox_receive(MBOX_CH_PROPERTY)
   if response == 0 {
     mailbox_errors = mailbox_errors + 1
+    spinlock.spinlock_release_irq(&mailbox_lock)
     return 1
   }
+  mailbox_dcache_invalidate(buffer_addr, size)
 
   // Check response code
   let response_code: u32 = memory.read_u32(&mailbox_buffer[4] as u64)
   if response_code != MBOX_RESPONSE_SUCCESS {
     mailbox_errors = mailbox_errors + 1
+    spinlock.spinlock_release_irq(&mailbox_lock)
     return 1
   }
 
   // Copy response back
   memory.memcpy(buffer, &mailbox_buffer[0], size)
 
+  spinlock.spinlock_release_irq(&mailbox_lock)
   return 0
 }
 
@@ -295,6 +344,7 @@ export fn mailbox_get_board_revision(): u32 {
 
 // Get ARM memory
 export fn mailbox_get_arm_memory(base: *u64, size: *u64): u32 {
+  if base == null or size == null { return 1 }
   var buffer: [32]u8 = undefined
   var z: u32 = 0
   while z < 32 { buffer[z] = 0; z = z + 1 }

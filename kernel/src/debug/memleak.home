@@ -5,6 +5,7 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../arch/arm64/timer.home" as timer
+import "../sync/spinlock.home" as spinlock
 
 // Configuration
 const MAX_TRACKED_ALLOCATIONS: u32 = 10000
@@ -31,10 +32,26 @@ struct LeakSummary {
   count: u32
 }
 
-var allocations: [MAX_TRACKED_ALLOCATIONS]Allocation = undefined
+// Dynamically allocated tracking table (avoids ~1.92 MiB static kernel BSS)
+var allocations_ptr: u64 = 0
 var num_allocations: u32 = 0
 var leak_detector_enabled: u32 = 0
 var initialized: u32 = 0
+var memleak_lock: spinlock.Spinlock = undefined
+
+fn alloc_entry(idx: u32): *Allocation {
+  return @ptrFromInt(allocations_ptr + @as(u64, idx) * @sizeOf(Allocation))
+}
+
+fn ensure_allocations_table(): u32 {
+  if allocations_ptr != 0 { return 1 }
+  let total_bytes: u64 = @as(u64, MAX_TRACKED_ALLOCATIONS) * @sizeOf(Allocation)
+  let raw: u64 = memory.kmalloc(total_bytes)
+  if raw == 0 { return 0 }
+  memory.memset(raw, 0, total_bytes)
+  allocations_ptr = raw
+  return 1
+}
 
 // Statistics
 var total_allocations: u64 = 0
@@ -54,6 +71,8 @@ export fn memleak_init() {
 
   foundation.serial_write_string("[MEMLEAK] Initializing memory leak detector...\n")
 
+  spinlock.spinlock_init(&memleak_lock)
+
   num_allocations = 0
   leak_detector_enabled = 0
 
@@ -65,51 +84,50 @@ export fn memleak_init() {
   current_memory_usage = 0
   allocation_failures = 0
 
-  // Initialize allocation table
-  var i: u32 = 0
-  loop {
-    if i >= MAX_TRACKED_ALLOCATIONS { break }
-
-    allocations[i].active = 0
-    allocations[i].addr = 0
-    allocations[i].size = 0
-    allocations[i].timestamp = 0
-    allocations[i].file = 0
-    allocations[i].line = 0
-    allocations[i].function = 0
-    allocations[i].stack_depth = 0
-
-    i = i + 1
-  }
-
   initialized = 1
 
   foundation.serial_write_string("[MEMLEAK] Memory leak detector initialized\n")
   foundation.serial_write_string("[MEMLEAK] Tracking up to ")
   foundation.serial_write_u64(MAX_TRACKED_ALLOCATIONS)
-  foundation.serial_write_string(" allocations\n")
+  foundation.serial_write_string(" allocations (allocated on enable)\n")
 }
 
 // Enable leak detection
 export fn memleak_enable() {
   if initialized == 0 { return }
 
+  spinlock.spinlock_acquire_irq(&memleak_lock)
+  if ensure_allocations_table() == 0 {
+    spinlock.spinlock_release_irq(&memleak_lock)
+    foundation.serial_write_string("[MEMLEAK] Failed to allocate tracking table\n")
+    return
+  }
   leak_detector_enabled = 1
+  spinlock.spinlock_release_irq(&memleak_lock)
 
   foundation.serial_write_string("[MEMLEAK] Leak detection enabled\n")
 }
 
 // Disable leak detection
 export fn memleak_disable() {
+  if initialized == 0 { return }
+  spinlock.spinlock_acquire_irq(&memleak_lock)
   leak_detector_enabled = 0
+  spinlock.spinlock_release_irq(&memleak_lock)
 
   foundation.serial_write_string("[MEMLEAK] Leak detection disabled\n")
 }
 
 // Track an allocation
 export fn memleak_track_alloc(addr: u64, size: u64, file: *u8, line: u32, function: *u8) {
-  if leak_detector_enabled == 0 { return }
+  if initialized == 0 or leak_detector_enabled == 0 { return }
   if addr == 0 { return }
+
+  spinlock.spinlock_acquire_irq(&memleak_lock)
+  if leak_detector_enabled == 0 or allocations_ptr == 0 {
+    spinlock.spinlock_release_irq(&memleak_lock)
+    return
+  }
 
   // Find free slot
   var slot: u32 = 0xFFFFFFFF
@@ -118,7 +136,7 @@ export fn memleak_track_alloc(addr: u64, size: u64, file: *u8, line: u32, functi
   loop {
     if i >= MAX_TRACKED_ALLOCATIONS { break }
 
-    if allocations[i].active == 0 {
+    if alloc_entry(i).active == 0 {
       slot = i
       break
     }
@@ -128,18 +146,20 @@ export fn memleak_track_alloc(addr: u64, size: u64, file: *u8, line: u32, functi
 
   if slot == 0xFFFFFFFF {
     allocation_failures = allocation_failures + 1
+    spinlock.spinlock_release_irq(&memleak_lock)
     return
   }
 
   // Record allocation
-  allocations[slot].active = 1
-  allocations[slot].addr = addr
-  allocations[slot].size = size
-  allocations[slot].timestamp = timer.timer_get_us()
-  allocations[slot].file = file
-  allocations[slot].line = line
-  allocations[slot].function = function
-  allocations[slot].stack_depth = 0  // Would capture actual stack
+  let e: *Allocation = alloc_entry(slot)
+  e.active = 1
+  e.addr = addr
+  e.size = size
+  e.timestamp = timer.timer_get_us()
+  e.file = file
+  e.line = line
+  e.function = function
+  e.stack_depth = 0
 
   num_allocations = num_allocations + 1
   total_allocations = total_allocations + 1
@@ -149,41 +169,57 @@ export fn memleak_track_alloc(addr: u64, size: u64, file: *u8, line: u32, functi
   if current_memory_usage > peak_memory_usage {
     peak_memory_usage = current_memory_usage
   }
+
+  spinlock.spinlock_release_irq(&memleak_lock)
 }
 
 // Track a deallocation
 export fn memleak_track_free(addr: u64) {
-  if leak_detector_enabled == 0 { return }
+  if initialized == 0 or leak_detector_enabled == 0 { return }
   if addr == 0 { return }
+
+  spinlock.spinlock_acquire_irq(&memleak_lock)
+  if leak_detector_enabled == 0 or allocations_ptr == 0 {
+    spinlock.spinlock_release_irq(&memleak_lock)
+    return
+  }
 
   // Find allocation
   var i: u32 = 0
   loop {
     if i >= MAX_TRACKED_ALLOCATIONS { break }
 
-    if allocations[i].active == 1 && allocations[i].addr == addr {
-      num_allocations = num_allocations - 1
+    let e: *Allocation = alloc_entry(i)
+    if e.active == 1 && e.addr == addr {
+      if num_allocations > 0 { num_allocations = num_allocations - 1 }
       total_deallocations = total_deallocations + 1
-      total_bytes_freed = total_bytes_freed + allocations[i].size
-      current_memory_usage = current_memory_usage - allocations[i].size
+      total_bytes_freed = total_bytes_freed + e.size
+      current_memory_usage = saturating_sub_u64(current_memory_usage, e.size)
 
       // Clear the slot fully so stale addr can't match future lookups.
-      allocations[i].active = 0
-      allocations[i].addr = 0
-      allocations[i].size = 0
+      e.active = 0
+      e.addr = 0
+      e.size = 0
 
+      spinlock.spinlock_release_irq(&memleak_lock)
       return
     }
 
     i = i + 1
   }
 
-  // Address not found - potential double free or free of untracked memory
+  spinlock.spinlock_release_irq(&memleak_lock)
 }
 
 // Check for memory leaks
 export fn memleak_check(): u32 {
-  if leak_detector_enabled == 0 { return 0 }
+  if initialized == 0 or leak_detector_enabled == 0 { return 0 }
+
+  spinlock.spinlock_acquire_irq(&memleak_lock)
+  if allocations_ptr == 0 {
+    spinlock.spinlock_release_irq(&memleak_lock)
+    return 0
+  }
 
   var leaked_count: u32 = 0
   var leaked_bytes: u64 = 0
@@ -192,13 +228,15 @@ export fn memleak_check(): u32 {
   loop {
     if i >= MAX_TRACKED_ALLOCATIONS { break }
 
-    if allocations[i].active == 1 {
+    let e: *Allocation = alloc_entry(i)
+    if e.active == 1 {
       leaked_count = leaked_count + 1
-      leaked_bytes = leaked_bytes + allocations[i].size
+      leaked_bytes = leaked_bytes + e.size
     }
 
     i = i + 1
   }
+  spinlock.spinlock_release_irq(&memleak_lock)
 
   if leaked_bytes >= LEAK_REPORT_THRESHOLD {
     foundation.serial_write_string("[MEMLEAK] WARNING: ")
@@ -256,23 +294,32 @@ export fn memleak_report() {
 
   foundation.serial_write_string("\n")
 
-  // Check for leaks
+  // Check for leaks (under lock)
   var leaked_count: u32 = 0
   var leaked_bytes: u64 = 0
+
+  if initialized == 0 or allocations_ptr == 0 {
+    foundation.serial_write_string("No memory leaks detected!\n")
+    return
+  }
+
+  spinlock.spinlock_acquire_irq(&memleak_lock)
 
   var i: u32 = 0
   loop {
     if i >= MAX_TRACKED_ALLOCATIONS { break }
 
-    if allocations[i].active == 1 {
+    let e: *Allocation = alloc_entry(i)
+    if e.active == 1 {
       leaked_count = leaked_count + 1
-      leaked_bytes = leaked_bytes + allocations[i].size
+      leaked_bytes = leaked_bytes + e.size
     }
 
     i = i + 1
   }
 
   if leaked_count == 0 {
+    spinlock.spinlock_release_irq(&memleak_lock)
     foundation.serial_write_string("No memory leaks detected!\n")
   } else {
     foundation.serial_write_string("MEMORY LEAKS DETECTED:\n")
@@ -302,32 +349,29 @@ export fn memleak_report() {
     loop {
       if i >= MAX_TRACKED_ALLOCATIONS || printed >= 50 { break }
 
-      if allocations[i].active == 1 {
-        // Address
+      let e: *Allocation = alloc_entry(i)
+      if e.active == 1 {
         foundation.serial_write_string("0x")
-        foundation.serial_write_hex(allocations[i].addr)
+        foundation.serial_write_hex(e.addr)
         foundation.serial_write_string("  ")
 
-        // Size
-        foundation.serial_write_u64(allocations[i].size)
+        foundation.serial_write_u64(e.size)
         foundation.serial_write_string(" bytes  ")
 
-        // Age
-        let age_us: u64 = now - allocations[i].timestamp
+        let age_us: u64 = saturating_sub_u64(now, e.timestamp)
         let age_ms: u64 = age_us / 1000
         foundation.serial_write_u64(age_ms)
         foundation.serial_write_string("ms  ")
 
-        // Location
-        if allocations[i].file != 0 {
-          foundation.serial_write_string(allocations[i].file)
+        if e.file != 0 {
+          foundation.serial_write_string(e.file)
           foundation.serial_write_string(":")
-          foundation.serial_write_u64(allocations[i].line)
+          foundation.serial_write_u64(e.line)
         }
 
-        if allocations[i].function != 0 {
+        if e.function != 0 {
           foundation.serial_write_string(" (")
-          foundation.serial_write_string(allocations[i].function)
+          foundation.serial_write_string(e.function)
           foundation.serial_write_string(")")
         }
 
@@ -347,8 +391,9 @@ export fn memleak_report() {
 
     foundation.serial_write_string("\n")
 
-    // Group leaks by location
-    memleak_leak_summary()
+    // Group leaks by location using non-destructive visited bitset (caller holds memleak_lock)
+    memleak_leak_summary_locked()
+    spinlock.spinlock_release_irq(&memleak_lock)
   }
 
   // Print statistics
@@ -366,43 +411,51 @@ export fn memleak_report() {
   foundation.serial_write_string("\n")
 }
 
-// Leak summary by location
-fn memleak_leak_summary() {
+// Leak summary by location (uses local bitset — never mutates live `active` flags)
+fn memleak_leak_summary_locked() {
   foundation.serial_write_string("Leak Summary by Location:\n")
   foundation.serial_write_string("--------------------------------------------------------------------------------\n")
   foundation.serial_write_string("Count       Total Size      Location\n")
   foundation.serial_write_string("--------------------------------------------------------------------------------\n")
 
-  // This is simplified - would need proper grouping
+  // 10,000 bits = 1,250 bytes visited bitset
+  var visited: [1250]u8 = [0; 1250]
+
   var shown: u32 = 0
   var i: u32 = 0
 
   loop {
     if i >= MAX_TRACKED_ALLOCATIONS || shown >= 20 { break }
 
-    if allocations[i].active == 1 {
-      // Count allocations from same location
-      let location: *u8 = allocations[i].file
-      let line: u32 = allocations[i].line
+    let bi: u32 = i >> 3
+    let bit_i: u8 = @as(u8, 1) << @truncate(i & 7, u3)
+    let ei: *Allocation = alloc_entry(i)
+
+    if ei.active == 1 and bi < visited.len and (visited[bi] & bit_i) == 0 {
+      let location: *u8 = ei.file
+      let line: u32 = ei.line
 
       var count: u32 = 0
       var total_size: u64 = 0
-      var j: u32 = 0
+      var j: u32 = i
 
       loop {
         if j >= MAX_TRACKED_ALLOCATIONS { break }
 
-        if allocations[j].active == 1 &&
-           allocations[j].file == location &&
-           allocations[j].line == line {
+        let ej: *Allocation = alloc_entry(j)
+        if ej.active == 1 && ej.file == location && ej.line == line {
+          let bj: u32 = j >> 3
+          let bit_j: u8 = @as(u8, 1) << @truncate(j & 7, u3)
+          if bj < visited.len {
+            visited[bj] = visited[bj] | bit_j
+          }
           count = count + 1
-          total_size = total_size + allocations[j].size
+          total_size = total_size + ej.size
         }
 
         j = j + 1
       }
 
-      // Print summary
       foundation.serial_write_u64(count)
       foundation.serial_write_string("       ")
 
@@ -410,40 +463,13 @@ fn memleak_leak_summary() {
       foundation.serial_write_string(" bytes  ")
 
       if location != 0 {
-        
+        foundation.serial_write_string(location)
         foundation.serial_write_string(":")
         foundation.serial_write_u64(line)
       }
 
       foundation.serial_write_string("\n")
-
-      // Mark as shown
-      j = 0
-      loop {
-        if j >= MAX_TRACKED_ALLOCATIONS { break }
-
-        if allocations[j].active == 1 &&
-           allocations[j].file == location &&
-           allocations[j].line == line {
-          allocations[j].active = 0  // Temporarily mark inactive to skip
-        }
-
-        j = j + 1
-      }
-
       shown = shown + 1
-    }
-
-    i = i + 1
-  }
-
-  // Restore active flags
-  i = 0
-  loop {
-    if i >= MAX_TRACKED_ALLOCATIONS { break }
-
-    if allocations[i].addr != 0 && allocations[i].active == 0 {
-      allocations[i].active = 1  // Restore
     }
 
     i = i + 1
@@ -454,15 +480,20 @@ fn memleak_leak_summary() {
 
 // Clear all tracked allocations
 export fn memleak_clear() {
-  var i: u32 = 0
-  loop {
-    if i >= MAX_TRACKED_ALLOCATIONS { break }
+  if initialized == 0 { return }
+  spinlock.spinlock_acquire_irq(&memleak_lock)
+  if allocations_ptr != 0 {
+    var i: u32 = 0
+    loop {
+      if i >= MAX_TRACKED_ALLOCATIONS { break }
 
-    allocations[i].active = 0
-    allocations[i].addr = 0
-    allocations[i].size = 0
+      let e: *Allocation = alloc_entry(i)
+      e.active = 0
+      e.addr = 0
+      e.size = 0
 
-    i = i + 1
+      i = i + 1
+    }
   }
 
   num_allocations = 0
@@ -472,6 +503,7 @@ export fn memleak_clear() {
   total_bytes_freed = 0
   current_memory_usage = 0
   allocation_failures = 0
+  spinlock.spinlock_release_irq(&memleak_lock)
 
   foundation.serial_write_string("[MEMLEAK] Tracking data cleared\n")
 }
@@ -515,14 +547,15 @@ export fn memleak_peak_usage(): u64 {
 
 // Periodic leak check (call from scheduler)
 export fn memleak_periodic_check() {
-  if leak_detector_enabled == 0 { return }
+  if initialized == 0 or leak_detector_enabled == 0 { return }
 
-  // Check if we've exceeded threshold
-  if current_memory_usage >= LEAK_REPORT_THRESHOLD {
-    foundation.serial_write_string("[MEMLEAK] WARNING: Current usage ")
-    foundation.serial_write_u64(current_memory_usage / 1024)
-    foundation.serial_write_string(" KB exceeds threshold\n")
+  spinlock.spinlock_acquire_irq(&memleak_lock)
+  if allocations_ptr == 0 {
+    spinlock.spinlock_release_irq(&memleak_lock)
+    return
   }
+
+  let cur_usage: u64 = current_memory_usage
 
   // Check for old allocations (potential leaks)
   let now: u64 = timer.timer_get_us()
@@ -535,15 +568,23 @@ export fn memleak_periodic_check() {
   loop {
     if i >= MAX_TRACKED_ALLOCATIONS { break }
 
-    if allocations[i].active == 1 {
-      let age: u64 = now - allocations[i].timestamp
+    let e: *Allocation = alloc_entry(i)
+    if e.active == 1 {
+      let age: u64 = saturating_sub_u64(now, e.timestamp)
       if age > old_threshold {
         old_count = old_count + 1
-        old_bytes = old_bytes + allocations[i].size
+        old_bytes = old_bytes + e.size
       }
     }
 
     i = i + 1
+  }
+  spinlock.spinlock_release_irq(&memleak_lock)
+
+  if cur_usage >= LEAK_REPORT_THRESHOLD {
+    foundation.serial_write_string("[MEMLEAK] WARNING: Current usage ")
+    foundation.serial_write_u64(cur_usage / 1024)
+    foundation.serial_write_string(" KB exceeds threshold\n")
   }
 
   if old_count > 100 {

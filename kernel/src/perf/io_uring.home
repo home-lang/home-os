@@ -267,10 +267,22 @@ const MAX_SQ_SIZE: u32 = 4096
 const MAX_CQ_SIZE: u32 = 65536
 const MAX_FIXED_FILES: u32 = 32768
 const MAX_FIXED_BUFS: u32 = 16384
+const RING_HEADER_SIZE: u64 = 72  // Matches sq_off.array and cq_off.cqes
 
 var io_rings: [u64; 256] = undefined    // Array of io_uring_ctx pointers
 var ring_count: u32 = 0
 var io_uring_initialized: u32 = 0
+var io_uring_lock: u32 = 0
+
+fn io_ring_lock() {
+  while foundation.atomic_cmpxchg_u32(@intFromPtr(&io_uring_lock), 0, 1) != 0 {
+    foundation.cpu_pause()
+  }
+}
+
+fn io_ring_unlock() {
+  foundation.atomic_store_u32(@intFromPtr(&io_uring_lock), 0)
+}
 
 // =============================================================================
 // Initialization
@@ -305,7 +317,19 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
     io_uring_init()
   }
 
-  if ring_count >= MAX_IO_RINGS {
+  // Find a free ring slot (reclaims destroyed slots instead of exhausting MAX_IO_RINGS)
+  io_ring_lock()
+  var ring_id: u32 = 0xFFFFFFFF
+  var si: u32 = 0
+  while si < MAX_IO_RINGS and si < io_rings.len {
+    if io_rings[si] == 0 {
+      ring_id = si
+      break
+    }
+    si = si + 1
+  }
+  if ring_id == 0xFFFFFFFF {
+    io_ring_unlock()
     return -12  // ENOMEM
   }
 
@@ -326,10 +350,11 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
   var cq_entries: u32 = sq_entries * 2  // Default: CQ is 2x SQ
 
   if params != 0 {
-    flags = unsafe { @as(*volatile u32, @ptrFromInt(params + 8)).* }
+    let p: *io_uring_params = @ptrFromInt(params)
+    flags = p.flags
 
     if (flags & IORING_SETUP_CQSIZE) != 0 {
-      cq_entries = unsafe { @as(*volatile u32, @ptrFromInt(params + 4)).* }
+      cq_entries = p.cq_entries
       if cq_entries == 0 {
         cq_entries = sq_entries * 2
       }
@@ -340,120 +365,114 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
     }
   }
 
-  // Allocate context
+  // Allocate and zero context
   var ctx_size: u64 = @sizeOf(io_uring_ctx)
-  var ctx: u64 = memory.kmalloc(ctx_size)
-  if ctx == 0 {
+  var ctx_raw: u64 = memory.kmalloc(ctx_size)
+  if ctx_raw == 0 {
+    io_ring_unlock()
     return -12  // ENOMEM
   }
+  memory.memset(ctx_raw, 0, ctx_size)
+  let c: *io_uring_ctx = @ptrFromInt(ctx_raw)
 
-  // Initialize context
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx)).* = sq_entries }           // sq_entries
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 4)).* = cq_entries }       // cq_entries
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 8)).* = flags }            // flags
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 12)).* = 0 }               // features
-
-  // Allocate SQ ring
-  var sq_ring_size: u64 = @zext(sq_entries, u64) * 4 + 64  // Array of indices + header
+  // Allocate SQ ring with full 72-byte header matching sq_off.array
+  var sq_ring_size: u64 = @zext(sq_entries, u64) * 4 + RING_HEADER_SIZE
   var sq_ring: u64 = memory.kmalloc(sq_ring_size)
   if sq_ring == 0 {
-    memory.kfree(ctx)
+    memory.kfree(ctx_raw)
+    io_ring_unlock()
     return -12
   }
+  memory.memset(sq_ring, 0, sq_ring_size)
 
   // Allocate SQE array
   var sqe_size: u64 = @zext(sq_entries, u64) * @sizeOf(io_uring_sqe)
   var sqes: u64 = memory.kmalloc(sqe_size)
   if sqes == 0 {
     memory.kfree(sq_ring)
-    memory.kfree(ctx)
+    memory.kfree(ctx_raw)
+    io_ring_unlock()
     return -12
   }
+  memory.memset(sqes, 0, sqe_size)
 
-  // Allocate CQ ring (CQEs are embedded)
-  var cq_ring_size: u64 = @zext(cq_entries, u64) * @sizeOf(io_uring_cqe) + 64
+  // Allocate CQ ring with full 72-byte header matching cq_off.cqes
+  var cq_ring_size: u64 = @zext(cq_entries, u64) * @sizeOf(io_uring_cqe) + RING_HEADER_SIZE
   var cq_ring: u64 = memory.kmalloc(cq_ring_size)
   if cq_ring == 0 {
     memory.kfree(sqes)
     memory.kfree(sq_ring)
-    memory.kfree(ctx)
+    memory.kfree(ctx_raw)
+    io_ring_unlock()
     return -12
   }
+  memory.memset(cq_ring, 0, cq_ring_size)
 
-  // Setup SQ ring (sq_head and sq_tail are both 0-based ring indices, NOT pointers!)
-  unsafe { @as(*u64, @ptrFromInt(ctx + 16)).* = 0 }                      // sq_head (kernel)
-  unsafe { @as(*u64, @ptrFromInt(ctx + 24)).* = 0 }                      // sq_tail (user)
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 32)).* = sq_entries - 1 }         // sq_mask
-  unsafe { @as(*u64, @ptrFromInt(ctx + 40)).* = sq_ring }                // sq_ring_ptr
-  unsafe { @as(*u64, @ptrFromInt(ctx + 48)).* = sqes }                   // sq_sqes
-  unsafe { @as(*u64, @ptrFromInt(ctx + 56)).* = 0 }                      // sq_dropped
+  // Populate typed context fields (no raw offset drift)
+  c.sq_entries = sq_entries
+  c.cq_entries = cq_entries
+  c.flags = flags
+  c.features = get_features()
 
-  // Setup CQ ring
-  unsafe { @as(*u64, @ptrFromInt(ctx + 64)).* = 0 }                      // cq_head (user)
-  unsafe { @as(*u64, @ptrFromInt(ctx + 72)).* = 0 }                      // cq_tail (kernel)
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 80)).* = cq_entries - 1 }         // cq_mask
-  unsafe { @as(*u64, @ptrFromInt(ctx + 88)).* = cq_ring }                // cq_ring_ptr
-  unsafe { @as(*u64, @ptrFromInt(ctx + 96)).* = 0 }                      // cq_overflow
+  c.sq_head = 0
+  c.sq_tail = 0
+  c.sq_mask = sq_entries - 1
+  c.sq_ring_ptr = sq_ring
+  c.sq_sqes = sqes
+  c.sq_dropped = 0
 
-  // Initialize state
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 104)).* = 1 }                     // refs
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 108)).* = 0 }                     // sq_thread_id
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 112)).* = 1000 }                  // sq_thread_idle (default 1s)
+  c.cq_head = 0
+  c.cq_tail = 0
+  c.cq_mask = cq_entries - 1
+  c.cq_ring_ptr = cq_ring
+  c.cq_overflow = 0
 
-  // Clear registered resources
-  unsafe { @as(*u64, @ptrFromInt(ctx + 120)).* = 0 }                     // fixed_files
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 128)).* = 0 }                     // fixed_files_count
-  unsafe { @as(*u64, @ptrFromInt(ctx + 136)).* = 0 }                     // fixed_bufs
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 144)).* = 0 }                     // fixed_bufs_count
+  c.refs = 1
+  c.sq_thread_id = 0
+  c.sq_thread_idle = 1000
 
-  // Clear work queues
-  unsafe { @as(*u64, @ptrFromInt(ctx + 152)).* = 0 }                     // pending_work
-  unsafe { @as(*u64, @ptrFromInt(ctx + 160)).* = 0 }                     // completed_work
+  c.fixed_files = 0
+  c.fixed_files_count = 0
+  c.fixed_bufs = 0
+  c.fixed_bufs_count = 0
+  c.buf_data = 0
+  c.pending_work = 0
+  c.completed_work = 0
+  c.sq_submissions = 0
+  c.cq_completions = 0
+  c.io_issued = 0
+  c.io_completed = 0
+  lockfree.seqlock_init(@intFromPtr(&c.ctx_lock))
 
-  // Clear statistics
-  unsafe { @as(*u64, @ptrFromInt(ctx + 168)).* = 0 }                     // sq_submissions
-  unsafe { @as(*u64, @ptrFromInt(ctx + 176)).* = 0 }                     // cq_completions
-  unsafe { @as(*u64, @ptrFromInt(ctx + 184)).* = 0 }                     // io_issued
-  unsafe { @as(*u64, @ptrFromInt(ctx + 192)).* = 0 }                     // io_completed
-
-  // Initialize lock
-  lockfree.seqlock_init(ctx + 200)
-
-  // Store in global array
-  let ring_id: u32 = ring_count
-  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
-    memory.kfree(ctx)
-    return -12  // ENOMEM
+  io_rings[ring_id] = ctx_raw
+  if ring_id + 1 > ring_count {
+    ring_count = ring_id + 1
   }
-  io_rings[ring_id] = ctx
-  ring_count = ring_id + 1
+  io_ring_unlock()
 
-  // Write params back
+  // Write params back via typed struct fields
   if params != 0 {
-    unsafe { @as(*volatile u32, @ptrFromInt(params)).* = sq_entries }
-    unsafe { @as(*volatile u32, @ptrFromInt(params + 4)).* = cq_entries }
-    unsafe { @as(*volatile u32, @ptrFromInt(params + 8)).* = flags }
-    unsafe { @as(*volatile u32, @ptrFromInt(params + 20)).* = get_features() }
+    let p: *io_uring_params = @ptrFromInt(params)
+    p.sq_entries = sq_entries
+    p.cq_entries = cq_entries
+    p.flags = flags
+    p.features = get_features()
 
-    // Write SQ offsets (distinct head=0 and tail=4 offsets in ring header)
-    var sq_off: u64 = params + 32
-    unsafe { @as(*volatile u32, @ptrFromInt(sq_off)).* = 0 }              // head offset
-    unsafe { @as(*volatile u32, @ptrFromInt(sq_off + 4)).* = 4 }          // tail offset (in ring)
-    unsafe { @as(*volatile u32, @ptrFromInt(sq_off + 8)).* = sq_entries - 1 }  // mask
-    unsafe { @as(*volatile u32, @ptrFromInt(sq_off + 12)).* = sq_entries }     // entries
-    unsafe { @as(*volatile u32, @ptrFromInt(sq_off + 16)).* = 64 }             // flags offset
-    unsafe { @as(*volatile u32, @ptrFromInt(sq_off + 20)).* = 68 }             // dropped offset
-    unsafe { @as(*volatile u32, @ptrFromInt(sq_off + 24)).* = 72 }             // array offset
+    p.sq_off.head = 0
+    p.sq_off.tail = 4
+    p.sq_off.ring_mask = sq_entries - 1
+    p.sq_off.ring_entries = sq_entries
+    p.sq_off.flags = 64
+    p.sq_off.dropped = 68
+    p.sq_off.array = 72
 
-    // Write CQ offsets (distinct head=0 and tail=4 offsets in ring header)
-    var cq_off: u64 = params + 64
-    unsafe { @as(*volatile u32, @ptrFromInt(cq_off)).* = 0 }              // head offset
-    unsafe { @as(*volatile u32, @ptrFromInt(cq_off + 4)).* = 4 }          // tail offset
-    unsafe { @as(*volatile u32, @ptrFromInt(cq_off + 8)).* = cq_entries - 1 }  // mask
-    unsafe { @as(*volatile u32, @ptrFromInt(cq_off + 12)).* = cq_entries }     // entries
-    unsafe { @as(*volatile u32, @ptrFromInt(cq_off + 16)).* = 64 }             // overflow offset
-    unsafe { @as(*volatile u32, @ptrFromInt(cq_off + 20)).* = 72 }             // cqes offset
-    unsafe { @as(*volatile u32, @ptrFromInt(cq_off + 24)).* = 0 }              // flags offset
+    p.cq_off.head = 0
+    p.cq_off.tail = 4
+    p.cq_off.ring_mask = cq_entries - 1
+    p.cq_off.ring_entries = cq_entries
+    p.cq_off.overflow = 64
+    p.cq_off.cqes = 72
+    p.cq_off.flags = 68
   }
 
   foundation.serial_write_string("[io_uring] Created ring ")
@@ -497,24 +516,25 @@ fn next_power_of_2(n: u32): u32 {
 // =============================================================================
 
 export fn io_uring_enter(ring_id: u32, to_submit: u32, min_complete: u32, flags: u32): i32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return -9  // EBADF
   }
 
+  io_ring_lock()
   var ctx: u64 = io_rings[ring_id]
   if ctx == 0 {
+    io_ring_unlock()
     return -9
   }
 
-  // Read sq_entries from ctx + 0 (ctx + 8 is flags!).
-  var sq_entries: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ctx)).* }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var sq_entries: u32 = c.sq_entries
   var real_to_submit: u32 = to_submit
   if real_to_submit > sq_entries {
     real_to_submit = sq_entries
   }
 
   var submitted: u32 = 0
-  var completed: u32 = 0
 
   // Submit pending SQEs
   if real_to_submit > 0 {
@@ -526,102 +546,104 @@ export fn io_uring_enter(ring_id: u32, to_submit: u32, min_complete: u32, flags:
 
   // Wait for completions if requested
   if min_complete > 0 {
-    completed = wait_for_completions(ctx, min_complete, flags)
+    let _ = wait_for_completions(ctx, min_complete, flags)
   }
 
+  io_ring_unlock()
   return @bitCast(submitted, i32)
 }
 
 fn io_submit(ctx: u64, count: u32): u32 {
-  var sq_head: u64 = foundation.atomic_load_u64(ctx + 16)
-  var sq_tail: u64 = foundation.atomic_load_u64(ctx + 24)
-  var sq_mask: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ctx + 32)).* }
-  var sqes: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 48)).* }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var sq_head: u64 = c.sq_head
+  var sq_tail: u64 = c.sq_tail
+  var sq_mask: u32 = c.sq_mask
+  var sqes: u64 = c.sq_sqes
 
   var submitted: u32 = 0
 
   while submitted < count && sq_head != sq_tail {
     var idx: u32 = @truncate(sq_head, u32) & sq_mask
-    var sqe: u64 = sqes + (@zext(idx, u64) * @sizeOf(io_uring_sqe))
+    var sqe_addr: u64 = sqes + (@zext(idx, u64) * @sizeOf(io_uring_sqe))
 
     // Create work item
-    var work: u64 = memory.kmalloc(@sizeOf(io_kiocb))
-    if work == 0 {
+    var work_raw: u64 = memory.kmalloc(@sizeOf(io_kiocb))
+    if work_raw == 0 {
       break
     }
+    memory.memset(work_raw, 0, @sizeOf(io_kiocb))
 
-    // Copy SQE to work item
-    unsafe { @as(*u64, @ptrFromInt(work)).* = ctx }
-    memory.memcpy(work + 8, sqe, @sizeOf(io_uring_sqe))
-    unsafe { @as(*i32, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe))).* = 0 }     // result
-    unsafe { @as(*volatile u32, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe) + 4)).* = 0 } // flags
-    unsafe { @as(*u64, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe) + 8)).* = 0 } // link
-    unsafe { @as(*u64, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe) + 16)).* = 0 } // work_list
+    let w: *io_kiocb = @ptrFromInt(work_raw)
+    w.ctx = ctx
+    memory.memcpy(@intFromPtr(&w.sqe), sqe_addr, @sizeOf(io_uring_sqe))
+    w.result = 0
+    w.flags = 0
+    w.link = 0
+    w.work_list = 0
+    w.cancel_seq = 0
+    w.cqe_flags = 0
 
     // Add to pending queue
-    add_pending_work(ctx, work)
+    add_pending_work(ctx, work_raw)
 
     sq_head = sq_head + 1
     submitted = submitted + 1
   }
 
-  // Update kernel head
-  foundation.atomic_store_u64(ctx + 16, sq_head)
-
-  // Update statistics
-  foundation.atomic_add_u64(ctx + 168, @zext(submitted, u64))
+  // Update kernel head & stats
+  c.sq_head = sq_head
+  c.sq_submissions = c.sq_submissions + @zext(submitted, u64)
 
   return submitted
 }
 
-fn add_pending_work(ctx: u64, work: u64) {
-  // Simple linked list append (should use lock-free in production)
-  var pending: u64 = foundation.atomic_load_u64(ctx + 152)
-
-  if pending == 0 {
-    foundation.atomic_store_u64(ctx + 152, work)
+fn add_pending_work(ctx: u64, work_raw: u64) {
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  if c.pending_work == 0 {
+    c.pending_work = work_raw
   } else {
-    // Find tail
-    var curr: u64 = pending
-    while unsafe { @as(*u64, @ptrFromInt(curr + 8 + @sizeOf(io_uring_sqe) + 16)).* } != 0 {
-      curr = unsafe { @as(*u64, @ptrFromInt(curr + 8 + @sizeOf(io_uring_sqe) + 16)).* }
+    var curr_raw: u64 = c.pending_work
+    while true {
+      let curr: *io_kiocb = @ptrFromInt(curr_raw)
+      if curr.work_list == 0 {
+        curr.work_list = work_raw
+        break
+      }
+      curr_raw = curr.work_list
     }
-    unsafe { @as(*u64, @ptrFromInt(curr + 8 + @sizeOf(io_uring_sqe) + 16)).* = work }
   }
 }
 
 fn process_pending_work(ctx: u64) {
-  var work: u64 = foundation.atomic_load_u64(ctx + 152)
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var work_raw: u64 = c.pending_work
+  c.pending_work = 0
 
-  while work != 0 {
-    var next: u64 = unsafe { @as(*u64, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe) + 16)).* }
+  while work_raw != 0 {
+    let w: *io_kiocb = @ptrFromInt(work_raw)
+    let next: u64 = w.work_list
 
     // Execute the operation
-    var result: i32 = execute_sqe(ctx, work + 8)
-
-    // Store result
-    unsafe { @as(*i32, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe))).* = result }
+    w.result = execute_sqe(ctx, @intFromPtr(&w.sqe))
 
     // Post completion
-    post_cqe(ctx, work)
+    post_cqe(ctx, work_raw)
 
     // Free work item
-    memory.kfree(work)
+    memory.kfree(work_raw)
 
-    work = next
+    work_raw = next
   }
-
-  // Clear pending list
-  foundation.atomic_store_u64(ctx + 152, 0)
 }
 
-fn execute_sqe(ctx: u64, sqe: u64): i32 {
-  var opcode: u8 = unsafe { @as(*u8, @ptrFromInt(sqe)).* }
-  var flags: u8 = unsafe { @as(*u8, @ptrFromInt(sqe + 1)).* }
-  var fd: i32 = unsafe { @as(*i32, @ptrFromInt(sqe + 4)).* }
-  var off: u64 = unsafe { @as(*u64, @ptrFromInt(sqe + 8)).* }
-  var addr: u64 = unsafe { @as(*u64, @ptrFromInt(sqe + 16)).* }
-  var len: u32 = unsafe { @as(*volatile u32, @ptrFromInt(sqe + 24)).* }
+fn execute_sqe(ctx: u64, sqe_addr: u64): i32 {
+  let s: *io_uring_sqe = @ptrFromInt(sqe_addr)
+  let opcode: u8 = s.opcode
+  let flags: u8 = s.flags
+  let fd: i32 = s.fd
+  let off: u64 = s.off
+  let addr: u64 = s.addr
+  let len: u32 = s.len
 
   if opcode == IORING_OP_NOP {
     return 0
@@ -640,9 +662,9 @@ fn execute_sqe(ctx: u64, sqe: u64): i32 {
   } else if opcode == IORING_OP_OPENAT || opcode == IORING_OP_OPENAT2 {
     return io_openat(ctx, fd, addr, len)
   } else if opcode == IORING_OP_READ_FIXED {
-    return io_read_fixed(ctx, fd, unsafe { @as(*u16, @ptrFromInt(sqe + 32)).* }, len, off)
+    return io_read_fixed(ctx, fd, s.buf_index, len, off)
   } else if opcode == IORING_OP_WRITE_FIXED {
-    return io_write_fixed(ctx, fd, unsafe { @as(*u16, @ptrFromInt(sqe + 32)).* }, len, off)
+    return io_write_fixed(ctx, fd, s.buf_index, len, off)
   } else if opcode == IORING_OP_ASYNC_CANCEL {
     return io_cancel(ctx, addr)
   }
@@ -651,7 +673,8 @@ fn execute_sqe(ctx: u64, sqe: u64): i32 {
 }
 
 fn io_read(ctx: u64, fd: i32, buf: u64, len: u32, off: u64, flags: u8): i32 {
-  // Use fixed file if flag set
+  if len > 0 and buf == 0 { return -14 }  // EFAULT
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
   var real_fd: i32 = fd
   if (flags & IOSQE_FIXED_FILE) != 0 {
     real_fd = get_fixed_file(ctx, @bitCast(fd, u32))
@@ -659,18 +682,20 @@ fn io_read(ctx: u64, fd: i32, buf: u64, len: u32, off: u64, flags: u8): i32 {
       return -9  // EBADF
     }
   }
+  if real_fd < 0 { return -9 }
 
-  foundation.atomic_add_u64(ctx + 184, 1)  // io_issued
+  c.io_issued = c.io_issued + 1
 
-  // Perform the read
   var result: i32 = @bitCast(filesystem.vfs_pread(@bitCast(real_fd, u32), buf, len, off), i32)
 
-  foundation.atomic_add_u64(ctx + 192, 1)  // io_completed
+  c.io_completed = c.io_completed + 1
 
   return result
 }
 
 fn io_write(ctx: u64, fd: i32, buf: u64, len: u32, off: u64, flags: u8): i32 {
+  if len > 0 and buf == 0 { return -14 }  // EFAULT
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
   var real_fd: i32 = fd
   if (flags & IOSQE_FIXED_FILE) != 0 {
     real_fd = get_fixed_file(ctx, @bitCast(fd, u32))
@@ -678,12 +703,13 @@ fn io_write(ctx: u64, fd: i32, buf: u64, len: u32, off: u64, flags: u8): i32 {
       return -9
     }
   }
+  if real_fd < 0 { return -9 }
 
-  foundation.atomic_add_u64(ctx + 184, 1)
+  c.io_issued = c.io_issued + 1
 
   var result: i32 = @bitCast(filesystem.vfs_pwrite(@bitCast(real_fd, u32), buf, len, off), i32)
 
-  foundation.atomic_add_u64(ctx + 192, 1)
+  c.io_completed = c.io_completed + 1
 
   return result
 }
@@ -696,56 +722,60 @@ fn io_fsync(ctx: u64, fd: i32, flags: u8): i32 {
       return -9
     }
   }
+  if real_fd < 0 { return -9 }
 
   return @bitCast(filesystem.vfs_fsync(@bitCast(real_fd, u32)), i32)
 }
 
 fn io_poll_add(ctx: u64, fd: i32, poll_mask: u32): i32 {
   if fd < 0 { return -9 }
-  // Return requested poll_mask readiness for valid fd
   return @bitCast(poll_mask, i32)
 }
 
 fn io_timeout(ctx: u64, ts_addr: u64, count: u32): i32 {
-  // Read timeout spec
-  var sec: u64 = unsafe { @as(*u64, @ptrFromInt(ts_addr)).* }
-  var nsec: u64 = unsafe { @as(*u64, @ptrFromInt(ts_addr + 8)).* }
-
-  // For now, just return success (actual timeout would need timer integration)
+  if ts_addr == 0 { return -14 }  // EFAULT
+  let sec: u64 = unsafe { @as(*u64, @ptrFromInt(ts_addr)).* }
+  let nsec: u64 = unsafe { @as(*u64, @ptrFromInt(ts_addr + 8)).* }
+  if nsec >= 1000000000 { return -22 }  // EINVAL
+  let _ = sec
   return 0
 }
 
 fn io_close(ctx: u64, fd: i32): i32 {
+  if fd < 0 { return -9 }
   return @bitCast(filesystem.vfs_close(@bitCast(fd, u32)), i32)
 }
 
 fn io_openat(ctx: u64, dfd: i32, pathname: u64, flags: u32): i32 {
+  if pathname == 0 { return -14 }  // EFAULT
   return @bitCast(filesystem.vfs_open(pathname, flags), i32)
 }
 
 fn io_read_fixed(ctx: u64, fd: i32, buf_index: u16, len: u32, off: u64): i32 {
-  var fixed_bufs: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 136)).* }
-  var fixed_bufs_count: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ctx + 144)).* }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var fixed_bufs: u64 = c.fixed_bufs
+  var fixed_bufs_count: u32 = c.fixed_bufs_count
 
   if fixed_bufs == 0 || @zext(buf_index, u32) >= fixed_bufs_count {
     return -22  // EINVAL
   }
 
-  // Get buffer address
   var buf_entry: u64 = fixed_bufs + (@zext(buf_index, u64) * 16)
   var buf_addr: u64 = unsafe { @as(*u64, @ptrFromInt(buf_entry)).* }
   var buf_len: u32 = unsafe { @as(*volatile u32, @ptrFromInt(buf_entry + 8)).* }
 
-  if len > buf_len {
-    len = buf_len
+  var clamped_len: u32 = len
+  if clamped_len > buf_len {
+    clamped_len = buf_len
   }
 
-  return io_read(ctx, fd, buf_addr, len, off, 0)
+  return io_read(ctx, fd, buf_addr, clamped_len, off, 0)
 }
 
 fn io_write_fixed(ctx: u64, fd: i32, buf_index: u16, len: u32, off: u64): i32 {
-  var fixed_bufs: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 136)).* }
-  var fixed_bufs_count: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ctx + 144)).* }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var fixed_bufs: u64 = c.fixed_bufs
+  var fixed_bufs_count: u32 = c.fixed_bufs_count
 
   if fixed_bufs == 0 || @zext(buf_index, u32) >= fixed_bufs_count {
     return -22
@@ -755,22 +785,22 @@ fn io_write_fixed(ctx: u64, fd: i32, buf_index: u16, len: u32, off: u64): i32 {
   var buf_addr: u64 = unsafe { @as(*u64, @ptrFromInt(buf_entry)).* }
   var buf_len: u32 = unsafe { @as(*volatile u32, @ptrFromInt(buf_entry + 8)).* }
 
-  if len > buf_len {
-    len = buf_len
+  var clamped_len: u32 = len
+  if clamped_len > buf_len {
+    clamped_len = buf_len
   }
 
-  return io_write(ctx, fd, buf_addr, len, off, 0)
+  return io_write(ctx, fd, buf_addr, clamped_len, off, 0)
 }
 
 fn io_cancel(ctx: u64, user_data: u64): i32 {
-  // Cancel operation with matching user_data
-  // For now, just return not found
   return -2  // ENOENT
 }
 
 fn get_fixed_file(ctx: u64, index: u32): i32 {
-  var fixed_files: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 120)).* }
-  var fixed_files_count: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ctx + 128)).* }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var fixed_files: u64 = c.fixed_files
+  var fixed_files_count: u32 = c.fixed_files_count
 
   if fixed_files == 0 || index >= fixed_files_count {
     return -1
@@ -784,80 +814,52 @@ fn get_fixed_file(ctx: u64, index: u32): i32 {
 // Completion
 // =============================================================================
 
-fn post_cqe(ctx: u64, work: u64) {
-  var cq_tail: u64 = foundation.atomic_load_u64(ctx + 72)
-  var cq_head: u64 = foundation.atomic_load_u64(ctx + 64)
-  var cq_mask: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ctx + 80)).* }
-  var cq_entries: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ctx + 4)).* }
-  var cq_ring: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 88)).* }
+fn post_cqe(ctx: u64, work_raw: u64) {
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var cq_tail: u64 = c.cq_tail
+  var cq_head: u64 = c.cq_head
+  var cq_mask: u32 = c.cq_mask
+  var cq_entries: u32 = c.cq_entries
+  var cq_ring: u64 = c.cq_ring_ptr
 
-  // Guard against unsigned underflow in (cq_tail - cq_head).
-  // If cq_head has been updated but we observed a stale cq_tail, the
-  // subtraction could wrap and produce a huge value that compares
-  // smaller than cq_entries, bypassing the overflow check.
-  if cq_tail < cq_head {
-    // Ordering anomaly — treat as full to stay safe.
-    // Use saturating increment on the overflow counter.
-    var cur_overflow: u64 = foundation.atomic_load_u64(ctx + 96)
-    if cur_overflow != 0xFFFFFFFFFFFFFFFF {
-      foundation.atomic_add_u64(ctx + 96, 1)
+  if cq_tail < cq_head or (cq_tail - cq_head) >= @zext(cq_entries, u64) {
+    if c.cq_overflow != 0xFFFFFFFFFFFFFFFF {
+      c.cq_overflow = c.cq_overflow + 1
     }
     return
   }
 
-  // Check for CQ overflow with saturating counter.
-  if (cq_tail - cq_head) >= @zext(cq_entries, u64) {
-    var cur_overflow: u64 = foundation.atomic_load_u64(ctx + 96)
-    if cur_overflow != 0xFFFFFFFFFFFFFFFF {
-      foundation.atomic_add_u64(ctx + 96, 1)
-    }
-    return
-  }
+  // Read typed fields from io_kiocb (fixes user_data and cqe_flags offset bugs)
+  let w: *io_kiocb = @ptrFromInt(work_raw)
+  let user_data: u64 = w.sqe.user_data
+  let result: i32 = w.result
+  let cqe_flags: u32 = w.cqe_flags
 
-  // Get user_data and result from work
-  var user_data: u64 = unsafe { @as(*u64, @ptrFromInt(work + 8 + 40)).* }  // sqe.user_data offset
-  var result: i32 = unsafe { @as(*i32, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe))).* }
-  var cqe_flags: u32 = unsafe { @as(*volatile u32, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe) + 12)).* }
-
-  // Write CQE
+  // Write CQE at RING_HEADER_SIZE (72) matching cq_off.cqes
   var idx: u32 = @truncate(cq_tail, u32) & cq_mask
-  var cqe: u64 = cq_ring + 64 + (@zext(idx, u64) * @sizeOf(io_uring_cqe))
+  var cqe_addr: u64 = cq_ring + RING_HEADER_SIZE + (@zext(idx, u64) * @sizeOf(io_uring_cqe))
+  let cqe: *io_uring_cqe = @ptrFromInt(cqe_addr)
+  cqe.user_data = user_data
+  cqe.res = result
+  cqe.flags = cqe_flags
 
-  unsafe { @as(*u64, @ptrFromInt(cqe)).* = user_data }
-  unsafe { @as(*i32, @ptrFromInt(cqe + 8)).* = result }
-  unsafe { @as(*volatile u32, @ptrFromInt(cqe + 12)).* = cqe_flags }
-
-  // Memory barrier before updating tail
   foundation.memory_barrier_release()
 
-  // Update CQ tail
-  foundation.atomic_store_u64(ctx + 72, cq_tail + 1)
-
-  // Update statistics
-  foundation.atomic_add_u64(ctx + 176, 1)
+  c.cq_tail = cq_tail + 1
+  c.cq_completions = c.cq_completions + 1
 }
 
 fn wait_for_completions(ctx: u64, min_complete: u32, flags: u32): u32 {
-  var completed: u32 = 0
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var completed: u32 = if c.cq_tail >= c.cq_head { @truncate(c.cq_tail - c.cq_head, u32) } else { 0 }
 
-  // Check current completions
-  var cq_tail: u64 = foundation.atomic_load_u64(ctx + 72)
-  var cq_head: u64 = foundation.atomic_load_u64(ctx + 64)
-
-  completed = @truncate(cq_tail - cq_head, u32)
-
-  // If we already have enough, return
   if completed >= min_complete {
     return completed
   }
 
-  // For now, just process pending work and return
-  // In a real implementation, this would block/poll
   process_pending_work(ctx)
 
-  cq_tail = foundation.atomic_load_u64(ctx + 72)
-  completed = @truncate(cq_tail - cq_head, u32)
-
+  completed = if c.cq_tail >= c.cq_head { @truncate(c.cq_tail - c.cq_head, u32) } else { 0 }
   return completed
 }
 
@@ -866,123 +868,122 @@ fn wait_for_completions(ctx: u64, min_complete: u32, flags: u32): u32 {
 // =============================================================================
 
 export fn io_uring_register_files(ring_id: u32, fds: u64, count: u32): i32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return -9
   }
-
-  var ctx: u64 = io_rings[ring_id]
-  if ctx == 0 {
-    return -9
-  }
-
   if fds == 0 or count == 0 or count > MAX_FIXED_FILES {
     return -22
   }
 
-  // Allocate file table
+  io_ring_lock()
+  var ctx: u64 = io_rings[ring_id]
+  if ctx == 0 {
+    io_ring_unlock()
+    return -9
+  }
+
   var table_size: u64 = @zext(count, u64) * 8
   var table: u64 = memory.kmalloc(table_size)
   if table == 0 {
+    io_ring_unlock()
     return -12
   }
 
-  // Copy file descriptors
   memory.memcpy(table, fds, table_size)
 
-  // Store in context
-  var old_table: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 120)).* }
-  unsafe { @as(*u64, @ptrFromInt(ctx + 120)).* = table }
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 128)).* = count }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var old_table: u64 = c.fixed_files
+  c.fixed_files = table
+  c.fixed_files_count = count
 
-  // Free old table if exists
   if old_table != 0 {
     memory.kfree(old_table)
   }
 
-  foundation.serial_write_string("[io_uring] Registered ")
-  foundation.serial_write_hex(@zext(count, u64))
-  foundation.serial_write_string(" files\n")
-
+  io_ring_unlock()
   return 0
 }
 
 export fn io_uring_register_buffers(ring_id: u32, bufs: u64, count: u32): i32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return -9
   }
-
-  var ctx: u64 = io_rings[ring_id]
-  if ctx == 0 {
-    return -9
-  }
-
   if bufs == 0 or count == 0 or count > MAX_FIXED_BUFS {
     return -22
   }
 
-  // Allocate buffer table (addr + len per entry)
+  io_ring_lock()
+  var ctx: u64 = io_rings[ring_id]
+  if ctx == 0 {
+    io_ring_unlock()
+    return -9
+  }
+
   var table_size: u64 = @zext(count, u64) * 16
   var table: u64 = memory.kmalloc(table_size)
   if table == 0 {
+    io_ring_unlock()
     return -12
   }
 
-  // Copy buffer info
   memory.memcpy(table, bufs, table_size)
 
-  // Store in context
-  var old_table: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 136)).* }
-  unsafe { @as(*u64, @ptrFromInt(ctx + 136)).* = table }
-  unsafe { @as(*volatile u32, @ptrFromInt(ctx + 144)).* = count }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var old_table: u64 = c.fixed_bufs
+  c.fixed_bufs = table
+  c.fixed_bufs_count = count
 
   if old_table != 0 {
     memory.kfree(old_table)
   }
 
-  foundation.serial_write_string("[io_uring] Registered ")
-  foundation.serial_write_hex(@zext(count, u64))
-  foundation.serial_write_string(" buffers\n")
-
+  io_ring_unlock()
   return 0
 }
 
 export fn io_uring_unregister_files(ring_id: u32): i32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return -9
   }
 
+  io_ring_lock()
   var ctx: u64 = io_rings[ring_id]
   if ctx == 0 {
+    io_ring_unlock()
     return -9
   }
 
-  var table: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 120)).* }
-  if table != 0 {
-    memory.kfree(table)
-    unsafe { @as(*u64, @ptrFromInt(ctx + 120)).* = 0 }
-    unsafe { @as(*volatile u32, @ptrFromInt(ctx + 128)).* = 0 }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  if c.fixed_files != 0 {
+    memory.kfree(c.fixed_files)
+    c.fixed_files = 0
+    c.fixed_files_count = 0
   }
 
+  io_ring_unlock()
   return 0
 }
 
 export fn io_uring_unregister_buffers(ring_id: u32): i32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return -9
   }
 
+  io_ring_lock()
   var ctx: u64 = io_rings[ring_id]
   if ctx == 0 {
+    io_ring_unlock()
     return -9
   }
 
-  var table: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 136)).* }
-  if table != 0 {
-    memory.kfree(table)
-    unsafe { @as(*u64, @ptrFromInt(ctx + 136)).* = 0 }
-    unsafe { @as(*volatile u32, @ptrFromInt(ctx + 144)).* = 0 }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  if c.fixed_bufs != 0 {
+    memory.kfree(c.fixed_bufs)
+    c.fixed_bufs = 0
+    c.fixed_bufs_count = 0
   }
 
+  io_ring_unlock()
   return 0
 }
 
@@ -991,7 +992,7 @@ export fn io_uring_unregister_buffers(ring_id: u32): i32 {
 // =============================================================================
 
 export fn io_uring_mmap(ring_id: u32, offset: u64, length: u64): u64 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return 0
   }
 
@@ -1000,16 +1001,17 @@ export fn io_uring_mmap(ring_id: u32, offset: u64, length: u64): u64 {
     return 0
   }
 
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
   const IORING_OFF_SQ_RING: u64 = 0
   const IORING_OFF_CQ_RING: u64 = 0x8000000
   const IORING_OFF_SQES: u64 = 0x10000000
 
   if offset == IORING_OFF_SQ_RING {
-    return unsafe { @as(*u64, @ptrFromInt(ctx + 40)).* }  // sq_ring_ptr
+    return c.sq_ring_ptr
   } else if offset == IORING_OFF_CQ_RING {
-    return unsafe { @as(*u64, @ptrFromInt(ctx + 88)).* }  // cq_ring_ptr
+    return c.cq_ring_ptr
   } else if offset == IORING_OFF_SQES {
-    return unsafe { @as(*u64, @ptrFromInt(ctx + 48)).* }  // sq_sqes
+    return c.sq_sqes
   }
 
   return 0
@@ -1020,7 +1022,7 @@ export fn io_uring_mmap(ring_id: u32, offset: u64, length: u64): u64 {
 // =============================================================================
 
 export fn io_uring_get_stats(ring_id: u32, stats: u64): i32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return -9
   }
   if stats == 0 {
@@ -1032,17 +1034,18 @@ export fn io_uring_get_stats(ring_id: u32, stats: u64): i32 {
     return -9
   }
 
-  unsafe { @as(*u64, @ptrFromInt(stats)).* = foundation.atomic_load_u64(ctx + 168) }     // sq_submissions
-  unsafe { @as(*u64, @ptrFromInt(stats + 8)).* = foundation.atomic_load_u64(ctx + 176) } // cq_completions
-  unsafe { @as(*u64, @ptrFromInt(stats + 16)).* = foundation.atomic_load_u64(ctx + 184) } // io_issued
-  unsafe { @as(*u64, @ptrFromInt(stats + 24)).* = foundation.atomic_load_u64(ctx + 192) } // io_completed
-  unsafe { @as(*u64, @ptrFromInt(stats + 32)).* = foundation.atomic_load_u64(ctx + 96) }  // cq_overflow
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  unsafe { @as(*u64, @ptrFromInt(stats)).* = c.sq_submissions }
+  unsafe { @as(*u64, @ptrFromInt(stats + 8)).* = c.cq_completions }
+  unsafe { @as(*u64, @ptrFromInt(stats + 16)).* = c.io_issued }
+  unsafe { @as(*u64, @ptrFromInt(stats + 24)).* = c.io_completed }
+  unsafe { @as(*u64, @ptrFromInt(stats + 32)).* = c.cq_overflow }
 
   return 0
 }
 
 export fn io_uring_get_sq_pending(ring_id: u32): u32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return 0
   }
 
@@ -1051,14 +1054,13 @@ export fn io_uring_get_sq_pending(ring_id: u32): u32 {
     return 0
   }
 
-  var sq_head: u64 = foundation.atomic_load_u64(ctx + 16)
-  var sq_tail: u64 = foundation.atomic_load_u64(ctx + 24)
-
-  return @truncate(sq_tail - sq_head, u32)
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  if c.sq_tail < c.sq_head { return 0 }
+  return @truncate(c.sq_tail - c.sq_head, u32)
 }
 
 export fn io_uring_get_cq_ready(ring_id: u32): u32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return 0
   }
 
@@ -1067,10 +1069,9 @@ export fn io_uring_get_cq_ready(ring_id: u32): u32 {
     return 0
   }
 
-  var cq_head: u64 = foundation.atomic_load_u64(ctx + 64)
-  var cq_tail: u64 = foundation.atomic_load_u64(ctx + 72)
-
-  return @truncate(cq_tail - cq_head, u32)
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  if c.cq_tail < c.cq_head { return 0 }
+  return @truncate(c.cq_tail - c.cq_head, u32)
 }
 
 // =============================================================================
@@ -1078,40 +1079,46 @@ export fn io_uring_get_cq_ready(ring_id: u32): u32 {
 // =============================================================================
 
 export fn io_uring_destroy(ring_id: u32): i32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
     return -9
   }
 
+  io_ring_lock()
   var ctx: u64 = io_rings[ring_id]
   if ctx == 0 {
+    io_ring_unlock()
     return -9
   }
 
-  // Free registered resources
-  io_uring_unregister_files(ring_id)
-  io_uring_unregister_buffers(ring_id)
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+
+  if c.fixed_files != 0 {
+    memory.kfree(c.fixed_files)
+    c.fixed_files = 0
+  }
+  if c.fixed_bufs != 0 {
+    memory.kfree(c.fixed_bufs)
+    c.fixed_bufs = 0
+  }
 
   // Free pending work
-  var work: u64 = foundation.atomic_load_u64(ctx + 152)
-  while work != 0 {
-    var next: u64 = unsafe { @as(*u64, @ptrFromInt(work + 8 + @sizeOf(io_uring_sqe) + 16)).* }
-    memory.kfree(work)
-    work = next
+  var work_raw: u64 = c.pending_work
+  while work_raw != 0 {
+    let w: *io_kiocb = @ptrFromInt(work_raw)
+    let next: u64 = w.work_list
+    memory.kfree(work_raw)
+    work_raw = next
   }
 
   // Free rings
-  var sq_ring: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 40)).* }
-  var sqes: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 48)).* }
-  var cq_ring: u64 = unsafe { @as(*u64, @ptrFromInt(ctx + 88)).* }
-
-  if sq_ring != 0 { memory.kfree(sq_ring) }
-  if sqes != 0 { memory.kfree(sqes) }
-  if cq_ring != 0 { memory.kfree(cq_ring) }
-
-  // Free context
-  memory.kfree(ctx)
+  if c.sq_ring_ptr != 0 { memory.kfree(c.sq_ring_ptr) }
+  if c.sq_sqes != 0 { memory.kfree(c.sq_sqes) }
+  if c.cq_ring_ptr != 0 { memory.kfree(c.cq_ring_ptr) }
 
   io_rings[ring_id] = 0
+  io_ring_unlock()
+
+  memory.kfree(ctx)
 
   foundation.serial_write_string("[io_uring] Destroyed ring ")
   foundation.serial_write_hex(@zext(ring_id, u64))
@@ -1125,65 +1132,87 @@ export fn io_uring_destroy(ring_id: u32): i32 {
 // =============================================================================
 
 export fn io_uring_prep_read(sqe: u64, fd: i32, buf: u64, nbytes: u32, offset: u64) {
-  unsafe { @as(*u8, @ptrFromInt(sqe)).* = IORING_OP_READ }
-  unsafe { @as(*u8, @ptrFromInt(sqe + 1)).* = 0 }       // flags
-  unsafe { @as(*i32, @ptrFromInt(sqe + 4)).* = fd }
-  unsafe { @as(*u64, @ptrFromInt(sqe + 8)).* = offset }
-  unsafe { @as(*u64, @ptrFromInt(sqe + 16)).* = buf }
-  unsafe { @as(*volatile u32, @ptrFromInt(sqe + 24)).* = nbytes }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.opcode = IORING_OP_READ
+  s.flags = 0
+  s.fd = fd
+  s.off = offset
+  s.addr = buf
+  s.len = nbytes
 }
 
 export fn io_uring_prep_write(sqe: u64, fd: i32, buf: u64, nbytes: u32, offset: u64) {
-  unsafe { @as(*u8, @ptrFromInt(sqe)).* = IORING_OP_WRITE }
-  unsafe { @as(*u8, @ptrFromInt(sqe + 1)).* = 0 }
-  unsafe { @as(*i32, @ptrFromInt(sqe + 4)).* = fd }
-  unsafe { @as(*u64, @ptrFromInt(sqe + 8)).* = offset }
-  unsafe { @as(*u64, @ptrFromInt(sqe + 16)).* = buf }
-  unsafe { @as(*volatile u32, @ptrFromInt(sqe + 24)).* = nbytes }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.opcode = IORING_OP_WRITE
+  s.flags = 0
+  s.fd = fd
+  s.off = offset
+  s.addr = buf
+  s.len = nbytes
 }
 
 export fn io_uring_prep_fsync(sqe: u64, fd: i32, fsync_flags: u32) {
-  unsafe { @as(*u8, @ptrFromInt(sqe)).* = IORING_OP_FSYNC }
-  unsafe { @as(*i32, @ptrFromInt(sqe + 4)).* = fd }
-  unsafe { @as(*volatile u32, @ptrFromInt(sqe + 28)).* = fsync_flags }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.opcode = IORING_OP_FSYNC
+  s.fd = fd
+  s.op_flags = fsync_flags
 }
 
 export fn io_uring_prep_poll_add(sqe: u64, fd: i32, poll_mask: u32) {
-  unsafe { @as(*u8, @ptrFromInt(sqe)).* = IORING_OP_POLL_ADD }
-  unsafe { @as(*i32, @ptrFromInt(sqe + 4)).* = fd }
-  unsafe { @as(*u64, @ptrFromInt(sqe + 16)).* = @zext(poll_mask, u64) }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.opcode = IORING_OP_POLL_ADD
+  s.fd = fd
+  s.addr = @zext(poll_mask, u64)
 }
 
 export fn io_uring_prep_nop(sqe: u64) {
-  unsafe { @as(*u8, @ptrFromInt(sqe)).* = IORING_OP_NOP }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.opcode = IORING_OP_NOP
 }
 
 export fn io_uring_prep_timeout(sqe: u64, ts: u64, count: u32, flags: u32) {
-  unsafe { @as(*u8, @ptrFromInt(sqe)).* = IORING_OP_TIMEOUT }
-  unsafe { @as(*u64, @ptrFromInt(sqe + 16)).* = ts }
-  unsafe { @as(*volatile u32, @ptrFromInt(sqe + 24)).* = count }
-  unsafe { @as(*volatile u32, @ptrFromInt(sqe + 28)).* = flags }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.opcode = IORING_OP_TIMEOUT
+  s.addr = ts
+  s.len = count
+  s.op_flags = flags
 }
 
 export fn io_uring_prep_close(sqe: u64, fd: i32) {
-  unsafe { @as(*u8, @ptrFromInt(sqe)).* = IORING_OP_CLOSE }
-  unsafe { @as(*i32, @ptrFromInt(sqe + 4)).* = fd }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.opcode = IORING_OP_CLOSE
+  s.fd = fd
 }
 
 export fn io_uring_prep_cancel(sqe: u64, user_data: u64, flags: u32) {
-  unsafe { @as(*u8, @ptrFromInt(sqe)).* = IORING_OP_ASYNC_CANCEL }
-  unsafe { @as(*u64, @ptrFromInt(sqe + 16)).* = user_data }
-  unsafe { @as(*volatile u32, @ptrFromInt(sqe + 28)).* = flags }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.opcode = IORING_OP_ASYNC_CANCEL
+  s.addr = user_data
+  s.op_flags = flags
 }
 
 export fn io_uring_sqe_set_data(sqe: u64, data: u64) {
-  unsafe { @as(*u64, @ptrFromInt(sqe + 40)).* = data }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.user_data = data
 }
 
 export fn io_uring_sqe_set_flags(sqe: u64, flags: u8) {
-  unsafe { @as(*u8, @ptrFromInt(sqe + 1)).* = flags }
+  if sqe == 0 { return }
+  let s: *io_uring_sqe = @ptrFromInt(sqe)
+  s.flags = flags
 }
 
 export fn io_uring_cqe_get_data(cqe: u64): u64 {
-  return unsafe { @as(*u64, @ptrFromInt(cqe)).* }
+  if cqe == 0 { return 0 }
+  let c: *io_uring_cqe = @ptrFromInt(cqe)
+  return c.user_data
 }
