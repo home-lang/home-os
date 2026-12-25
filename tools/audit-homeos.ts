@@ -153,6 +153,12 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Indexes array before bound check in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
+      if (!trimmed.startsWith("//") && /\[\[[^\]]+;[^\]]+\];/.test(trimmed)) {
+        issues.push({
+          code: "NESTED_2D_ARRAY_SYNTAX",
+          message: `Legacy '[[T; N]; M]' array syntax (use '[M][N]T') in ${path.relative(repoRoot, kf)}:${idx + 1}`,
+        });
+      }
     }
   }
 
