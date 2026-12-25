@@ -175,7 +175,7 @@ export fn extent_tree_lookup(tree: *ExtentTree, logical_block: u64): ExtentLooku
     return ExtentLookupResult { found: false, physical: 0, unwritten: false }
 }
 
-fn try_merge_extent(tree: *ExtentTree, logical: u64, physical: u64, count: u32): bool {
+fn try_merge_extent(tree: *ExtentTree, logical: u64, physical: u64, count: u32, unwritten_flag: u16): bool {
     var n: usize = @as(usize, tree.header.entries)
     if n > MAX_INLINE_EXTENTS { n = MAX_INLINE_EXTENTS }
 
@@ -184,6 +184,12 @@ fn try_merge_extent(tree: *ExtentTree, logical: u64, physical: u64, count: u32):
         let idx: usize = i
         if idx < MAX_INLINE_EXTENTS {
             let ext: Extent = tree.extents[idx]
+            // Never merge written with unwritten extents!
+            let flag_bit: u16 = ext.length & 0x8000
+            if flag_bit != unwritten_flag {
+                i += 1
+                continue
+            }
             let ext_len: u32 = extent_get_length(ext)
             let ext_log: u64 = @as(u64, ext.logical_block)
             let ext_phys: u64 = extent_get_physical(ext)
@@ -192,7 +198,6 @@ fn try_merge_extent(tree: *ExtentTree, logical: u64, physical: u64, count: u32):
             if ext_log + @as(u64, ext_len) == logical and ext_phys + @as(u64, ext_len) == physical {
                 let new_len: u32 = ext_len + count
                 if new_len <= MAX_EXTENT_LEN {
-                    let flag_bit: u16 = ext.length & 0x8000
                     tree.extents[idx].length = flag_bit | @as(u16, new_len)
                     tree.blocks_mapped += @as(u64, count)
                     return true
@@ -203,7 +208,6 @@ fn try_merge_extent(tree: *ExtentTree, logical: u64, physical: u64, count: u32):
             if logical + @as(u64, count) == ext_log and physical + @as(u64, count) == ext_phys {
                 let new_len: u32 = ext_len + count
                 if new_len <= MAX_EXTENT_LEN {
-                    let flag_bit: u16 = ext.length & 0x8000
                     tree.extents[idx].logical_block = @as(u32, logical & 0xFFFFFFFF)
                     tree.extents[idx].physical_hi = @as(u16, (physical >> 32) & 0xFFFF)
                     tree.extents[idx].physical_lo = @as(u32, physical & 0xFFFFFFFF)
@@ -221,23 +225,38 @@ fn try_merge_extent(tree: *ExtentTree, logical: u64, physical: u64, count: u32):
 export fn extent_tree_map(tree: *ExtentTree, logical_start: u64, count: u32, flags: u32): u64 {
     if @intFromPtr(tree) == 0 or count == 0 { return INVALID_BLOCK }
 
-    let existing = extent_tree_lookup(tree, logical_start)
-    if existing.found {
-        return existing.physical
-    }
-
     var clamped_count: u32 = count
     if clamped_count > MAX_EXTENT_LEN { clamped_count = MAX_EXTENT_LEN }
+    let req_end: u64 = logical_start + @as(u64, clamped_count)
 
+    // Reject overlapping inserts across the ENTIRE [logical_start, req_end) range
+    let entries: usize = @as(usize, tree.header.entries)
+    var chk: usize = 0
+    while chk < entries and chk < MAX_INLINE_EXTENTS {
+        let e: Extent = tree.extents[chk]
+        let e_start: u64 = @as(u64, e.logical_block)
+        let e_end: u64 = e_start + @as(u64, extent_get_length(e))
+        if logical_start < e_end and req_end > e_start {
+            if logical_start >= e_start and req_end <= e_end {
+                return extent_get_physical(e) + (logical_start - e_start)
+            }
+            return INVALID_BLOCK
+        }
+        chk += 1
+    }
+
+    let unwritten_flag: u16 = if (flags & ALLOC_HINT_NO_DELAY) == 0 { 0x8000 } else { 0 }
     let physical: u64 = tree.next_alloc_block
-    tree.next_alloc_block += @as(u64, clamped_count)
 
-    if try_merge_extent(tree, logical_start, physical, clamped_count) {
+    if try_merge_extent(tree, logical_start, physical, clamped_count, unwritten_flag) {
+        tree.next_alloc_block += @as(u64, clamped_count)
         return physical
     }
 
-    let entries: usize = @as(usize, tree.header.entries)
+    // Check table capacity BEFORE advancing next_alloc_block so failed maps never leak blocks
     if entries >= MAX_INLINE_EXTENTS { return INVALID_BLOCK }
+
+    tree.next_alloc_block += @as(u64, clamped_count)
 
     // Find sorted insertion position
     var insert_idx: usize = 0
@@ -263,7 +282,7 @@ export fn extent_tree_map(tree: *ExtentTree, logical_start: u64, count: u32, fla
     }
 
     var new_ext: Extent = extent_init(logical_start, physical, clamped_count)
-    if (flags & ALLOC_HINT_NO_DELAY) == 0 {
+    if unwritten_flag != 0 {
         new_ext.length = new_ext.length | 0x8000
     }
     if insert_idx < MAX_INLINE_EXTENTS {
@@ -337,8 +356,8 @@ export fn extent_tree_unmap(tree: *ExtentTree, logical_start: u64, count: u32): 
                 tree.blocks_mapped -= @as(u64, overlap)
             }
             i += 1
-        } else {
-            // Truncate from end (or split tail truncated when table is full)
+        } else if ov_end == ext_end {
+            // Truncate cleanly from end
             let left_len: u32 = @as(u32, ov_start - ext_start)
             let flag_bit: u16 = ext.length & 0x8000
             tree.extents[idx].length = flag_bit | @as(u16, left_len & 0x7FFF)
@@ -346,6 +365,35 @@ export fn extent_tree_unmap(tree: *ExtentTree, logical_start: u64, count: u32): 
                 tree.blocks_mapped -= @as(u64, overlap)
             }
             i += 1
+        } else {
+            // Middle punch-hole: split extent into left [ext_start..ov_start) and right [ov_end..ext_end)
+            let cur_entries: usize = @as(usize, tree.header.entries)
+            if cur_entries >= MAX_INLINE_EXTENTS {
+                return -28  // ENOSPC — never silently discard right tail
+            }
+            let left_len: u32 = @as(u32, ov_start - ext_start)
+            let right_len: u32 = @as(u32, ext_end - ov_end)
+            let right_phys: u64 = extent_get_physical(ext) + (ov_end - ext_start)
+            let flag_bit: u16 = ext.length & 0x8000
+
+            // Shift entries right to make room at idx + 1
+            var sh: usize = cur_entries
+            while sh > idx + 1 {
+                tree.extents[sh] = tree.extents[sh - 1]
+                sh -= 1
+            }
+
+            tree.extents[idx].length = flag_bit | @as(u16, left_len & 0x7FFF)
+            var right_ext: Extent = extent_init(ov_end, right_phys, right_len)
+            right_ext.length = flag_bit | @as(u16, right_len & 0x7FFF)
+            tree.extents[idx + 1] = right_ext
+
+            tree.header.entries = @as(u16, cur_entries + 1)
+            tree.extents_count += 1
+            if tree.blocks_mapped >= @as(u64, overlap) {
+                tree.blocks_mapped -= @as(u64, overlap)
+            }
+            i += 2
         }
     }
 

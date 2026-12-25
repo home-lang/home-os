@@ -200,20 +200,23 @@ fn bswap64(val: u64): u64 {
 // ============================================================================
 
 fn read_block(block_num: u64, buffer: *u8): u32 {
-  if block_size == 0 or block_size < 512 { return 1 }
+  if block_size == 0 or block_size < 512 or block_size > io_buffer.len { return 1 }
   var sectors_per_block: u32 = block_size / 512
   let spb: u64 = @as(u64, sectors_per_block)
   if spb == 0 { return 1 }
-  // Guard against block_num * sectors_per_block overflowing u64.
+  // Guard against block_num * sectors_per_block overflowing u64 or 32-bit ATA sector arg.
   if block_num > 0xFFFFFFFFFFFFFFFF / spb {
     return 1
   }
   var start_sector: u64 = block_num * spb
+  if start_sector > 0xFFFFFFFF - spb {
+    return 1
+  }
 
   var i: u32 = 0
   while i < sectors_per_block {
-    var sector: u32 = @intCast(start_sector + i)
-    if ata.ata_read_sector(0, sector, @ptrFromInt(@intFromPtr(buffer) + (i * 512))) != 0 {
+    var sector: u32 = @intCast(start_sector + @as(u64, i))
+    if ata.ata_read_sector(0, sector, @ptrFromInt(@intFromPtr(buffer) + @as(u64, i * 512))) != 0 {
       return 1
     }
     i = i + 1
@@ -253,7 +256,7 @@ fn parse_extent(rec: *XfsBmbtRec, extent: *XfsExtent) {
   // v5 dual-bit state field at bits 62:63. Callers that care about
   // XFS v5 should use `state` instead of `flag`.
   extent.state = @as(u8, @intCast((l0 >> 62) & 0x3))
-  extent.startoff = (l0 >> 9) & 0x3FFFFFFFFFFFF  // 54 bits
+  extent.startoff = (l0 >> 9) & 0x3FFFFFFFFFFFFF  // 54 bits (14 hex digits)
   extent.startblock = ((l0 & 0x1FF) << 43) | ((l1 >> 21) & 0x7FFFFFFFFFF)
   extent.blockcount = @intCast(l1 & 0x1FFFFF)
 }
@@ -286,6 +289,9 @@ fn inode_offset_in_block(ino: u64): u32 {
 fn read_inode(ino: u64, info: *XfsInodeInfo): u32 {
   var block: u64 = inode_to_block(ino)
   var offset: u32 = inode_offset_in_block(ino)
+  if offset + inode_size > block_size or offset + inode_size > io_buffer.len {
+    return 1
+  }
 
   if read_block(block, @ptrFromInt(@intFromPtr(&io_buffer))) != 0 {
     return 1
@@ -299,6 +305,10 @@ fn read_inode(ino: u64, info: *XfsInodeInfo): u32 {
     return 1
   }
 
+  // XFS v1/v2 inode core is 96 bytes; v3 inode core is 176 bytes.
+  let core_size: u32 = if core.version >= 3 { 176 } else { 96 }
+  if core_size > inode_size { return 1 }
+
   info.ino = ino
   info.mode = bswap16(core.mode)
   info.size = bswap64(core.size)
@@ -306,11 +316,13 @@ fn read_inode(ino: u64, info: *XfsInodeInfo): u32 {
   info.format = core.format
   info.nextents = bswap32(core.nextents)
 
-  // Parse extents if format is EXTENTS
+  // Parse extents if format is EXTENTS (strictly bounded within inode data fork)
   if info.format == XFS_DINODE_FMT_EXTENTS {
-    var data_ptr: *u8 = @ptrFromInt(@intFromPtr(&io_buffer) + offset + 176)  // After core
+    let data_fork_bytes: u32 = inode_size - core_size
+    let max_fork_extents: u32 = data_fork_bytes / 16
+    var data_ptr: *u8 = @ptrFromInt(@intFromPtr(&io_buffer) + offset + core_size)
     var i: u32 = 0
-    while i < info.nextents and i < 32 {
+    while i < info.nextents and i < 32 and i < max_fork_extents {
       var rec: *XfsBmbtRec = @ptrFromInt(@intFromPtr(data_ptr) + (i * 16))
       parse_extent(rec, &info.extents[i])
       i = i + 1
@@ -403,32 +415,41 @@ fn lookup_in_dir(dir_info: *XfsInodeInfo, name: *u8, name_len: u32, found_ino: *
     // Read inode block again to get inline data
     var block: u64 = inode_to_block(dir_info.ino)
     var offset: u32 = inode_offset_in_block(dir_info.ino)
+    if offset + inode_size > block_size or offset + inode_size > io_buffer.len {
+      return 1
+    }
 
     if read_block(block, @ptrFromInt(@intFromPtr(&io_buffer))) != 0 {
       return 1
     }
 
-    // Inline directory data starts after inode core
-    var data_ptr: *u8 = @ptrFromInt(@intFromPtr(&io_buffer) + offset + 176)
-    var data_end: u64 = @intFromPtr(&io_buffer) + offset + inode_size
+    var core: *XfsDinodeCore = @ptrFromInt(@intFromPtr(&io_buffer) + offset)
+    let core_size: u32 = if core.version >= 3 { 176 } else { 96 }
+    if core_size + 6 > inode_size { return 1 }
 
-    // Parse short-form directory
+    // Inline directory data starts after inode core
+    let data_base: u64 = @intFromPtr(&io_buffer) + @as(u64, offset) + @as(u64, core_size)
+    let data_end: u64 = @intFromPtr(&io_buffer) + @as(u64, offset) + @as(u64, inode_size)
+    var data_ptr: *u8 = @ptrFromInt(data_base)
+
+    // Parse short-form directory with strict bounds checks against data_end
     var count: u8 = unsafe { data_ptr.* }
-    var parent: u64 = 0
-    var entry_ptr: *u8 = @ptrFromInt(@intFromPtr(data_ptr) + 6)  // Skip header
+    var entry_addr: u64 = data_base + 6  // Skip header
 
     var i: u32 = 0
-    while i < count {
-      var entry_namelen: u8 = unsafe { entry_ptr.* }
-      var entry_offset: u8 = unsafe { @as(*u8, @ptrFromInt(@intFromPtr(entry_ptr) + 1)).* }
-      var entry_name: *u8 = @ptrFromInt(@intFromPtr(entry_ptr) + 2)
+    while i < @as(u32, count) {
+      if entry_addr + 2 > data_end { break }
+      var entry_namelen: u8 = unsafe { @as(*u8, @ptrFromInt(entry_addr)).* }
+      let entry_name_addr: u64 = entry_addr + 2
+      let needed: u64 = @as(u64, entry_namelen) + 8
+      if entry_name_addr > data_end or needed > data_end - entry_name_addr { break }
 
       // Compare names
-      if entry_namelen == name_len {
+      if @as(u32, entry_namelen) == name_len {
         var match: u32 = 1
         var j: u32 = 0
         while j < name_len {
-          if unsafe { @as(*u8, @ptrFromInt(@intFromPtr(entry_name) + j)).* } != unsafe { @as(*u8, @ptrFromInt(@intFromPtr(name) + j)).* } {
+          if unsafe { @as(*u8, @ptrFromInt(entry_name_addr + @as(u64, j))).* } != unsafe { @as(*u8, @ptrFromInt(@intFromPtr(name) + @as(u64, j))).* } {
             match = 0
             break
           }
@@ -437,21 +458,18 @@ fn lookup_in_dir(dir_info: *XfsInodeInfo, name: *u8, name_len: u32, found_ino: *
 
         if match != 0 {
           // Get inode number
-          var ino_ptr: *u8 = @ptrFromInt(@intFromPtr(entry_name) + entry_namelen)
+          let ino_addr: u64 = entry_name_addr + @as(u64, entry_namelen)
           found_ino.* = 0
           j = 0
           while j < 8 {
-            // Route the byte load through *u8 — a bare @ptrFromInt
-            // deref reads a full u64 per "byte" and corrupts the inode
-            // number parse.
-            unsafe { found_ino.* = (found_ino.* << 8) | @as(u64, @as(*u8, @ptrFromInt(@intFromPtr(ino_ptr) + j)).*) }
+            unsafe { found_ino.* = (found_ino.* << 8) | @as(u64, @as(*u8, @ptrFromInt(ino_addr + @as(u64, j))).*) }
             j = j + 1
           }
           return 0
         }
       }
 
-      entry_ptr = @ptrFromInt(@intFromPtr(entry_name) + entry_namelen + 8)
+      entry_addr = entry_name_addr + needed
       i = i + 1
     }
   }
@@ -480,21 +498,26 @@ fn lookup_in_dir(dir_info: *XfsInodeInfo, name: *u8, name_len: u32, found_ino: *
         if magic == XFS_DIR3_DATA_MAGIC {
           header_size = 64  // v3 header
         }
+        if header_size >= block_size { break }
 
-        // Parse directory entries
+        // Parse directory entries with strict bounds and XFS_DIR2_DATA_FREE_TAG (0xFFFF)
         var ptr: u32 = header_size
-        while ptr < block_size - 8 {
-          var entry: *XfsDir2DataEntry = @ptrFromInt(@intFromPtr(&io_buffer) + ptr)
-          var entry_ino: u64 = bswap64(entry.inumber)
-
-          if entry_ino == 0 {
-            // Free space entry
-            var free_len: u16 = (@as(u16, io_buffer[ptr + 8]) << 8) | @as(u16, io_buffer[ptr + 9])
-            ptr = ptr + bswap16(free_len)
+        while ptr + 8 <= block_size {
+          // Check for XFS_DIR2_DATA_FREE_TAG (0xFFFF) at offset 0..1 (big-endian length at 2..3)
+          if io_buffer[ptr] == 0xFF and io_buffer[ptr + 1] == 0xFF {
+            let free_len: u32 = (@as(u32, io_buffer[ptr + 2]) << 8) | @as(u32, io_buffer[ptr + 3])
+            if free_len < 4 or free_len > block_size - ptr { break }
+            ptr = ptr + free_len
             continue
           }
 
-          if entry.namelen == name_len {
+          if ptr + 9 > block_size { break }
+          var entry: *XfsDir2DataEntry = @ptrFromInt(@intFromPtr(&io_buffer) + ptr)
+          var entry_ino: u64 = bswap64(entry.inumber)
+          let elen: u32 = @as(u32, entry.namelen)
+          if ptr + 9 + elen > block_size { break }
+
+          if entry_ino != 0 and elen == name_len {
             var entry_name: *u8 = @ptrFromInt(@intFromPtr(&io_buffer) + ptr + 9)
             var match: u32 = 1
             var j: u32 = 0
@@ -512,9 +535,10 @@ fn lookup_in_dir(dir_info: *XfsInodeInfo, name: *u8, name_len: u32, found_ino: *
             }
           }
 
-          // Move to next entry (aligned)
-          var entry_len: u32 = 9 + entry.namelen + 1 + 2  // header + name + ftype + tag
+          // Move to next entry (8-byte aligned)
+          var entry_len: u32 = 9 + elen + 1 + 2  // header + name + ftype + tag
           entry_len = (entry_len + 7) & 0xFFFFFFF8  // Align to 8
+          if entry_len == 0 or entry_len > block_size - ptr { break }
           ptr = ptr + entry_len
         }
 
@@ -618,6 +642,29 @@ export fn xfs_init(): u32 {
   superblock.blocklog = sb_ptr.blocklog
   superblock.agblklog = sb_ptr.agblklog
   superblock.inopblog = sb_ptr.inopblog
+
+  // Validate superblock geometry before accepting to prevent io_buffer overflow and shift UB
+  if superblock.blocksize < 512 or superblock.blocksize > 4096 or (superblock.blocksize & (superblock.blocksize - 1)) != 0 {
+    foundation.serial_write_string("[XFS] Invalid block size\n")
+    return 1
+  }
+  if superblock.inodesize < 256 or @as(u32, superblock.inodesize) > superblock.blocksize or (superblock.inodesize & (superblock.inodesize - 1)) != 0 {
+    foundation.serial_write_string("[XFS] Invalid inode size\n")
+    return 1
+  }
+  if superblock.inopblock == 0 or (superblock.inopblock & (superblock.inopblock - 1)) != 0 {
+    foundation.serial_write_string("[XFS] Invalid inodes_per_block\n")
+    return 1
+  }
+  if superblock.agblocks == 0 or superblock.agcount == 0 {
+    foundation.serial_write_string("[XFS] Invalid AG geometry\n")
+    return 1
+  }
+  let shift_sum: u32 = @as(u32, superblock.agblklog) + @as(u32, superblock.inopblog)
+  if shift_sum == 0 or shift_sum >= 63 or superblock.inopblog >= 32 {
+    foundation.serial_write_string("[XFS] Invalid AG/inode log shifts\n")
+    return 1
+  }
 
   block_size = superblock.blocksize
   inode_size = superblock.inodesize

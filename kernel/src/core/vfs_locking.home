@@ -12,12 +12,18 @@ import "../sched/scheduler.home" as scheduler
 
 const MAX_LOCKS: u32 = 512
 
-// Lock types (flock-style)
+// Internal canonical lock types (stored in FileLock.lock_type)
 const LOCK_NONE: u32 = 0
 const LOCK_SHARED: u32 = 1      // Multiple readers
 const LOCK_EXCLUSIVE: u32 = 2   // Single writer
 
-// fcntl lock types
+// POSIX/BSD flock() operation flags (distinct values — no collision with LOCK_EXCLUSIVE!)
+const FLOCK_SH: u32 = 1
+const FLOCK_EX: u32 = 2
+const FLOCK_NB: u32 = 4
+const FLOCK_UN: u32 = 8
+
+// POSIX fcntl() lock types (translated explicitly to LOCK_SHARED / LOCK_EXCLUSIVE)
 const F_RDLCK: u32 = 0   // Shared lock
 const F_WRLCK: u32 = 1   // Exclusive lock
 const F_UNLCK: u32 = 2   // Unlock
@@ -126,14 +132,23 @@ export fn vfs_flock(fd: u32, operation: u32): u32 {
     return 1  // EBADF
   }
 
-  var lock_type: u32 = operation & 0x3
-  var nonblock: u32 = (operation >> 2) & 1  // LOCK_NB flag
+  let nonblock: u32 = if (operation & FLOCK_NB) != 0 { 1 } else { 0 }
+  let op: u32 = operation & ~FLOCK_NB
 
-  if lock_type == F_UNLCK {
+  if op == FLOCK_UN {
     // Unlock and wake up waiters
     var result: u32 = vfs_unlock_file(ino, current_pid)
     wake_up_waiters(ino)
     return result
+  }
+
+  var lock_type: u32 = LOCK_NONE
+  if op == FLOCK_SH {
+    lock_type = LOCK_SHARED
+  } else if op == FLOCK_EX {
+    lock_type = LOCK_EXCLUSIVE
+  } else {
+    return 22  // EINVAL
   }
 
   // Check for conflicts
@@ -143,15 +158,14 @@ export fn vfs_flock(fd: u32, operation: u32): u32 {
       return 11  // EWOULDBLOCK/EAGAIN
     }
 
-    // Add to wait queue and block
+    // Add to wait queue; return EAGAIN (11) rather than 0 (success) since the
+    // caller does NOT hold the lock yet and must retry after wakeup.
     var wait_result: u32 = add_to_wait_queue(ino, current_pid, lock_type, 0, 0)
     if wait_result != 0 {
       lock_stats.lock_timeouts = lock_stats.lock_timeouts + 1
-      return 28  // ENOSPC — wait queue full. Distinct from EAGAIN (11).
+      return 28  // ENOSPC — wait queue full
     }
-
-    // When woken up, try again (caller should retry)
-    return 0
+    return 11  // EAGAIN — lock not acquired yet
   }
 
   // Find free lock slot
@@ -260,6 +274,7 @@ fn remove_from_wait_queue(pid: u32) {
 // ============================================================================
 
 export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: u64): u32 {
+  let _ = cmd
   // Get inode from file descriptor
   var ino: u32 = filesystem.vfs_get_inode(fd)
   if ino == 0 {
@@ -273,8 +288,18 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
     return result
   }
 
+  // Translate POSIX fcntl F_RDLCK (0) / F_WRLCK (1) into internal LOCK_SHARED (1) / LOCK_EXCLUSIVE (2)
+  var internal_type: u32 = LOCK_NONE
+  if lock_type == F_RDLCK {
+    internal_type = LOCK_SHARED
+  } else if lock_type == F_WRLCK {
+    internal_type = LOCK_EXCLUSIVE
+  } else {
+    return 22  // EINVAL
+  }
+
   // Check for conflicts
-  var conflict: u32 = check_lock_conflict(ino, lock_type, start, length)
+  var conflict: u32 = check_lock_conflict(ino, internal_type, start, length)
   if conflict == 1 {
     return 11  // EAGAIN
   }
@@ -285,7 +310,7 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
     if file_locks[i].active == 0 {
       file_locks[i].ino = ino
       file_locks[i].pid = current_pid
-      file_locks[i].lock_type = lock_type
+      file_locks[i].lock_type = internal_type
       file_locks[i].start = start
       file_locks[i].length = length
       file_locks[i].active = 1
@@ -293,7 +318,7 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
       lock_count = lock_count + 1
       lock_stats.total_locks = lock_stats.total_locks + 1
 
-      if lock_type == LOCK_SHARED {
+      if internal_type == LOCK_SHARED {
         lock_stats.shared_locks = lock_stats.shared_locks + 1
       } else {
         lock_stats.exclusive_locks = lock_stats.exclusive_locks + 1
@@ -310,7 +335,7 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
     i = i + 1
   }
 
-  return 1  // No free lock slots
+  return 28  // ENOSPC — no free lock slots
 }
 
 // Test if a lock can be acquired without actually acquiring it
@@ -319,8 +344,8 @@ export fn vfs_test_lock(fd: u32, lock_type: u32, start: u64, length: u64): u32 {
   if ino == 0 {
     return 1
   }
-
-  return check_lock_conflict(ino, lock_type, start, length)
+  var internal_type: u32 = if lock_type == F_WRLCK { LOCK_EXCLUSIVE } else { LOCK_SHARED }
+  return check_lock_conflict(ino, internal_type, start, length)
 }
 
 // Get information about who holds a lock
@@ -368,11 +393,10 @@ export fn vfs_unlock_file(ino: u32, pid: u32): u32 {
   var i: u32 = 0
   while i < MAX_LOCKS {
     if file_locks[i].active == 1 and file_locks[i].ino == ino {
-      // If pid == 0, unlock all locks for this inode
-      // Otherwise, only unlock locks held by this pid
-      if pid == 0 or file_locks[i].pid == pid {
+      // Only unlock locks owned by this exact pid (never treat pid == 0 as wildcard)
+      if file_locks[i].pid == pid {
         file_locks[i].active = 0
-        lock_count = lock_count - 1
+        if lock_count > 0 { lock_count = lock_count - 1 }
         unlocked = unlocked + 1
       }
     }
@@ -394,11 +418,11 @@ export fn vfs_unlock_range(ino: u32, pid: u32, start: u64, length: u64): u32 {
   var i: u32 = 0
   while i < MAX_LOCKS {
     if file_locks[i].active == 1 and file_locks[i].ino == ino {
-      if pid == 0 or file_locks[i].pid == pid {
+      if file_locks[i].pid == pid {
         // Check if ranges match
         if file_locks[i].start == start and file_locks[i].length == length {
           file_locks[i].active = 0
-          lock_count = lock_count - 1
+          if lock_count > 0 { lock_count = lock_count - 1 }
           unlocked = unlocked + 1
         }
       }

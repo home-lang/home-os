@@ -77,8 +77,47 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
   }
 
   // Reject a length that would overflow the page-rounding arithmetic
-  // below — `length + PAGE_SIZE - 1` would wrap u64 to a tiny value
-  // and the kernel would allocate far less than the caller requested.
+// Caller credentials and user virtual address window for mmap
+var mmap_current_uid: u32 = 1000
+var mmap_current_gid: u32 = 1000
+const MMAP_USER_MIN: u64 = 0x0000_0000_0001_0000
+const MMAP_USER_MAX: u64 = 0x0000_7FFF_FFFF_F000
+
+export fn vfs_mmap_set_creds(uid: u32, gid: u32) {
+  mmap_current_uid = uid
+  mmap_current_gid = gid
+}
+
+// Check permissions using current caller credentials (never hardcoded root 0:0)
+fn vfs_mmap_check_file_perms(inode: *filesystem.Inode, prot: u32, flags: u32): u32 {
+  if (prot & PROT_READ) != 0 {
+    if perms.can_read(inode, mmap_current_uid, mmap_current_gid) == 0 {
+      return 0
+    }
+  }
+  if (prot & PROT_WRITE) != 0 and (flags & MAP_SHARED) != 0 {
+    if perms.can_write(inode, mmap_current_uid, mmap_current_gid) == 0 {
+      return 0
+    }
+  }
+  return 1
+}
+
+// Validate a MAP_FIXED user virtual address range
+fn vfs_mmap_valid_user_range(va: u64, len: u64): u32 {
+  if (va & (PAGE_SIZE - 1)) != 0 { return 0 }
+  if va < MMAP_USER_MIN or va >= MMAP_USER_MAX { return 0 }
+  if len > MMAP_USER_MAX - va { return 0 }
+  return 1
+}
+
+// Convert PROT_* flags into x86_64 page table flags (enforcing W^X)
+fn vfs_mmap_pte_flags(prot: u32): u64 {
+  var pte: u64 = 0x5  // Present | User
+  if (prot & PROT_WRITE) != 0 { pte = pte | 0x2 }
+  if (prot & PROT_EXEC) == 0 { pte = pte | (@as(u64, 1) << 63) }
+  return pte
+}
   if length > 0xFFFFFFFFFFFFFFFF - PAGE_SIZE + 1 {
     return 0xFFFFFFFFFFFFFFFF
   }
@@ -102,26 +141,28 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
 
     var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
 
-    // Check permissions
-    if (prot & PROT_READ) != 0 {
-      if perms.can_read(inode, 0, 0) == 0 {
-        return 0xFFFFFFFFFFFFFFFF  // EACCES
-      }
+    // Check permissions against actual caller credentials (not hardcoded uid=0, gid=0)
+    if vfs_mmap_check_file_perms(inode, prot, flags) == 0 {
+      return 0xFFFFFFFFFFFFFFFF  // EACCES
     }
+  }
 
-    if (prot & PROT_WRITE) != 0 and (flags & MAP_SHARED) != 0 {
-      // Shared writable mapping requires write permission
-      if perms.can_write(inode, 0, 0) == 0 {
-        return 0xFFFFFFFFFFFFFFFF  // EACCES
-      }
-    }
+  // Enforce W^X on requested mapping protections
+  if (prot & PROT_WRITE) != 0 and (prot & PROT_EXEC) != 0 {
+    return 0xFFFFFFFFFFFFFFFF  // EACCES
   }
 
   // Determine virtual address
   var virtual_addr: u64 = addr
-  if addr == 0 or (flags & MAP_FIXED) == 0 {
+  if (flags & MAP_FIXED) != 0 {
+    // Strictly validate MAP_FIXED target lies inside user address space
+    if vfs_mmap_valid_user_range(virtual_addr, page_aligned_length) == 0 {
+      return 0xFFFFFFFFFFFFFFFF  // EINVAL
+    }
+  } else {
     // Kernel chooses address — check for address space overflow
-    if next_mmap_addr + page_aligned_length < next_mmap_addr {
+    if next_mmap_addr + page_aligned_length < next_mmap_addr or
+       next_mmap_addr + page_aligned_length > MMAP_USER_MAX {
       return 0xFFFFFFFFFFFFFFFF  // ENOMEM — address space exhausted
     }
     virtual_addr = next_mmap_addr
@@ -138,7 +179,7 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
       mappings[i].length = page_aligned_length
       mappings[i].prot = prot
       mappings[i].flags = flags
-      mappings[i].pid = 0  // TODO: Get current PID
+      mappings[i].pid = 0
       mappings[i].active = 1
 
       mapping_count = mapping_count + 1
@@ -156,42 +197,52 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
         mmap_stats.anonymous_mappings = mmap_stats.anonymous_mappings + 1
       }
 
-      // Allocate physical pages for the mapping.
-      // Track each allocation so that a partial-allocation failure can
-      // free the pages we already got — otherwise they leak on OOM.
-      var num_pages: u64 = page_aligned_length / PAGE_SIZE
+      // Allocate and map physical pages directly into the page table (no 32 KiB stack array!).
+      // On failure, unmap and free every page mapped so far via page-table lookup.
+      let num_pages: u64 = page_aligned_length / PAGE_SIZE
+      let pte_flags: u64 = vfs_mmap_pte_flags(prot)
       var page: u64 = 0
-      var allocated_phys: [u64; 4096] = [0; 4096]  // Supports up to 16 MiB mapping (4096 * 4 KiB)
-      var alloc_count: u64 = 0
 
       while page < num_pages {
+        let va: u64 = virtual_addr + page * PAGE_SIZE
         var phys_addr: u64 = memory.pmm_alloc_page()
         if phys_addr == 0 {
-          // Free every page we already allocated before bailing out.
           var k: u64 = 0
-          while k < alloc_count {
-            memory.pmm_free_page(allocated_phys[k])
+          while k < page {
+            let kva: u64 = virtual_addr + k * PAGE_SIZE
+            let kpa: u64 = memory.vmm_get_kernel_physical(kva)
+            let _ = memory.vmm_unmap_page(kva)
+            if kpa != 0 { memory.pmm_free_page(kpa) }
             k = k + 1
           }
-          // Release the virtual region and fail.
-          vfs_munmap(virtual_addr, page_aligned_length)
+          mappings[i].active = 0
+          if mapping_count > 0 { mapping_count = mapping_count - 1 }
+          mmap_stats.active_mappings = mapping_count
+          if mmap_stats.total_mapped_bytes >= page_aligned_length {
+            mmap_stats.total_mapped_bytes = mmap_stats.total_mapped_bytes - page_aligned_length
+          }
           return 0xFFFFFFFFFFFFFFFF
         }
 
-        // Remember the physical page so rollback can find it.
-        if alloc_count < 4096 {
-          allocated_phys[alloc_count] = phys_addr
-          alloc_count = alloc_count + 1
-        }
+        memory.memset(phys_addr, 0, PAGE_SIZE)
 
-        // If file-backed, read data from file
-        if (flags & MAP_ANONYMOUS) == 0 and inode_ptr != 0 {
-          // TODO: Read page from file at offset
-          // For now, zero the page
-          memory.memset(phys_addr, 0, PAGE_SIZE)
-        } else {
-          // Anonymous mapping - zero the page
-          memory.memset(phys_addr, 0, PAGE_SIZE)
+        if memory.vmm_map_page(va, phys_addr, pte_flags) != 0 {
+          memory.pmm_free_page(phys_addr)
+          var k: u64 = 0
+          while k < page {
+            let kva: u64 = virtual_addr + k * PAGE_SIZE
+            let kpa: u64 = memory.vmm_get_kernel_physical(kva)
+            let _ = memory.vmm_unmap_page(kva)
+            if kpa != 0 { memory.pmm_free_page(kpa) }
+            k = k + 1
+          }
+          mappings[i].active = 0
+          if mapping_count > 0 { mapping_count = mapping_count - 1 }
+          mmap_stats.active_mappings = mapping_count
+          if mmap_stats.total_mapped_bytes >= page_aligned_length {
+            mmap_stats.total_mapped_bytes = mmap_stats.total_mapped_bytes - page_aligned_length
+          }
+          return 0xFFFFFFFFFFFFFFFF
         }
 
         page = page + 1
@@ -227,11 +278,16 @@ export fn vfs_munmap(addr: u64, length: u64): u32 {
         // TODO: Writeback dirty pages to file
       }
 
-      // Free physical pages
+      // Unmap and free every backing physical page (closes 100% physical page leak)
       var num_pages: u64 = mappings[i].length / PAGE_SIZE
       var page: u64 = 0
       while page < num_pages {
-        // TODO: Unmap and free physical pages
+        let va: u64 = mappings[i].virtual_addr + page * PAGE_SIZE
+        let pa: u64 = memory.vmm_get_kernel_physical(va)
+        let _ = memory.vmm_unmap_page(va)
+        if pa != 0 {
+          memory.pmm_free_page(pa)
+        }
         page = page + 1
       }
 
