@@ -23,15 +23,19 @@
 /* Constants */
 .set STAGE2_BASE,       0x7E00
 .set KERNEL_LOAD_ADDR,  0x100000    /* 1MB - kernel load address */
-.set KERNEL_LOW_ADDR,   0x10000     /* Temporary kernel buffer (64KB) */
+.set KERNEL_LOW_ADDR,   0x10000     /* Temporary kernel buffer (physical 0x10000 = 1000:0000) */
+.set KERNEL_LOW_SEG,    0x1000      /* Real-mode segment for KERNEL_LOW_ADDR */
 .set KERNEL_SECTOR,     33          /* Kernel starts after Stage 2 (sector 33) */
-.set KERNEL_SECTORS,    256         /* Load 256 sectors (128KB) initially */
-.set E820_BUFFER,       0x8000      /* Memory map buffer */
+.set KERNEL_SECTORS,    256         /* Load 256 sectors (128KB) in 64-sector BIOS chunks */
+.set KERNEL_CHUNK_SECS, 64          /* Max sectors per INT 13h AH=42h read (<= 127 BIOS limit) */
+.set KERNEL_CHUNK_SEG,  0x0800      /* 64 * 512 = 32KB = 0x8000 bytes = 0x0800 paragraphs */
+.set E820_BUFFER,       0x5000      /* Safe low-RAM buffer (0x5000..0x5304), clear of Stage 2 (0x7E00+) */
 .set MAX_E820_ENTRIES,  32
 
 _start:
     /* Set up segments */
     cli
+    cld
     xor %ax, %ax
     mov %ax, %ds
     mov %ax, %es
@@ -264,13 +268,35 @@ get_memory_map:
 
 /* ============================================================================
  * Load Kernel from Disk
- * Uses LBA extended read to load kernel into low memory
+ * Uses LBA extended read in <= 64-sector chunks (respecting BIOS 127-sector
+ * limit and 64KB segment boundary) into physical 0x10000..0x2FFFF.
  * ============================================================================
  */
 load_kernel:
-    /* Set up DAP for kernel load */
-    movw $KERNEL_SECTORS, kernel_dap_count
-    movl $KERNEL_SECTOR, kernel_dap_lba
+    movw $KERNEL_SECTORS, %cx       /* Remaining sectors */
+    movw $KERNEL_LOW_SEG, %bx       /* Current destination segment */
+    movl $KERNEL_SECTOR, %eax       /* Current starting LBA */
+
+.load_chunk_loop:
+    test %cx, %cx
+    jz .load_done
+
+    movw $KERNEL_CHUNK_SECS, %dx
+    cmp %dx, %cx
+    jae .chunk_ready
+    movw %cx, %dx                   /* Final partial chunk */
+
+.chunk_ready:
+    movw %dx, kernel_dap_count
+    movw $0, kernel_dap_off
+    movw %bx, kernel_dap_seg
+    movl %eax, kernel_dap_lba
+    movl $0, kernel_dap_lba_hi
+
+    push %cx
+    push %bx
+    push %eax
+    push %dx
 
     mov $kernel_dap, %si
     mov $0x42, %ah
@@ -278,6 +304,18 @@ load_kernel:
     int $0x13
     jc .load_error
 
+    pop %dx
+    pop %eax
+    pop %bx
+    pop %cx
+
+    movzx %dx, %edi
+    add %edi, %eax                  /* Advance LBA by sectors read */
+    add $KERNEL_CHUNK_SEG, %bx      /* Advance segment by 32KB (0x0800 paragraphs) */
+    sub %dx, %cx
+    jmp .load_chunk_loop
+
+.load_done:
     ret
 
 .load_error:
@@ -310,6 +348,7 @@ switch_to_protected_mode:
 .code32
 protected_mode_entry:
     /* Set up data segments */
+    cld
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
@@ -506,10 +545,13 @@ kernel_dap:
     .byte 0                     /* Reserved */
 kernel_dap_count:
     .word 0                     /* Sectors to read */
-    .word KERNEL_LOW_ADDR       /* Offset */
-    .word 0                     /* Segment */
+kernel_dap_off:
+    .word 0                     /* Offset (0x0000) */
+kernel_dap_seg:
+    .word KERNEL_LOW_SEG        /* Segment (0x1000 -> phys 0x10000) */
 kernel_dap_lba:
     .long 0                     /* LBA low */
+kernel_dap_lba_hi:
     .long 0                     /* LBA high */
 
 /* Boot info structure passed to kernel */

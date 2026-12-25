@@ -24,8 +24,9 @@
 .set STACK_TOP,         0x7C00      /* Stack grows down from MBR load address */
 
 _start:
-    /* Disable interrupts during setup */
+    /* Disable interrupts and clear direction flag before string ops */
     cli
+    cld
 
     /* Set up segments - BIOS may have left them in unknown state */
     xor %ax, %ax
@@ -37,19 +38,21 @@ _start:
     /* Re-enable interrupts */
     sti
 
-    /* Save boot drive number (BIOS passes it in DL) */
-    mov %dl, boot_drive
-
-    /* Relocate MBR from 0x7C00 to 0x0600 */
+    /* Relocate MBR from 0x7C00 to 0x0600 before writing boot_drive
+     * (linked at VMA 0x0600, so storing boot_drive after ljmp writes
+     * directly to the relocated copy without being overwritten by movsw). */
     mov $MBR_LOAD_ADDR, %si
     mov $MBR_RELOC_ADDR, %di
     mov $256, %cx           /* 256 words = 512 bytes */
     rep movsw
 
-    /* Far jump to relocated code */
+    /* Far jump to relocated code at 0x0000:0x06xx */
     ljmp $0x0000, $relocated
 
 relocated:
+    /* Save boot drive number (BIOS passed it in DL, preserved across movsw) */
+    mov %dl, boot_drive
+
     /* Print boot message */
     mov $msg_boot, %si
     call print_string

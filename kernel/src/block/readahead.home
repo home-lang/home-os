@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../core/filesystem.home" as filesystem
 
 // Read-ahead window sizes
 const READAHEAD_MIN_PAGES: u32 = 8      // 32 KB minimum
@@ -65,8 +66,20 @@ var evictions: u64 = 0
 // Global time counter
 var current_time: u64 = 0
 
-// Initialize read-ahead cache
+// Initialize read-ahead cache (frees any previously allocated cache buffers on re-init)
 export fn readahead_init() {
+  var i: u32 = 0
+  while i < cache_entry_count and i < cache_entries.len {
+    if cache_entries[i].state != CACHE_STATE_FREE and cache_entries[i].data != 0 {
+      memory.kfree(cache_entries[i].data)
+      cache_entries[i].data = 0
+    }
+    cache_entries[i].state = CACHE_STATE_FREE
+    cache_entries[i].prev = 0
+    cache_entries[i].next = 0
+    i = i + 1
+  }
+
   cache_entry_count = 0
   window_count = 0
   lru_head = 0
@@ -133,41 +146,50 @@ fn get_or_create_window(file_id: u64): *ReadAheadWindow {
   return window
 }
 
-// Update access pattern detection
+// Update access pattern detection without unsigned subtraction underflow
 fn update_access_pattern(window: *ReadAheadWindow, offset: u64) {
-  if window.last_offset == 0 {
+  if window.last_offset == 0 and window.sequential_count == 0 {
     window.last_offset = offset
     return
   }
 
-  let diff: i64 = offset - window.last_offset
+  if offset < window.last_offset {
+    // Backward seek
+    window.sequential_count = 0
+    window.strategy = STRATEGY_RANDOM
+    window.window_size = READAHEAD_MIN_PAGES
+    window.last_offset = offset
+    return
+  }
+
+  let delta: u64 = offset - window.last_offset
 
   // Check for sequential access
-  if diff > 0 && diff <= (PAGE_SIZE * 2) {
+  if delta > 0 and delta <= @as(u64, PAGE_SIZE * 2) {
     window.sequential_count = window.sequential_count + 1
     window.strategy = STRATEGY_SEQUENTIAL
 
     // Grow window for confirmed sequential access
-    if window.sequential_count > 3 && window.window_size < READAHEAD_MAX_PAGES {
+    if window.sequential_count > 3 and window.window_size < READAHEAD_MAX_PAGES {
       window.window_size = window.window_size * 2
       if window.window_size > READAHEAD_MAX_PAGES {
         window.window_size = READAHEAD_MAX_PAGES
       }
     }
-  } else if diff < 0 || diff > (PAGE_SIZE * 16) {
-    // Random or backward access
+  } else if delta == 0 or delta > @as(u64, PAGE_SIZE * 16) {
+    // Random or repeated access
     window.sequential_count = 0
     window.strategy = STRATEGY_RANDOM
     window.window_size = READAHEAD_MIN_PAGES
   } else {
     // Possible stride pattern
     if window.stride == 0 {
-      window.stride = diff
-    } else if window.stride == diff {
+      window.stride = delta
+    } else if window.stride == delta {
       window.sequential_count = window.sequential_count + 1
       window.strategy = STRATEGY_STRIDE
     } else {
-      window.stride = diff
+      window.stride = delta
       window.sequential_count = 0
     }
   }
@@ -286,6 +308,57 @@ fn allocate_cache_entry(): *CacheEntry {
   return evict_lru_entry()
 }
 
+// Read a page from the backing VFS descriptor (`file_id` as open fd).
+// Returns bytes read (0 on error/EOF) and always zeroes unread tail bytes.
+fn read_backing_page(file_id: u64, page_offset: u64, dst: u64): u32 {
+  if dst == 0 or file_id == 0 or file_id > 0xFFFFFFFE { return 0 }
+  let fd: u32 = @truncate(file_id, u32)
+  // Zero target buffer first so kernel heap contents are never disclosed.
+  var z: u32 = 0
+  while z < PAGE_SIZE {
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, z))).* = 0 }
+    z = z + 1
+  }
+  let _ = filesystem.vfs_lseek(fd, page_offset, 0)
+  let got: u64 = filesystem.vfs_read(fd, dst, @as(u64, PAGE_SIZE))
+  if got == 0 { return 0 }
+  if got > @as(u64, PAGE_SIZE) { return PAGE_SIZE }
+  return @truncate(got, u32)
+}
+
+// Populate a single page entry from the backing store. Returns entry or 0 on I/O failure.
+fn populate_cache_page(file_id: u64, page_offset: u64): *CacheEntry {
+  let entry: *CacheEntry = allocate_cache_entry()
+  if entry == 0 { return 0 }
+
+  let buf: u64 = memory.kmalloc(@as(u64, PAGE_SIZE))
+  if buf == 0 {
+    entry.state = CACHE_STATE_FREE
+    return 0
+  }
+
+  entry.file_id = file_id
+  entry.offset = page_offset
+  entry.data = buf
+  entry.size = 0
+  entry.state = CACHE_STATE_READING
+  entry.last_access = current_time
+  entry.access_count = 0
+
+  let got: u32 = read_backing_page(file_id, page_offset, buf)
+  if got == 0 {
+    memory.kfree(buf)
+    entry.data = 0
+    entry.state = CACHE_STATE_FREE
+    return 0
+  }
+
+  entry.size = got
+  entry.state = CACHE_STATE_VALID
+  lru_touch(entry)
+  return entry
+}
+
 // Trigger read-ahead
 fn trigger_readahead(window: *ReadAheadWindow, offset: u64) {
   if window.strategy == STRATEGY_RANDOM {
@@ -293,17 +366,18 @@ fn trigger_readahead(window: *ReadAheadWindow, offset: u64) {
   }
 
   let pages_to_prefetch: u32 = window.window_size
+  let page_aligned: u64 = offset & ~(@as(u64, PAGE_SIZE) - 1)
   let next_offset: u64 = if window.strategy == STRATEGY_STRIDE {
-    offset + window.stride
+    page_aligned + window.stride
   } else {
-    offset + PAGE_SIZE
+    page_aligned + @as(u64, PAGE_SIZE)
   }
 
   var i: u32 = 0
   loop {
     if i >= pages_to_prefetch { break }
 
-    let prefetch_offset: u64 = next_offset + (i * PAGE_SIZE)
+    let prefetch_offset: u64 = next_offset + (@as(u64, i) * @as(u64, PAGE_SIZE))
 
     // Check if already cached
     if find_cache_entry(window.file_id, prefetch_offset) != 0 {
@@ -311,87 +385,66 @@ fn trigger_readahead(window: *ReadAheadWindow, offset: u64) {
       continue
     }
 
-    // Allocate cache entry
-    let entry: *CacheEntry = allocate_cache_entry()
+    let entry: *CacheEntry = populate_cache_page(window.file_id, prefetch_offset)
     if entry == 0 { break }
 
-    // Allocate data buffer
-    entry.data = memory.kmalloc(PAGE_SIZE)
-    if entry.data == 0 {
-      entry.state = CACHE_STATE_FREE
-      break
-    }
-
-    entry.file_id = window.file_id
-    entry.offset = prefetch_offset
-    entry.size = PAGE_SIZE
-    entry.state = CACHE_STATE_READING
-    entry.last_access = current_time
-    entry.access_count = 0
-
-    // Would trigger actual I/O here
-    // For now, just mark as valid
-    entry.state = CACHE_STATE_VALID
-
-    // Add to LRU list
-    lru_touch(entry)
-
-    bytes_prefetched = bytes_prefetched + PAGE_SIZE
+    bytes_prefetched = bytes_prefetched + @as(u64, entry.size)
+    if entry.size < PAGE_SIZE { break }  // Hit EOF
     i = i + 1
   }
 
   readahead_triggers = readahead_triggers + 1
 }
 
-// Public read interface with read-ahead
+// Public read interface with read-ahead (handles cross-page reads and real backing I/O)
 export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32 {
   if buffer == 0 or size == 0 { return 1 }
   current_time = current_time + 1
 
-  // Get or create window
   let window: *ReadAheadWindow = get_or_create_window(file_id)
   if window == 0 {
     cache_misses = cache_misses + 1
-    return 1  // Would fall back to normal read
+    return 1
   }
 
-  // Update access pattern
   update_access_pattern(window, offset)
 
-  // Check cache
-  let entry: *CacheEntry = find_cache_entry(file_id, offset)
+  var remaining: u32 = size
+  var cur_off: u64 = offset
+  var dst_off: u64 = 0
 
-  if entry != 0 {
-    // Cache hit
-    cache_hits = cache_hits + 1
-    entry.last_access = current_time
-    entry.access_count = entry.access_count + 1
-    lru_touch(entry)
-
-    // Copy data from the matching offset within the cached entry
-    if entry.data != 0 and offset >= entry.offset {
-      let in_entry_off: u64 = offset - entry.offset
-      if in_entry_off < @as(u64, entry.size) {
-        let avail: u32 = entry.size - @as(u32, in_entry_off)
-        let copy_size: u32 = if size > avail { avail } else { size }
-        memory.mem_copy(buffer, entry.data + in_entry_off, copy_size)
+  while remaining > 0 {
+    var entry: *CacheEntry = find_cache_entry(file_id, cur_off)
+    if entry != 0 {
+      cache_hits = cache_hits + 1
+      entry.last_access = current_time
+      entry.access_count = entry.access_count + 1
+      lru_touch(entry)
+    } else {
+      cache_misses = cache_misses + 1
+      let page_off: u64 = cur_off & ~(@as(u64, PAGE_SIZE) - 1)
+      entry = populate_cache_page(file_id, page_off)
+      if entry == 0 {
+        return 1
       }
     }
 
-    // Trigger read-ahead for sequential access
-    if window.strategy == STRATEGY_SEQUENTIAL || window.strategy == STRATEGY_STRIDE {
-      trigger_readahead(window, offset)
-    }
+    if entry.data == 0 or cur_off < entry.offset { return 1 }
+    let in_entry_off: u64 = cur_off - entry.offset
+    if in_entry_off >= @as(u64, entry.size) { return 1 }
 
-    return 0
+    let avail: u32 = entry.size - @as(u32, in_entry_off)
+    let copy_size: u32 = if remaining > avail { avail } else { remaining }
+    memory.mem_copy(buffer + dst_off, entry.data + in_entry_off, copy_size)
+
+    cur_off = cur_off + @as(u64, copy_size)
+    dst_off = dst_off + @as(u64, copy_size)
+    remaining = remaining - copy_size
   }
 
-  // Cache miss
-  cache_misses = cache_misses + 1
-
-  // Would perform actual read here
-  // Then trigger read-ahead
-  trigger_readahead(window, offset)
+  if window.strategy == STRATEGY_SEQUENTIAL or window.strategy == STRATEGY_STRIDE {
+    trigger_readahead(window, cur_off)
+  }
 
   return 0
 }

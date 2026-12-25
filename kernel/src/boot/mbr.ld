@@ -1,7 +1,10 @@
 /* home-os MBR Linker Script
  *
- * MBR is loaded by BIOS at 0x7C00 and must be exactly 512 bytes.
- * The last 66 bytes are reserved for partition table (64) + signature (2).
+ * BIOS loads MBR at 0x7C00, and _start immediately relocates the 512-byte
+ * sector to 0x0600 before jumping to `relocated`. Link at VMA 0x0600 so
+ * absolute symbols (`relocated`, `boot_drive`, `dap`, strings) resolve in
+ * the relocated image; mbr.s emits the 64-byte partition table at offset 446
+ * and the 0xAA55 signature at offset 510.
  */
 
 OUTPUT_FORMAT("binary")
@@ -10,7 +13,7 @@ ENTRY(_start)
 
 SECTIONS
 {
-    . = 0x7C00;
+    . = 0x0600;
 
     .text : {
         *(.text)
@@ -27,11 +30,7 @@ SECTIONS
         *(.data.*)
     }
 
-    /* Ensure MBR is exactly 512 bytes */
-    . = 0x7C00 + 510;
-    .signature : {
-        SHORT(0xAA55)
-    }
+    ASSERT(. == 0x0600 + 512, "MBR must be exactly 512 bytes")
 
     /DISCARD/ : {
         *(.eh_frame)
