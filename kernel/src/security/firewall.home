@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../net/socket.home" as network
+import "../sync/spinlock.home" as spinlock
 
 // Firewall actions
 const FW_ACCEPT: u32 = 0
@@ -64,12 +65,22 @@ var connections: [Connection; 10000] = undefined
 var connection_count: u32 = 0
 var firewall_enabled: u32 = 1
 var firewall_initialized: u32 = 0
+var firewall_lock: spinlock.Spinlock = undefined
+var firewall_lock_init: u32 = 0
 var packets_accepted: u64 = 0
 var packets_dropped: u64 = 0
 var packets_rejected: u64 = 0
 
+fn ensure_firewall_lock() {
+  if firewall_lock_init == 0 {
+    spinlock.spinlock_init(&firewall_lock)
+    firewall_lock_init = 1
+  }
+}
+
 export fn firewall_init() {
   if firewall_initialized == 1 { return }
+  ensure_firewall_lock()
   
   rule_count = 0
   connection_count = 0
@@ -101,12 +112,15 @@ fn firewall_zero_rule(r: *FirewallRule) {
 fn firewall_add_default_rules() {
   var rule: FirewallRule = undefined
 
-  // Allow loopback
+  // Allow loopback ONLY when both source and destination are 127.0.0.0/8
+  // (prevents external packets with spoofed 127.0.0.1 source bypassing rules)
   firewall_zero_rule(&rule)
   rule.action = FW_ACCEPT
-  rule.match_flags = MATCH_SRC_IP
+  rule.match_flags = MATCH_SRC_IP | MATCH_DST_IP
   rule.src_ip = 0x7F000001
   rule.src_mask = 0xFF000000
+  rule.dst_ip = 0x7F000001
+  rule.dst_mask = 0xFF000000
   rule.enabled = 1
   firewall_add_rule(rule)
 
@@ -128,18 +142,28 @@ fn firewall_add_default_rules() {
 }
 
 export fn firewall_add_rule(rule: FirewallRule): u32 {
+  ensure_firewall_lock()
+  spinlock.spinlock_acquire_irq(&firewall_lock)
   let slot: u32 = rule_count
-  if slot >= MAX_RULES or slot >= rules.len { return 0 }
+  if slot >= MAX_RULES or slot >= rules.len {
+    spinlock.spinlock_release_irq(&firewall_lock)
+    return 0xFFFFFFFF
+  }
 
   rules[slot] = rule
   rule_count = slot + 1
+  spinlock.spinlock_release_irq(&firewall_lock)
 
   return slot
 }
 
 export fn firewall_remove_rule(index: u32): u32 {
-  if rule_count == 0 { return 0 }
-  if index >= rule_count { return 0 }
+  ensure_firewall_lock()
+  spinlock.spinlock_acquire_irq(&firewall_lock)
+  if rule_count == 0 or index >= rule_count {
+    spinlock.spinlock_release_irq(&firewall_lock)
+    return 0
+  }
 
   var i: u32 = index
   while i + 1 < rule_count {
@@ -156,13 +180,26 @@ export fn firewall_remove_rule(index: u32): u32 {
   }
 
   rule_count = rule_count - 1
+  spinlock.spinlock_release_irq(&firewall_lock)
   return 1
 }
 
 export fn firewall_check_packet(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8): u32 {
   if firewall_enabled == 0 { return FW_ACCEPT }
 
-  // Check connection state
+  ensure_firewall_lock()
+  spinlock.spinlock_acquire_irq(&firewall_lock)
+
+  // Drop martian loopback packets where only one endpoint is in 127.0.0.0/8
+  let src_is_lo: u32 = if (src_ip & 0xFF000000) == 0x7F000000 { 1 } else { 0 }
+  let dst_is_lo: u32 = if (dst_ip & 0xFF000000) == 0x7F000000 { 1 } else { 0 }
+  if src_is_lo != dst_is_lo {
+    packets_dropped = packets_dropped + 1
+    spinlock.spinlock_release_irq(&firewall_lock)
+    return FW_DROP
+  }
+
+  // Check connection state (matches both forward and reverse reply tuples)
   var state: u32 = firewall_get_connection_state(src_ip, dst_ip, src_port, dst_port, protocol)
 
   // Match against rules
@@ -183,6 +220,7 @@ export fn firewall_check_packet(src_ip: u32, dst_ip: u32, src_port: u16, dst_por
             packets_rejected = packets_rejected + 1
           }
 
+          spinlock.spinlock_release_irq(&firewall_lock)
           return action
         }
       }
@@ -195,6 +233,7 @@ export fn firewall_check_packet(src_ip: u32, dst_ip: u32, src_port: u16, dst_por
 
   // Default policy: drop
   packets_dropped = packets_dropped + 1
+  spinlock.spinlock_release_irq(&firewall_lock)
   return FW_DROP
 }
 
@@ -245,17 +284,25 @@ fn firewall_match_rule(rule: FirewallRule, src_ip: u32, dst_ip: u32, src_port: u
 }
 
 fn firewall_get_connection_state(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8): u32 {
-  // Look for existing connection
+  // Look for existing connection matching either forward or reverse 5-tuple
   var i: u32 = 0
   while i < connection_count {
     let idx: u32 = i
     if idx < connections.len {
-      if connections[idx].src_ip == src_ip and
-         connections[idx].dst_ip == dst_ip and
-         connections[idx].src_port == src_port and
-         connections[idx].dst_port == dst_port and
-         connections[idx].protocol == protocol {
-        return connections[idx].state
+      if connections[idx].protocol == protocol {
+        let forward_match: bool =
+          connections[idx].src_ip == src_ip and
+          connections[idx].dst_ip == dst_ip and
+          connections[idx].src_port == src_port and
+          connections[idx].dst_port == dst_port
+        let reverse_match: bool =
+          connections[idx].src_ip == dst_ip and
+          connections[idx].dst_ip == src_ip and
+          connections[idx].src_port == dst_port and
+          connections[idx].dst_port == src_port
+        if forward_match or reverse_match {
+          return connections[idx].state
+        }
       }
     } else {
       break
@@ -268,24 +315,32 @@ fn firewall_get_connection_state(src_ip: u32, dst_ip: u32, src_port: u16, dst_po
 }
 
 fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8, state: u32) {
-  // Find existing connection
+  // Find existing connection (forward or reverse tuple)
   var i: u32 = 0
   while i < connection_count {
     let idx: u32 = i
     if idx < connections.len {
-      if connections[idx].src_ip == src_ip and
-         connections[idx].dst_ip == dst_ip and
-         connections[idx].src_port == src_port and
-         connections[idx].dst_port == dst_port and
-         connections[idx].protocol == protocol {
-        connections[idx].packets = connections[idx].packets + 1
-        connections[idx].timestamp = foundation.timer_get_ticks()
+      if connections[idx].protocol == protocol {
+        let forward_match: bool =
+          connections[idx].src_ip == src_ip and
+          connections[idx].dst_ip == dst_ip and
+          connections[idx].src_port == src_port and
+          connections[idx].dst_port == dst_port
+        let reverse_match: bool =
+          connections[idx].src_ip == dst_ip and
+          connections[idx].dst_ip == src_ip and
+          connections[idx].src_port == dst_port and
+          connections[idx].dst_port == src_port
+        if forward_match or reverse_match {
+          connections[idx].packets = connections[idx].packets + 1
+          connections[idx].timestamp = foundation.timer_get_ticks()
 
-        if state == STATE_NEW {
-          connections[idx].state = STATE_ESTABLISHED
+          if state == STATE_NEW {
+            connections[idx].state = STATE_ESTABLISHED
+          }
+
+          return
         }
-
-        return
       }
     } else {
       break
@@ -380,12 +435,18 @@ export fn firewall_get_stats(accepted: u64, dropped: u64, rejected: u64) {
 }
 
 export fn firewall_clear_rules() {
+  ensure_firewall_lock()
+  spinlock.spinlock_acquire_irq(&firewall_lock)
   rule_count = 0
+  spinlock.spinlock_release_irq(&firewall_lock)
   foundation.serial_write_string("[Firewall] Rules cleared\n")
 }
 
 export fn firewall_clear_connections() {
+  ensure_firewall_lock()
+  spinlock.spinlock_acquire_irq(&firewall_lock)
   connection_count = 0
+  spinlock.spinlock_release_irq(&firewall_lock)
   foundation.serial_write_string("[Firewall] Connections cleared\n")
 }
 
@@ -403,6 +464,8 @@ var rate_limit_count: u32 = 0
 
 export fn firewall_check_rate_limit(ip: u32, max_packets: u32, window_ms: u64): u32 {
   if max_packets == 0 { return 0 }
+  ensure_firewall_lock()
+  spinlock.spinlock_acquire_irq(&firewall_lock)
   var now: u64 = foundation.timer_get_ticks()
 
   // Find existing entry
@@ -416,6 +479,7 @@ export fn firewall_check_rate_limit(ip: u32, max_packets: u32, window_ms: u64): 
           rate_limits[idx].packets = rate_limits[idx].packets + 1
 
           if rate_limits[idx].packets > max_packets {
+            spinlock.spinlock_release_irq(&firewall_lock)
             return 0  // Rate limit exceeded
           }
         } else {
@@ -424,6 +488,7 @@ export fn firewall_check_rate_limit(ip: u32, max_packets: u32, window_ms: u64): 
           rate_limits[idx].timestamp = now
         }
 
+        spinlock.spinlock_release_irq(&firewall_lock)
         return 1  // OK
       }
     } else {
@@ -441,6 +506,7 @@ export fn firewall_check_rate_limit(ip: u32, max_packets: u32, window_ms: u64): 
       rate_limits[slot].packets = 1
       rate_limits[slot].timestamp = now
       rate_limit_count = slot + 1
+      spinlock.spinlock_release_irq(&firewall_lock)
       return 1
     }
   }
@@ -454,6 +520,7 @@ export fn firewall_check_rate_limit(ip: u32, max_packets: u32, window_ms: u64): 
         rate_limits[eidx].ip = ip
         rate_limits[eidx].packets = 1
         rate_limits[eidx].timestamp = now
+        spinlock.spinlock_release_irq(&firewall_lock)
         return 1
       }
     } else {
@@ -462,5 +529,6 @@ export fn firewall_check_rate_limit(ip: u32, max_packets: u32, window_ms: u64): 
     evict = evict + 1
   }
 
+  spinlock.spinlock_release_irq(&firewall_lock)
   return 0  // Table saturated by active sources: fail closed
 }
