@@ -94,7 +94,9 @@ while IFS= read -r hit; do
 done < <(grep -rn '// STUB' "${existing_dirs[@]}" 2>/dev/null)
 
 # --- Direction 2: every open register entry is marked in source --------------
-for i in "${!IDS[@]}"; do
+open_count=0
+for i in ${IDS[@]+"${!IDS[@]}"}; do
+    open_count=$((open_count + 1))
     id="${IDS[$i]}"
     if ! seen "$id"; then
         echo "FAIL: $id is open in MASTER_PLAN §7 but no '// STUB($id)' marker exists"
@@ -109,9 +111,9 @@ if [ "$violations" -gt 0 ]; then
     exit 1
 fi
 
-if [ "${#IDS[@]}" -eq 0 ]; then
+if [ "$open_count" -eq 0 ]; then
     echo "stub-register OK — $rows entries, none open"
     exit 0
 fi
-echo "stub-register OK — ${#IDS[@]} of $rows entries open, all marked and placed correctly"
+echo "stub-register OK — $open_count of $rows entries open, all marked and placed correctly"
 exit 0
