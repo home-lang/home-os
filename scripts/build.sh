@@ -31,19 +31,23 @@ set -euo pipefail
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
 
 KERNEL_DIR="${KERNEL_DIR:-$REPO_ROOT/kernel}"
 ISO_DIR="${ISO_DIR:-$KERNEL_DIR/iso}"
 BUILD_DIR="${BUILD_DIR:-$KERNEL_DIR/build}"
-# Home compiler repo. Defaults to a sibling checkout; ../home is the name in
-# CLAUDE.md, ../lang is the other common one. Override with HOME_REPO.
+# Home compiler discovery via shared helper (falls back to HOME_REPO/zig-out/bin/home
+# so non-compiler subcommands such as `help` or `clean` still run cleanly).
 if [ -z "${HOME_REPO:-}" ]; then
     for _cand in "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
         if [ -x "$_cand/zig-out/bin/home" ]; then HOME_REPO="$_cand"; break; fi
     done
     HOME_REPO="${HOME_REPO:-$REPO_ROOT/../home}"
 fi
-HOME_COMPILER="${HOME_COMPILER:-$HOME_REPO/zig-out/bin/home}"
+if [ -z "${HOME_COMPILER:-}" ]; then
+    resolve_home_compiler "$REPO_ROOT" 2>/dev/null || HOME_COMPILER="$HOME_REPO/zig-out/bin/home"
+fi
 
 # Minimum Viable Kernel entry point (MASTER_PLAN Appendix A / Phase 0).
 MVK_ENTRY="${MVK_ENTRY:-$KERNEL_DIR/src/mvk_poc.home}"

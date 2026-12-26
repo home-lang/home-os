@@ -27,6 +27,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
 MILESTONES="$REPO_ROOT/scripts/boot-milestones-aarch64.txt"
 ENTRY="$REPO_ROOT/kernel/src/arm64_poc.home"
 LINKER="$REPO_ROOT/kernel/linker-virt.ld"
@@ -46,35 +48,8 @@ done
 fail() { echo "error: $*" >&2; exit 2; }
 
 # --- toolchain ---------------------------------------------------------------
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-        [ -z "$root" ] && continue
-        for cand in "$root/zig-out/bin/home" "$root/zig-out/bin/home-release-safe"; do
-            [ -x "$cand" ] && { HOME_COMPILER="$cand"; break 2; }
-        done
-    done
-fi
-[ -x "$HOME_COMPILER" ] || fail "home compiler not found (set HOME_COMPILER)"
-
-ZIG="${ZIG:-}"
-if [ -z "$ZIG" ]; then
-    if command -v zig >/dev/null 2>&1; then
-        ZIG="zig"
-    else
-        # The Home repo's own pantry, the same fallback scripts/boot-gate.sh
-        # uses. Without it this gate reported "zig not found" — and therefore
-        # UNVERIFIED — on a machine that has zig, whenever the caller did not
-        # export ZIG itself. scripts/generate_status.py is such a caller, so
-        # the status page recorded an unverified ARM64 boot for a gate that
-        # passes.
-        for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-            [ -z "$root" ] && continue
-            if [ -x "$root/pantry/.bin/zig" ]; then ZIG="$root/pantry/.bin/zig"; break; fi
-        done
-    fi
-fi
-[ -n "$ZIG" ] && command -v "$ZIG" >/dev/null 2>&1 || \
+resolve_home_compiler "$REPO_ROOT" || fail "home compiler not found (set HOME_COMPILER)"
+resolve_zig "$REPO_ROOT" || \
     fail "zig not found (set ZIG); it is the cross-assembler and linker, no kernel logic is written in it"
 
 QEMU="${QEMU:-}"
