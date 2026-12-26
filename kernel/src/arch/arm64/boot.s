@@ -169,6 +169,12 @@ secondary_at_el1:
     bl      arm64_secondary_entry
     b       halt_forever
 
+/* Weak default for single-core / minimal boot images that do not link arch/arm64/smp.home.
+ * Full SMP kernels provide a strong export fn arm64_secondary_entry() that overrides this. */
+.weak arm64_secondary_entry
+arm64_secondary_entry:
+    b       halt_forever
+
 .section .bss
 .balign 8
 .global dtb_address
