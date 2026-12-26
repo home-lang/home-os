@@ -44,6 +44,36 @@ struct Sleeper {
 
 var sleepers: [Sleeper; 64] = undefined
 var sleeper_count: u32 = 0
+var timer_sleeper_lock_flag: u32 = 0
+
+fn timer_sleeper_lock() {
+  while foundation.atomic_cas_u32(@intFromPtr(&timer_sleeper_lock_flag), 0, 1) == 0 {}
+}
+
+fn timer_sleeper_unlock() {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&timer_sleeper_lock_flag), 0)
+}
+
+fn timer_add_sat(base: u64, delta: u64): u64 {
+  if base > 0xFFFFFFFFFFFFFFFF - delta {
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  return base + delta
+}
+
+fn timer_ms_to_ticks(milliseconds: u64): u64 {
+  if milliseconds == 0 { return 0 }
+  let freq: u64 = @as(u64, timer_frequency)
+  if freq == 0 { return 1 }
+  let max_ms: u64 = (0xFFFFFFFFFFFFFFFF - 999) / freq
+  if milliseconds > max_ms {
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  var ticks: u64 = (milliseconds * freq + 999) / 1000
+  if ticks == 0 { ticks = 1 }
+  return ticks
+}
 
 // ============================================================================
 // TIMER INITIALIZATION
@@ -121,27 +151,28 @@ export fn timer_set_wakeup_callback(callback: fn(u32) void) {
 }
 
 fn check_sleepers() {
-  var i: u32 = 0
+  // Collect expired PIDs under IRQ-safe spinlock; never do blocking serial I/O in IRQ context.
+  var woken_pids: [u32; 64] = [0; 64]
   var woken: u32 = 0
 
+  let flags: u64 = foundation.irq_save()
+  timer_sleeper_lock()
+
+  let now: u64 = timer_ticks
+  var i: u32 = 0
   while i < MAX_SLEEPERS {
     let idx: u32 = i
     if idx < sleepers.len {
       if sleepers[idx].active == 1 {
-        if timer_ticks >= sleepers[idx].wake_tick {
+        if now >= sleepers[idx].wake_tick {
           var pid: u32 = sleepers[idx].process_id
 
           // Wake up this process
           sleepers[idx].active = 0
-          sleeper_count = sleeper_count - 1
-          woken = woken + 1
-
-          // Call scheduler wakeup if registered. Double-check the
-          // callback pointer is non-null — the flag and the pointer
-          // are written separately, so during SMP init we could see
-          // flag=1 with the pointer still 0 and deref garbage.
-          if wakeup_callback_set == 1 and wakeup_callback != null {
-            wakeup_callback(pid)
+          if sleeper_count > 0 { sleeper_count = sleeper_count - 1 }
+          if woken < woken_pids.len {
+            woken_pids[woken] = pid
+            woken = woken + 1
           }
         }
       }
@@ -149,16 +180,25 @@ fn check_sleepers() {
     i = i + 1
   }
 
-  if woken > 0 {
-    foundation.serial_write_string("[Timer] Woke ")
-    foundation.serial_write_u64(woken)
-    foundation.serial_write_string(" process(es)\n")
+  timer_sleeper_unlock()
+  foundation.irq_restore(flags)
+
+  // Invoke scheduler wakeup callbacks outside the sleeper lock
+  if wakeup_callback_set == 1 and wakeup_callback != null {
+    var k: u32 = 0
+    while k < woken {
+      if k < woken_pids.len {
+        wakeup_callback(woken_pids[k])
+      }
+      k = k + 1
+    }
   }
 }
 
 // Cancel a sleeper (e.g., on signal)
 export fn timer_cancel_sleeper(process_id: u32): u32 {
   let flags: u64 = foundation.irq_save()
+  timer_sleeper_lock()
   var i: u32 = 0
   var cancelled: u32 = 0
 
@@ -174,15 +214,15 @@ export fn timer_cancel_sleeper(process_id: u32): u32 {
     i = i + 1
   }
 
+  timer_sleeper_unlock()
   foundation.irq_restore(flags)
   return cancelled
 }
 
-// Sleep with wakeup support (non-blocking registration; round up sub-tick ms to >= 1 tick)
+// Sleep with wakeup support (non-blocking registration; overflow-safe deadline math)
 export fn timer_sleep_with_pid(process_id: u32, milliseconds: u64): u32 {
-  var ticks: u64 = (milliseconds * @as(u64, timer_frequency) + 999) / 1000
-  if milliseconds > 0 and ticks == 0 { ticks = 1 }
-  var wake_tick: u64 = timer_get_ticks() + ticks
+  var ticks: u64 = timer_ms_to_ticks(milliseconds)
+  var wake_tick: u64 = timer_add_sat(timer_get_ticks(), ticks)
 
   return timer_register_sleeper(process_id, wake_tick)
 }
@@ -192,6 +232,7 @@ export fn timer_get_remaining(process_id: u32): u64 {
   let freq: u64 = @as(u64, timer_frequency)
   if freq == 0 { return 0 }
   let flags: u64 = foundation.irq_save()
+  timer_sleeper_lock()
   var remaining_ms: u64 = 0
   var i: u32 = 0
 
@@ -202,7 +243,11 @@ export fn timer_get_remaining(process_id: u32): u64 {
         let now: u64 = timer_get_ticks()
         if sleepers[idx].wake_tick > now {
           var remaining_ticks: u64 = sleepers[idx].wake_tick - now
-          remaining_ms = (remaining_ticks * 1000) / freq
+          if remaining_ticks > 0xFFFFFFFFFFFFFFFF / 1000 {
+            remaining_ms = 0xFFFFFFFFFFFFFFFF
+          } else {
+            remaining_ms = (remaining_ticks * 1000) / freq
+          }
         }
         break
       }
@@ -210,6 +255,7 @@ export fn timer_get_remaining(process_id: u32): u64 {
     i = i + 1
   }
 
+  timer_sleeper_unlock()
   foundation.irq_restore(flags)
   return remaining_ms
 }
@@ -260,7 +306,7 @@ export fn timer_get_milliseconds(): u64 {
 
 export fn timer_sleep_ticks(ticks: u64) {
   if ticks == 0 { return }
-  var target: u64 = timer_get_ticks() + ticks
+  var target: u64 = timer_add_sat(timer_get_ticks(), ticks)
 
   // Close the lost-wakeup race: disable interrupts while checking timer_get_ticks()
   // before halting, then atomically re-enable interrupts across HLT.
@@ -278,20 +324,22 @@ export fn timer_sleep_ticks(ticks: u64) {
 
 export fn timer_sleep_ms(milliseconds: u64) {
   if milliseconds == 0 { return }
-  var ticks: u64 = (milliseconds * @as(u64, timer_frequency) + 999) / 1000
-  if ticks == 0 { ticks = 1 }
+  var ticks: u64 = timer_ms_to_ticks(milliseconds)
   timer_sleep_ticks(ticks)
 }
 
 export fn timer_sleep_seconds(seconds: u64) {
-  var ticks: u64 = seconds * timer_frequency
+  let freq: u64 = @as(u64, timer_frequency)
+  var ticks: u64 = if freq > 0 and seconds > 0xFFFFFFFFFFFFFFFF / freq { 0xFFFFFFFFFFFFFFFF } else { seconds * freq }
   timer_sleep_ticks(ticks)
 }
 
 // Register a process to sleep
 export fn timer_register_sleeper(process_id: u32, wake_tick: u64): u32 {
   let flags: u64 = foundation.irq_save()
+  timer_sleeper_lock()
   if sleeper_count >= MAX_SLEEPERS {
+    timer_sleeper_unlock()
     foundation.irq_restore(flags)
     return 1
   }
@@ -302,6 +350,7 @@ export fn timer_register_sleeper(process_id: u32, wake_tick: u64): u32 {
     let jidx: u32 = j
     if jidx < sleepers.len {
       if sleepers[jidx].active == 1 and sleepers[jidx].process_id == process_id {
+        timer_sleeper_unlock()
         foundation.irq_restore(flags)
         return 1
       }
@@ -318,6 +367,7 @@ export fn timer_register_sleeper(process_id: u32, wake_tick: u64): u32 {
         sleepers[idx].wake_tick = wake_tick
         sleepers[idx].process_id = process_id
         sleeper_count = sleeper_count + 1
+        timer_sleeper_unlock()
         foundation.irq_restore(flags)
         return 0
       }
@@ -325,6 +375,7 @@ export fn timer_register_sleeper(process_id: u32, wake_tick: u64): u32 {
     i = i + 1
   }
 
+  timer_sleeper_unlock()
   foundation.irq_restore(flags)
   return 1
 }
@@ -335,7 +386,7 @@ export fn timer_register_sleeper(process_id: u32, wake_tick: u64): u32 {
 
 export fn timer_delay_ticks(ticks: u64) {
   var start: u64 = timer_get_ticks()
-  var target: u64 = start + ticks
+  var target: u64 = timer_add_sat(start, ticks)
 
   while timer_get_ticks() < target {
     // Busy wait — yield to the CPU pause hint so we don't burn a
@@ -346,8 +397,7 @@ export fn timer_delay_ticks(ticks: u64) {
 
 export fn timer_delay_ms(milliseconds: u64) {
   if milliseconds == 0 { return }
-  var ticks: u64 = (milliseconds * @as(u64, timer_frequency) + 999) / 1000
-  if ticks == 0 { ticks = 1 }
+  var ticks: u64 = timer_ms_to_ticks(milliseconds)
   timer_delay_ticks(ticks)
 }
 
@@ -396,10 +446,9 @@ var watchdog_reset_ticks: u64 = 0
 
 export fn timer_watchdog_enable(timeout_ms: u64, callback: fn() void) {
   let flags: u64 = foundation.irq_save()
-  var ticks: u64 = (timeout_ms * @as(u64, timer_frequency) + 999) / 1000
-  if timeout_ms > 0 and ticks == 0 { ticks = 1 }
+  var ticks: u64 = timer_ms_to_ticks(timeout_ms)
   watchdog_reset_ticks = ticks
-  watchdog_timeout = timer_ticks + watchdog_reset_ticks
+  watchdog_timeout = timer_add_sat(timer_ticks, watchdog_reset_ticks)
   watchdog_callback = callback
   watchdog_enabled = 1
   foundation.irq_restore(flags)
@@ -415,7 +464,7 @@ export fn timer_watchdog_reset() {
   let flags: u64 = foundation.irq_save()
   if watchdog_enabled == 1 {
     // Reset to the configured period instead of a hard-coded 5s.
-    watchdog_timeout = timer_ticks + watchdog_reset_ticks
+    watchdog_timeout = timer_add_sat(timer_ticks, watchdog_reset_ticks)
   }
   foundation.irq_restore(flags)
 }

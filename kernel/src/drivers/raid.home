@@ -49,18 +49,15 @@ export fn raid_create_array(level: u32, disk_ids: u64, disk_count: u32, stripe_s
   if disk_ids == 0 or disk_count == 0 or disk_count > MAX_RAID_DISKS { return 0xFFFFFFFF }
   if stripe_size == 0 or (stripe_size & 511) != 0 { return 0xFFFFFFFF }
 
-  // Enforce minimum disk counts per RAID level to prevent underflows / invalid arrays.
+  // Enforce minimum disk counts and reject unimplemented RAID levels fail-closed.
   if level == RAID_0 {
     if disk_count < 1 { return 0xFFFFFFFF }
   } else if level == RAID_1 {
     if disk_count < 2 { return 0xFFFFFFFF }
   } else if level == RAID_5 {
     if disk_count < 3 { return 0xFFFFFFFF }
-  } else if level == RAID_6 {
-    if disk_count < 4 { return 0xFFFFFFFF }
-  } else if level == RAID_10 {
-    if disk_count < 4 or (disk_count & 1) != 0 { return 0xFFFFFFFF }
   } else {
+    foundation.serial_write_string("[RAID] Unsupported RAID level\n")
     return 0xFFFFFFFF
   }
 
@@ -72,22 +69,25 @@ export fn raid_create_array(level: u32, disk_ids: u64, disk_count: u32, stripe_s
   raid_arrays[array_id].stripe_size = stripe_size
   raid_arrays[array_id].status = 1  // Online
   
-  // Add disks
+  // Add disks and track minimum member capacity
+  var min_disk_sz: u64 = 0xFFFFFFFFFFFFFFFF
   var i: u32 = 0
   while i < disk_count {
     let di: u32 = i
     if di < raid_arrays[array_id].disks.len {
       var disk_id: u32 = unsafe { @as(*u32, @ptrFromInt(disk_ids + (@as(u64, di) * 4))).* }
+      let dsz: u64 = raid_get_disk_size(disk_id)
       raid_arrays[array_id].disks[di].device_id = disk_id
-      raid_arrays[array_id].disks[di].status = 1  // Online
-      raid_arrays[array_id].disks[di].size = raid_get_disk_size(disk_id)
+      raid_arrays[array_id].disks[di].status = if dsz > 0 { 1 } else { 0 }
+      raid_arrays[array_id].disks[di].size = dsz
+      if dsz < min_disk_sz { min_disk_sz = dsz }
     }
     i = i + 1
   }
+  if min_disk_sz == 0xFFFFFFFFFFFFFFFF { min_disk_sz = 0 }
   
-  // Calculate total size
-  let first_disk_sz: u64 = if raid_arrays[array_id].disks.len > 0 { raid_arrays[array_id].disks[0].size } else { 0 }
-  raid_arrays[array_id].total_size = raid_calculate_size(level, disk_count, first_disk_sz)
+  // Calculate total size from smallest member disk
+  raid_arrays[array_id].total_size = raid_calculate_size(level, disk_count, min_disk_sz)
   
   raid_array_count = array_id + 1
   
@@ -120,13 +120,18 @@ fn raid_calculate_size(level: u32, disk_count: u32, disk_size: u64): u64 {
 }
 
 fn raid_get_disk_size(disk_id: u32): u64 {
-  // Query disk size
-  return 1024 * 1024 * 1024 * 1024  // 1TB placeholder
+  // Query actual ATA disk sector count instead of hardcoded 1 TiB placeholder.
+  let sectors: u64 = ata.ata_get_device_sectors(disk_id)
+  if sectors > 0xFFFFFFFFFFFFFFFF / 512 { return 0 }
+  return sectors * 512
 }
 
 export fn raid_read(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
   if array_id >= raid_array_count { return 0 }
   if array_id >= raid_arrays.len { return 0 }
+  if buffer == 0 or size == 0 { return 0 }
+  let total_sz: u64 = raid_arrays[array_id].total_size
+  if offset >= total_sz or @as(u64, size) > total_sz - offset { return 0 }
   
   var level: u32 = raid_arrays[array_id].level
   
@@ -277,13 +282,16 @@ fn raid_read_raid1(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
 
 fn raid_read_raid5(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
   if array_id >= raid_arrays.len { return 0 }
-  // RAID-5: distributed parity across N disks (N - 1 data stripes per row).
+  // RAID-5: distributed parity across N disks (N - 1 data stripes per row),
+  // with single-disk degraded XOR reconstruction.
   let stripe_size: u64 = @as(u64, raid_arrays[array_id].stripe_size)
   let disk_count: u64 = @as(u64, raid_arrays[array_id].disk_count)
   if stripe_size == 0 or disk_count < 3 or buffer == 0 { return 0 }
   let data_disks: u64 = disk_count - 1
   if data_disks == 0 { return 0 }
 
+  var xor_accum: [u8; 512] = [0; 512]
+  var xor_tmp: [u8; 512] = [0; 512]
   var bytes_read: u32 = 0
   var current_offset: u64 = offset
   while bytes_read < size {
@@ -300,15 +308,52 @@ fn raid_read_raid5(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
     }
 
     if phys_disk >= raid_arrays[array_id].disks.len { return bytes_read }
-    if raid_arrays[array_id].disks[phys_disk].status != 1 {
-      return bytes_read
+    if raid_arrays[array_id].disks[phys_disk].status == 1 {
+      let disk_id: u32 = raid_arrays[array_id].disks[phys_disk].device_id
+      if raid_disk_read_bytes(disk_id, disk_offset, buffer + @as(u64, bytes_read), chunk_size) != 0 {
+        return bytes_read
+      }
+      bytes_read = bytes_read + chunk_size
+      current_offset = current_offset + @as(u64, chunk_size)
+    } else {
+      // Degraded mode: reconstruct missing stripe by XORing all other disks in the row
+      if chunk_size > 512 { chunk_size = 512 }
+      var z: u32 = 0
+      while z < chunk_size {
+        if z < xor_accum.len { xor_accum[z] = 0 }
+        z = z + 1
+      }
+      var d: u32 = 0
+      while d < @truncate(disk_count, u32) {
+        if d != phys_disk {
+          if d >= raid_arrays[array_id].disks.len or raid_arrays[array_id].disks[d].status != 1 {
+            // Two or more failed disks — unrecoverable in RAID-5
+            return bytes_read
+          }
+          let peer_id: u32 = raid_arrays[array_id].disks[d].device_id
+          if raid_disk_read_bytes(peer_id, disk_offset, @intFromPtr(&xor_tmp[0]), chunk_size) != 0 {
+            return bytes_read
+          }
+          var k: u32 = 0
+          while k < chunk_size {
+            if k < xor_accum.len and k < xor_tmp.len {
+              xor_accum[k] = xor_accum[k] ^ xor_tmp[k]
+            }
+            k = k + 1
+          }
+        }
+        d = d + 1
+      }
+      var c: u32 = 0
+      while c < chunk_size {
+        if c < xor_accum.len {
+          unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, bytes_read + c))).* = xor_accum[c] }
+        }
+        c = c + 1
+      }
+      bytes_read = bytes_read + chunk_size
+      current_offset = current_offset + @as(u64, chunk_size)
     }
-    let disk_id: u32 = raid_arrays[array_id].disks[phys_disk].device_id
-    if raid_disk_read_bytes(disk_id, disk_offset, buffer + @as(u64, bytes_read), chunk_size) != 0 {
-      return bytes_read
-    }
-    bytes_read = bytes_read + chunk_size
-    current_offset = current_offset + @as(u64, chunk_size)
   }
   return bytes_read
 }
@@ -316,6 +361,9 @@ fn raid_read_raid5(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
 export fn raid_write(array_id: u32, offset: u64, buffer: u64, size: u32): u32 {
   if array_id >= raid_array_count { return 0 }
   if array_id >= raid_arrays.len { return 0 }
+  if buffer == 0 or size == 0 { return 0 }
+  let total_sz: u64 = raid_arrays[array_id].total_size
+  if offset >= total_sz or @as(u64, size) > total_sz - offset { return 0 }
   
   var level: u32 = raid_arrays[array_id].level
   
@@ -456,10 +504,13 @@ export fn raid_get_status(array_id: u32): u32 {
 }
 
 export fn raid_rebuild(array_id: u32, failed_disk: u32, new_disk: u32): u32 {
-  foundation.serial_write_string("[RAID] Rebuilding array ")
+  if array_id >= raid_array_count or array_id >= raid_arrays.len { return 0 }
+  if failed_disk >= raid_arrays[array_id].disk_count or failed_disk >= raid_arrays[array_id].disks.len { return 0 }
+  let new_sz: u64 = raid_get_disk_size(new_disk)
+  if new_sz == 0 { return 0 }
+  // Offline array rebuild is not yet implemented; fail closed instead of pretending success
+  foundation.serial_write_string("[RAID] Rebuild not yet implemented for array ")
   foundation.serial_write_hex(array_id)
   foundation.serial_write_string("\n")
-  
-  // Rebuild data on new disk
-  return 1
+  return 0
 }
