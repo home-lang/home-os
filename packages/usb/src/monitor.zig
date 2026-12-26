@@ -62,8 +62,9 @@ pub const Event = struct {
         event.bytes_transferred = 0;
 
         @memset(&event.details, 0);
-        @memcpy(event.details[0..details.len], details);
-        event.details_len = details.len;
+        const copy_len = @min(details.len, event.details.len);
+        @memcpy(event.details[0..copy_len], details[0..copy_len]);
+        event.details_len = copy_len;
 
         return event;
     }
@@ -201,18 +202,22 @@ pub const Monitor = struct {
         self.sessions.deinit();
     }
 
-    pub fn logEvent(self: *Monitor, event: Event) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-
+    fn appendEventLocked(self: *Monitor, event: Event) !void {
         if (self.max_events == 0) return;
 
-        // Rotate events if at capacity
+        // Rotate oldest event when at capacity so new security alerts are never dropped
         if (self.events.items.len >= self.max_events) {
             _ = self.events.orderedRemove(0);
         }
 
         try self.events.append(self.allocator, event);
+    }
+
+    pub fn logEvent(self: *Monitor, event: Event) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        try self.appendEventLocked(event);
     }
 
     pub fn startSession(self: *Monitor, device_id: usb.DeviceID) !void {
@@ -229,7 +234,7 @@ pub const Monitor = struct {
             _ = self.sessions.remove(device_id);
         };
 
-        // Log connection event
+        // Log connection event (rotating history if full)
         const event = Event.initWithIo(
             self.io,
             .device_connected,
@@ -238,9 +243,7 @@ pub const Monitor = struct {
             "Device monitoring session started",
         );
 
-        if (self.events.items.len < self.max_events) {
-            try self.events.append(self.allocator, event);
-        }
+        try self.appendEventLocked(event);
     }
 
     pub fn endSession(self: *Monitor, device_id: *const usb.DeviceID) !void {
@@ -248,7 +251,7 @@ pub const Monitor = struct {
         defer self.mutex.unlock(self.io);
 
         if (self.sessions.get(device_id.*)) |session| {
-            // Log disconnection event
+            // Log disconnection event (rotating history if full)
             const event = Event.initWithIo(
                 self.io,
                 .device_disconnected,
@@ -257,9 +260,7 @@ pub const Monitor = struct {
                 "Device monitoring session ended",
             );
 
-            if (self.events.items.len < self.max_events) {
-                try self.events.append(self.allocator, event);
-            }
+            try self.appendEventLocked(event);
 
             _ = session;
             _ = self.sessions.remove(device_id.*);
@@ -282,26 +283,38 @@ pub const Monitor = struct {
                 session.stats.recordWrite(bytes);
             }
 
-            // Check for suspicious activity
+            // Check for suspicious activity (both operation rate and transfer rate)
             const ops = session.stats.getTotalOperations();
-            const duration = session.getDuration();
-            if (duration > 0) {
-                const ops_per_sec = ops / @as(u64, @intCast(duration));
-                if (ops_per_sec > self.max_operations_per_sec) {
-                    session.recordSuspiciousActivity();
+            const total_bytes = session.stats.getTotalBytes();
+            const raw_duration = session.getDuration();
+            const duration: u64 = if (raw_duration > 0) @intCast(raw_duration) else 1;
 
-                    const event = Event.initWithIo(
-                        self.io,
-                        .suspicious_activity,
-                        device_id.*,
-                        0,
-                        "High operation rate detected",
-                    );
+            const ops_per_sec = ops / duration;
+            if (ops_per_sec > self.max_operations_per_sec) {
+                session.recordSuspiciousActivity();
 
-                    if (self.events.items.len < self.max_events) {
-                        try self.events.append(self.allocator, event);
-                    }
-                }
+                const event = Event.initWithIo(
+                    self.io,
+                    .suspicious_activity,
+                    device_id.*,
+                    0,
+                    "High operation rate detected",
+                );
+                try self.appendEventLocked(event);
+            }
+
+            const bytes_per_sec = total_bytes / duration;
+            if (bytes_per_sec > self.max_transfer_rate) {
+                session.recordSuspiciousActivity();
+
+                const event = Event.initWithIo(
+                    self.io,
+                    .suspicious_activity,
+                    device_id.*,
+                    0,
+                    "High data transfer rate detected",
+                );
+                try self.appendEventLocked(event);
             }
         }
     }

@@ -133,6 +133,7 @@ fn permissionsReadOnly(permissions: File.Permissions) bool {
 
 const PosixMetadata = struct {
     mode: u32,
+    size: u64,
     uid: u32,
     gid: u32,
     atime: i128,
@@ -145,6 +146,19 @@ const PosixMetadata = struct {
     blksize: u64,
     blocks: u64,
 };
+
+fn fileTypeFromPosixMode(mode: u32) FileType {
+    return switch (mode & 0o170000) {
+        0o100000 => .regular,
+        0o040000 => .directory,
+        0o120000 => .symlink,
+        0o060000 => .block_device,
+        0o020000 => .character_device,
+        0o010000 => .fifo,
+        0o140000 => .socket,
+        else => .unknown,
+    };
+}
 
 fn linuxDevice(major: u32, minor: u32) u64 {
     return (@as(u64, major & 0xfffff000) << 32) |
@@ -167,6 +181,7 @@ fn statLinux(path_z: [:0]const u8, follow_symlinks: bool) !PosixMetadata {
                 if ((actual & required) != required) return error.Unexpected;
                 return .{
                     .mode = result.mode,
+                    .size = result.size,
                     .uid = result.uid,
                     .gid = result.gid,
                     .atime = @as(i128, result.atime.sec) * std.time.ns_per_s + result.atime.nsec,
@@ -217,6 +232,7 @@ fn statPosix(path: []const u8, follow_symlinks: bool) !PosixMetadata {
                 const ctime = result.ctime();
                 return .{
                     .mode = @intCast(result.mode),
+                    .size = @intCast(result.size),
                     .uid = @intCast(result.uid),
                     .gid = @intCast(result.gid),
                     .atime = @as(i128, atime.sec) * std.time.ns_per_s + atime.nsec,
@@ -245,14 +261,13 @@ fn statPosix(path: []const u8, follow_symlinks: bool) !PosixMetadata {
 }
 
 fn statWithOptions(io: Io, path: []const u8, follow_symlinks: bool) !FileStat {
-    const portable = try Dir.cwd().statFile(io, path, .{ .follow_symlinks = follow_symlinks });
-
+    // On POSIX platforms, perform a single atomic stat syscall to avoid TOCTOU double-lookup races
     if (comptime has_posix_metadata) {
         const raw = try statPosix(path, follow_symlinks);
         return .{
-            .file_type = fileTypeFromKind(portable.kind),
-            .permissions = .fromMode(@intCast(raw.mode)),
-            .size = portable.size,
+            .file_type = fileTypeFromPosixMode(raw.mode),
+            .permissions = .fromMode(@intCast(raw.mode & 0o7777)),
+            .size = raw.size,
             .uid = raw.uid,
             .gid = raw.gid,
             .atime = raw.atime,
@@ -266,6 +281,8 @@ fn statWithOptions(io: Io, path: []const u8, follow_symlinks: bool) !FileStat {
             .blocks = raw.blocks,
         };
     }
+
+    const portable = try Dir.cwd().statFile(io, path, .{ .follow_symlinks = follow_symlinks });
 
     return .{
         .file_type = fileTypeFromKind(portable.kind),
@@ -350,6 +367,7 @@ pub fn mkdir(path: []const u8, mode: u32) !void {
 }
 
 pub fn mkdirWithIo(io: Io, path: []const u8, mode: u32) !void {
+    if (mode > 0o7777) return error.InvalidMode;
     const permissions: File.Permissions = if (comptime builtin.os.tag == .windows)
         .default_dir
     else
@@ -363,6 +381,7 @@ pub fn mkdirAll(path: []const u8, mode: u32) !void {
 }
 
 pub fn mkdirAllWithIo(io: Io, path: []const u8, mode: u32) !void {
+    if (mode > 0o7777) return error.InvalidMode;
     const permissions: File.Permissions = if (comptime builtin.os.tag == .windows)
         .default_dir
     else
@@ -406,6 +425,7 @@ pub fn chmodWithIo(io: Io, path: []const u8, mode: u32) !void {
     if (comptime builtin.os.tag == .windows) {
         return error.OperationNotSupported;
     }
+    if (mode > 0o7777) return error.InvalidMode;
     try Dir.cwd().setFilePermissions(io, path, .fromMode(@intCast(mode)), .{});
 }
 

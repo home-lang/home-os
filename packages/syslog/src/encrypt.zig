@@ -16,6 +16,10 @@ pub const EncryptionKey = struct {
         return key;
     }
 
+    pub fn deinit(self: *EncryptionKey) void {
+        std.crypto.secureZero(u8, &self.key_data);
+    }
+
     fn nextNonce(self: *EncryptionKey) ![12]u8 {
         const counter = self.nonce_counter.fetchAdd(1, .monotonic);
         var nonce: [12]u8 = undefined;
@@ -53,6 +57,27 @@ pub const EncryptedLog = struct {
     }
 };
 
+fn buildLogAad(
+    buf: *[512]u8,
+    facility: syslog.Facility,
+    severity: syslog.Severity,
+    timestamp: i64,
+    hostname: []const u8,
+    app_name: []const u8,
+    process_id: u32,
+) ![]const u8 {
+    var ad_writer = std.Io.Writer.fixed(buf);
+    try ad_writer.writeByte(@intFromEnum(facility));
+    try ad_writer.writeByte(@intFromEnum(severity));
+    try ad_writer.writeInt(i64, timestamp, .little);
+    try ad_writer.writeInt(u16, @intCast(hostname.len), .little);
+    try ad_writer.writeAll(hostname);
+    try ad_writer.writeInt(u16, @intCast(app_name.len), .little);
+    try ad_writer.writeAll(app_name);
+    try ad_writer.writeInt(u32, process_id, .little);
+    return ad_writer.buffered();
+}
+
 /// Encrypt log message
 pub fn encryptLog(
     allocator: std.mem.Allocator,
@@ -67,18 +92,17 @@ pub fn encryptLog(
 
     var tag: [16]u8 = undefined;
 
-    // Build associated data (unencrypted metadata)
+    // Build length-prefixed associated data to prevent hostname/app_name boundary ambiguity
     var ad_buf: [512]u8 = undefined;
-    var ad_writer = std.Io.Writer.fixed(&ad_buf);
-
-    try ad_writer.writeByte(@intFromEnum(message.facility));
-    try ad_writer.writeByte(@intFromEnum(message.severity));
-    try ad_writer.writeInt(i64, message.timestamp, .little);
-    try ad_writer.writeAll(message.getHostname());
-    try ad_writer.writeAll(message.getAppName());
-    try ad_writer.writeInt(u32, message.process_id, .little);
-
-    const ad = ad_writer.buffered();
+    const ad = try buildLogAad(
+        &ad_buf,
+        message.facility,
+        message.severity,
+        message.timestamp,
+        message.getHostname(),
+        message.getAppName(),
+        message.process_id,
+    );
 
     // Encrypt with ChaCha20-Poly1305
     std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(
@@ -113,18 +137,17 @@ pub fn decryptLog(
     encrypted: *const EncryptedLog,
     key: *const EncryptionKey,
 ) !syslog.LogMessage {
-    // Rebuild associated data
+    // Rebuild length-prefixed associated data
     var ad_buf: [512]u8 = undefined;
-    var ad_writer = std.Io.Writer.fixed(&ad_buf);
-
-    try ad_writer.writeByte(@intFromEnum(encrypted.facility));
-    try ad_writer.writeByte(@intFromEnum(encrypted.severity));
-    try ad_writer.writeInt(i64, encrypted.timestamp, .little);
-    try ad_writer.writeAll(encrypted.getHostname());
-    try ad_writer.writeAll(encrypted.getAppName());
-    try ad_writer.writeInt(u32, encrypted.process_id, .little);
-
-    const ad = ad_writer.buffered();
+    const ad = try buildLogAad(
+        &ad_buf,
+        encrypted.facility,
+        encrypted.severity,
+        encrypted.timestamp,
+        encrypted.getHostname(),
+        encrypted.getAppName(),
+        encrypted.process_id,
+    );
 
     // Decrypt message
     const decrypted = try allocator.alloc(u8, encrypted.encrypted_message.len);
@@ -154,29 +177,42 @@ pub fn decryptLog(
     return message;
 }
 
-/// Redact sensitive data from log message
+fn isSecretDelimiter(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n' or
+        ch == '&' or ch == ';' or ch == ',' or ch == '"' or ch == '\'' or ch == 0;
+}
+
+/// Redact sensitive data from log message (case-insensitive, full value up to delimiter)
 pub fn redactSensitive(allocator: std.mem.Allocator, message: []const u8) ![]u8 {
     const redacted = try allocator.dupe(u8, message);
+
+    const prefixes = [_][]const u8{
+        "password=",
+        "passwd=",
+        "token=",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "bearer ",
+        "key=",
+    };
 
     // Redact common sensitive patterns
     var i: usize = 0;
     while (i < redacted.len) : (i += 1) {
-        // Redact "password="
-        if (i + 9 <= redacted.len and std.mem.eql(u8, redacted[i..][0..9], "password=")) {
-            const end = @min(i + 9 + 20, redacted.len);
-            @memset(redacted[i + 9 .. end], '*');
+        var matched_len: usize = 0;
+        for (prefixes) |prefix| {
+            if (i + prefix.len <= redacted.len and std.ascii.eqlIgnoreCase(redacted[i..][0..prefix.len], prefix)) {
+                matched_len = prefix.len;
+                break;
+            }
         }
-
-        // Redact "token="
-        if (i + 6 <= redacted.len and std.mem.eql(u8, redacted[i..][0..6], "token=")) {
-            const end = @min(i + 6 + 20, redacted.len);
-            @memset(redacted[i + 6 .. end], '*');
-        }
-
-        // Redact "api_key="
-        if (i + 8 <= redacted.len and std.mem.eql(u8, redacted[i..][0..8], "api_key=")) {
-            const end = @min(i + 8 + 20, redacted.len);
-            @memset(redacted[i + 8 .. end], '*');
+        if (matched_len > 0) {
+            var val_end = i + matched_len;
+            while (val_end < redacted.len and !isSecretDelimiter(redacted[val_end])) : (val_end += 1) {}
+            @memset(redacted[i + matched_len .. val_end], '*');
+            i = if (val_end > 0) val_end - 1 else i;
+            continue;
         }
 
         // Redact credit card patterns (16 consecutive digits)

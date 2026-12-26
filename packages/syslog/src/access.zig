@@ -93,11 +93,23 @@ pub const AccessControl = struct {
         allocator: std.mem.Allocator,
     ) ![]syslog.LogMessage {
         var filtered = std.ArrayList(syslog.LogMessage).empty;
-        defer filtered.deinit(allocator);
+        errdefer {
+            for (filtered.items) |*item| {
+                item.deinit();
+            }
+            filtered.deinit(allocator);
+        }
 
         for (messages) |*msg| {
             if (self.canReadLog(user_id, msg)) {
-                try filtered.append(allocator, msg.*);
+                // Deep-clone message payload so returned slice owns independent memory
+                const cloned_text = try allocator.dupe(u8, msg.message);
+                errdefer allocator.free(cloned_text);
+
+                var cloned = msg.*;
+                cloned.message = cloned_text;
+                cloned.allocator = allocator;
+                try filtered.append(allocator, cloned);
             }
         }
 

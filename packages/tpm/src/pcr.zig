@@ -118,6 +118,10 @@ pub const StandardPcrs = struct {
     pub const DEBUG_START: PcrIndex = 16;
 };
 
+/// Software-backed TPM 2.0 SHA-256 PCR state (synchronized across threads)
+var pcr_mutex: std.Thread.Mutex = .{};
+var pcr_state: [24][32]u8 = @splat(@splat(0));
+
 /// Read PCR value
 pub fn readPcr(allocator: std.mem.Allocator, index: PcrIndex) !PcrValue {
     _ = allocator;
@@ -126,19 +130,15 @@ pub fn readPcr(allocator: std.mem.Allocator, index: PcrIndex) !PcrValue {
         return error.InvalidPcrIndex;
     }
 
-    // In production, would communicate with TPM device
-    // For now, return simulated value
+    pcr_mutex.lock();
+    defer pcr_mutex.unlock();
+
     var pcr = PcrValue.init(index, .sha256);
-
-    // Generate deterministic "PCR value" based on index
-    for (pcr.value[0..pcr.value_len], 0..) |*byte, i| {
-        byte.* = @truncate((index *% 17 +% @as(u8, @truncate(i))) *% 0x9e);
-    }
-
+    @memcpy(pcr.value[0..32], &pcr_state[index]);
     return pcr;
 }
 
-/// Extend PCR with measurement
+/// Extend PCR with measurement: PCR_new = SHA256(PCR_old || SHA256(measurement))
 pub fn extendPcr(
     allocator: std.mem.Allocator,
     index: PcrIndex,
@@ -150,9 +150,16 @@ pub fn extendPcr(
         return error.InvalidPcrIndex;
     }
 
-    // In production, would send TPM2_PCR_Extend command
-    // PCR_new = Hash(PCR_old || measurement)
-    _ = measurement;
+    var measurement_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(measurement, &measurement_digest, .{});
+
+    pcr_mutex.lock();
+    defer pcr_mutex.unlock();
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update(&pcr_state[index]);
+    hasher.update(&measurement_digest);
+    hasher.final(&pcr_state[index]);
 }
 
 /// Reset PCR (only allowed for debug PCRs 16-23)
@@ -167,7 +174,10 @@ pub fn resetPcr(allocator: std.mem.Allocator, index: PcrIndex) !void {
         return error.InvalidPcrIndex;
     }
 
-    // In production, would send TPM2_PCR_Reset command
+    pcr_mutex.lock();
+    defer pcr_mutex.unlock();
+
+    @memset(&pcr_state[index], 0);
 }
 
 /// PCR selection (bitmask of PCRs)
@@ -205,6 +215,7 @@ pub const PcrSelection = struct {
 
     pub fn getSelectedIndices(self: *const PcrSelection, allocator: std.mem.Allocator) ![]PcrIndex {
         var indices = std.ArrayList(PcrIndex).empty;
+        errdefer indices.deinit(allocator);
 
         var i: PcrIndex = 0;
         while (i < 24) : (i += 1) {

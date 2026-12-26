@@ -147,14 +147,16 @@ pub fn captureProcess(allocator: std.mem.Allocator, pid: u32, config: coredump.D
     // For demonstration, create dummy regions
 
     if (config.encrypt_stack) {
-        const stack = try MemoryRegion.init(allocator, .stack, 0x7fff_0000, 0x7fff_1000, 0x6);
+        var stack = try MemoryRegion.init(allocator, .stack, 0x7fff_0000, 0x7fff_1000, 0x6);
+        errdefer stack.deinit();
         // Fill with dummy data
         @memset(stack.data, 0xAA);
         try snapshot.addRegion(stack);
     }
 
     if (config.encrypt_heap) {
-        const heap = try MemoryRegion.init(allocator, .heap, 0x0000_1000, 0x0000_2000, 0x6);
+        var heap = try MemoryRegion.init(allocator, .heap, 0x0000_1000, 0x0000_2000, 0x6);
+        errdefer heap.deinit();
         @memset(heap.data, 0xBB);
         try snapshot.addRegion(heap);
     }
@@ -186,19 +188,34 @@ pub fn filterSensitiveRegions(snapshot: *ProcessSnapshot, config: coredump.DumpC
     }
 }
 
+fn isCoredumpDelimiter(ch: u8) bool {
+    return ch == 0 or ch == '\n' or ch == '\r' or ch == ' ' or ch == '\t' or
+        ch == ';' or ch == '&' or ch == '"' or ch == '\'';
+}
+
 fn redactSensitivePatterns(data: []u8) void {
-    // Look for patterns like environment variables, API keys, etc.
+    const prefixes = [_][]const u8{
+        "PASSWORD=",
+        "API_KEY=",
+        "SECRET=",
+        "TOKEN=",
+        "KEY=",
+    };
+
     var i: usize = 0;
     while (i < data.len) : (i += 1) {
-        // Redact anything that looks like "TOKEN=", "KEY=", etc.
-        if (i + 6 < data.len) {
-            if ((data[i] == 'T' or data[i] == 'K') and
-                (i + 5 < data.len and data[i + 5] == '='))
-            {
-                // Redact next 32 bytes
-                const end = @min(i + 6 + 32, data.len);
-                @memset(data[i + 6 .. end], 0);
+        var matched_len: usize = 0;
+        for (prefixes) |prefix| {
+            if (i + prefix.len <= data.len and std.ascii.eqlIgnoreCase(data[i..][0..prefix.len], prefix)) {
+                matched_len = prefix.len;
+                break;
             }
+        }
+        if (matched_len > 0) {
+            var val_end = i + matched_len;
+            while (val_end < data.len and !isCoredumpDelimiter(data[val_end])) : (val_end += 1) {}
+            @memset(data[i + matched_len .. val_end], 0);
+            i = if (val_end > 0) val_end - 1 else i;
         }
     }
 }

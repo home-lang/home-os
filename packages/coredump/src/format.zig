@@ -29,19 +29,33 @@ pub fn dumpExtension(encrypted: bool) []const u8 {
     return if (encrypted) ".ecore" else ".core";
 }
 
-/// Generate dump filename
+/// Generate dump filename with sanitized process name (no path separators or traversal)
 pub fn generateDumpFilename(
     allocator: std.mem.Allocator,
     metadata: *const coredump.DumpMetadata,
     encrypted: bool,
 ) ![]u8 {
     const ext = dumpExtension(encrypted);
+    const raw_name = metadata.getProcessName();
+
+    var safe_buf: [64]u8 = undefined;
+    const copy_len = @min(raw_name.len, safe_buf.len);
+    var out_len: usize = 0;
+    for (raw_name[0..copy_len]) |ch| {
+        const is_safe = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '_' or ch == '-';
+        safe_buf[out_len] = if (is_safe) ch else '_';
+        out_len += 1;
+    }
+    const safe_name: []const u8 = if (out_len > 0) safe_buf[0..out_len] else "unknown";
 
     return try std.fmt.allocPrint(
         allocator,
         "core.{s}.{d}.{d}{s}",
         .{
-            metadata.getProcessName(),
+            safe_name,
             metadata.pid,
             metadata.timestamp,
             ext,
@@ -127,6 +141,7 @@ pub fn scanDumpDirectory(
             std.mem.endsWith(u8, entry.name, ".ecore"))
         {
             const path = try std.fs.path.join(allocator, &[_][]const u8{ dir_path, entry.name });
+            errdefer allocator.free(path);
             try dumps.append(allocator, path);
         }
     }
@@ -134,17 +149,41 @@ pub fn scanDumpDirectory(
     return dumps;
 }
 
-/// Verify dump integrity
+/// Verify full dump header structure, version, algorithm, metadata, and exact payload length
 pub fn verifyDumpIntegrity(path: []const u8) !bool {
     const io = compat.io();
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
-    // Read magic
-    var magic: [8]u8 = undefined;
-    if (try file.readPositionalAll(io, &magic, 0) != magic.len) return false;
+    const HEADER_LEN: usize = 8 + 2 + 1 + 16 + 12 + 16 + coredump.DumpMetadata.WIRE_SIZE + 8;
+    const stat = try file.stat(io);
+    if (stat.size < HEADER_LEN) return false;
 
-    return std.mem.eql(u8, &magic, "HOMECORE");
+    var header: [HEADER_LEN]u8 = undefined;
+    if (try file.readPositionalAll(io, &header, 0) != HEADER_LEN) return false;
+
+    if (!std.mem.eql(u8, header[0..8], "HOMECORE")) return false;
+
+    const version = std.mem.readInt(u16, header[8..10], .little);
+    if (version != 1) return false;
+
+    // Validate algorithm enum byte
+    _ = std.meta.intToEnum(coredump.Algorithm, header[10]) catch return false;
+
+    // Validate auth_tag is non-zero (at offset 8+2+1+16+12 = 39..55)
+    var tag_nonzero = false;
+    for (header[39..55]) |b| {
+        if (b != 0) {
+            tag_nonzero = true;
+            break;
+        }
+    }
+    if (!tag_nonzero) return false;
+
+    const data_len_offset = HEADER_LEN - 8;
+    const data_len = std.mem.readInt(u64, header[data_len_offset..HEADER_LEN], .little);
+    const expected_size = std.math.add(u64, HEADER_LEN, data_len) catch return false;
+    return stat.size == expected_size;
 }
 
 /// Get dump size
@@ -191,7 +230,15 @@ test "scan and inspect dump files" {
     const io = compat.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "one.ecore", .data = "HOMECOREpayload" });
+    const HEADER_LEN: usize = 8 + 2 + 1 + 16 + 12 + 16 + coredump.DumpMetadata.WIRE_SIZE + 8;
+    var valid_dump: [HEADER_LEN + 7]u8 = @splat(0);
+    @memcpy(valid_dump[0..8], "HOMECORE");
+    std.mem.writeInt(u16, valid_dump[8..10], 1, .little);
+    valid_dump[10] = @intFromEnum(coredump.Algorithm.aes_256_gcm);
+    valid_dump[39] = 0xAA; // non-zero auth_tag
+    std.mem.writeInt(u64, valid_dump[HEADER_LEN - 8 .. HEADER_LEN], 7, .little);
+    @memcpy(valid_dump[HEADER_LEN..], "payload");
+    try tmp.dir.writeFile(io, .{ .sub_path = "one.ecore", .data = &valid_dump });
     try tmp.dir.writeFile(io, .{ .sub_path = "ignore.txt", .data = "not a dump" });
 
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -204,5 +251,5 @@ test "scan and inspect dump files" {
     }
     try testing.expectEqual(@as(usize, 1), dumps.items.len);
     try testing.expect(try verifyDumpIntegrity(dumps.items[0]));
-    try testing.expectEqual(@as(usize, 15), try getDumpSize(dumps.items[0]));
+    try testing.expectEqual(@as(usize, HEADER_LEN + 7), try getDumpSize(dumps.items[0]));
 }

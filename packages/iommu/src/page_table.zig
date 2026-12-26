@@ -256,8 +256,12 @@ pub const AddressTranslation = struct {
     }
 
     pub fn alignUp(addr: u64, level: PageLevel) u64 {
-        const page_size = pageSizeForLevel(level);
-        return (addr + page_size - 1) & ~(page_size - 1);
+        const page_size: u64 = @intCast(pageSizeForLevel(level));
+        const mask = page_size - 1;
+        if (addr > std.math.maxInt(u64) - mask) {
+            return std.math.maxInt(u64) & ~mask;
+        }
+        return (addr + mask) & ~mask;
     }
 };
 

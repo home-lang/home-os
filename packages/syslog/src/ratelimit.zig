@@ -55,6 +55,10 @@ pub const RateLimiter = struct {
     }
 
     fn refill(self: *RateLimiter) void {
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
         const now = compat.timestamp();
         const last = self.last_refill.load(.acquire);
         const elapsed = now - last;
@@ -65,12 +69,8 @@ pub const RateLimiter = struct {
         const new_tokens = std.math.mul(u32, elapsed_clamped, self.refill_rate) catch std.math.maxInt(u32);
         if (new_tokens == 0) return;
 
-        const io = compat.io();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-
         const current = self.tokens.load(.acquire);
-        const updated = @min(current + new_tokens, self.capacity);
+        const updated = @min(current +| new_tokens, self.capacity);
         self.tokens.store(updated, .release);
         self.last_refill.store(now, .release);
     }
@@ -112,13 +112,15 @@ pub const PerSourceLimiter = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const gop = try self.limiters.getOrPut(source);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, source);
-            gop.value_ptr.* = RateLimiter.init(self.default_capacity, self.default_rate);
+        if (self.limiters.getPtr(source)) |existing| {
+            return existing.tryAcquire();
         }
 
-        return gop.value_ptr.tryAcquire();
+        const owned_key = try self.allocator.dupe(u8, source);
+        errdefer self.allocator.free(owned_key);
+
+        try self.limiters.putNoClobber(owned_key, RateLimiter.init(self.default_capacity, self.default_rate));
+        return self.limiters.getPtr(owned_key).?.tryAcquire();
     }
 
     pub fn cleanup(self: *PerSourceLimiter) void {
@@ -126,14 +128,14 @@ pub const PerSourceLimiter = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        var to_remove = std.ArrayList([]const u8).init(self.allocator);
-        defer to_remove.deinit();
+        var to_remove = std.ArrayList([]const u8).empty;
+        defer to_remove.deinit(self.allocator);
 
         var iter = self.limiters.iterator();
         while (iter.next()) |entry| {
             // Remove limiters that are full (inactive)
             if (entry.value_ptr.getAvailableTokens() >= self.default_capacity) {
-                to_remove.append(entry.key_ptr.*) catch {};
+                to_remove.append(self.allocator, entry.key_ptr.*) catch {};
             }
         }
 

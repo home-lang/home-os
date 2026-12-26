@@ -20,21 +20,10 @@ pub const t = struct {
         try framework.addTest(name, func);
     }
 
-    pub fn expect(allocator: std.mem.Allocator, value: anytype, failures: *std.ArrayListUnmanaged(Failure)) ModernTest.Expect {
-        const T = @TypeOf(value);
-        const Result = struct { stored: i128, is_error: bool };
-        const result: Result = switch (@typeInfo(T)) {
-            .bool => .{ .stored = if (value) 1 else 0, .is_error = false },
-            .comptime_int => .{ .stored = @as(i128, value), .is_error = false },
-            .int => .{ .stored = @as(i128, @intCast(value)), .is_error = false },
-            .error_union => if (value) |_| .{ .stored = 0, .is_error = false } else |_| .{ .stored = 1, .is_error = true },
-            else => .{ .stored = 0, .is_error = false },
-        };
-        return ModernTest.Expect{
+    pub fn expect(allocator: std.mem.Allocator, value: anytype, failures: *std.ArrayListUnmanaged(Failure)) ModernTest.ExpectTyped(@TypeOf(value)) {
+        return .{
             .allocator = allocator,
-            .value = result.stored,
-            .value_is_bool = @typeInfo(T) == .bool,
-            .value_is_error = result.is_error,
+            .value = value,
             .failures = failures,
         };
     }
@@ -80,6 +69,131 @@ pub const ModernTest = struct {
     current_suite: []const u8,
     failures: std.ArrayListUnmanaged(Failure),
 
+    pub fn ExpectTyped(comptime T: type) type {
+        return struct {
+            const Self = @This();
+
+            allocator: std.mem.Allocator,
+            value: T,
+            failures: *std.ArrayListUnmanaged(Failure),
+
+            pub fn toBeError(self: *const Self) !void {
+                if (@typeInfo(T) != .error_union) {
+                    @compileError("toBeError requires an error union value");
+                }
+                if (self.value) |_| {
+                    try self.failures.append(self.allocator, .{
+                        .test_name = "assertion",
+                        .message = "expected an error",
+                    });
+                    return error.AssertionFailed;
+                } else |_| {}
+            }
+
+            pub fn toBe(self: *const Self, expected: anytype) !void {
+                const E = @TypeOf(expected);
+                const equal: bool = blk: {
+                    if (comptime isByteSliceLike(T) and isByteSliceLike(E)) {
+                        break :blk std.mem.eql(u8, asByteSlice(self.value), asByteSlice(expected));
+                    }
+                    if (comptime (@typeInfo(T) == .int or @typeInfo(T) == .comptime_int) and
+                        (@typeInfo(E) == .int or @typeInfo(E) == .comptime_int))
+                    {
+                        break :blk @as(i128, self.value) == @as(i128, expected);
+                    }
+                    if (comptime (@typeInfo(T) == .float or @typeInfo(T) == .comptime_float) and
+                        (@typeInfo(E) == .float or @typeInfo(E) == .comptime_float))
+                    {
+                        break :blk @as(f64, @floatCast(self.value)) == @as(f64, @floatCast(expected));
+                    }
+                    if (comptime T == E) {
+                        break :blk std.meta.eql(self.value, expected);
+                    }
+                    @compileError("incompatible types in expect().toBe(): " ++ @typeName(T) ++ " vs " ++ @typeName(E));
+                };
+                if (!equal) {
+                    try self.failures.append(self.allocator, .{
+                        .test_name = "assertion",
+                        .message = "expected values to be equal",
+                    });
+                    return error.AssertionFailed;
+                }
+            }
+
+            pub fn toEqual(self: *const Self, expected: anytype) !void {
+                return self.toBe(expected);
+            }
+
+            pub fn toBeGreaterThan(self: *const Self, expected: anytype) !void {
+                const E = @TypeOf(expected);
+                const greater: bool = blk: {
+                    if (comptime (@typeInfo(T) == .int or @typeInfo(T) == .comptime_int) and
+                        (@typeInfo(E) == .int or @typeInfo(E) == .comptime_int))
+                    {
+                        break :blk @as(i128, self.value) > @as(i128, expected);
+                    }
+                    if (comptime (@typeInfo(T) == .float or @typeInfo(T) == .comptime_float) and
+                        (@typeInfo(E) == .float or @typeInfo(E) == .comptime_float))
+                    {
+                        break :blk @as(f64, @floatCast(self.value)) > @as(f64, @floatCast(expected));
+                    }
+                    @compileError("toBeGreaterThan requires numeric types, got " ++ @typeName(T) ++ " and " ++ @typeName(E));
+                };
+                if (!greater) {
+                    try self.failures.append(self.allocator, .{
+                        .test_name = "assertion",
+                        .message = "expected value to be greater than",
+                    });
+                    return error.AssertionFailed;
+                }
+            }
+
+            pub fn toBeTruthy(self: *const Self) !void {
+                const truthy: bool = switch (@typeInfo(T)) {
+                    .bool => self.value,
+                    .int, .comptime_int => self.value != 0,
+                    .optional => self.value != null,
+                    else => @compileError("toBeTruthy does not support type " ++ @typeName(T)),
+                };
+                if (!truthy) {
+                    try self.failures.append(self.allocator, .{
+                        .test_name = "assertion",
+                        .message = "expected truthy value",
+                    });
+                    return error.AssertionFailed;
+                }
+            }
+
+            pub fn toBeFalsy(self: *const Self) !void {
+                const truthy: bool = switch (@typeInfo(T)) {
+                    .bool => self.value,
+                    .int, .comptime_int => self.value != 0,
+                    .optional => self.value != null,
+                    else => @compileError("toBeFalsy does not support type " ++ @typeName(T)),
+                };
+                if (truthy) {
+                    try self.failures.append(self.allocator, .{
+                        .test_name = "assertion",
+                        .message = "expected falsy value",
+                    });
+                    return error.AssertionFailed;
+                }
+            }
+
+            fn isByteSliceLike(comptime U: type) bool {
+                return switch (@typeInfo(U)) {
+                    .pointer => |p| (p.size == .slice and p.child == u8) or
+                        (p.size == .one and @typeInfo(p.child) == .array and @typeInfo(p.child).array.child == u8),
+                    else => false,
+                };
+            }
+
+            fn asByteSlice(v: anytype) []const u8 {
+                return v;
+            }
+        };
+    }
+
     pub const Expect = struct {
         allocator: std.mem.Allocator,
         value: i128,
@@ -103,7 +217,7 @@ pub const ModernTest = struct {
                 .bool => if (expected) 1 else 0,
                 .comptime_int => @as(i128, expected),
                 .int => @as(i128, @intCast(expected)),
-                else => 0,
+                else => @compileError("ModernTest.Expect.toBe only supports bool and integer types; use t.expect() for " ++ @typeName(T)),
             };
             if (self.value != expected_val) {
                 try self.failures.append(self.allocator, .{
@@ -120,7 +234,7 @@ pub const ModernTest = struct {
                 .bool => if (expected) 1 else 0,
                 .comptime_int => @as(i128, expected),
                 .int => @as(i128, @intCast(expected)),
-                else => 0,
+                else => @compileError("ModernTest.Expect.toBeGreaterThan only supports integer types; got " ++ @typeName(T)),
             };
             if (self.value <= expected_val) {
                 try self.failures.append(self.allocator, .{

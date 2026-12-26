@@ -41,7 +41,7 @@ pub const DRHD = struct {
 pub const DMAREngine = struct {
     drhd: DRHD,
     root_table: ?*RootTable,
-    enabled: bool,
+    enabled: std.atomic.Value(bool),
     allocator: std.mem.Allocator,
     mutex: std.Thread.Mutex,
 
@@ -49,7 +49,7 @@ pub const DMAREngine = struct {
         return .{
             .drhd = drhd,
             .root_table = null,
-            .enabled = false,
+            .enabled = std.atomic.Value(bool).init(false),
             .allocator = allocator,
             .mutex = std.Thread.Mutex{},
         };
@@ -69,18 +69,18 @@ pub const DMAREngine = struct {
         // 3. Enable translation via GCMD_REG
         // 4. Wait for status in GSTS_REG
 
-        self.enabled = true;
+        self.enabled.store(true, .release);
     }
 
     pub fn disable(self: *DMAREngine) void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        self.enabled = false;
+        self.enabled.store(false, .release);
     }
 
     pub fn isEnabled(self: *const DMAREngine) bool {
-        return self.enabled;
+        return self.enabled.load(.acquire);
     }
 
     pub fn setRootTable(self: *DMAREngine, root_table: *RootTable) void {
@@ -98,13 +98,21 @@ pub const RootTable = struct {
 
     pub fn init(allocator: std.mem.Allocator) !*RootTable {
         const table = try allocator.create(RootTable);
+        errdefer allocator.destroy(table);
         table.allocator = allocator;
 
-        // Initialize all entries
+        // Initialize all entries with rollback on partial OOM
+        var initialized: usize = 0;
+        errdefer {
+            for (table.entries[0..initialized]) |entry| {
+                allocator.destroy(entry);
+            }
+        }
         for (&table.entries) |*entry_ptr| {
             const entry = try allocator.create(RootEntry);
             entry.* = RootEntry.init();
             entry_ptr.* = entry;
+            initialized += 1;
         }
 
         return table;
@@ -151,12 +159,20 @@ pub const ContextTable = struct {
 
     pub fn init(allocator: std.mem.Allocator) !*ContextTable {
         const table = try allocator.create(ContextTable);
+        errdefer allocator.destroy(table);
         table.allocator = allocator;
 
+        var initialized: usize = 0;
+        errdefer {
+            for (table.entries[0..initialized]) |entry| {
+                allocator.destroy(entry);
+            }
+        }
         for (&table.entries) |*entry_ptr| {
             const entry = try allocator.create(ContextEntry);
             entry.* = ContextEntry.init();
             entry_ptr.* = entry;
+            initialized += 1;
         }
 
         return table;

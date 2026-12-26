@@ -1,6 +1,7 @@
 // Home OS Kernel - TPM (Trusted Platform Module) Support
 // Hardware-backed secure storage and attestation
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
@@ -52,31 +53,41 @@ pub const Pcr = struct {
         };
     }
 
-    /// Extend PCR (hash current value || new value)
+    /// Snapshot of a PCR value copied safely under lock
+    pub const ValueCopy = struct {
+        bytes: [64]u8,
+        len: usize,
+
+        pub fn slice(self: *const ValueCopy) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+
+    /// Extend PCR: PCR_new = Hash(PCR_old || Hash(data)) covering all bytes of data
     pub fn extend(self: *Pcr, data: []const u8) void {
         self.lock.acquire();
         defer self.lock.release();
 
-        // Simple hash extension (production would use real SHA-256)
-        var new_value: [64]u8 = undefined;
-
-        // Mix current value with data
-        for (&new_value, 0..) |*byte, i| {
-            const cur_byte = if (i < self.value_len) self.value[i] else 0;
-            const data_byte = if (i < data.len) data[i] else 0;
-            byte.* = cur_byte ^ data_byte;
+        if (self.value_len == 20) {
+            var data_digest: [20]u8 = undefined;
+            std.crypto.hash.Sha1.hash(data, &data_digest, .{});
+            var hasher = std.crypto.hash.Sha1.init(.{});
+            hasher.update(self.value[0..20]);
+            hasher.update(&data_digest);
+            var out: [20]u8 = undefined;
+            hasher.final(&out);
+            @memcpy(self.value[0..20], &out);
+        } else {
+            var data_digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(data, &data_digest, .{});
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            hasher.update(self.value[0..self.value_len]);
+            hasher.update(&data_digest);
+            var out: [32]u8 = undefined;
+            hasher.final(&out);
+            const copy_len = @min(self.value_len, out.len);
+            @memcpy(self.value[0..copy_len], out[0..copy_len]);
         }
-
-        // Simple "hash" mixing
-        var state: u64 = 0x9e3779b97f4a7c15;
-        for (new_value[0..self.value_len]) |*byte| {
-            state ^= byte.*;
-            state = state *% 0x9e3779b97f4a7c15;
-            state ^= state >> 32;
-            byte.* = @truncate(state & 0xFF);
-        }
-
-        @memcpy(self.value[0..self.value_len], new_value[0..self.value_len]);
 
         _ = self.extend_count.fetchAdd(1, .Release);
     }
@@ -98,7 +109,20 @@ pub const Pcr = struct {
         audit.logSecurityViolation("PCR reset");
     }
 
-    /// Get current value
+    /// Return a lock-protected value copy of this PCR (no aliasing data race)
+    pub fn copyValue(self: *Pcr) ValueCopy {
+        self.lock.acquire();
+        defer self.lock.release();
+
+        var copy = ValueCopy{
+            .bytes = @as([64]u8, @splat(0)),
+            .len = self.value_len,
+        };
+        @memcpy(copy.bytes[0..self.value_len], self.value[0..self.value_len]);
+        return copy;
+    }
+
+    /// Get current value (caller must hold self.lock)
     pub fn getValue(self: *const Pcr) []const u8 {
         return self.value[0..self.value_len];
     }
@@ -169,8 +193,8 @@ pub const TpmDevice = struct {
         audit.logSecurityViolation("TPM initialized");
     }
 
-    /// Read PCR
-    pub fn readPcr(self: *TpmDevice, index: u8) ![]const u8 {
+    /// Read PCR safely by returning a lock-protected value copy (no unlocked aliasing slice)
+    pub fn readPcr(self: *TpmDevice, index: u8) !Pcr.ValueCopy {
         if (!self.initialized.load(.Acquire)) {
             return error.NotInitialized;
         }
@@ -182,7 +206,7 @@ pub const TpmDevice = struct {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        return self.pcrs[index].getValue();
+        return self.pcrs[index].copyValue();
     }
 
     /// Extend PCR
@@ -237,10 +261,11 @@ pub const TpmDevice = struct {
         @memcpy(quote.nonce[0..nonce_len], nonce[0..nonce_len]);
         quote.nonce_len = nonce_len;
 
-        // Copy selected PCRs
+        // Copy selected PCRs under per-PCR lock
         for (pcr_selection) |pcr_idx| {
             if (pcr_idx < PCR_COUNT and quote.pcr_count < 24) {
-                const pcr_value = self.pcrs[pcr_idx].getValue();
+                const pcr_copy = self.pcrs[pcr_idx].copyValue();
+                const pcr_value = pcr_copy.slice();
                 @memcpy(quote.pcr_values[quote.pcr_count][0..pcr_value.len], pcr_value);
                 quote.pcr_indices[quote.pcr_count] = pcr_idx;
                 quote.pcr_count += 1;
@@ -377,7 +402,8 @@ pub const TpmSealing = struct {
         // Record current PCR values
         for (pcr_indices) |pcr_idx| {
             if (pcr_idx < PCR_COUNT and sealed.pcr_count < 24) {
-                const pcr_value = try self.device.readPcr(pcr_idx);
+                const pcr_copy = try self.device.readPcr(pcr_idx);
+                const pcr_value = pcr_copy.slice();
                 @memcpy(sealed.expected_pcr_values[sealed.pcr_count][0..pcr_value.len], pcr_value);
                 sealed.pcr_selection[sealed.pcr_count] = pcr_idx;
                 sealed.pcr_count += 1;
@@ -408,7 +434,8 @@ pub const TpmSealing = struct {
         var i: usize = 0;
         while (i < sealed.pcr_count) : (i += 1) {
             const pcr_idx = sealed.pcr_selection[i];
-            const current_pcr = try self.device.readPcr(pcr_idx);
+            const current_copy = try self.device.readPcr(pcr_idx);
+            const current_pcr = current_copy.slice();
 
             if (!Basics.mem.eql(u8, current_pcr, sealed.expected_pcr_values[i][0..current_pcr.len])) {
                 audit.logSecurityViolation("TPM unseal failed - PCR mismatch");
@@ -421,7 +448,8 @@ pub const TpmSealing = struct {
 
         // XOR with first PCR to decrypt
         if (sealed.pcr_count > 0) {
-            const pcr_value = try self.device.readPcr(sealed.pcr_selection[0]);
+            const pcr_copy = try self.device.readPcr(sealed.pcr_selection[0]);
+            const pcr_value = pcr_copy.slice();
             for (output[0..sealed.data_len], 0..) |*byte, j| {
                 byte.* ^= pcr_value[j % pcr_value.len];
             }
@@ -490,7 +518,7 @@ test "tpm extend pcr" {
     try tpm.extendPcr(0, "test_measurement");
 
     const pcr_value = try tpm.readPcr(0);
-    try Basics.testing.expect(pcr_value.len == 32);
+    try Basics.testing.expect(pcr_value.slice().len == 32);
 }
 
 test "tpm random bytes" {

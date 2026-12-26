@@ -100,11 +100,16 @@ pub const DMAAddress = struct {
     }
 
     pub fn isAligned(self: DMAAddress, alignment: u64) bool {
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return false;
         return (self.addr & (alignment - 1)) == 0;
     }
 
     pub fn add(self: DMAAddress, offset: u64) DMAAddress {
-        return .{ .addr = self.addr + offset };
+        return .{ .addr = self.addr +| offset };
+    }
+
+    pub fn checkedAdd(self: DMAAddress, offset: u64) !DMAAddress {
+        return .{ .addr = try std.math.add(u64, self.addr, offset) };
     }
 };
 
@@ -175,8 +180,9 @@ pub const Fault = struct {
         fault.timestamp = std.time.timestamp();
 
         @memset(&fault.reason, 0);
-        @memcpy(fault.reason[0..reason.len], reason);
-        fault.reason_len = reason.len;
+        const copy_len = @min(reason.len, fault.reason.len);
+        @memcpy(fault.reason[0..copy_len], reason[0..copy_len]);
+        fault.reason_len = copy_len;
 
         return fault;
     }
