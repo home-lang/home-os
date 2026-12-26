@@ -33,6 +33,7 @@ interface AuditReport {
   readonly verifyFloor: number;
   readonly verifyAllFloor: number;
   readonly kernelCleanFloor: number;
+  readonly kernelCodegenFloor: number;
   readonly issues: readonly AuditIssue[];
 }
 
@@ -144,6 +145,8 @@ export function runAudit(repoRoot: string): AuditReport {
       "gate:verify-all",
       "gate:mvk",
       "gate:mvk-arm64",
+      "gate:mvk-links",
+      "gate:kernel-codegen",
       "gate:stubs",
       "gate:pi-serial",
       "audit",
@@ -378,6 +381,9 @@ export function runAudit(repoRoot: string): AuditReport {
     "scripts/check-tools.sh",
     "scripts/verify-kernel.sh",
     "scripts/check-kernel-corpus.sh",
+    "scripts/check-kernel-codegen.sh",
+    "scripts/mvk-compiles.sh",
+    "scripts/mvk-links.sh",
   ]) {
     const fullGate = path.join(repoRoot, gateScript);
     if (!fs.existsSync(fullGate)) {
@@ -393,6 +399,7 @@ export function runAudit(repoRoot: string): AuditReport {
   const typecheckFloor = readFloor(path.join(repoRoot, "scripts", "typecheck-floor.txt"), issues);
   const verifyFloor = readFloor(path.join(repoRoot, "scripts", "verify-floor.txt"), issues);
   const kernelCleanFloor = readFloor(path.join(repoRoot, "scripts", "kernel-clean-floor.txt"), issues);
+  const kernelCodegenFloor = readFloor(path.join(repoRoot, "scripts", "kernel-codegen-floor.txt"), issues);
 
   if (mvkFloor <= 0 || mvkFloor > appendixA.length) {
     issues.push({ code: "FLOOR_BOUNDS", message: `mvkFloor (${mvkFloor}) out of range 1..${appendixA.length}` });
@@ -427,6 +434,12 @@ export function runAudit(repoRoot: string): AuditReport {
       message: `kernelCleanFloor (${kernelCleanFloor}) out of range 1..${kernelHomePaths.length}`,
     });
   }
+  if (kernelCodegenFloor < 1 || kernelCodegenFloor > kernelHomePaths.length) {
+    issues.push({
+      code: "FLOOR_BOUNDS",
+      message: `kernelCodegenFloor (${kernelCodegenFloor}) out of range 1..${kernelHomePaths.length}`,
+    });
+  }
 
   const kernelHomeFiles = kernelHomePaths.length;
   const userlandHomeFiles = userlandHomePaths.length;
@@ -452,6 +465,7 @@ export function runAudit(repoRoot: string): AuditReport {
     verifyFloor,
     verifyAllFloor,
     kernelCleanFloor,
+    kernelCodegenFloor,
     issues,
   };
 }
