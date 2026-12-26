@@ -161,6 +161,7 @@ def genkey(dirpath):
     os.makedirs(dirpath, exist_ok=True)
     key_path = os.path.join(dirpath, "signing.key")
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump({"alg": "ed25519", "seed": seed.hex(), "pub": pub.hex()}, f)
     with open(os.path.join(dirpath, "signing.pub"), "w") as f:
@@ -195,12 +196,18 @@ def build(keydir, out, members):
     if key.get("alg") != "ed25519":
         raise SystemExit("signing.key must be an Ed25519 key (regenerate with --genkey)")
     seed = bytes.fromhex(key["seed"])
+    if len(seed) != ED25519_KEY_BYTES:
+        raise SystemExit(f"invalid Ed25519 signing key seed length: {len(seed)}")
     entries = b""
+    seen_names = set()
     for spec in members:
         name, _, path = spec.partition("=")
         if not path:
             raise SystemExit(f"expected NAME=PATH, got {spec!r}")
         nb = validate_member_name(name)
+        if name in seen_names:
+            raise SystemExit(f"duplicate member name: {name!r}")
+        seen_names.add(name)
         with open(path, "rb") as f:
             data = f.read()
         entries += struct.pack("<I", len(nb)) + pad4(nb)
@@ -251,11 +258,12 @@ def verify(keydir, pkg_path):
     sig_len = struct.unpack_from("<I", blob, body_len)[0]
     if sig_len != ED25519_SIG_BYTES:
         raise SystemExit(f"FAIL: expected {ED25519_SIG_BYTES}-byte Ed25519 signature, got {sig_len}")
-    if body_len + 4 + sig_len > len(blob):
-        raise SystemExit("FAIL: truncated inside signature")
+    if body_len + 4 + sig_len != len(blob):
+        raise SystemExit("FAIL: truncated signature or trailing unauthenticated bytes")
 
     # Validate every member entry before trusting the payload
     at = 16
+    seen_names = set()
     for _ in range(count):
         if body_len - at < 4:
             raise SystemExit("FAIL: truncated member name length")
@@ -264,8 +272,16 @@ def verify(keydir, pkg_path):
         npad = (nlen + 3) & ~3
         if nlen == 0 or npad > body_len - at:
             raise SystemExit("FAIL: invalid member name length")
-        name = blob[at:at + nlen].decode("ascii", errors="strict")
+        try:
+            name = blob[at:at + nlen].decode("ascii", errors="strict")
+        except UnicodeDecodeError:
+            raise SystemExit("FAIL: non-ASCII bytes in member name")
+        if blob[at + nlen:at + npad] != b"\x00" * (npad - nlen):
+            raise SystemExit("FAIL: non-zero padding bytes after member name")
         validate_member_name(name)
+        if name in seen_names:
+            raise SystemExit(f"FAIL: duplicate member name: {name!r}")
+        seen_names.add(name)
         at += npad
         if body_len - at < 4:
             raise SystemExit("FAIL: truncated member data length")
@@ -274,7 +290,12 @@ def verify(keydir, pkg_path):
         dpad = (dlen + 3) & ~3
         if dlen > body_len - at or dpad > body_len - at:
             raise SystemExit("FAIL: invalid member data length")
+        if blob[at + dlen:at + dpad] != b"\x00" * (dpad - dlen):
+            raise SystemExit("FAIL: non-zero padding bytes after member data")
         at += dpad
+
+    if at != body_len:
+        raise SystemExit(f"FAIL: trailing bytes inside payload ({body_len - at} unused bytes)")
 
     body = blob[:body_len]
     sig = blob[body_len + 4:body_len + 4 + sig_len]

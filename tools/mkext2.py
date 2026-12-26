@@ -131,8 +131,14 @@ def build(path, size_mb, files):
     used_blocks = list(range(0, first_data))
 
     root_entries = [(ROOT_INO, '.', FT_DIR), (ROOT_INO, '..', FT_DIR)]
+    seen_names = set()
 
     for name, content in files:
+        if not name or name in ('.', '..') or '/' in name or '\x00' in name:
+            raise SystemExit(f'unsafe filename: {name!r}')
+        if name in seen_names:
+            raise SystemExit(f'duplicate filename: {name!r}')
+        seen_names.add(name)
         if next_ino > inodes_per_group:
             raise SystemExit(f'too many files: exceeds {inodes_per_group} inodes')
         payload = content.encode() if isinstance(content, str) else content
@@ -208,6 +214,10 @@ def check(path, expect):
         data = f.read()
     problems = []
 
+    if len(data) < 3 * BLOCK_SIZE:
+        print(f'FAIL: image too small ({len(data)} bytes, minimum {3 * BLOCK_SIZE})')
+        return 1
+
     magic = struct.unpack_from('<H', data, 1024 + 56)[0]
     if magic != EXT2_MAGIC:
         print(f'FAIL: bad magic 0x{magic:04X}')
@@ -225,13 +235,26 @@ def check(path, expect):
         problems.append(f'inode size {inode_size}, expected {INODE_SIZE}')
     if state != 1:
         problems.append(f'filesystem not marked clean (state={state})')
-    if blocks * BLOCK_SIZE > len(data):
-        problems.append(f'superblock claims {blocks} blocks, image holds '
-                        f'{len(data) // BLOCK_SIZE}')
+    if blocks < 4 or blocks * BLOCK_SIZE > len(data):
+        print(f'FAIL: superblock claims {blocks} blocks, image holds {len(data) // BLOCK_SIZE}')
+        return 1
+    if first_data >= blocks:
+        print(f'FAIL: invalid first_data_block {first_data} for {blocks}-block image')
+        return 1
+    if inodes < ROOT_INO or inodes > BLOCK_SIZE * 8:
+        print(f'FAIL: invalid inode count {inodes}')
+        return 1
 
     bb, ib, it = struct.unpack_from('<III', data, 2 * BLOCK_SIZE)
     gd_free_blocks, gd_free_inodes, used_dirs = \
         struct.unpack_from('<HHH', data, 2 * BLOCK_SIZE + 12)
+
+    if bb >= blocks or ib >= blocks or it >= blocks:
+        print(f'FAIL: group descriptor block indices out of range (bb={bb}, ib={ib}, it={it}, blocks={blocks})')
+        return 1
+    if it * BLOCK_SIZE + inodes * INODE_SIZE > len(data):
+        print(f'FAIL: inode table at block {it} for {inodes} inodes exceeds image size')
+        return 1
 
     if gd_free_blocks != free_blocks:
         problems.append(f'free block count: superblock {free_blocks}, '
@@ -247,13 +270,17 @@ def check(path, expect):
     bitmap = data[bb * BLOCK_SIZE:(bb + 1) * BLOCK_SIZE]
 
     def bit(i):
+        if i < 0 or i >= BLOCK_SIZE * 8:
+            return 0
         return (bitmap[i // 8] >> (i % 8)) & 1
 
     root = read_inode(data, it, ROOT_INO)
     root_block = struct.unpack_from('<I', root, 40)[0]
-    if root_block == 0:
-        print('FAIL: root inode has no data block')
+    if root_block < first_data or root_block >= blocks:
+        print(f'FAIL: root inode data block {root_block} out of range')
         return 1
+    if not bit(root_block - first_data):
+        problems.append(f'root directory block {root_block} is not marked used in block bitmap')
 
     entries = {}
     off = root_block * BLOCK_SIZE
@@ -345,15 +372,44 @@ def check(path, expect):
         if name not in entries:
             problems.append(f'{name}: not present in the root directory')
             continue
-        raw = read_inode(data, it, entries[name])
+        eino = entries[name]
+        if eino < 1 or eino > inodes:
+            problems.append(f'{name}: inode {eino} out of range')
+            continue
+        raw = read_inode(data, it, eino)
         size = struct.unpack_from('<I', raw, 4)[0]
-        got = b''
-        for i in range(12):
+        needed_blocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
+        chunks = []
+        # Read 12 direct blocks (treating b == 0 as sparse zero blocks)
+        for i in range(min(12, needed_blocks)):
             b = struct.unpack_from('<I', raw, 40 + i * 4)[0]
             if b == 0:
+                chunks.append(b'\x00' * BLOCK_SIZE)
+            elif b < first_data or b >= blocks:
+                problems.append(f'{name}: direct block {b} out of range')
                 break
-            got += data[b * BLOCK_SIZE:(b + 1) * BLOCK_SIZE]
-        got = got[:size].decode('latin1')
+            else:
+                chunks.append(data[b * BLOCK_SIZE:(b + 1) * BLOCK_SIZE])
+        # Read singly-indirect blocks if file spans beyond 12 direct blocks
+        if needed_blocks > 12:
+            ind_blk = struct.unpack_from('<I', raw, 40 + 12 * 4)[0]
+            if ind_blk == 0:
+                chunks.append(b'\x00' * ((needed_blocks - 12) * BLOCK_SIZE))
+            elif ind_blk < first_data or ind_blk >= blocks:
+                problems.append(f'{name}: indirect block {ind_blk} out of range')
+            else:
+                ind_off = ind_blk * BLOCK_SIZE
+                max_ind = min(needed_blocks - 12, BLOCK_SIZE // 4)
+                for idx in range(max_ind):
+                    bp = struct.unpack_from('<I', data, ind_off + idx * 4)[0]
+                    if bp == 0:
+                        chunks.append(b'\x00' * BLOCK_SIZE)
+                    elif bp < first_data or bp >= blocks:
+                        problems.append(f'{name}: indirect block entry {bp} out of range')
+                        break
+                    else:
+                        chunks.append(data[bp * BLOCK_SIZE:(bp + 1) * BLOCK_SIZE])
+        got = b''.join(chunks)[:size].decode('latin1')
         if got != want:
             problems.append(f'{name}: content is {got!r}, expected {want!r}')
 

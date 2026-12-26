@@ -43,6 +43,16 @@ function walkHomeFiles(dir: string, suffix: string): string[] {
   }
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
+    if (
+      entry.name === ".git" ||
+      entry.name === "node_modules" ||
+      entry.name === "build" ||
+      entry.name === "zig-cache" ||
+      entry.name === ".zig-cache" ||
+      entry.name === "zig-out"
+    ) {
+      continue;
+    }
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       for (const child of walkHomeFiles(full, suffix)) {
@@ -62,16 +72,16 @@ function readFloor(filePath: string, issues: AuditIssue[]): number {
   }
   const lines = fs.readFileSync(filePath, "utf8").split("\n");
   for (const raw of lines) {
-    const line = raw.trim();
-    if (line.length === 0 || line.startsWith("#")) {
+    const hashIdx = raw.indexOf("#");
+    const line = (hashIdx >= 0 ? raw.slice(0, hashIdx) : raw).trim();
+    if (line.length === 0) {
       continue;
     }
-    const parsed = Number.parseInt(line, 10);
-    if (Number.isNaN(parsed)) {
+    if (!/^\d+$/.test(line)) {
       issues.push({ code: "FLOOR_INVALID", message: `Non-numeric floor in ${filePath}: ${line}` });
       return 0;
     }
-    return parsed;
+    return Number.parseInt(line, 10);
   }
   issues.push({ code: "FLOOR_EMPTY", message: `No floor value found in ${filePath}` });
   return 0;
@@ -195,13 +205,13 @@ export function runAudit(repoRoot: string): AuditReport {
     });
   }
 
-  // Forbid committed private signing keys anywhere under tools/ or kernel/
-  for (const keyDir of ["tools", "kernel", "scripts"]) {
-    const keyFiles = walkHomeFiles(path.join(repoRoot, keyDir), ".key");
+  // Forbid committed private keys (.key / .pem) anywhere in the repository
+  for (const ext of [".key", ".pem"]) {
+    const keyFiles = walkHomeFiles(repoRoot, ext);
     for (const kf of keyFiles) {
       issues.push({
         code: "COMMITTED_PRIVATE_KEY",
-        message: `Private signing key committed in repository: ${path.relative(repoRoot, kf)}`,
+        message: `Private signing key/certificate file committed in repository: ${path.relative(repoRoot, kf)}`,
       });
     }
   }
@@ -212,9 +222,10 @@ export function runAudit(repoRoot: string): AuditReport {
   const libcHomePaths = walkHomeFiles(path.join(repoRoot, "libs", "libc"), ".home");
   const installerHomePaths = walkHomeFiles(path.join(repoRoot, "installer"), ".home");
   const toolsHomePaths = walkHomeFiles(path.join(repoRoot, "tools"), ".home");
+  const staticChecksHomePaths = walkHomeFiles(path.join(repoRoot, "static-checks"), ".home");
 
   const allHomePaths: string[] = [];
-  for (const group of [kernelHomePaths, userlandHomePaths, appsHomePaths, libcHomePaths, installerHomePaths, toolsHomePaths]) {
+  for (const group of [kernelHomePaths, userlandHomePaths, appsHomePaths, libcHomePaths, installerHomePaths, toolsHomePaths, staticChecksHomePaths]) {
     for (const p of group) {
       allHomePaths.push(p);
     }
@@ -323,6 +334,12 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Legacy Rust '#[repr(...)]' attribute (use 'packed struct') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
+      if (!trimmed.startsWith("//") && /@intToPtr\s*\(/.test(codeOnly)) {
+        issues.push({
+          code: "LEGACY_INT_TO_PTR",
+          message: `Legacy '@intToPtr' builtin (use '@ptrFromInt') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
       const isLibcOrInstaller =
         kf.startsWith(path.join(repoRoot, "libs", "libc") + path.sep) ||
         kf.startsWith(path.join(repoRoot, "installer") + path.sep);
@@ -331,12 +348,6 @@ export function runAudit(repoRoot: string): AuditReport {
           issues.push({
             code: "LEGACY_C_VARARGS",
             message: `Legacy C variadic syntax (use typed VaList) in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
-          });
-        }
-        if (/@intToPtr\s*\(/.test(codeOnly)) {
-          issues.push({
-            code: "LEGACY_INT_TO_PTR",
-            message: `Legacy '@intToPtr' builtin (use '@ptrFromInt') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
           });
         }
       }
@@ -445,9 +456,12 @@ export function runAudit(repoRoot: string): AuditReport {
   };
 }
 
-const repoRoot = process.cwd();
-const report = runAudit(repoRoot);
-process.stdout.write(`${JSON.stringify(report, undefined, 2)}\n`);
-if (!report.ok) {
-  process.exit(1);
+const entryArg = process.argv[1];
+if (entryArg !== undefined && path.basename(entryArg) === "audit-homeos.ts") {
+  const repoRoot = process.cwd();
+  const report = runAudit(repoRoot);
+  process.stdout.write(`${JSON.stringify(report, undefined, 2)}\n`);
+  if (!report.ok) {
+    process.exit(1);
+  }
 }

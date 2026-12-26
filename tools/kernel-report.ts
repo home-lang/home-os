@@ -139,8 +139,11 @@ export function buildKernelReport(repoRoot: string): KernelReport {
   };
 }
 
-const report = buildKernelReport(process.cwd());
-process.stdout.write(`${JSON.stringify(report, undefined, 2)}\n`);
-if (!report.ok) {
-  process.exit(1);
+const entryArg = process.argv[1];
+if (entryArg !== undefined && path.basename(entryArg) === "kernel-report.ts") {
+  const report = buildKernelReport(process.cwd());
+  process.stdout.write(`${JSON.stringify(report, undefined, 2)}\n`);
+  if (!report.ok) {
+    process.exit(1);
+  }
 }
