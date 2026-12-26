@@ -51,6 +51,7 @@ add_finding() {
     MEDIUM)   icon="🟡" ;;
     LOW)      icon="🟢" ;;
     INFO)     icon="ℹ️" ;;
+    *)        icon="•" ;;
   esac
 
   echo "$icon **[$severity]** $title" >> "$REPORT_FILE"
@@ -63,7 +64,7 @@ add_finding() {
 echo "[1/10] Checking for unsafe code patterns..."
 add_section "Unsafe Code Analysis"
 
-UNSAFE_COUNT=$(grep -r "unsafe" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
+UNSAFE_COUNT=$({ grep -r "unsafe" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 
 if [ "$UNSAFE_COUNT" -gt 100 ]; then
   add_finding "HIGH" "Excessive Unsafe Code" \
@@ -81,8 +82,8 @@ echo "[2/10] Scanning for buffer overflow risks..."
 add_section "Buffer Overflow Analysis"
 
 # Check for unbounded string operations
-STRCPY_COUNT=$(grep -rE "(str_copy|strcpy|memcpy)\(" "$KERNEL_SRC" --include="*.home" | \
-  grep -v "// SAFETY:" | wc -l || echo 0)
+STRCPY_COUNT=$({ grep -rE "(str_copy|strcpy|memcpy)\(" "$KERNEL_SRC" --include="*.home" || true; } | \
+  { grep -v "// SAFETY:" || true; } | wc -l | tr -d ' ')
 
 if [ "$STRCPY_COUNT" -gt 0 ]; then
   add_finding "MEDIUM" "Unbounded String Operations" \
@@ -90,7 +91,7 @@ if [ "$STRCPY_COUNT" -gt 0 ]; then
 fi
 
 # Check for fixed-size arrays
-ARRAY_COUNT=$(grep -rE "\[[0-9]+\]u8" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
+ARRAY_COUNT=$({ grep -rE "\[[0-9]+\]u8" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 add_finding "INFO" "Fixed-Size Buffers" \
   "Found $ARRAY_COUNT fixed-size buffer declarations. Verify all have proper bounds checking."
 
@@ -99,8 +100,8 @@ echo "[3/10] Checking for integer overflow vulnerabilities..."
 add_section "Integer Overflow Analysis"
 
 # Check for unchecked arithmetic
-UNCHECKED_ARITH=$(grep -rE "(\+|\*|-) [0-9]+" "$KERNEL_SRC" --include="*.home" | \
-  grep -v "overflow_check" | wc -l || echo 0)
+UNCHECKED_ARITH=$({ grep -rE "(\+|\*|-) [0-9]+" "$KERNEL_SRC" --include="*.home" || true; } | \
+  { grep -v "overflow_check" || true; } | wc -l | tr -d ' ')
 
 if [ "$UNCHECKED_ARITH" -gt 500 ]; then
   add_finding "MEDIUM" "Unchecked Arithmetic Operations" \
@@ -125,8 +126,8 @@ add_finding "INFO" "Null Pointer Checking" \
 echo "[5/10] Checking for potential race conditions..."
 add_section "Race Condition Analysis"
 
-SHARED_STATE=$(grep -rE "(static|var) [a-zA-Z_]+:" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
-MUTEX_COUNT=$(grep -rE "(mutex|spinlock|atomic)" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
+SHARED_STATE=$({ grep -rE "(static|var) [a-zA-Z_]+:" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+MUTEX_COUNT=$({ grep -rE "(mutex|spinlock|atomic)" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 
 if [ "$SHARED_STATE" -gt "$MUTEX_COUNT" ]; then
   add_finding "MEDIUM" "Potentially Unprotected Shared State" \
@@ -141,8 +142,8 @@ echo "[6/10] Analyzing privilege escalation vectors..."
 add_section "Privilege Escalation Analysis"
 
 # Check for syscall validation
-SYSCALL_COUNT=$(grep -r "syscall_" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
-VALIDATION_COUNT=$(grep -rE "(validate|check|verify).*user" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
+SYSCALL_COUNT=$({ grep -r "syscall_" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+VALIDATION_COUNT=$({ grep -rE "(validate|check|verify).*user" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 
 if [ "$SYSCALL_COUNT" -gt 0 ] && [ "$VALIDATION_COUNT" -eq 0 ]; then
   add_finding "HIGH" "Missing Syscall Validation" \
@@ -157,7 +158,7 @@ echo "[7/10] Checking for information disclosure risks..."
 add_section "Information Disclosure Analysis"
 
 # Check for kernel pointers being exposed
-PRINT_PTR=$(grep -rE "(print|serial_write).*0x" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
+PRINT_PTR=$({ grep -rE "(print|serial_write).*0x" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 
 if [ "$PRINT_PTR" -gt 20 ]; then
   add_finding "MEDIUM" "Potential Kernel Pointer Leaks" \
@@ -171,7 +172,7 @@ fi
 echo "[8/10] Verifying stack protection..."
 add_section "Stack Protection Analysis"
 
-STACK_CANARY=$(grep -r "stack_canary\|stack_guard" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
+STACK_CANARY=$({ grep -r "stack_canary\|stack_guard" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 
 if [ "$STACK_CANARY" -eq 0 ]; then
   add_finding "HIGH" "Missing Stack Canaries" \
@@ -185,7 +186,7 @@ fi
 echo "[9/10] Checking address space randomization..."
 add_section "Address Space Randomization"
 
-KASLR=$(grep -r "kaslr\|randomize.*base" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
+KASLR=$({ grep -r "kaslr\|randomize.*base" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 
 if [ "$KASLR" -eq 0 ]; then
   add_finding "MEDIUM" "KASLR Not Implemented" \

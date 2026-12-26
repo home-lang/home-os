@@ -79,7 +79,10 @@ test_gpio_sysfs() {
         log_pass "GPIO sysfs available"
 
         # List exported GPIOs
-        local exported=$(ls /sys/class/gpio/ | grep -c gpio[0-9] || echo 0)
+        local exported=0 g
+        for g in /sys/class/gpio/gpio[0-9]*; do
+            [ -e "$g" ] && exported=$((exported + 1))
+        done
         log_info "Currently exported GPIOs: $exported"
 
         return 0
@@ -96,7 +99,8 @@ test_gpio_mem() {
         log_pass "GPIO memory device available"
 
         # Check permissions
-        local perms=$(stat -c %a /dev/gpiomem)
+        local perms
+        perms=$(stat -c %a /dev/gpiomem)
         log_info "Permissions: $perms"
 
         return 0
@@ -118,7 +122,8 @@ test_gpio_chip() {
 
         for chip in "${chips[@]}"; do
             if command -v gpioinfo &> /dev/null; then
-                local lines=$(gpioinfo "$chip" 2>/dev/null | wc -l)
+                local lines
+                lines=$(gpioinfo "$chip" 2>/dev/null | wc -l)
                 log_info "$chip: $lines GPIO lines"
             else
                 log_info "Found: $chip"
@@ -151,7 +156,8 @@ test_gpio_export() {
         # Set direction
         echo "out" > "/sys/class/gpio/gpio$gpio/direction" 2>/dev/null || true
 
-        local dir=$(cat "/sys/class/gpio/gpio$gpio/direction" 2>/dev/null)
+        local dir
+        dir=$(cat "/sys/class/gpio/gpio$gpio/direction" 2>/dev/null)
         log_info "GPIO$gpio direction: $dir"
 
         # Unexport
@@ -179,10 +185,12 @@ test_gpio_output() {
 
     # Toggle output
     echo 1 > "/sys/class/gpio/gpio$gpio/value" 2>/dev/null
-    local val1=$(cat "/sys/class/gpio/gpio$gpio/value" 2>/dev/null)
+    local val1
+    val1=$(cat "/sys/class/gpio/gpio$gpio/value" 2>/dev/null)
 
     echo 0 > "/sys/class/gpio/gpio$gpio/value" 2>/dev/null
-    local val2=$(cat "/sys/class/gpio/gpio$gpio/value" 2>/dev/null)
+    local val2
+    val2=$(cat "/sys/class/gpio/gpio$gpio/value" 2>/dev/null)
 
     # Cleanup
     echo $gpio > /sys/class/gpio/unexport 2>/dev/null || true
@@ -209,7 +217,8 @@ test_gpio_input() {
     }
 
     # Read input
-    local val=$(cat "/sys/class/gpio/gpio$gpio/value" 2>/dev/null)
+    local val
+    val=$(cat "/sys/class/gpio/gpio$gpio/value" 2>/dev/null)
     log_info "GPIO$gpio input value: $val"
 
     # Cleanup
@@ -245,7 +254,8 @@ test_gpio_loopback() {
     # Test high
     echo 1 > "/sys/class/gpio/gpio$TEST_PIN_OUT/value" 2>/dev/null
     sleep 0.01
-    local val=$(cat "/sys/class/gpio/gpio$TEST_PIN_IN/value" 2>/dev/null)
+    local val
+    val=$(cat "/sys/class/gpio/gpio$TEST_PIN_IN/value" 2>/dev/null)
     if [ "$val" != "1" ]; then
         log_fail "Loopback test: expected 1, got $val"
         errors=$((errors + 1))
@@ -277,12 +287,17 @@ test_gpio_pinctrl() {
     log_info "Checking GPIO pin controller..."
 
     if [ -d /sys/kernel/debug/pinctrl ]; then
-        local controllers=$(ls /sys/kernel/debug/pinctrl/ 2>/dev/null | head -5)
-        if [ -n "$controllers" ]; then
-            log_pass "Pin controllers found"
-            for ctrl in $controllers; do
-                log_info "  $ctrl"
-            done
+        local found=0 ctrl
+        for ctrl in /sys/kernel/debug/pinctrl/*; do
+            [ -e "$ctrl" ] || continue
+            if [ "$found" -eq 0 ]; then
+                log_pass "Pin controllers found"
+            fi
+            log_info "  $(basename "$ctrl")"
+            found=$((found + 1))
+            [ "$found" -ge 5 ] && break
+        done
+        if [ "$found" -gt 0 ]; then
             return 0
         fi
     fi
@@ -329,6 +344,7 @@ run_test() {
     local func="$2"
 
     echo ""
+    log_info "Running: $name"
     if $func; then
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else

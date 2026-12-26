@@ -65,14 +65,12 @@ if [ -t 1 ]; then
     C_GREEN='\033[0;32m'
     C_YELLOW='\033[1;33m'
     C_BLUE='\033[0;34m'
-    C_CYAN='\033[0;36m'
     C_RESET='\033[0m'
 else
     C_RED=''
     C_GREEN=''
     C_YELLOW=''
     C_BLUE=''
-    C_CYAN=''
     C_RESET=''
 fi
 
@@ -291,7 +289,7 @@ cmd_mvk() {
     cd "$KERNEL_DIR"
     "$ZIG" build-exe \
         src/boot.s \
-        build/mvk.s \
+        "$BUILD_DIR/mvk.s" \
         -target x86_64-freestanding \
         -O ReleaseSafe \
         -T linker.ld \
@@ -334,6 +332,7 @@ cmd_home() {
     require_home_compiler
     require_file "$KERNEL_DIR/src/kernel_simple.home"
     require_tool as
+    require_tool ld
     log_info "Using Home compiler: $HOME_COMPILER"
 
     mkdir -p "$BUILD_DIR" "$ISO_DIR/boot/grub"
@@ -341,6 +340,12 @@ cmd_home() {
     cd "$KERNEL_DIR"
     log_info "Step 1: Compiling kernel_simple.home to assembly..."
     "$HOME_COMPILER" build src/kernel_simple.home --kernel -o "$BUILD_DIR/kernel_main.s"
+    require_file "$BUILD_DIR/kernel_main.s"
+    if grep -qE '# (ERROR|unsupported)' "$BUILD_DIR/kernel_main.s"; then
+        log_error "Home compiler emitted unlowered markers in $BUILD_DIR/kernel_main.s:"
+        grep -m5 -E '# (ERROR|unsupported)' "$BUILD_DIR/kernel_main.s" >&2
+        exit 1
+    fi
 
     log_info "Step 2: Assembling boot.s..."
     as -o "$BUILD_DIR/boot.o" src/boot.s
@@ -482,7 +487,7 @@ cmd_standalone() {
     fi
     # Compile additional Appendix A modules alongside entry when present
     local extra_s=()
-    if [ "$kernel_entry" = "src/main.home" ] && [ -f "$REPO_ROOT/scripts/appendix-a-files.txt" ]; then
+    if [ "$kernel_entry" = "src/main.home" ]; then
         mkdir -p "$BUILD_DIR/mods"
         local mod mod_name mod_s
         while IFS= read -r mod; do
@@ -493,7 +498,7 @@ cmd_standalone() {
             mod_s="$BUILD_DIR/mods/${mod_name}.s"
             "$HOME_COMPILER" build "$REPO_ROOT/$mod" --kernel -o "$mod_s"
             extra_s+=("$mod_s")
-        done < "$REPO_ROOT/scripts/appendix-a-files.txt"
+        done < <(appendix_a_files "$REPO_ROOT")
     fi
 
     # shellcheck disable=SC2086
@@ -966,8 +971,6 @@ cmd_pi3_minimal() {
     local build_dir="$PROJECT_BUILD_DIR/pi3-minimal"
     local profile_file="$REPO_ROOT/kernel/profiles/pi3-minimal.config"
 
-    local image_size_mb=256
-    local image_name="home-os-pi3-minimal.img"
     local kernel_budget_mb=64
     local total_budget_mb=96
 
@@ -1005,7 +1008,8 @@ cmd_pi3_minimal() {
 
     log_info "[2/7] Calculating minimal module set..."
     local driver_count
-    driver_count=$(grep -c "^enable_.*= true" "$profile_file" 2>/dev/null || echo "0")
+    driver_count=$(grep -c "^enable_.*= true" "$profile_file" 2>/dev/null || true)
+    driver_count="${driver_count:-0}"
     echo "  Enabled drivers: $driver_count"
     echo "  Estimated kernel size: ~2MB (placeholder)"
 
@@ -1886,12 +1890,12 @@ cmd_unified() {
     unified_check_deps() {
         log_info "Checking build dependencies..."
         local missing=0
-        if ! command -v zig >/dev/null 2>&1; then
-            log_error "Zig compiler not found"
+        if ! resolve_zig "$REPO_ROOT" >/dev/null 2>&1; then
+            log_error "Zig compiler not found (set ZIG or install zig)"
             echo "  Install with: brew install zig (macOS) or apt install zig (Linux)"
             missing=1
         else
-            log_success "Zig compiler: $(zig version)"
+            log_success "Zig compiler: $("$ZIG" version)"
         fi
         if [ -f "$home_compiler" ]; then
             log_success "Home compiler: found at $home_compiler"
@@ -1909,6 +1913,9 @@ cmd_unified() {
                         echo "  Install with: brew install i686-elf-grub xorriso"
                     fi
                 fi
+                ;;
+            rpi5)
+                # rpi5 uses the Home compiler + Zig cross-assembler/linker directly (no GNU cross-GCC required)
                 ;;
             arm64|rpi*)
                 if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1 \
@@ -1985,8 +1992,8 @@ EOF
         if [ -n "$home_entry" ] && [ -f "$home_compiler" ]; then
             log_info "Compiling kernel with Home compiler (entry: $home_entry, opt: $opt_flag)..."
             HOME_COMPILER="$home_compiler" OPT_FLAG="$opt_flag" cmd_standalone
-            if [ -f "$KERNEL_DIR/build/home-kernel.elf" ]; then
-                cp "$KERNEL_DIR/build/home-kernel.elf" "$target_dir/"
+            if [ -f "$BUILD_DIR/home-kernel.elf" ]; then
+                cp "$BUILD_DIR/home-kernel.elf" "$target_dir/"
             fi
         elif [ -n "$home_entry" ]; then
             # No silent stub fallback (MASTER_PLAN Phase 0, stub register S1):
@@ -2105,9 +2112,9 @@ EOF
                 for p in "$profile_dir"/*.config; do
                     if [ -f "$p" ]; then
                         name=$(basename "$p" .config)
-                        desc=$(grep '^PROFILE_DESCRIPTION=' "$p" | head -1 | cut -d'"' -f2)
-                        tgt=$(grep '^TARGET_KERNEL_MB=' "$p" | head -1 | cut -d'=' -f2)
-                        printf "  %-18s %sMB kernel - %s\n" "$name" "$tgt" "$desc"
+                        desc=$({ grep '^PROFILE_DESCRIPTION=' "$p" || true; } | head -1 | cut -d'"' -f2)
+                        tgt=$({ grep '^TARGET_KERNEL_MB=' "$p" || true; } | head -1 | cut -d'=' -f2)
+                        printf "  %-18s %sMB kernel - %s\n" "$name" "${tgt:-?}" "${desc:-No description}"
                     fi
                 done
                 echo ""

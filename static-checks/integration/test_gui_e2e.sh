@@ -209,20 +209,25 @@ run_integration_checks() {
 
     # Count total integration points
     local total_exports=0
-    local total_imports=0
 
     # Check compositor exports
-    local compositor_exports=$(grep -c "export fn" "$PROJECT_ROOT/kernel/src/video/compositor.home" 2>/dev/null || echo 0)
+    local compositor_exports
+    compositor_exports=$(grep -c "export fn" "$PROJECT_ROOT/kernel/src/video/compositor.home" 2>/dev/null || true)
+    compositor_exports=${compositor_exports:-0}
     total_exports=$((total_exports + compositor_exports))
     log_info "Compositor exports: $compositor_exports functions"
 
     # Check window manager exports
-    local wm_exports=$(grep -c "export fn" "$PROJECT_ROOT/kernel/src/gui/window_manager.home" 2>/dev/null || echo 0)
+    local wm_exports
+    wm_exports=$(grep -c "export fn" "$PROJECT_ROOT/kernel/src/gui/window_manager.home" 2>/dev/null || true)
+    wm_exports=${wm_exports:-0}
     total_exports=$((total_exports + wm_exports))
     log_info "Window Manager exports: $wm_exports functions"
 
     # Check Craft UI exports
-    local craft_exports=$(grep -c "export fn" "$PROJECT_ROOT/kernel/src/gui/craft_integration.home" 2>/dev/null || echo 0)
+    local craft_exports
+    craft_exports=$(grep -c "export fn" "$PROJECT_ROOT/kernel/src/gui/craft_integration.home" 2>/dev/null || true)
+    craft_exports=${craft_exports:-0}
     total_exports=$((total_exports + craft_exports))
     log_info "Craft UI exports: $craft_exports functions"
 

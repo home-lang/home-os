@@ -40,6 +40,8 @@ echo -e "${BLUE}========================================${NC}"
 echo -e "${BLUE}HomeOS Raspberry Pi Storage Test${NC}"
 echo -e "${BLUE}========================================${NC}"
 echo ""
+echo "Model: $PI_MODEL"
+echo ""
 
 TESTS_PASSED=0
 TESTS_FAILED=0
@@ -55,12 +57,14 @@ test_sd_card() {
         log_pass "SD card device: /dev/mmcblk0"
 
         # Get SD card info
-        local size=$(lsblk -b -d -n -o SIZE /dev/mmcblk0 2>/dev/null)
+        local size
+        size=$(lsblk -b -d -n -o SIZE /dev/mmcblk0 2>/dev/null)
         local size_gb=$((size / 1024 / 1024 / 1024))
         log_info "Size: ${size_gb}GB"
 
         # List partitions
-        local parts=$(lsblk -n /dev/mmcblk0 | wc -l)
+        local parts
+        parts=$(lsblk -n /dev/mmcblk0 | wc -l)
         log_info "Partitions: $((parts - 1))"
 
         return 0
@@ -82,8 +86,10 @@ test_boot_partition() {
         if mountpoint -q "$mount" 2>/dev/null; then
             log_pass "Boot partition mounted: $mount"
 
-            # Check for kernel
-            if [ -f "$mount/kernel8.img" ]; then
+            # Check for kernel (Pi 5 uses kernel_2712.img; Pi 3/4 use kernel8.img)
+            if [ -f "$mount/kernel_2712.img" ]; then
+                log_pass "kernel_2712.img found"
+            elif [ -f "$mount/kernel8.img" ]; then
                 log_pass "kernel8.img found"
             elif [ -f "$mount/kernel.img" ]; then
                 log_info "kernel.img found"
@@ -105,14 +111,17 @@ test_boot_partition() {
 test_root_filesystem() {
     log_info "Checking root filesystem..."
 
-    local root_dev=$(findmnt -n -o SOURCE / 2>/dev/null)
-    local root_fs=$(findmnt -n -o FSTYPE / 2>/dev/null)
+    local root_dev
+    root_dev=$(findmnt -n -o SOURCE / 2>/dev/null)
+    local root_fs
+    root_fs=$(findmnt -n -o FSTYPE / 2>/dev/null)
 
     if [ -n "$root_dev" ]; then
         log_pass "Root: $root_dev ($root_fs)"
 
         # Check available space
-        local avail=$(df -h / | tail -1 | awk '{print $4}')
+        local avail
+        avail=$(df -h / | tail -1 | awk '{print $4}')
         log_info "Available space: $avail"
 
         return 0
@@ -125,13 +134,15 @@ test_root_filesystem() {
 test_usb_storage() {
     log_info "Checking USB storage..."
 
-    local usb_devs=$(lsblk -d -n -o NAME,TRAN 2>/dev/null | grep usb | awk '{print $1}')
+    local usb_devs
+    usb_devs=$(lsblk -d -n -o NAME,TRAN 2>/dev/null | grep usb | awk '{print $1}')
 
     if [ -n "$usb_devs" ]; then
         for dev in $usb_devs; do
             log_pass "USB storage: /dev/$dev"
 
-            local size=$(lsblk -b -d -n -o SIZE /dev/$dev 2>/dev/null)
+            local size
+            size=$(lsblk -b -d -n -o SIZE "/dev/$dev" 2>/dev/null)
             local size_gb=$((size / 1024 / 1024 / 1024))
             log_info "  Size: ${size_gb}GB"
         done
@@ -149,7 +160,8 @@ test_nvme() {
         log_pass "NVMe device: /dev/nvme0n1"
 
         if command -v nvme &>/dev/null; then
-            local model=$(nvme list 2>/dev/null | grep nvme0n1 | awk '{print $3}')
+            local model
+            model=$(nvme list 2>/dev/null | grep nvme0n1 | awk '{print $3}')
             log_info "Model: $model"
         fi
 
@@ -167,9 +179,10 @@ test_disk_io() {
 
     # Write test
     log_info "Write test (1MB)..."
-    local write_start=$(date +%s%N)
+    local write_start write_end
+    write_start=$(date +%s%N)
     dd if=/dev/zero of="$test_file" bs=1M count=1 conv=fdatasync 2>/dev/null
-    local write_end=$(date +%s%N)
+    write_end=$(date +%s%N)
 
     local write_time=$(( (write_end - write_start) / 1000000 ))
     if [ $write_time -gt 0 ]; then
@@ -182,9 +195,10 @@ test_disk_io() {
     sync
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 
-    local read_start=$(date +%s%N)
+    local read_start read_end
+    read_start=$(date +%s%N)
     dd if="$test_file" of=/dev/null bs=1M count=1 2>/dev/null
-    local read_end=$(date +%s%N)
+    read_end=$(date +%s%N)
 
     local read_time=$(( (read_end - read_start) / 1000000 ))
     if [ $read_time -gt 0 ]; then
@@ -209,8 +223,9 @@ test_filesystem_ops() {
     done
 
     # Count files
-    local count=$(ls "$test_dir" | wc -l)
-    if [ $count -eq 10 ]; then
+    local count
+    count=$(find "$test_dir" -maxdepth 1 -type f | wc -l | tr -d ' ')
+    if [ "$count" -eq 10 ]; then
         log_pass "File creation: $count files"
     else
         log_fail "File creation: expected 10, got $count"
@@ -219,7 +234,8 @@ test_filesystem_ops() {
     fi
 
     # Read files
-    local content=$(cat "$test_dir/file5.txt")
+    local content
+    content=$(cat "$test_dir/file5.txt")
     if [ "$content" == "test 5" ]; then
         log_pass "File read correct"
     fi
@@ -249,7 +265,8 @@ test_symlinks() {
     ln -sf "$test_dir/target.txt" "$test_dir/link.txt"
 
     if [ -L "$test_dir/link.txt" ]; then
-        local content=$(cat "$test_dir/link.txt")
+        local content
+        content=$(cat "$test_dir/link.txt")
         if [ "$content" == "target content" ]; then
             log_pass "Symbolic links work"
             rm -rf "$test_dir"
@@ -265,11 +282,12 @@ test_symlinks() {
 test_mounts() {
     log_info "Listing mount points..."
 
-    mount | head -10 | while read line; do
+    mount | head -10 | while IFS= read -r line; do
         log_info "  $line"
     done
 
-    local mount_count=$(mount | wc -l)
+    local mount_count
+    mount_count=$(mount | wc -l)
     log_info "Total mounts: $mount_count"
 
     return 0
@@ -279,7 +297,8 @@ test_tmpfs() {
     log_info "Checking tmpfs..."
 
     if mountpoint -q /tmp 2>/dev/null; then
-        local fs_type=$(findmnt -n -o FSTYPE /tmp 2>/dev/null)
+        local fs_type
+        fs_type=$(findmnt -n -o FSTYPE /tmp 2>/dev/null)
         if [ "$fs_type" == "tmpfs" ]; then
             log_pass "/tmp is tmpfs"
         else
@@ -303,6 +322,7 @@ run_test() {
     local func="$2"
 
     echo ""
+    log_info "Running: $name"
     if $func; then
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else
@@ -329,6 +349,8 @@ echo ""
 echo -e "${BLUE}========================================${NC}"
 echo -e "${BLUE}Storage Test Summary${NC}"
 echo -e "${BLUE}========================================${NC}"
+echo ""
+echo "Model: $PI_MODEL"
 echo ""
 echo -e "Passed: ${GREEN}$TESTS_PASSED${NC}"
 echo -e "Failed: ${RED}$TESTS_FAILED${NC}"

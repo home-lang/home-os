@@ -82,34 +82,32 @@ test_skip() {
 }
 
 # ============================================================================
-# PERFORMANCE TARGETS
+# PERFORMANCE TARGETS (Bash 3.2 compatible; no associative arrays)
 # ============================================================================
 
-# Boot time targets (ms)
-declare -A BOOT_TARGETS
-BOOT_TARGETS["x86-64"]=2000
-BOOT_TARGETS["pi3"]=5000
-BOOT_TARGETS["pi4"]=3000
-BOOT_TARGETS["pi5"]=2000
+get_boot_target() {
+    case "$1" in
+        x86-64) echo 2000 ;; pi3) echo 5000 ;; pi4) echo 3000 ;; pi5) echo 2000 ;; *) echo 3000 ;;
+    esac
+}
 
-# Memory targets (KB)
-declare -A MEM_HEADLESS_TARGETS
-MEM_HEADLESS_TARGETS["x86-64"]=98304   # 96MB
-MEM_HEADLESS_TARGETS["pi3"]=65536      # 64MB
-MEM_HEADLESS_TARGETS["pi4"]=98304      # 96MB
-MEM_HEADLESS_TARGETS["pi5"]=131072     # 128MB
+get_mem_headless_target() {
+    case "$1" in
+        x86-64) echo 98304 ;; pi3) echo 65536 ;; pi4) echo 98304 ;; pi5) echo 131072 ;; *) echo 98304 ;;
+    esac
+}
 
-# SD card read targets (KB/s)
-declare -A SD_READ_TARGETS
-SD_READ_TARGETS["pi3"]=23552    # 23 MB/s
-SD_READ_TARGETS["pi4"]=46080    # 45 MB/s
-SD_READ_TARGETS["pi5"]=92160    # 90 MB/s
+get_sd_read_target() {
+    case "$1" in
+        pi3) echo 23552 ;; pi4) echo 46080 ;; pi5) echo 92160 ;; *) echo 0 ;;
+    esac
+}
 
-# Network targets (Kbps)
-declare -A ETH_TARGETS
-ETH_TARGETS["pi3"]=95000        # 95 Mbps
-ETH_TARGETS["pi4"]=940000       # 940 Mbps
-ETH_TARGETS["pi5"]=940000       # 940 Mbps
+get_eth_target() {
+    case "$1" in
+        pi3) echo 95000 ;; pi4) echo 940000 ;; pi5) echo 940000 ;; *) echo 0 ;;
+    esac
+}
 
 # ============================================================================
 # SOURCE FILE VERIFICATION
@@ -208,10 +206,10 @@ echo -e "\n${YELLOW}--- Live Performance Measurements ---${NC}"
 # Boot time (from systemd-analyze if available)
 if command -v systemd-analyze >/dev/null 2>&1; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    BOOT_MS=$(systemd-analyze 2>/dev/null | grep -oP 'kernel\) = \K[\d.]+' | head -1 || echo "0")
+    BOOT_MS=$(systemd-analyze 2>/dev/null | awk '{ if (match($0, /kernel\) = [0-9]+(\.[0-9]+)?/)) { s=substr($0, RSTART+10, RLENGTH-10); print s; exit } }' || true)
     if [ -n "$BOOT_MS" ] && [ "$BOOT_MS" != "0" ]; then
-        BOOT_MS_INT=$(echo "$BOOT_MS * 1000" | bc 2>/dev/null | cut -d. -f1 || echo "0")
-        TARGET=${BOOT_TARGETS[$PLATFORM]:-3000}
+        BOOT_MS_INT=$(awk -v s="$BOOT_MS" 'BEGIN { printf "%d", s * 1000 }')
+        TARGET=$(get_boot_target "$PLATFORM")
         if [ "$BOOT_MS_INT" -le "$TARGET" ]; then
             test_pass "Boot time" "$BOOT_MS_INT" "$TARGET" "ms"
         else
@@ -228,7 +226,7 @@ if [ -f /proc/meminfo ]; then
     TOTAL_KB=$(grep MemTotal /proc/meminfo | awk '{print $2}')
     AVAIL_KB=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
     USED_KB=$((TOTAL_KB - AVAIL_KB))
-    TARGET=${MEM_HEADLESS_TARGETS[$PLATFORM]:-98304}
+    TARGET=$(get_mem_headless_target "$PLATFORM")
 
     if [ "$USED_KB" -le "$TARGET" ]; then
         test_pass "Memory usage" "$USED_KB" "$TARGET" "KB"
@@ -241,11 +239,12 @@ fi
 if [[ "$PLATFORM" == pi* ]] && [ -b /dev/mmcblk0 ]; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
     # Quick read test
-    SPEED_OUTPUT=$(dd if=/dev/mmcblk0 of=/dev/null bs=4M count=25 iflag=direct 2>&1 || echo "")
-    SPEED_MBS=$(echo "$SPEED_OUTPUT" | grep -oP '[\d.]+ MB/s' | grep -oP '[\d.]+' || echo "0")
+    SPEED_OUTPUT=$(dd if=/dev/mmcblk0 of=/dev/null bs=4M count=25 iflag=direct 2>&1 || true)
+    SPEED_MBS=$(printf '%s\n' "$SPEED_OUTPUT" | awk '{ for (i=1; i<=NF; i++) if ($i ~ /^[0-9]+(\.[0-9]+)?$/ && $(i+1) == "MB/s") { print $i; exit } }' || true)
     if [ -n "$SPEED_MBS" ] && [ "$SPEED_MBS" != "0" ]; then
-        SPEED_KBS=$(echo "$SPEED_MBS * 1024" | bc 2>/dev/null | cut -d. -f1 || echo "0")
-        TARGET=${SD_READ_TARGETS[$PLATFORM]:-46080}
+        SPEED_KBS=$(awk -v m="$SPEED_MBS" 'BEGIN { printf "%d", m * 1024 }')
+        TARGET=$(get_sd_read_target "$PLATFORM")
+        [ "$TARGET" -eq 0 ] && TARGET=46080
         if [ "$SPEED_KBS" -ge "$TARGET" ]; then
             test_pass "SD read speed" "$SPEED_KBS" "$TARGET" "KB/s"
         else
@@ -264,7 +263,8 @@ if ip link show eth0 >/dev/null 2>&1; then
     # Get link speed
     SPEED=$(cat /sys/class/net/eth0/speed 2>/dev/null || echo "0")
     SPEED_KBPS=$((SPEED * 1000))
-    TARGET=${ETH_TARGETS[$PLATFORM]:-940000}
+    TARGET=$(get_eth_target "$PLATFORM")
+    [ "$TARGET" -eq 0 ] && TARGET=940000
 
     if [ "$SPEED_KBPS" -ge "$TARGET" ]; then
         test_pass "Ethernet link speed" "$SPEED_KBPS" "$TARGET" "Kbps"
@@ -306,7 +306,8 @@ fi
 # Check for OOM kills
 if dmesg 2>/dev/null | grep -qi "Out of memory"; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || echo "0")
+    OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || true)
+    OOM_COUNT=${OOM_COUNT:-0}
     if [ "$OOM_COUNT" -eq 0 ]; then
         test_pass "OOM kills" "$OOM_COUNT" "0" "count"
     else
@@ -320,7 +321,8 @@ fi
 # Check for kernel panics/oops
 if dmesg 2>/dev/null | grep -qiE "panic|oops"; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    PANIC_COUNT=$(dmesg 2>/dev/null | grep -ciE "panic|oops" || echo "0")
+    PANIC_COUNT=$(dmesg 2>/dev/null | grep -ciE "panic|oops" || true)
+    PANIC_COUNT=${PANIC_COUNT:-0}
     test_fail "Kernel panics/oops" "$PANIC_COUNT" "0" "count" "1"
 else
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
@@ -337,7 +339,7 @@ REPORT_FILE="$RESULTS_DIR/perf-report-$(date +%Y%m%d-%H%M%S).json"
 
 cat > "$REPORT_FILE" << EOF
 {
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
   "platform": "$PLATFORM",
   "platform_id": $PLATFORM_ID,
   "summary": {
@@ -347,10 +349,10 @@ cat > "$REPORT_FILE" << EOF
     "critical_failed": $CRITICAL_FAILED
   },
   "targets": {
-    "boot_ms": ${BOOT_TARGETS[$PLATFORM]:-3000},
-    "memory_kb": ${MEM_HEADLESS_TARGETS[$PLATFORM]:-98304},
-    "sd_read_kbs": ${SD_READ_TARGETS[$PLATFORM]:-0},
-    "eth_kbps": ${ETH_TARGETS[$PLATFORM]:-0}
+    "boot_ms": $(get_boot_target "$PLATFORM"),
+    "memory_kb": $(get_mem_headless_target "$PLATFORM"),
+    "sd_read_kbs": $(get_sd_read_target "$PLATFORM"),
+    "eth_kbps": $(get_eth_target "$PLATFORM")
   }
 }
 EOF
@@ -381,10 +383,13 @@ echo "  SD read:      Pi3: 23MB/s, Pi4: 45MB/s, Pi5: 90MB/s"
 echo "  Ethernet:     Pi3: 95Mbps, Pi4+: 940Mbps"
 echo ""
 
-if [ $CRITICAL_FAILED -eq 0 ]; then
-    echo -e "${GREEN}*** ALL CRITICAL TARGETS PASSED ***${NC}"
-    exit 0
-else
+if [ "$CRITICAL_FAILED" -gt 0 ]; then
     echo -e "${RED}*** CRITICAL TARGETS FAILED ***${NC}"
     exit 2
+elif [ "$TESTS_FAILED" -gt 0 ]; then
+    echo -e "${RED}*** SOME PERFORMANCE TARGETS FAILED ***${NC}"
+    exit 1
+else
+    echo -e "${GREEN}*** ALL PERFORMANCE TARGETS PASSED ***${NC}"
+    exit 0
 fi

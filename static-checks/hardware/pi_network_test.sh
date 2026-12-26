@@ -38,6 +38,8 @@ echo -e "${BLUE}========================================${NC}"
 echo -e "${BLUE}HomeOS Raspberry Pi Network Test${NC}"
 echo -e "${BLUE}========================================${NC}"
 echo ""
+echo "Model: $PI_MODEL"
+echo ""
 
 TESTS_PASSED=0
 TESTS_FAILED=0
@@ -50,19 +52,22 @@ test_ethernet_device() {
     log_info "Checking Ethernet device..."
 
     # Pi 4/5 uses eth0 or end0
-    local eth_devs=$(ip link show 2>/dev/null | grep -E "eth[0-9]|end[0-9]" | cut -d: -f2 | tr -d ' ')
+    local eth_devs
+    eth_devs=$(ip link show 2>/dev/null | grep -E "eth[0-9]|end[0-9]" | cut -d: -f2 | tr -d ' ')
 
     if [ -n "$eth_devs" ]; then
         for dev in $eth_devs; do
             log_pass "Ethernet device: $dev"
 
             # Check link status
-            local state=$(cat /sys/class/net/$dev/operstate 2>/dev/null)
+            local state
+            state=$(cat "/sys/class/net/$dev/operstate" 2>/dev/null)
             log_info "  State: $state"
 
             # Check speed if available
-            if [ -f /sys/class/net/$dev/speed ]; then
-                local speed=$(cat /sys/class/net/$dev/speed 2>/dev/null)
+            if [ -f "/sys/class/net/$dev/speed" ]; then
+                local speed
+                speed=$(cat "/sys/class/net/$dev/speed" 2>/dev/null)
                 log_info "  Speed: ${speed}Mbps"
             fi
         done
@@ -76,14 +81,16 @@ test_ethernet_device() {
 test_wifi_device() {
     log_info "Checking WiFi device..."
 
-    local wifi_devs=$(iw dev 2>/dev/null | grep Interface | awk '{print $2}')
+    local wifi_devs
+    wifi_devs=$(iw dev 2>/dev/null | grep Interface | awk '{print $2}')
 
     if [ -n "$wifi_devs" ]; then
         for dev in $wifi_devs; do
             log_pass "WiFi device: $dev"
 
             # Check connection status
-            local ssid=$(iwgetid -r 2>/dev/null)
+            local ssid
+            ssid=$(iwgetid -r 2>/dev/null)
             if [ -n "$ssid" ]; then
                 log_info "  Connected to: $ssid"
             else
@@ -103,14 +110,16 @@ test_ip_address() {
     local has_ip=0
 
     # Check IPv4
-    local ipv4=$(ip -4 addr show scope global 2>/dev/null | grep inet | head -1 | awk '{print $2}')
+    local ipv4
+    ipv4=$(ip -4 addr show scope global 2>/dev/null | grep inet | head -1 | awk '{print $2}')
     if [ -n "$ipv4" ]; then
         log_pass "IPv4: $ipv4"
         has_ip=1
     fi
 
     # Check IPv6
-    local ipv6=$(ip -6 addr show scope global 2>/dev/null | grep inet6 | head -1 | awk '{print $2}')
+    local ipv6
+    ipv6=$(ip -6 addr show scope global 2>/dev/null | grep inet6 | head -1 | awk '{print $2}')
     if [ -n "$ipv6" ]; then
         log_info "IPv6: $ipv6"
     fi
@@ -126,7 +135,8 @@ test_ip_address() {
 test_gateway() {
     log_info "Checking default gateway..."
 
-    local gateway=$(ip route show default 2>/dev/null | awk '/default/ {print $3}' | head -1)
+    local gateway
+    gateway=$(ip route show default 2>/dev/null | awk '/default/ {print $3}' | head -1)
 
     if [ -n "$gateway" ]; then
         log_pass "Gateway: $gateway"
@@ -149,7 +159,8 @@ test_dns_resolution() {
 
     # Check resolv.conf
     if [ -f /etc/resolv.conf ]; then
-        local nameserver=$(grep nameserver /etc/resolv.conf | head -1 | awk '{print $2}')
+        local nameserver
+        nameserver=$(grep nameserver /etc/resolv.conf | head -1 | awk '{print $2}')
         if [ -n "$nameserver" ]; then
             log_info "DNS server: $nameserver"
         fi
@@ -199,7 +210,8 @@ test_loopback() {
     log_info "Checking loopback interface..."
 
     if ip link show lo &>/dev/null; then
-        local state=$(ip link show lo | grep -o 'state [A-Z]*' | awk '{print $2}')
+        local state
+        state=$(ip link show lo | grep -o 'state [A-Z]*' | awk '{print $2}')
         if [ "$state" == "UP" ] || [ "$state" == "UNKNOWN" ]; then
             log_pass "Loopback interface UP"
 
@@ -253,10 +265,11 @@ test_network_driver() {
     fi
 
     # Show all network modules
-    local net_mods=$(lsmod 2>/dev/null | grep -E "net|eth|wifi|wlan|brcm" | head -5)
+    local net_mods
+    net_mods=$(lsmod 2>/dev/null | grep -E "net|eth|wifi|wlan|brcm" | head -5)
     if [ -n "$net_mods" ]; then
         log_info "Network modules:"
-        echo "$net_mods" | while read line; do
+        echo "$net_mods" | while IFS= read -r line; do
             log_info "  $line"
         done
     fi
@@ -268,10 +281,14 @@ test_network_stats() {
     log_info "Collecting network statistics..."
 
     # Get interface stats
-    for iface in $(ls /sys/class/net/ 2>/dev/null | grep -v lo); do
-        if [ -d "/sys/class/net/$iface/statistics" ]; then
-            local rx=$(cat /sys/class/net/$iface/statistics/rx_bytes 2>/dev/null)
-            local tx=$(cat /sys/class/net/$iface/statistics/tx_bytes 2>/dev/null)
+    local iface_path iface rx tx
+    for iface_path in /sys/class/net/*; do
+        [ -e "$iface_path" ] || continue
+        iface="$(basename "$iface_path")"
+        [ "$iface" = "lo" ] && continue
+        if [ -d "$iface_path/statistics" ]; then
+            rx=$(cat "$iface_path/statistics/rx_bytes" 2>/dev/null)
+            tx=$(cat "$iface_path/statistics/tx_bytes" 2>/dev/null)
             log_info "$iface: RX=$rx TX=$tx bytes"
         fi
     done
@@ -288,6 +305,7 @@ run_test() {
     local func="$2"
 
     echo ""
+    log_info "Running: $name"
     if $func; then
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else
@@ -314,6 +332,8 @@ echo ""
 echo -e "${BLUE}========================================${NC}"
 echo -e "${BLUE}Network Test Summary${NC}"
 echo -e "${BLUE}========================================${NC}"
+echo ""
+echo "Model: $PI_MODEL"
 echo ""
 echo -e "Passed: ${GREEN}$TESTS_PASSED${NC}"
 echo -e "Failed: ${RED}$TESTS_FAILED${NC}"

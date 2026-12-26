@@ -7,9 +7,21 @@
 set -euo pipefail
 
 VERSION="1.0.0"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK_DIR=""
 LOG_FILE=""
+ACTIVE_MOUNT=""
+ACTIVE_MOUNT_DIR=""
+
+cleanup_active_mount() {
+    if [[ -n "${ACTIVE_MOUNT:-}" ]]; then
+        umount "$ACTIVE_MOUNT" 2>/dev/null || true
+        ACTIVE_MOUNT=""
+    fi
+    if [[ -n "${ACTIVE_MOUNT_DIR:-}" && -d "$ACTIVE_MOUNT_DIR" ]]; then
+        rmdir "$ACTIVE_MOUNT_DIR" 2>/dev/null || true
+        ACTIVE_MOUNT_DIR=""
+    fi
+}
 
 init_workdir() {
     if [[ -n "$WORK_DIR" ]]; then
@@ -24,11 +36,12 @@ init_workdir() {
 }
 
 cleanup_workdir() {
+    cleanup_active_mount
     if [[ -n "${WORK_DIR:-}" && -d "$WORK_DIR" ]]; then
         rm -rf "$WORK_DIR"
     fi
 }
-trap cleanup_workdir EXIT
+trap cleanup_workdir EXIT INT TERM
 
 # Colors for output
 RED='\033[0;31m'
@@ -325,15 +338,8 @@ configure_boot() {
 
     local boot_mount
     boot_mount="$(mktemp -d)"
-    local mounted=0
-    cleanup_boot_mount() {
-        if [[ "$mounted" -eq 1 ]]; then
-            umount "$boot_mount" 2>/dev/null || true
-            mounted=0
-        fi
-        rmdir "$boot_mount" 2>/dev/null || true
-    }
-    trap cleanup_boot_mount RETURN
+    ACTIVE_MOUNT_DIR="$boot_mount"
+    ACTIVE_MOUNT=""
 
     log "Configuring boot settings..."
     
@@ -347,10 +353,11 @@ configure_boot() {
     
     # Mount boot partition
     if ! mount "$boot_part" "$boot_mount"; then
+        cleanup_active_mount
         error "Failed to mount boot partition $boot_part"
         return 1
     fi
-    mounted=1
+    ACTIVE_MOUNT="$boot_mount"
     
     # Backup original config.txt
     if [[ -f "$boot_mount/config.txt" ]]; then
@@ -422,10 +429,33 @@ EOF
     fi
     
     sync
-    cleanup_boot_mount
-    trap - RETURN
+    cleanup_active_mount
     
     success "Boot configuration completed"
+}
+
+check_device_not_mounted_rw() {
+    local dev=$1
+    local op=$2
+    local part opts
+    while IFS= read -r part; do
+        [[ -n "$part" && -b "$part" ]] || continue
+        if command -v findmnt >/dev/null 2>&1; then
+            while IFS= read -r opts; do
+                [[ -n "$opts" ]] || continue
+                if [[ ",${opts}," == *",rw,"* ]]; then
+                    error "Partition $part is mounted read-write; unmount or remount read-only before $op"
+                    return 1
+                fi
+            done < <(findmnt -rn -o OPTIONS "$part" 2>/dev/null || true)
+        else
+            if mount | grep -F "$part " | grep -Eq '[(,]rw[,)]'; then
+                error "Partition $part is mounted read-write; unmount or remount read-only before $op"
+                return 1
+            fi
+        fi
+    done < <(lsblk -rn -o PATH "$dev" 2>/dev/null || true)
+    return 0
 }
 
 clone_to_nvme() {
@@ -446,24 +476,7 @@ clone_to_nvme() {
     fi
 
     # Refuse to raw-dd a live read-write mounted source disk (would produce a corrupt clone)
-    local src_part src_opts
-    while IFS= read -r src_part; do
-        [[ -n "$src_part" && -b "$src_part" ]] || continue
-        if command -v findmnt >/dev/null 2>&1; then
-            while IFS= read -r src_opts; do
-                [[ -n "$src_opts" ]] || continue
-                if [[ ",${src_opts}," == *",rw,"* ]]; then
-                    error "Source partition $src_part is mounted read-write; unmount or remount read-only before cloning"
-                    return 1
-                fi
-            done < <(findmnt -rn -o OPTIONS "$src_part" 2>/dev/null || true)
-        else
-            if mount | grep -F "$src_part " | grep -Eq '[(,]rw[,)]'; then
-                error "Source partition $src_part is mounted read-write; unmount or remount read-only before cloning"
-                return 1
-            fi
-        fi
-    done < <(lsblk -rn -o PATH "$source" 2>/dev/null || true)
+    check_device_not_mounted_rw "$source" "cloning" || return 1
     
     info "Cloning $source to $target..."
     warn "This will destroy all data on $target"
@@ -501,15 +514,17 @@ clone_to_nvme() {
     if [[ -b "$boot_part" ]]; then
         local boot_mount
         boot_mount="$(mktemp -d)"
+        ACTIVE_MOUNT_DIR="$boot_mount"
+        ACTIVE_MOUNT=""
         if mount "$boot_part" "$boot_mount"; then
+            ACTIVE_MOUNT="$boot_mount"
             if [[ -f "$boot_mount/cmdline.txt" ]]; then
                 sed -i.bak -E "s|root=[^ ]+|root=${root_part}|g" "$boot_mount/cmdline.txt"
                 rm -f "$boot_mount/cmdline.txt.bak"
                 sync
             fi
-            umount "$boot_mount"
         fi
-        rmdir "$boot_mount"
+        cleanup_active_mount
     fi
 
     success "Clone completed successfully"
@@ -528,13 +543,24 @@ backup_device() {
         error "Output path $output already exists; refusing to clobber"
         return 1
     fi
+
+    # Refuse to raw-read a live RW-mounted disk (would produce a corrupt backup)
+    check_device_not_mounted_rw "$device" "backing up" || return 1
     
     log "Creating backup of $device to $output..."
-    
-    if command -v pv &> /dev/null; then
-        dd if="$device" bs=4M status=none | pv | xz -9 > "$output"
+
+    if [[ "$output" == *.xz ]]; then
+        if command -v pv &> /dev/null; then
+            dd if="$device" bs=4M status=none | pv | xz -9 > "$output"
+        else
+            dd if="$device" bs=4M status=progress | xz -9 > "$output"
+        fi
     else
-        dd if="$device" bs=4M status=progress | xz -9 > "$output"
+        if command -v pv &> /dev/null; then
+            dd if="$device" bs=4M status=none | pv > "$output"
+        else
+            dd if="$device" of="$output" bs=4M status=progress
+        fi
     fi
     
     success "Backup created: $output"
@@ -549,28 +575,22 @@ verify_installation() {
 
     local boot_mount
     boot_mount="$(mktemp -d)"
-    local mounted=0
-    cleanup_verify_mount() {
-        if [[ "$mounted" -eq 1 ]]; then
-            umount "$boot_mount" 2>/dev/null || true
-            mounted=0
-        fi
-        rmdir "$boot_mount" 2>/dev/null || true
-    }
-    trap cleanup_verify_mount RETURN
+    ACTIVE_MOUNT_DIR="$boot_mount"
+    ACTIVE_MOUNT=""
 
     log "Verifying HomeOS installation on $device..."
     
     local boot_part="${device}1"
-    if [[ "$device" =~ "mmcblk" ]] || [[ "$device" =~ "nvme" ]]; then
+    if [[ "$device" =~ mmcblk ]] || [[ "$device" =~ nvme ]]; then
         boot_part="${device}p1"
     fi
     
     if ! mount -o ro "$boot_part" "$boot_mount" 2>/dev/null; then
+        cleanup_active_mount
         error "Failed to mount boot partition"
         return 1
     fi
-    mounted=1
+    ACTIVE_MOUNT="$boot_mount"
     
     # Check for required files including kernel image
     local required_files=("kernel_2712.img" "config.txt" "cmdline.txt")
@@ -583,6 +603,7 @@ verify_installation() {
     done
     
     if [[ ${#missing[@]} -gt 0 ]]; then
+        cleanup_active_mount
         error "Missing or empty required boot files: ${missing[*]}"
         return 1
     fi
@@ -594,8 +615,7 @@ verify_installation() {
         cat "$boot_mount/config.txt"
     fi
     
-    cleanup_verify_mount
-    trap - RETURN
+    cleanup_active_mount
 }
 
 # Command handlers

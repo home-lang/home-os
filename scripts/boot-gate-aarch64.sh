@@ -39,7 +39,9 @@ BOOT_TIMEOUT="${BOOT_TIMEOUT:-30}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --keep) KEEP=1; shift ;;
-        --entry) ENTRY="$2"; shift 2 ;;
+        --entry)
+            [ $# -ge 2 ] || { echo "error: --entry requires a file path" >&2; exit 2; }
+            ENTRY="$2"; shift 2 ;;
         --entry=*) ENTRY="${1#*=}"; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac

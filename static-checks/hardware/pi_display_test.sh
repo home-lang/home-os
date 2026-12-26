@@ -39,6 +39,8 @@ echo -e "${BLUE}========================================${NC}"
 echo -e "${BLUE}HomeOS Raspberry Pi Display Test${NC}"
 echo -e "${BLUE}========================================${NC}"
 echo ""
+echo "Model: $PI_MODEL"
+echo ""
 
 TESTS_PASSED=0
 TESTS_FAILED=0
@@ -70,12 +72,14 @@ test_framebuffer_info() {
     local fb_path="/sys/class/graphics/fb0"
 
     if [ -f "$fb_path/virtual_size" ]; then
-        local size=$(cat "$fb_path/virtual_size")
+        local size
+        size=$(cat "$fb_path/virtual_size")
         log_info "Virtual size: $size"
     fi
 
     if [ -f "$fb_path/bits_per_pixel" ]; then
-        local bpp=$(cat "$fb_path/bits_per_pixel")
+        local bpp
+        bpp=$(cat "$fb_path/bits_per_pixel")
         log_info "Bits per pixel: $bpp"
 
         if [ "$bpp" -ge 24 ]; then
@@ -86,7 +90,8 @@ test_framebuffer_info() {
     fi
 
     if [ -f "$fb_path/stride" ]; then
-        local stride=$(cat "$fb_path/stride")
+        local stride
+        stride=$(cat "$fb_path/stride")
         log_info "Stride: $stride bytes"
     fi
 
@@ -145,7 +150,8 @@ test_hdmi_status() {
     log_info "Checking HDMI status..."
 
     if command -v tvservice &> /dev/null; then
-        local status=$(tvservice -s 2>/dev/null)
+        local status
+        status=$(tvservice -s 2>/dev/null)
         log_info "HDMI: $status"
 
         if echo "$status" | grep -q "HDMI"; then
@@ -160,8 +166,9 @@ test_hdmi_status() {
     if [ -d /sys/class/drm ]; then
         for connector in /sys/class/drm/card*-HDMI-*; do
             if [ -f "$connector/status" ]; then
-                local status=$(cat "$connector/status")
-                log_info "$(basename $connector): $status"
+                local status
+                status=$(cat "$connector/status")
+                log_info "$(basename "$connector"): $status"
             fi
         done
     fi
@@ -173,7 +180,8 @@ test_display_resolution() {
     log_info "Checking display resolution..."
 
     if command -v fbset &> /dev/null; then
-        local res=$(fbset 2>/dev/null | grep "geometry" | head -1)
+        local res
+        res=$(fbset 2>/dev/null | grep "geometry" | head -1)
         if [ -n "$res" ]; then
             log_info "Geometry: $res"
             log_pass "Resolution info available"
@@ -183,7 +191,8 @@ test_display_resolution() {
 
     # Try vcgencmd
     if command -v vcgencmd &> /dev/null; then
-        local hdmi0=$(vcgencmd get_lcd_info 2>/dev/null)
+        local hdmi0
+        hdmi0=$(vcgencmd get_lcd_info 2>/dev/null)
         log_info "Display info: $hdmi0"
     fi
 
@@ -194,13 +203,16 @@ test_gpu_info() {
     log_info "Checking GPU information..."
 
     if command -v vcgencmd &> /dev/null; then
-        local gpu_mem=$(vcgencmd get_mem gpu 2>/dev/null)
+        local gpu_mem
+        gpu_mem=$(vcgencmd get_mem gpu 2>/dev/null)
         log_info "GPU memory: $gpu_mem"
 
-        local gpu_temp=$(vcgencmd measure_temp 2>/dev/null)
+        local gpu_temp
+        gpu_temp=$(vcgencmd measure_temp 2>/dev/null)
         log_info "GPU temp: $gpu_temp"
 
-        local codec_h264=$(vcgencmd codec_enabled H264 2>/dev/null)
+        local codec_h264
+        codec_h264=$(vcgencmd codec_enabled H264 2>/dev/null)
         log_info "H.264 codec: $codec_h264"
 
         log_pass "GPU info retrieved"
@@ -221,7 +233,8 @@ test_fb_screenshot() {
 
     # Capture raw framebuffer
     if dd if=/dev/fb0 of="$RESULTS_DIR/fb_capture.raw" bs=4M count=1 2>/dev/null; then
-        local size=$(stat -c%s "$RESULTS_DIR/fb_capture.raw" 2>/dev/null || echo 0)
+        local size
+        size=$(stat -c%s "$RESULTS_DIR/fb_capture.raw" 2>/dev/null || echo 0)
         log_pass "Captured $size bytes"
         return 0
     else
@@ -246,12 +259,20 @@ test_compositor_ready() {
 
     # Need some GPU memory
     if command -v vcgencmd &> /dev/null; then
-        local gpu_mem=$(vcgencmd get_mem gpu 2>/dev/null | grep -o '[0-9]*')
+        local gpu_mem
+        gpu_mem=$(vcgencmd get_mem gpu 2>/dev/null | grep -o '[0-9]*')
         if [ -n "$gpu_mem" ] && [ "$gpu_mem" -ge 64 ]; then
             log_pass "Sufficient GPU memory (${gpu_mem}MB)"
         else
             log_warn "Low GPU memory: ${gpu_mem}MB"
+            ready=0
         fi
+    fi
+
+    if [ "$ready" -eq 1 ]; then
+        log_info "Compositor prerequisites satisfied"
+    else
+        log_warn "Compositor prerequisites not fully met (headless or low GPU memory)"
     fi
 
     return 0
@@ -266,6 +287,7 @@ run_test() {
     local func="$2"
 
     echo ""
+    log_info "Running: $name"
     if $func; then
         TESTS_PASSED=$((TESTS_PASSED + 1))
     else
@@ -291,6 +313,8 @@ echo ""
 echo -e "${BLUE}========================================${NC}"
 echo -e "${BLUE}Display Test Summary${NC}"
 echo -e "${BLUE}========================================${NC}"
+echo ""
+echo "Model: $PI_MODEL"
 echo ""
 echo -e "Passed: ${GREEN}$TESTS_PASSED${NC}"
 echo -e "Failed: ${RED}$TESTS_FAILED${NC}"

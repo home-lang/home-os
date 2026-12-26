@@ -182,7 +182,8 @@ test_memory_map() {
     log_info "Checking memory configuration..."
 
     if [ -f /proc/meminfo ]; then
-        local total_mem=$(grep "MemTotal" /proc/meminfo | awk '{print $2}')
+        local total_mem
+        total_mem=$(grep "MemTotal" /proc/meminfo | awk '{print $2}')
         local total_mb=$((total_mem / 1024))
 
         log_info "Total memory: ${total_mb}MB"
@@ -201,8 +202,11 @@ test_cpu_info() {
     log_info "Checking CPU configuration..."
 
     if [ -f /proc/cpuinfo ]; then
-        local cpu_model=$(grep "Model" /proc/cpuinfo | head -1)
-        local num_cores=$(grep -c "processor" /proc/cpuinfo)
+        local cpu_model
+        cpu_model=$(grep "Model" /proc/cpuinfo | head -1)
+        local num_cores
+        num_cores=$(grep -c "processor" /proc/cpuinfo || true)
+        num_cores=${num_cores:-0}
 
         log_info "CPU: $cpu_model"
         log_info "Cores: $num_cores"
@@ -215,7 +219,8 @@ test_cpu_info() {
 
         # Check CPU frequency
         if [ -f /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ]; then
-            local freq=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq)
+            local freq
+            freq=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq)
             local freq_mhz=$((freq / 1000))
             log_info "CPU frequency: ${freq_mhz}MHz"
         fi
@@ -226,7 +231,8 @@ test_gpu_memory() {
     log_info "Checking GPU memory split..."
 
     if command -v vcgencmd &> /dev/null; then
-        local gpu_mem=$(vcgencmd get_mem gpu | cut -d= -f2)
+        local gpu_mem
+        gpu_mem=$(vcgencmd get_mem gpu | cut -d= -f2)
         log_info "GPU memory: $gpu_mem"
 
         # Check if at least 64MB for framebuffer
@@ -301,12 +307,14 @@ test_framebuffer() {
 
         # Get framebuffer info
         if [ -f /sys/class/graphics/fb0/virtual_size ]; then
-            local fb_size=$(cat /sys/class/graphics/fb0/virtual_size)
+            local fb_size
+            fb_size=$(cat /sys/class/graphics/fb0/virtual_size)
             log_info "Framebuffer size: $fb_size"
         fi
 
         if [ -f /sys/class/graphics/fb0/bits_per_pixel ]; then
-            local bpp=$(cat /sys/class/graphics/fb0/bits_per_pixel)
+            local bpp
+            bpp=$(cat /sys/class/graphics/fb0/bits_per_pixel)
             log_info "Bits per pixel: $bpp"
         fi
 
@@ -345,7 +353,8 @@ test_temperature() {
     log_info "Checking CPU temperature..."
 
     if [ -f /sys/class/thermal/thermal_zone0/temp ]; then
-        local temp=$(cat /sys/class/thermal/thermal_zone0/temp)
+        local temp
+        temp=$(cat /sys/class/thermal/thermal_zone0/temp)
         local temp_c=$((temp / 1000))
 
         log_info "CPU temperature: ${temp_c}°C"

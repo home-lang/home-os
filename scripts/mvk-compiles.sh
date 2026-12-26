@@ -19,13 +19,21 @@ ARCH="x86_64"
 while [ $# -gt 0 ]; do
     case "$1" in
         --list)  LIST=1; shift ;;
-        --floor) FLOOR="$2"; shift 2 ;;
+        --floor)
+            [ $# -ge 2 ] || { echo "error: --floor requires a numeric argument" >&2; exit 2; }
+            FLOOR="$2"; shift 2 ;;
         --floor=*) FLOOR="${1#*=}"; shift ;;
-        --arch)  ARCH="$2"; shift 2 ;;
+        --arch)
+            [ $# -ge 2 ] || { echo "error: --arch requires an architecture argument" >&2; exit 2; }
+            ARCH="$2"; shift 2 ;;
         --arch=*) ARCH="${1#*=}"; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+if [ -n "$FLOOR" ] && ! [[ "$FLOOR" =~ ^[0-9]+$ ]]; then
+    echo "error: --floor must be a non-negative integer (got '$FLOOR')" >&2
+    exit 2
+fi
 
 case "$ARCH" in
     x86_64|x86-64)
@@ -70,7 +78,11 @@ tmpdir="$(mktemp -d)"
 worker_pids=()
 cleanup() {
     for pid in "${worker_pids[@]:-}"; do
-        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+        if [ -n "$pid" ]; then
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill "$pid" 2>/dev/null || true
+            pkill -KILL -P "$pid" 2>/dev/null || true
+        fi
     done
     rm -rf "$tmpdir"
 }
@@ -104,7 +116,7 @@ run_worker() {
         elif grep -qE '# (ERROR|unsupported)' "$s_out"; then
             local n_markers first
             n_markers="$(grep -cE '# (ERROR|unsupported)' "$s_out")"
-            first="$(grep -oE '# (ERROR|unsupported)[^\n]*' "$s_out" | head -1)"
+            first="$(grep -oE '# (ERROR|unsupported).*' "$s_out" | head -1)"
             reason="$n_markers unlowered construct(s), first: ${first}"
         elif ! "$ASSEMBLER" $ASSEMBLER_ARGS "$s_out" -o "$o_out" >"$as_log" 2>&1; then
             reason="assembler rejected it: $(head -1 "$as_log")"

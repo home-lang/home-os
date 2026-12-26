@@ -102,7 +102,9 @@ verify_imports() {
     local app="$1"
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "^import " "$APPS_DIR/$app" 2>/dev/null; then
-        local import_count=$(grep -c "^import " "$APPS_DIR/$app" 2>/dev/null || echo "0")
+        local import_count
+        import_count=$(grep -c "^import " "$APPS_DIR/$app" 2>/dev/null || true)
+        import_count=${import_count:-0}
         test_pass "Imports in $app" "$import_count imports"
         return 0
     else
@@ -469,7 +471,7 @@ TESTS_TOTAL=$((TESTS_TOTAL + 1))
 test_pass "Total app modules" "$TOTAL_APPS .home files"
 
 # Count total game apps
-GAME_APPS=$(ls "$APPS_DIR/games/"*.home 2>/dev/null | wc -l || echo "0")
+GAME_APPS=$(find "$APPS_DIR/games" -maxdepth 1 -name '*.home' -type f 2>/dev/null | wc -l | tr -d ' ')
 TESTS_TOTAL=$((TESTS_TOTAL + 1))
 test_pass "Total game modules" "$GAME_APPS .home files"
 

@@ -5,7 +5,7 @@ set -euo pipefail
 
 TEST_NAME="QEMU Raspberry Pi 4 Boot Test"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-KERNEL="$REPO_ROOT/kernel/build/home-kernel.elf"
+KERNEL="${KERNEL:-$REPO_ROOT/build/rpi4/home-kernel.elf}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-raspi4.XXXXXX")"
 SERIAL_LOG="$WORK_DIR/serial.log"
 QEMU_PID=""
@@ -14,6 +14,8 @@ BOOT_TIMEOUT_SECS="${BOOT_TIMEOUT_SECS:-30}"
 cleanup() {
   if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
     kill "$QEMU_PID" 2>/dev/null || true
+    sleep 0.1
+    kill -9 "$QEMU_PID" 2>/dev/null || true
     wait "$QEMU_PID" 2>/dev/null || true
   fi
   rm -rf "$WORK_DIR"
@@ -28,8 +30,16 @@ if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
 fi
 
 if [ ! -f "$KERNEL" ]; then
-  echo "FAIL: Kernel ELF not found at $KERNEL"
+  echo "FAIL: ARM64 Kernel ELF not found at $KERNEL (override with KERNEL=...)"
   exit 1
+fi
+
+if command -v file >/dev/null 2>&1; then
+  kernel_info="$(file -b "$KERNEL" 2>/dev/null || true)"
+  if ! printf '%s\n' "$kernel_info" | grep -qiE 'aarch64|arm64'; then
+    echo "FAIL: $KERNEL is not an ARM64/aarch64 binary ($kernel_info)"
+    exit 1
+  fi
 fi
 
 : > "$SERIAL_LOG"
@@ -72,6 +82,8 @@ echo "PASS: QEMU booted successfully"
 
 # Stop QEMU before inspecting the complete serial log
 kill "$QEMU_PID" 2>/dev/null || true
+sleep 0.1
+kill -9 "$QEMU_PID" 2>/dev/null || true
 wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=""
 

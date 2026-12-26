@@ -130,36 +130,43 @@ verify_profile "X86"
 
 echo -e "\n${YELLOW}--- Platform Targets ---${NC}"
 
-# Define targets per platform
-declare -A LATENCY_AVG_TARGET
-LATENCY_AVG_TARGET["pi3"]=500
-LATENCY_AVG_TARGET["pi4"]=200
-LATENCY_AVG_TARGET["pi5"]=100
-LATENCY_AVG_TARGET["x86-64"]=50
+# Platform targets (Bash 3.2 compatible; no associative arrays)
+get_latency_avg_target() {
+    case "$1" in
+        pi3) echo 500 ;; pi4) echo 200 ;; pi5) echo 100 ;; x86-64) echo 50 ;; *) echo 50 ;;
+    esac
+}
+get_latency_max_target() {
+    case "$1" in
+        pi3) echo 5000 ;; pi4) echo 2000 ;; pi5) echo 1000 ;; x86-64) echo 500 ;; *) echo 500 ;;
+    esac
+}
+get_compression_target() {
+    case "$1" in
+        pi3) echo 150 ;; pi4) echo 150 ;; pi5) echo 180 ;; x86-64) echo 200 ;; *) echo 150 ;;
+    esac
+}
+get_zram_size_target() {
+    case "$1" in
+        pi3) echo 256 ;; pi4) echo 512 ;; pi5) echo 1024 ;; x86-64) echo 2048 ;; *) echo 512 ;;
+    esac
+}
+get_swappiness_target() {
+    case "$1" in
+        pi3) echo 60 ;; pi4) echo 50 ;; pi5) echo 40 ;; x86-64) echo 30 ;; *) echo 60 ;;
+    esac
+}
 
-declare -A LATENCY_MAX_TARGET
-LATENCY_MAX_TARGET["pi3"]=5000
-LATENCY_MAX_TARGET["pi4"]=2000
-LATENCY_MAX_TARGET["pi5"]=1000
-LATENCY_MAX_TARGET["x86-64"]=500
-
-declare -A COMPRESSION_TARGET
-COMPRESSION_TARGET["pi3"]=150
-COMPRESSION_TARGET["pi4"]=150
-COMPRESSION_TARGET["pi5"]=180
-COMPRESSION_TARGET["x86-64"]=200
-
-declare -A ZRAM_SIZE_TARGET
-ZRAM_SIZE_TARGET["pi3"]=256
-ZRAM_SIZE_TARGET["pi4"]=512
-ZRAM_SIZE_TARGET["pi5"]=1024
-ZRAM_SIZE_TARGET["x86-64"]=2048
+TARGET_LATENCY_AVG="$(get_latency_avg_target "$PLATFORM")"
+TARGET_LATENCY_MAX="$(get_latency_max_target "$PLATFORM")"
+TARGET_COMPRESSION="$(get_compression_target "$PLATFORM")"
+TARGET_ZRAM_SIZE="$(get_zram_size_target "$PLATFORM")"
 
 echo "  Platform: $PLATFORM"
-echo "  Target avg latency: ${LATENCY_AVG_TARGET[$PLATFORM]:-50} us"
-echo "  Target max latency: ${LATENCY_MAX_TARGET[$PLATFORM]:-500} us"
-echo "  Target compression: ${COMPRESSION_TARGET[$PLATFORM]:-150}%"
-echo "  Target ZRAM size: ${ZRAM_SIZE_TARGET[$PLATFORM]:-512} MB"
+echo "  Target avg latency: ${TARGET_LATENCY_AVG} us"
+echo "  Target max latency: ${TARGET_LATENCY_MAX} us"
+echo "  Target compression: ${TARGET_COMPRESSION}%"
+echo "  Target ZRAM size: ${TARGET_ZRAM_SIZE} MB"
 
 # ============================================================================
 # FUNCTION VERIFICATION
@@ -246,8 +253,10 @@ fi
 # Check swap configuration
 if [ -f /proc/swaps ]; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    SWAP_ENTRIES=$(grep -c "^/" /proc/swaps 2>/dev/null || echo "0")
-    ZRAM_SWAP=$(grep -c "zram" /proc/swaps 2>/dev/null || echo "0")
+    SWAP_ENTRIES=$(grep -c "^/" /proc/swaps 2>/dev/null || true)
+    SWAP_ENTRIES=${SWAP_ENTRIES:-0}
+    ZRAM_SWAP=$(grep -c "zram" /proc/swaps 2>/dev/null || true)
+    ZRAM_SWAP=${ZRAM_SWAP:-0}
 
     if [ "$ZRAM_SWAP" -gt 0 ]; then
         test_pass "ZRAM swap enabled" "$ZRAM_SWAP ZRAM swap device(s)"
@@ -262,9 +271,13 @@ fi
 if [ -f /proc/sys/vm/swappiness ]; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
     SWAPPINESS=$(cat /proc/sys/vm/swappiness)
-    TARGET=${SWAPPINESS_TARGET[$PLATFORM]:-60}
+    TARGET=$(get_swappiness_target "$PLATFORM")
 
-    test_pass "Swappiness configured" "Value: $SWAPPINESS"
+    if [ "$SWAPPINESS" -ge 0 ] && [ "$SWAPPINESS" -le 200 ]; then
+        test_pass "Swappiness configured" "Value: $SWAPPINESS (recommended target for $PLATFORM: $TARGET)"
+    else
+        test_fail "Swappiness out of range" "Value: $SWAPPINESS (target: $TARGET)"
+    fi
 fi
 
 # Memory pressure test (quick)
@@ -281,6 +294,14 @@ fi
 # STRESS TEST EXECUTION (optional)
 # ============================================================================
 
+STRESS_FILE=""
+cleanup_stress_file() {
+    if [ -n "${STRESS_FILE:-}" ] && [ -f "$STRESS_FILE" ]; then
+        rm -f "$STRESS_FILE"
+    fi
+}
+trap cleanup_stress_file EXIT INT TERM
+
 if [ "$QUICK_TEST" = "1" ] || [ "${ZRAM_RUN_STRESS:-0}" = "1" ]; then
     echo -e "\n${YELLOW}--- Stress Test Execution ---${NC}"
 
@@ -290,21 +311,22 @@ if [ "$QUICK_TEST" = "1" ] || [ "${ZRAM_RUN_STRESS:-0}" = "1" ]; then
 
         echo "  Running memory stress test..."
 
-        # Create a temporary file for stress
+        # Create a temporary file for stress (cleaned up by EXIT trap)
         STRESS_FILE=$(mktemp)
 
-        START_TIME=$(date +%s%N)
+        START_MS=$(python3 -c 'import time; print(int(time.monotonic() * 1000))')
 
         # Write 100MB of data
-        dd if=/dev/zero of="$STRESS_FILE" bs=1M count=100 2>/dev/null
+        dd if=/dev/zero of="$STRESS_FILE" bs=1m count=100 2>/dev/null || dd if=/dev/zero of="$STRESS_FILE" bs=1M count=100 2>/dev/null
 
         # Read it back
-        dd if="$STRESS_FILE" of=/dev/null bs=1M 2>/dev/null
+        dd if="$STRESS_FILE" of=/dev/null bs=1m 2>/dev/null || dd if="$STRESS_FILE" of=/dev/null bs=1M 2>/dev/null
 
-        END_TIME=$(date +%s%N)
-        ELAPSED_MS=$(( (END_TIME - START_TIME) / 1000000 ))
+        END_MS=$(python3 -c 'import time; print(int(time.monotonic() * 1000))')
+        ELAPSED_MS=$(( END_MS - START_MS ))
 
         rm -f "$STRESS_FILE"
+        STRESS_FILE=""
 
         if [ "$ELAPSED_MS" -lt 10000 ]; then
             test_pass "Memory stress test" "${ELAPSED_MS}ms for 100MB read/write"
@@ -316,7 +338,8 @@ if [ "$QUICK_TEST" = "1" ] || [ "${ZRAM_RUN_STRESS:-0}" = "1" ]; then
     # Check for OOM events during test
     if dmesg 2>/dev/null | grep -qi "Out of memory"; then
         TESTS_TOTAL=$((TESTS_TOTAL + 1))
-        OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || echo "0")
+        OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || true)
+        OOM_COUNT=${OOM_COUNT:-0}
         if [ "$OOM_COUNT" -eq 0 ]; then
             test_pass "No OOM events"
         else
@@ -335,7 +358,7 @@ REPORT_FILE="$RESULTS_DIR/zram-stress-$(date +%Y%m%d-%H%M%S).json"
 
 cat > "$REPORT_FILE" << EOF
 {
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
   "platform": "$PLATFORM",
   "platform_id": $PLATFORM_ID,
   "test_config": {
@@ -344,10 +367,10 @@ cat > "$REPORT_FILE" << EOF
     "quick_test": $QUICK_TEST
   },
   "targets": {
-    "latency_avg_us": ${LATENCY_AVG_TARGET[$PLATFORM]:-50},
-    "latency_max_us": ${LATENCY_MAX_TARGET[$PLATFORM]:-500},
-    "compression_pct": ${COMPRESSION_TARGET[$PLATFORM]:-150},
-    "zram_size_mb": ${ZRAM_SIZE_TARGET[$PLATFORM]:-512}
+    "latency_avg_us": ${TARGET_LATENCY_AVG},
+    "latency_max_us": ${TARGET_LATENCY_MAX},
+    "compression_pct": ${TARGET_COMPRESSION},
+    "zram_size_mb": ${TARGET_ZRAM_SIZE}
   },
   "summary": {
     "total": $TESTS_TOTAL,

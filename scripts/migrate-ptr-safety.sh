@@ -138,7 +138,8 @@ generate_report() {
             fi
         done
 
-        local unsafe_count=$(count_unsafe_patterns "$file")
+        local unsafe_count
+        unsafe_count=$(count_unsafe_patterns "$file")
         total_unsafe=$((total_unsafe + unsafe_count))
 
         if [[ $is_migrated -eq 1 ]]; then
@@ -180,7 +181,8 @@ generate_report() {
     for hp in "${HIGH_PRIORITY_FILES[@]}"; do
         local file="$PROJECT_ROOT/$hp"
         if [[ -f "$file" ]]; then
-            local count=$(count_unsafe_patterns "$file")
+            local count
+            count=$(count_unsafe_patterns "$file")
             if has_safety_import "$file"; then
                 echo -e "  ${GREEN}✓${NC} $hp (has import, $count patterns)"
             else
@@ -211,7 +213,8 @@ check_file() {
     echo -e "${BLUE}Checking: $file${NC}"
     echo ""
 
-    local unsafe_count=$(count_unsafe_patterns "$file")
+    local unsafe_count
+    unsafe_count=$(count_unsafe_patterns "$file")
 
     if has_safety_import "$file"; then
         log_success "Has ptr_safety import"

@@ -12,8 +12,10 @@ QEMU_PID=""
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-boot.XXXXXX")"
 cleanup() {
   if [ -n "${QEMU_PID:-}" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    pkill -TERM -P "$QEMU_PID" 2>/dev/null || true
     kill "$QEMU_PID" 2>/dev/null || true
     sleep 0.1
+    pkill -KILL -P "$QEMU_PID" 2>/dev/null || true
     kill -9 "$QEMU_PID" 2>/dev/null || true
     wait "$QEMU_PID" 2>/dev/null || true
   fi
@@ -90,6 +92,11 @@ echo "Timeout: ${TIMEOUT}s"
 echo "Serial log: $SERIAL_LOG"
 echo ""
 
+if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+  echo "Error: qemu-system-aarch64 not found in PATH" >&2
+  exit 1
+fi
+
 # Clear old log
 rm -f "$SERIAL_LOG"
 
@@ -153,8 +160,13 @@ chmod +x "$EXPECT_SCRIPT"
 
 # Run the boot test
 if command -v expect &> /dev/null; then
-  # Use expect for interactive testing
-  if "$EXPECT_SCRIPT" "$TIMEOUT" "$SERIAL_LOG" "$QEMU_MACHINE" "$KERNEL"; then
+  # Use expect for interactive testing (run in background so cleanup() can reap expect + QEMU)
+  "$EXPECT_SCRIPT" "$TIMEOUT" "$SERIAL_LOG" "$QEMU_MACHINE" "$KERNEL" &
+  QEMU_PID=$!
+  expect_rc=0
+  wait "$QEMU_PID" || expect_rc=$?
+  QEMU_PID=""
+  if [ "$expect_rc" -eq 0 ]; then
     echo ""
     echo "==================================="
     echo "✓ Boot test PASSED"

@@ -36,7 +36,11 @@ workdir="$(mktemp -d)"
 worker_pids=()
 cleanup() {
     for pid in "${worker_pids[@]:-}"; do
-        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+        if [ -n "$pid" ]; then
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill "$pid" 2>/dev/null || true
+            pkill -KILL -P "$pid" 2>/dev/null || true
+        fi
     done
     [ "$KEEP" = 1 ] || rm -rf "$workdir"
 }
@@ -47,7 +51,7 @@ total="$(wc -l < "$workdir/files.txt" | tr -d ' ')"
 [ "$total" -gt 0 ] || { echo "error: no Appendix A files found" >&2; exit 2; }
 
 shopt -s nullglob
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 2
 
 compile_shard() {
     local shard_file="$1"
@@ -59,6 +63,7 @@ compile_shard() {
         base="$(printf '%s' "$rel" | sed 's|/|_|g; s|\.home$||')"
         if "$HOME_COMPILER" build "$rel" --kernel -o "$workdir/$base.s" >/dev/null 2>&1 \
            && [ -s "$workdir/$base.s" ] \
+           && ! grep -qE '# (ERROR|unsupported)' "$workdir/$base.s" \
            && "$ZIG" cc -c -x assembler -target x86_64-freestanding \
                 "$workdir/$base.s" -o "$workdir/$base.o" >/dev/null 2>&1; then
             printf 'OK %s\n' "$rel" >> "$res_file"

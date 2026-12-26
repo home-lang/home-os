@@ -422,17 +422,17 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
         test_fail "HTTPS GET"
     fi
 
-    # TCP port check
+    # TCP port check (portable socket connect with timeout; avoids GNU timeout)
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if timeout 5 bash -c "</dev/tcp/example.com/80" 2>/dev/null; then
+    if python3 -c 'import socket; s=socket.create_connection(("example.com", 80), timeout=5); s.close()' 2>/dev/null; then
         test_pass "TCP connect to port 80"
     else
         test_fail "TCP connect to port 80"
     fi
 
-    # IPv6 test (if available)
+    # IPv6 test (if available; prefer ping -6 over deprecated ping6)
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if ping6 -c 1 -W 2 2001:4860:4860::8888 >/dev/null 2>&1; then
+    if ping -6 -c 1 -W 2 2001:4860:4860::8888 >/dev/null 2>&1; then
         test_pass "IPv6 connectivity"
     else
         test_skip "IPv6 connectivity" "Not available"

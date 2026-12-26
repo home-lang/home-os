@@ -15,14 +15,21 @@ FLOOR=8
 while [ $# -gt 0 ]; do
     case "$1" in
         --list) LIST=1; shift ;;
-        --floor) FLOOR="$2"; shift 2 ;;
+        --floor)
+            [ $# -ge 2 ] || { echo "error: --floor requires a numeric argument" >&2; exit 2; }
+            FLOOR="$2"; shift 2 ;;
+        --floor=*) FLOOR="${1#*=}"; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+if ! [[ "$FLOOR" =~ ^[0-9]+$ ]]; then
+    echo "error: --floor must be a non-negative integer (got '$FLOOR')" >&2
+    exit 2
+fi
 
 resolve_home_compiler "$REPO_ROOT" || exit $?
 
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 2
 
 total=0
 checked=0

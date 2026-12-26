@@ -29,6 +29,17 @@ if [[ -e "$env_file" ]]; then
             if [[ "$v" =~ ^\"(.*)\"$ || "$v" =~ ^\'(.*)\'$ ]]; then
                 v="${BASH_REMATCH[1]}"
             fi
+            # Safely expand leading ~/ or $HOME/${HOME} in PI_ARTIFACT_DIR without eval
+            if [[ "$k" == "PI_ARTIFACT_DIR" ]]; then
+                case "$v" in
+                    "~")          v="$HOME" ;;
+                    "~/"*)        v="$HOME/${v#\~/}" ;;
+                    '$HOME')      v="$HOME" ;;
+                    '$HOME/'*)    v="$HOME/${v#\$HOME/}" ;;
+                    '${HOME}')    v="$HOME" ;;
+                    '${HOME}/'*)  v="$HOME/${v#\${HOME\}/}" ;;
+                esac
+            fi
             # Respect caller-supplied environment overrides
             if [[ -z "${!k+x}" ]]; then
                 printf -v "$k" '%s' "$v"

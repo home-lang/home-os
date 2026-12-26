@@ -51,7 +51,7 @@ lsblk "$TARGET" -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT
 echo ""
 
 # Step 4: Verify NVMe is detected
-if [[ ! "$TARGET" =~ "nvme" ]]; then
+if [[ ! "$TARGET" =~ nvme ]]; then
     echo "⚠️  Warning: Target device doesn't appear to be an NVMe drive"
     read -p "Continue anyway? (yes/no): " CONTINUE
     if [[ "$CONTINUE" != "yes" ]]; then

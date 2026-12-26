@@ -43,6 +43,7 @@ pass=$((total - fail))
 echo "parse-rate: $pass/$total ($(( pass * 100 / total ))%)"
 if [ "$STRICT" = 1 ] && [ "$fail" -gt 0 ]; then
     echo "parse-rate gate FAILED: $fail file(s) do not parse" >&2
+    printf '%s' "$failed" >&2
     exit 1
 fi
 exit 0

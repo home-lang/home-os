@@ -16,6 +16,16 @@ if [ ! -f "$KERNEL" ]; then
   exit 1
 fi
 
+READELF=""
+if command -v readelf >/dev/null 2>&1; then
+  READELF="readelf"
+elif command -v llvm-readelf >/dev/null 2>&1; then
+  READELF="llvm-readelf"
+else
+  echo "Error: readelf (or llvm-readelf) is required to analyze ELF sections" >&2
+  exit 1
+fi
+
 echo "=========================================="
 echo "home-os Memory Analysis"
 echo "=========================================="
@@ -23,13 +33,25 @@ echo ""
 
 # Overall size
 echo "Binary Size Summary:"
-size "$KERNEL"
+if command -v size >/dev/null 2>&1; then
+  size "$KERNEL" || true
+fi
 echo ""
+
+# Capture section headers up front so readelf failure cannot be masked by process substitution
+SECTION_HEADERS="$("$READELF" -SW "$KERNEL")" || {
+  echo "Error: $READELF -SW failed on $KERNEL" >&2
+  exit 1
+}
+SYMBOLS_TABLE="$("$READELF" -sW "$KERNEL")" || {
+  echo "Error: $READELF -sW failed on $KERNEL" >&2
+  exit 1
+}
 
 # Section breakdown (portable awk without GNU-only strtonum, using readelf -SW for single-line rows)
 echo "Section Details:"
 read -r TEXT_SIZE RODATA_SIZE DATA_SIZE BSS_SIZE < <(
-  readelf -SW "$KERNEL" | awk '
+  printf '%s\n' "$SECTION_HEADERS" | awk '
     function hex2dec(s,   i, c, v, d) {
       sub(/^0[xX]/, "", s)
       v = 0
@@ -68,19 +90,22 @@ echo ""
 TOTAL_RUNTIME=$((TEXT_SIZE + RODATA_SIZE + DATA_SIZE + BSS_SIZE))
 TOTAL_DISK=$((TEXT_SIZE + RODATA_SIZE + DATA_SIZE))
 
+RUNTIME_MB="$(awk -v b="$TOTAL_RUNTIME" 'BEGIN { printf "%.2f", b / 1048576 }')"
+DISK_MB="$(awk -v b="$TOTAL_DISK" 'BEGIN { printf "%.2f", b / 1048576 }')"
+
 echo "Memory Footprint:"
-printf "  Runtime memory:  %10d bytes (%.2f MB)\n" $TOTAL_RUNTIME $(echo "scale=2; $TOTAL_RUNTIME / 1048576" | bc)
-printf "  Disk footprint:  %10d bytes (%.2f MB)\n" $TOTAL_DISK $(echo "scale=2; $TOTAL_DISK / 1048576" | bc)
+printf "  Runtime memory:  %10d bytes (%s MB)\n" "$TOTAL_RUNTIME" "$RUNTIME_MB"
+printf "  Disk footprint:  %10d bytes (%s MB)\n" "$TOTAL_DISK" "$DISK_MB"
 echo ""
 
 # Budget check
 MAX_BUDGET=$((50 * 1024 * 1024))  # 50 MB
-PERCENT_USED=$(echo "scale=2; $TOTAL_RUNTIME * 100 / $MAX_BUDGET" | bc)
+PERCENT_USED="$(awk -v u="$TOTAL_RUNTIME" -v m="$MAX_BUDGET" 'BEGIN { printf "%.2f", (u * 100) / m }')"
 
 echo "Budget Analysis:"
-printf "  Budget target:   %10d bytes (50.00 MB)\n" $MAX_BUDGET
-printf "  Current usage:   %10d bytes (%.2f MB)\n" $TOTAL_RUNTIME $(echo "scale=2; $TOTAL_RUNTIME / 1048576" | bc)
-printf "  Budget used:     %10.2f%%\n" $PERCENT_USED
+printf "  Budget target:   %10d bytes (50.00 MB)\n" "$MAX_BUDGET"
+printf "  Current usage:   %10d bytes (%s MB)\n" "$TOTAL_RUNTIME" "$RUNTIME_MB"
+printf "  Budget used:     %10s%%\n" "$PERCENT_USED"
 
 if [ $TOTAL_RUNTIME -gt $MAX_BUDGET ]; then
   printf "  Status:          ❌ OVER BUDGET by %d bytes\n" $((TOTAL_RUNTIME - MAX_BUDGET))
@@ -94,7 +119,7 @@ echo ""
 
 # Largest symbols (filter on size column $3, portable hex/decimal conversion)
 echo "Largest Symbols (Top 20):"
-readelf -sW "$KERNEL" | \
+printf '%s\n' "$SYMBOLS_TABLE" | \
   awk '
     function parse_num(s,   i, c, v, d) {
       if (s ~ /^0[xX]/) {
@@ -121,7 +146,7 @@ echo ""
 
 # Section-wise symbol breakdown
 echo "Symbol Count by Section:"
-readelf -sW "$KERNEL" | \
+printf '%s\n' "$SYMBOLS_TABLE" | \
   awk '$1 ~ /^[0-9]+:$/ && $7 != "" && $7 != "UND" && $7 != "ABS" {
     section[$7]++
   }
@@ -134,7 +159,7 @@ echo ""
 
 # Code density analysis
 if [ $TEXT_SIZE -gt 0 ]; then
-  SYMBOL_COUNT=$(readelf -sW "$KERNEL" | awk '$1 ~ /^[0-9]+:$/ && $4 == "FUNC"' | wc -l | tr -d ' ')
+  SYMBOL_COUNT=$(printf '%s\n' "$SYMBOLS_TABLE" | awk '$1 ~ /^[0-9]+:$/ && $4 == "FUNC"' | wc -l | tr -d ' ')
   if [ "$SYMBOL_COUNT" -gt 0 ]; then
     AVG_FUNC_SIZE=$((TEXT_SIZE / SYMBOL_COUNT))
     echo "Code Metrics:"
@@ -146,7 +171,7 @@ fi
 
 # Alignment waste analysis (portable awk without strtonum)
 echo "Alignment Analysis:"
-ALIGN_WASTE=$(readelf -SW "$KERNEL" | awk '
+ALIGN_WASTE=$(printf '%s\n' "$SECTION_HEADERS" | awk '
   function hex2dec(s,   i, c, v, d) {
     sub(/^0[xX]/, "", s)
     v = 0

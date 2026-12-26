@@ -107,9 +107,13 @@ verify_syntax() {
     fi
 
     # Check for basic syntax elements
-    local has_imports=$(grep -c "^import " "$file" 2>/dev/null || echo "0")
-    local has_exports=$(grep -c "^export fn " "$file" 2>/dev/null || echo "0")
-    local has_structs=$(grep -c "^struct " "$file" 2>/dev/null || echo "0")
+    local has_imports has_exports has_structs
+    has_imports=$(grep -c "^import " "$file" 2>/dev/null || true)
+    has_exports=$(grep -c "^export fn " "$file" 2>/dev/null || true)
+    has_structs=$(grep -c "^struct " "$file" 2>/dev/null || true)
+    has_imports=${has_imports:-0}
+    has_exports=${has_exports:-0}
+    has_structs=${has_structs:-0}
 
     if [ "$has_imports" -gt 0 ] && [ "$has_exports" -gt 0 ]; then
         test_pass "$name syntax" "imports: $has_imports, exports: $has_exports, structs: $has_structs"

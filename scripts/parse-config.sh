@@ -119,7 +119,7 @@ print_summary() {
 
     # Count enabled features (strip CR and trailing whitespace for CRLF files)
     local count=0
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
         line="$(printf '%s' "$line" | tr -d '\r' | sed 's/[[:space:]]*$//')"
         if [[ "$line" =~ ^FEATURE_.*=yes$ ]]; then
             count=$((count + 1))

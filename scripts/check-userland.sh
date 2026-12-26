@@ -20,7 +20,7 @@ done
 resolve_home_compiler "$REPO_ROOT" || exit $?
 resolve_zig "$REPO_ROOT" || exit $?
 
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 2
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 
@@ -43,6 +43,9 @@ while IFS= read -r rel; do
         ver_ok=1
         verified=$((verified + 1))
     fi
+    if [ "$check_rc" -eq 0 ] && [ "${check_errs:-0}" -eq 0 ] && [ "$ver_ok" -eq 1 ]; then
+        rm -f "$tmpdir/out.s" "$tmpdir/out.o" "$tmpdir/out.log" "$tmpdir/as.log"
+    fi
     if [ "$check_rc" -eq 0 ] && [ "${check_errs:-0}" -eq 0 ] && [ "$ver_ok" -eq 1 ] &&
        "$HOME_COMPILER" build "$rel" --kernel -o "$tmpdir/out.s" >"$tmpdir/out.log" 2>&1 &&
        [ -s "$tmpdir/out.s" ] &&
@@ -56,6 +59,10 @@ while IFS= read -r rel; do
     fi
 done < <(find userland -name '*.home' | sort)
 
+if [ "$total" -eq 0 ]; then
+    echo "error: no userland .home files found under $REPO_ROOT/userland" >&2
+    exit 2
+fi
 echo "check-userland: $ok/$total userland .home files typecheck, verify (RFC 0002: $verified/$total), and reach codegen"
 if [ "$ok" -lt "$total" ]; then
     printf '%s' "$failed" >&2

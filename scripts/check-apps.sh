@@ -16,10 +16,17 @@ FLOOR=125
 while [ $# -gt 0 ]; do
     case "$1" in
         --list) LIST=1; shift ;;
-        --floor) FLOOR="$2"; shift 2 ;;
+        --floor)
+            [ $# -ge 2 ] || { echo "error: --floor requires a numeric argument" >&2; exit 2; }
+            FLOOR="$2"; shift 2 ;;
+        --floor=*) FLOOR="${1#*=}"; shift ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
+if ! [[ "$FLOOR" =~ ^[0-9]+$ ]]; then
+    echo "error: --floor must be a non-negative integer (got '$FLOOR')" >&2
+    exit 2
+fi
 
 resolve_home_compiler "$REPO_ROOT" || exit $?
 
@@ -33,13 +40,17 @@ tmpdir="$(mktemp -d)"
 worker_pids=()
 cleanup() {
     for pid in "${worker_pids[@]:-}"; do
-        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+        if [ -n "$pid" ]; then
+            pkill -TERM -P "$pid" 2>/dev/null || true
+            kill "$pid" 2>/dev/null || true
+            pkill -KILL -P "$pid" 2>/dev/null || true
+        fi
     done
     rm -rf "$tmpdir"
 }
 trap cleanup EXIT INT TERM
 
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 2
 find apps -name '*.home' | sort > "$tmpdir/files.txt"
 total="$(wc -l < "$tmpdir/files.txt" | tr -d ' ')"
 
@@ -90,7 +101,7 @@ checked=$((verified + check_only))
 echo "check-apps: $checked/$total apps/**/*.home typecheck clean; $verified/$total RFC 0002 VERIFIED (floor $FLOOR)"
 
 if [ "$checked" -lt "$total" ] || [ "$verified" -lt "$FLOOR" ]; then
-    grep '^FAIL_CHECK ' "$tmpdir/res.all" >&2 || true
+    grep -v '^VERIFIED ' "$tmpdir/res.all" >&2 || true
     exit 1
 fi
 exit 0

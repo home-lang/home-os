@@ -27,14 +27,26 @@ USAGE
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --kernel)  KERNEL="$2"; shift 2 ;;
-        --expect)  EXPECT="$2"; shift 2 ;;
-        --timeout) TIMEOUT="$2"; shift 2 ;;
-        --log)     LOG="$2"; shift 2 ;;
+        --kernel)
+            [ $# -ge 2 ] || { echo "error: --kernel requires a path" >&2; exit 2; }
+            KERNEL="$2"; shift 2 ;;
+        --expect)
+            [ $# -ge 2 ] || { echo "error: --expect requires a string" >&2; exit 2; }
+            EXPECT="$2"; shift 2 ;;
+        --timeout)
+            [ $# -ge 2 ] || { echo "error: --timeout requires a number" >&2; exit 2; }
+            TIMEOUT="$2"; shift 2 ;;
+        --log)
+            [ $# -ge 2 ] || { echo "error: --log requires a path" >&2; exit 2; }
+            LOG="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+if ! [[ "$TIMEOUT" =~ ^[0-9]+$ ]]; then
+    echo "error: --timeout must be a non-negative integer (got '$TIMEOUT')" >&2
+    exit 2
+fi
 
 # Resolve QEMU: $QEMU, PATH, then the pantry-installed toolchain declared in
 # this repo's deps.yaml (pantry install).

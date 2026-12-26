@@ -5,7 +5,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
 # Default values
 TEST_SUITE="all"
@@ -19,10 +18,12 @@ OUTPUT_DIR="$SCRIPT_DIR/results"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --suite)
+      [ $# -ge 2 ] || { echo "Error: --suite requires a value" >&2; exit 2; }
       TEST_SUITE="$2"
       shift 2
       ;;
     --arch)
+      [ $# -ge 2 ] || { echo "Error: --arch requires a value" >&2; exit 2; }
       ARCH="$2"
       shift 2
       ;;
@@ -35,6 +36,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --output)
+      [ $# -ge 2 ] || { echo "Error: --output requires a directory" >&2; exit 2; }
       OUTPUT_DIR="$2"
       shift 2
       ;;
@@ -125,14 +127,14 @@ with open(out_path, "wb") as out:
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError, OSError):
             pass
         proc.wait()
         rc = 124
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError, OSError):
             pass
 sys.exit(rc)
 PYRUN
@@ -194,6 +196,17 @@ echo ""
 
 # Bounded parallel launcher (caps concurrency at MAX_WORKERS to prevent OOM)
 ACTIVE_PIDS=()
+cleanup_workers() {
+  local p
+  for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+    if [ -n "$p" ]; then
+      pkill -TERM -P "$p" 2>/dev/null || true
+      kill "$p" 2>/dev/null || true
+      pkill -KILL -P "$p" 2>/dev/null || true
+    fi
+  done
+}
+trap cleanup_workers EXIT INT TERM
 wait_for_slot() {
   while [ "${#ACTIVE_PIDS[@]}" -ge "$MAX_WORKERS" ]; do
     local next_pids=() p
@@ -330,7 +343,7 @@ EOF
         if [ -f "$log_file" ]; then
           # Strip ANSI escape sequences and non-XML 1.0 control chars before XML escaping
           sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log_file" \
-            | tr -d '\000-\010\013\014\016-\037' \
+            | LC_ALL=C tr -d '\000-\010\013\014\016-\037' \
             | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' >> "$xml_file"
         fi
         echo "      </failure>" >> "$xml_file"

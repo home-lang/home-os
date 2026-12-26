@@ -42,7 +42,8 @@ BOOT_TIMEOUT="${BOOT_TIMEOUT:-120}"
 # keystroke or a monitor command and wait for one line, so giving them the
 # feed's deadline only made a phase that fails take three times as long to
 # say so.
-_feed_lines="$(grep -cvE '^[[:space:]]*(#|$)' "$SCRIPT_DIR/boot-commands.txt" 2>/dev/null || echo 0)"
+_feed_lines="$(grep -cvE '^[[:space:]]*(#|$)' "$SCRIPT_DIR/boot-commands.txt" 2>/dev/null || true)"
+_feed_lines="${_feed_lines:-0}"
 FEED_TIMEOUT="${FEED_TIMEOUT:-$(( _feed_lines * 2 + 120 ))}"
 
 VERBOSE=0
@@ -125,7 +126,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 2
 failed_modules=0
 while IFS= read -r rel; do
     [ -z "$rel" ] && continue

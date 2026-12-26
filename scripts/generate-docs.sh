@@ -163,7 +163,9 @@ All syscalls return -1 on error and set `errno`:
 
 CATEGORIES
 
-    local count=$(grep -c "^| [0-9]" "$OUTPUT_FILE" 2>/dev/null || echo "0")
+    local count
+    count=$(grep -c "^| [0-9]" "$OUTPUT_FILE" 2>/dev/null || true)
+    count=${count:-0}
     echo -e "${GREEN}Generated syscall docs: $OUTPUT_FILE ($count syscalls)${NC}"
 }
 
@@ -239,8 +241,10 @@ DETAILS
     for driver_file in "$DRIVERS_DIR"/*.home; do
         [ -f "$driver_file" ] || continue
 
-        local basename=$(basename "$driver_file" .home)
-        local title=$(echo "$basename" | sed 's/_/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1')
+        local basename
+        basename=$(basename "$driver_file" .home)
+        local title
+        title=$(echo "$basename" | sed 's/_/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1')
 
         echo "### $title" >> "$OUTPUT_FILE"
         echo "" >> "$OUTPUT_FILE"
@@ -259,15 +263,24 @@ DETAILS
         echo "**Exported Functions:**" >> "$OUTPUT_FILE"
         echo "" >> "$OUTPUT_FILE"
         echo '```' >> "$OUTPUT_FILE"
-        grep -E "^export fn [a-z0-9_]+\(" "$driver_file" 2>/dev/null | \
-            sed 's/export fn //' | \
-            sed 's/ {$//' | \
-            head -20 >> "$OUTPUT_FILE" || echo "// No exported functions found" >> "$OUTPUT_FILE"
+        awk '
+            /^export fn [a-z0-9_]+\(/ {
+                sub(/^export fn /, "")
+                sub(/ \{$/, "")
+                print
+                n++
+                if (n >= 20) exit
+            }
+            END {
+                if (n == 0) print "// No exported functions found"
+            }
+        ' "$driver_file" >> "$OUTPUT_FILE"
         echo '```' >> "$OUTPUT_FILE"
         echo "" >> "$OUTPUT_FILE"
 
         # Extract constants
-        local const_count=$(grep -cE "^(export )?const [A-Z0-9_]+:" "$driver_file" 2>/dev/null | tr -d '\n' || echo "0")
+        local const_count
+        const_count=$(grep -cE "^(export )?const [A-Z0-9_]+:" "$driver_file" 2>/dev/null || true)
         const_count=${const_count:-0}
         if [ "$const_count" -gt 0 ] 2>/dev/null; then
             echo "**Constants:** $const_count defined" >> "$OUTPUT_FILE"
@@ -275,7 +288,8 @@ DETAILS
         fi
 
         # Extract structs
-        local struct_count=$(grep -cE "^(export )?struct [A-Z]" "$driver_file" 2>/dev/null | tr -d '\n' || echo "0")
+        local struct_count
+        struct_count=$(grep -cE "^(export )?struct [A-Z]" "$driver_file" 2>/dev/null || true)
         struct_count=${struct_count:-0}
         if [ "$struct_count" -gt 0 ] 2>/dev/null; then
             echo "**Data Structures:** $struct_count defined" >> "$OUTPUT_FILE"
@@ -286,7 +300,8 @@ DETAILS
         echo "" >> "$OUTPUT_FILE"
     done
 
-    local count=$(ls -1 "$DRIVERS_DIR"/*.home 2>/dev/null | wc -l | tr -d ' ')
+    local count
+    count=$(find "$DRIVERS_DIR" -maxdepth 1 -name "*.home" -type f 2>/dev/null | wc -l | tr -d ' ')
     echo -e "${GREEN}Generated driver docs: $OUTPUT_FILE ($count drivers)${NC}"
 }
 
@@ -312,8 +327,10 @@ HEADER
     for dir in "$KERNEL_SRC"/*/; do
         [ -d "$dir" ] || continue
 
-        local dirname=$(basename "$dir")
-        local count=$(find "$dir" -name "*.home" -type f 2>/dev/null | wc -l | tr -d ' ')
+        local dirname
+        dirname=$(basename "$dir")
+        local count
+        count=$(find "$dir" -name "*.home" -type f 2>/dev/null | wc -l | tr -d ' ')
 
         if [ "$count" -gt 0 ]; then
             echo "### $dirname ($count modules)" >> "$OUTPUT_FILE"
@@ -325,7 +342,8 @@ HEADER
 
             for module in "$dir"*.home; do
                 [ -f "$module" ] || continue
-                local name=$(basename "$module" .home)
+                local name
+                name=$(basename "$module" .home)
                 local desc
                 desc="$(awk 'NR<=3 && /^\/\/ / { sub(/^\/\/ /, ""); print substr($0, 1, 60); exit }' "$module")"
                 [ -z "$desc" ] && desc="-"
@@ -337,8 +355,10 @@ HEADER
     done
 
     # Statistics
-    local total_modules=$(find "$KERNEL_SRC" -name "*.home" -type f 2>/dev/null | wc -l | tr -d ' ')
-    local total_lines=$(find "$KERNEL_SRC" -name "*.home" -type f -exec cat {} \; 2>/dev/null | wc -l | tr -d ' ')
+    local total_modules
+    total_modules=$(find "$KERNEL_SRC" -name "*.home" -type f 2>/dev/null | wc -l | tr -d ' ')
+    local total_lines
+    total_lines=$(find "$KERNEL_SRC" -name "*.home" -type f -exec cat {} \; 2>/dev/null | wc -l | tr -d ' ')
     local avg_lines=0
     if [ "${total_modules:-0}" -gt 0 ]; then
         avg_lines=$((total_lines / total_modules))
@@ -393,7 +413,6 @@ HEADER
         local module_file="$KERNEL_SRC/${module_path}.home"
 
         if [ -f "$module_file" ]; then
-            local name=$(basename "$module_path")
             echo "### $desc" >> "$OUTPUT_FILE"
             echo "" >> "$OUTPUT_FILE"
             echo "**File:** \`kernel/src/${module_path}.home\`" >> "$OUTPUT_FILE"
@@ -403,10 +422,18 @@ HEADER
             echo "**Functions:**" >> "$OUTPUT_FILE"
             echo "" >> "$OUTPUT_FILE"
             echo '```c' >> "$OUTPUT_FILE"
-            grep -E "^export fn [a-z0-9_]+\(" "$module_file" 2>/dev/null | \
-                sed 's/export fn //' | \
-                sed 's/ {$/;/' | \
-                head -30 >> "$OUTPUT_FILE" || echo "// No exported functions" >> "$OUTPUT_FILE"
+            awk '
+                /^export fn [a-z0-9_]+\(/ {
+                    sub(/^export fn /, "")
+                    sub(/ \{$/, ";")
+                    print
+                    n++
+                    if (n >= 30) exit
+                }
+                END {
+                    if (n == 0) print "// No exported functions"
+                }
+            ' "$module_file" >> "$OUTPUT_FILE"
             echo '```' >> "$OUTPUT_FILE"
             echo "" >> "$OUTPUT_FILE"
         fi

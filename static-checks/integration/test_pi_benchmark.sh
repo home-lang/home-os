@@ -331,9 +331,33 @@ if [[ "$PLATFORM" == pi* ]]; then
         test_skip "SD read speed" "SD card not found"
     fi
 
-    # Simple CPU benchmark (portable monotonic ms timing via python3)
+    # Simple CPU benchmark (portable monotonic ms timing with bounded process-group reap)
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    DURATION_MS=$(python3 -c 'import time, subprocess; t0=time.monotonic(); subprocess.run(["seq","1","10000000"], stdout=subprocess.DEVNULL); print(int((time.monotonic()-t0)*1000))')
+    DURATION_MS=$(python3 - <<'PYBENCH'
+import os, signal, subprocess, sys, time
+t0 = time.monotonic()
+proc = subprocess.Popen(
+    ["seq", "1", "10000000"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+try:
+    proc.wait(timeout=60)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    proc.wait()
+finally:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+print(int((time.monotonic() - t0) * 1000))
+PYBENCH
+)
     test_pass "CPU integer benchmark" "10M iterations in ${DURATION_MS}ms"
 
 else
@@ -426,6 +450,7 @@ if [ -n "$OUTPUT_DIR" ]; then
     cat > "$OUTPUT_DIR/benchmark-summary.json" <<JSONEOF
 {
   "platform": "$PLATFORM",
+  "platform_id": $PLATFORM_ID,
   "memory_mb": $MEMORY_MB,
   "cpu_freq_mhz": $CPU_FREQ,
   "total": $TESTS_TOTAL,

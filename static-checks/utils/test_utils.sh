@@ -311,7 +311,7 @@ test_shell() {
         log_fail "shell.home - has builtins" "builtins" "not found"
     fi
 
-    if grep -q "pipe\|\|" "$shell_file"; then
+    if grep -qE 'pipe|\|' "$shell_file"; then
         log_pass "shell.home - has pipe support"
     else
         log_skip "shell.home - has pipe support" "not implemented"

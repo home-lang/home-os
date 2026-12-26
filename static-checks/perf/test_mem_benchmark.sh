@@ -22,6 +22,11 @@ TESTS_TOTAL=0
 TESTS_PASSED=0
 TESTS_FAILED=0
 
+# Memory defaults (populated on Linux when /proc/meminfo is present)
+TOTAL_KB=0
+AVAIL_KB=0
+USED_PCT=0
+
 # Targets
 TARGET_FRAG_EXTERNAL=15    # <15% external fragmentation
 TARGET_FRAG_INTERNAL=25    # <25% internal fragmentation
@@ -248,7 +253,31 @@ if command -v stress-ng >/dev/null 2>&1; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
     echo "  Running quick allocation stress (5s)..."
 
-    if timeout 10 stress-ng --malloc 1 --malloc-bytes 64M -t 5s 2>/dev/null; then
+    if python3 - <<'PYSTRESS'
+import os, signal, subprocess, sys
+proc = subprocess.Popen(
+    ["stress-ng", "--malloc", "1", "--malloc-bytes", "64M", "-t", "5s"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+)
+try:
+    rc = proc.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    proc.wait()
+    rc = 124
+finally:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+sys.exit(rc)
+PYSTRESS
+    then
         test_pass "Allocation stress test" "64MB malloc stress completed"
     else
         test_fail "Allocation stress test" "stress-ng failed"
@@ -260,7 +289,8 @@ fi
 # Check for OOM events
 if dmesg 2>/dev/null | grep -qi "Out of memory"; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || echo "0")
+    OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || true)
+    OOM_COUNT=${OOM_COUNT:-0}
     if [ "$OOM_COUNT" -eq 0 ]; then
         test_pass "No OOM events"
     else
@@ -285,7 +315,7 @@ AVAIL_MB=$((AVAIL_KB / 1024))
 
 cat > "$REPORT_FILE" << EOF
 {
-  "timestamp": "$(date -Iseconds)",
+  "timestamp": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")",
   "platform": "$PLATFORM",
   "memory": {
     "total_mb": $TOTAL_MB,

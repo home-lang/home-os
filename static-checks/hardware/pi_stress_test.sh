@@ -65,7 +65,8 @@ echo ""
 
 get_temp() {
     if [ -f /sys/class/thermal/thermal_zone0/temp ]; then
-        local temp=$(cat /sys/class/thermal/thermal_zone0/temp)
+        local temp
+        temp=$(cat /sys/class/thermal/thermal_zone0/temp)
         echo $((temp / 1000))
     else
         echo "N/A"
@@ -74,7 +75,8 @@ get_temp() {
 
 get_freq() {
     if [ -f /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ]; then
-        local freq=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq)
+        local freq
+        freq=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq)
         echo $((freq / 1000))
     else
         echo "N/A"
@@ -95,19 +97,20 @@ monitor_system() {
 
     echo "Time,Temp_C,Freq_MHz,Throttle,Load" > "$log_file"
 
-    local start_time=$(date +%s)
+    local start_time now elapsed temp freq throttle load
+    start_time=$(date +%s)
     while true; do
-        local now=$(date +%s)
-        local elapsed=$((now - start_time))
+        now=$(date +%s)
+        elapsed=$((now - start_time))
 
-        if [ $elapsed -ge $DURATION ]; then
+        if [ "$elapsed" -ge "$DURATION" ]; then
             break
         fi
 
-        local temp=$(get_temp)
-        local freq=$(get_freq)
-        local throttle=$(get_throttle_status)
-        local load=$(cat /proc/loadavg | awk '{print $1}')
+        temp=$(get_temp)
+        freq=$(get_freq)
+        throttle=$(get_throttle_status)
+        load=$(awk '{print $1}' /proc/loadavg)
 
         echo "${elapsed},${temp},${freq},${throttle},${load}" >> "$log_file"
         sleep $interval
@@ -121,14 +124,16 @@ monitor_system() {
 stress_cpu() {
     log_info "Starting CPU stress test..."
 
-    local num_cores=$(nproc)
+    local num_cores
+    num_cores=$(nproc)
     local pids=()
+    local i
 
     # Start CPU stress processes
-    for i in $(seq 1 $num_cores); do
+    for ((i = 1; i <= num_cores; i++)); do
         (
             end_time=$(($(date +%s) + DURATION))
-            while [ $(date +%s) -lt $end_time ]; do
+            while [ "$(date +%s)" -lt "$end_time" ]; do
                 # CPU-intensive calculation
                 echo "scale=1000; 4*a(1)" | bc -l > /dev/null 2>&1 || true
             done
@@ -140,7 +145,7 @@ stress_cpu() {
 
     # Wait for all processes
     for pid in "${pids[@]}"; do
-        wait $pid 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
     done
 
     log_pass "CPU stress completed"
@@ -149,13 +154,13 @@ stress_cpu() {
 stress_memory() {
     log_info "Starting memory stress test..."
 
-    local mem_total=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+    local mem_total
+    mem_total=$(grep MemTotal /proc/meminfo | awk '{print $2}')
     local test_size=$((mem_total / 4))  # Use 25% of RAM
     local test_mb=$((test_size / 1024))
 
     log_info "Allocating ${test_mb}MB..."
 
-    local dd_pid=""
     local file="$WORK_DIR/stress_mem_$$"
     (
         trap 'kill "$inner_dd" 2>/dev/null || true; rm -f "$file"; exit 0' TERM INT
@@ -178,8 +183,6 @@ stress_memory() {
     kill -KILL "$MEM_PID" 2>/dev/null || true
     wait "$MEM_PID" 2>/dev/null || true
     rm -f "$file"
-    _unused_dd_pid="$dd_pid"
-    unset _unused_dd_pid
 
     log_pass "Memory stress completed"
 }
@@ -192,7 +195,7 @@ stress_io() {
 
     (
         end_time=$(($(date +%s) + DURATION / 2))
-        while [ $(date +%s) -lt $end_time ]; do
+        while [ "$(date +%s)" -lt "$end_time" ]; do
             # Write
             dd if=/dev/zero of="$test_dir/test_$$" bs=1M count=10 2>/dev/null || true
             sync
@@ -203,7 +206,7 @@ stress_io() {
     ) &
     IO_PID=$!
 
-    wait $IO_PID 2>/dev/null || true
+    wait "$IO_PID" 2>/dev/null || true
     rm -rf "$test_dir"
 
     log_pass "I/O stress completed"
@@ -214,12 +217,11 @@ stress_mixed() {
 
     # Run all stresses simultaneously for half the duration
     local half_duration=$((DURATION / 2))
-    local quarter_duration=$((DURATION / 4))
 
     # CPU stress (background)
     (
         end_time=$(($(date +%s) + half_duration))
-        while [ $(date +%s) -lt $end_time ]; do
+        while [ "$(date +%s)" -lt "$end_time" ]; do
             echo "scale=500; 4*a(1)" | bc -l > /dev/null 2>&1 || true
         done
     ) &
@@ -227,7 +229,7 @@ stress_mixed() {
 
     # Memory operations (background)
     (
-        for i in $(seq 1 10); do
+        for ((i = 1; i <= 10; i++)); do
             dd if=/dev/zero of="$WORK_DIR/mem_test_$i" bs=1M count=10 2>/dev/null || true
             sleep 1
         done
@@ -237,7 +239,7 @@ stress_mixed() {
 
     # I/O operations (background)
     (
-        for i in $(seq 1 10); do
+        for ((i = 1; i <= 10; i++)); do
             dd if=/dev/urandom of="$WORK_DIR/io_test" bs=1M count=1 2>/dev/null || true
             sync
             cat "$WORK_DIR/io_test" > /dev/null 2>/dev/null || true

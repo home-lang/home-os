@@ -51,7 +51,7 @@ TESTS_SKIPPED=0
 test_module() {
     local module=$1
     local test_name=$2
-    echo -n "  Compiling ${module}... "
+    echo -n "  Compiling ${module} (${test_name})... "
 
     local src="$PROJECT_ROOT/kernel/src/${module}.home"
     if [ ! -f "$src" ]; then

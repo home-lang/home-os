@@ -44,7 +44,9 @@ for arg in "$@"; do
     esac
 done
 if [ "${#tests[@]}" -eq 0 ]; then
-    while IFS= read -r f; do tests+=("$f"); done < <(ls "$REPO_ROOT"/tests/den/*.den 2>/dev/null)
+    for f in "$REPO_ROOT"/tests/den/*.den; do
+        [ -f "$f" ] && tests+=("$f")
+    done
 fi
 [ "${#tests[@]}" -gt 0 ] || { echo "error: no test scripts found under tests/den" >&2; exit 2; }
 
@@ -183,14 +185,24 @@ qemu_pid=$!
 # does — so watching from the start killed the machine mid-boot and then
 # reported that the shell had diverged.
 ready=0
+boot_ready=0
 while [ "$ready" -lt "$BOOT_TIMEOUT" ]; do
     kill -0 "$qemu_pid" 2>/dev/null || break
     if [ -s "$log" ] && grep -qaF '[Kernel] Entering main loop' "$log" 2>/dev/null; then
+        boot_ready=1
         break
     fi
     sleep 1
     ready=$(( ready + 1 ))
 done
+
+if [ "$boot_ready" -eq 0 ]; then
+    echo "error: kernel did not reach '[Kernel] Entering main loop' within ${BOOT_TIMEOUT}s" >&2
+    kill "$qemu_pid" 2>/dev/null || true
+    wait "$qemu_pid" 2>/dev/null || true
+    qemu_pid=""
+    exit 1
+fi
 
 quiet=0
 elapsed=0

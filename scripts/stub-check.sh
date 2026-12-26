@@ -56,7 +56,7 @@ lookup_path() {
     return 1
 }
 
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 2
 existing_dirs=()
 for d in "${SEARCH_DIRS[@]}"; do [ -d "$d" ] && existing_dirs+=("$d"); done
 
