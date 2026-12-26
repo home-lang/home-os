@@ -93,13 +93,8 @@ pub const Quote = struct {
 
     pub fn format(
         self: Quote,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         try writer.print("Quote(timestamp={d}, pcrs={d}, signature_len={d})\n", .{
             self.timestamp,
             self.pcr_values.items.len,
@@ -107,7 +102,7 @@ pub const Quote = struct {
         });
 
         for (self.pcr_values.items) |pcr_val| {
-            try writer.print("  {}\n", .{pcr_val});
+            try writer.print("  {f}\n", .{pcr_val});
         }
     }
 };

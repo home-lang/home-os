@@ -2,6 +2,7 @@
 // DMA protection, device isolation, and memory remapping
 
 const std = @import("std");
+const compat = @import("compat.zig");
 
 pub const dmar = @import("dmar.zig"); // Intel VT-d (DMA Remapping)
 pub const iommu_domain = @import("domain.zig");
@@ -76,12 +77,8 @@ pub const DeviceID = struct {
 
     pub fn format(
         self: DeviceID,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         try writer.print("{X:0>4}:{X:0>2}:{X:0>2}.{}", .{
             self.segment,
             self.bus,
@@ -177,7 +174,7 @@ pub const Fault = struct {
         fault.device_id = device_id;
         fault.fault_addr = addr;
         fault.fault_type = fault_type;
-        fault.timestamp = std.time.timestamp();
+        fault.timestamp = compat.timestamp();
 
         @memset(&fault.reason, 0);
         const copy_len = @min(reason.len, fault.reason.len);

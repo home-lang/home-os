@@ -1,6 +1,7 @@
 // PCR (Platform Configuration Register) Management
 
 const std = @import("std");
+const compat = @import("compat.zig");
 
 /// PCR index (0-23 for TPM 2.0)
 pub const PcrIndex = u8;
@@ -44,13 +45,8 @@ pub const PcrValue = struct {
 
     pub fn format(
         self: PcrValue,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         try writer.print("PCR[{d}] = ", .{self.index});
         for (self.getValue()) |byte| {
             try writer.print("{x:0>2}", .{byte});
@@ -75,6 +71,9 @@ pub const PcrBank = struct {
     }
 
     pub fn setPcr(self: *PcrBank, index: PcrIndex, value: []const u8) !void {
+        if (index >= 24) {
+            return error.InvalidPcrIndex;
+        }
         if (value.len != self.algorithm.hashSize()) {
             return error.InvalidPcrValueLength;
         }
@@ -119,7 +118,7 @@ pub const StandardPcrs = struct {
 };
 
 /// Software-backed TPM 2.0 SHA-256 PCR state (synchronized across threads)
-var pcr_mutex: std.Thread.Mutex = .{};
+var pcr_mutex: std.Io.Mutex = .init;
 var pcr_state: [24][32]u8 = @splat(@splat(0));
 
 /// Read PCR value
@@ -130,8 +129,9 @@ pub fn readPcr(allocator: std.mem.Allocator, index: PcrIndex) !PcrValue {
         return error.InvalidPcrIndex;
     }
 
-    pcr_mutex.lock();
-    defer pcr_mutex.unlock();
+    const io = compat.io();
+    pcr_mutex.lockUncancelable(io);
+    defer pcr_mutex.unlock(io);
 
     var pcr = PcrValue.init(index, .sha256);
     @memcpy(pcr.value[0..32], &pcr_state[index]);
@@ -153,8 +153,9 @@ pub fn extendPcr(
     var measurement_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(measurement, &measurement_digest, .{});
 
-    pcr_mutex.lock();
-    defer pcr_mutex.unlock();
+    const io = compat.io();
+    pcr_mutex.lockUncancelable(io);
+    defer pcr_mutex.unlock(io);
 
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(&pcr_state[index]);
@@ -174,8 +175,9 @@ pub fn resetPcr(allocator: std.mem.Allocator, index: PcrIndex) !void {
         return error.InvalidPcrIndex;
     }
 
-    pcr_mutex.lock();
-    defer pcr_mutex.unlock();
+    const io = compat.io();
+    pcr_mutex.lockUncancelable(io);
+    defer pcr_mutex.unlock(io);
 
     @memset(&pcr_state[index], 0);
 }

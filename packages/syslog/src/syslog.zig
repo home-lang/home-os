@@ -158,10 +158,38 @@ pub const LogMessage = struct {
         return (@intFromEnum(self.facility) * 8) + @intFromEnum(self.severity);
     }
 
-    /// Format as RFC 5424 syslog message
+    fn sanitizeHeaderToken(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+        if (raw.len == 0) return allocator.dupe(u8, "-");
+        const out = try allocator.alloc(u8, raw.len);
+        for (raw, 0..) |c, i| {
+            // RFC 5424 PRINTUSASCII (%d33-126): disallow spaces, CR, LF, NUL, and control chars
+            out[i] = if (c >= 33 and c <= 126) c else '_';
+        }
+        return out;
+    }
+
+    fn sanitizeMessage(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+        const out = try allocator.alloc(u8, raw.len);
+        for (raw, 0..) |c, i| {
+            // Prevent CRLF log forging / NUL truncation in line-delimited syslog transport
+            out[i] = if (c == '\r' or c == '\n' or c == 0) ' ' else c;
+        }
+        return out;
+    }
+
+    /// Format as RFC 5424 syslog message (sanitized against CRLF/header injection)
     pub fn formatRFC5424(self: *const LogMessage, allocator: std.mem.Allocator) ![]u8 {
         const iso_time = try formatISO8601(allocator, self.timestamp);
         defer allocator.free(iso_time);
+
+        const safe_host = try sanitizeHeaderToken(allocator, self.getHostname());
+        defer allocator.free(safe_host);
+
+        const safe_app = try sanitizeHeaderToken(allocator, self.getAppName());
+        defer allocator.free(safe_app);
+
+        const safe_msg = try sanitizeMessage(allocator, self.message);
+        defer allocator.free(safe_msg);
 
         return try std.fmt.allocPrint(
             allocator,
@@ -169,10 +197,10 @@ pub const LogMessage = struct {
             .{
                 self.getPriority(),
                 iso_time,
-                self.getHostname(),
-                self.getAppName(),
+                safe_host,
+                safe_app,
                 self.process_id,
-                self.message,
+                safe_msg,
             },
         );
     }

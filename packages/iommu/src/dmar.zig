@@ -4,6 +4,7 @@
 const std = @import("std");
 const iommu = @import("iommu.zig");
 const domain = @import("domain.zig");
+const compat = @import("compat.zig");
 
 /// DMA Remapping Hardware Unit
 pub const DRHD = struct {
@@ -43,7 +44,7 @@ pub const DMAREngine = struct {
     root_table: ?*RootTable,
     enabled: std.atomic.Value(bool),
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
+    mutex: std.Io.Mutex,
 
     pub fn init(allocator: std.mem.Allocator, drhd: DRHD) DMAREngine {
         return .{
@@ -51,13 +52,14 @@ pub const DMAREngine = struct {
             .root_table = null,
             .enabled = std.atomic.Value(bool).init(false),
             .allocator = allocator,
-            .mutex = std.Thread.Mutex{},
+            .mutex = .init,
         };
     }
 
     pub fn enable(self: *DMAREngine) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         if (self.root_table == null) {
             return error.RootTableNotInitialized;
@@ -73,8 +75,9 @@ pub const DMAREngine = struct {
     }
 
     pub fn disable(self: *DMAREngine) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         self.enabled.store(false, .release);
     }
@@ -83,9 +86,14 @@ pub const DMAREngine = struct {
         return self.enabled.load(.acquire);
     }
 
-    pub fn setRootTable(self: *DMAREngine, root_table: *RootTable) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+    pub fn setRootTable(self: *DMAREngine, root_table: *RootTable) !void {
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        if (self.enabled.load(.acquire)) {
+            return error.EngineAlreadyEnabled;
+        }
 
         self.root_table = root_table;
     }
@@ -254,14 +262,14 @@ pub const DMARManager = struct {
     engines: std.ArrayList(DMAREngine),
     device_mappings: std.AutoHashMap(iommu.DeviceID, u16), // Device -> Domain ID
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
+    mutex: std.Io.Mutex,
 
     pub fn init(allocator: std.mem.Allocator) DMARManager {
         return .{
             .engines = std.ArrayList(DMAREngine).empty,
             .device_mappings = std.AutoHashMap(iommu.DeviceID, u16).init(allocator),
             .allocator = allocator,
-            .mutex = std.Thread.Mutex{},
+            .mutex = .init,
         };
     }
 
@@ -271,8 +279,9 @@ pub const DMARManager = struct {
     }
 
     pub fn addEngine(self: *DMARManager, engine: DMAREngine) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         try self.engines.append(self.allocator, engine);
     }
@@ -282,29 +291,33 @@ pub const DMARManager = struct {
         device_id: iommu.DeviceID,
         domain_id: u16,
     ) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         try self.device_mappings.put(device_id, domain_id);
     }
 
     pub fn detachDevice(self: *DMARManager, device_id: iommu.DeviceID) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         _ = self.device_mappings.remove(device_id);
     }
 
     pub fn getDeviceDomain(self: *DMARManager, device_id: iommu.DeviceID) ?u16 {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.device_mappings.get(device_id);
     }
 
     pub fn getDeviceCount(self: *DMARManager) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.device_mappings.count();
     }

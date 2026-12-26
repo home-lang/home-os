@@ -20,7 +20,68 @@ pub const t = struct {
         try framework.addTest(name, func);
     }
 
-    pub fn expect(allocator: std.mem.Allocator, value: anytype, failures: *std.ArrayListUnmanaged(Failure)) ModernTest.ExpectTyped(@TypeOf(value)) {
+    pub fn expect(allocator: std.mem.Allocator, value: anytype, failures: *std.ArrayListUnmanaged(Failure)) ModernTest.Expect {
+        const T = @TypeOf(value);
+        return switch (@typeInfo(T)) {
+            .bool => .{
+                .allocator = allocator,
+                .value = if (value) 1 else 0,
+                .value_is_bool = true,
+                .value_is_error = false,
+                .failures = failures,
+            },
+            .int, .comptime_int => .{
+                .allocator = allocator,
+                .value = @as(i128, value),
+                .value_is_bool = false,
+                .value_is_error = false,
+                .failures = failures,
+            },
+            .@"enum" => .{
+                .allocator = allocator,
+                .value = @intFromEnum(value),
+                .value_is_bool = false,
+                .value_is_error = false,
+                .failures = failures,
+            },
+            .optional => .{
+                .allocator = allocator,
+                .value = if (value != null) 1 else 0,
+                .value_is_bool = false,
+                .value_is_error = false,
+                .failures = failures,
+            },
+            .error_union => blk: {
+                if (value) |_| {
+                    break :blk .{
+                        .allocator = allocator,
+                        .value = 1,
+                        .value_is_bool = false,
+                        .value_is_error = false,
+                        .failures = failures,
+                    };
+                } else |_| {
+                    break :blk .{
+                        .allocator = allocator,
+                        .value = 0,
+                        .value_is_bool = false,
+                        .value_is_error = true,
+                        .failures = failures,
+                    };
+                }
+            },
+            .pointer => |ptr_info| .{
+                .allocator = allocator,
+                .value = if (ptr_info.size == .slice) @as(i128, value.len) else @as(i128, @intFromPtr(value)),
+                .value_is_bool = false,
+                .value_is_error = false,
+                .failures = failures,
+            },
+            else => @compileError("t.expect does not support type " ++ @typeName(T) ++ "; use t.expectTyped()"),
+        };
+    }
+
+    pub fn expectTyped(allocator: std.mem.Allocator, value: anytype, failures: *std.ArrayListUnmanaged(Failure)) ModernTest.ExpectTyped(@TypeOf(value)) {
         return .{
             .allocator = allocator,
             .value = value,

@@ -5,12 +5,7 @@ const std = @import("std");
 const testing = std.testing;
 
 // Test files need direct import access for Zig build system
-const multiboot2_module = @import("multiboot2");
-
-// Create a simple wrapper to expose the multiboot2 module
-const multiboot2 = struct {
-    pub usingnamespace multiboot2_module;
-};
+const multiboot2 = @import("multiboot2");
 
 // ============================================================================
 // Multiboot2 Header Tests
@@ -34,9 +29,9 @@ test "multiboot2: header checksum calculation" {
     const length: u32 = 24;
     const checksum = multiboot2.Multiboot2Header.calculateChecksum(arch, length);
 
-    // Verify that magic + arch + length + checksum == 0
-    const sum: i32 = @bitCast(multiboot2.MULTIBOOT2_HEADER_MAGIC + arch + length + checksum);
-    try testing.expectEqual(@as(i32, 0), sum);
+    // Verify that magic +% arch +% length +% checksum == 0
+    const sum: u32 = multiboot2.MULTIBOOT2_HEADER_MAGIC +% arch +% length +% checksum;
+    try testing.expectEqual(@as(u32, 0), sum);
 }
 
 test "multiboot2: header size" {

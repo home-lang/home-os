@@ -57,20 +57,44 @@ pub const FileDescriptor = struct {
 
     pub fn close(self: FileDescriptor) void {
         if (comptime isUnix()) {
-            std.posix.close(@as(std.posix.fd_t, self.fd));
+            if (!self.isValid()) return;
+            _ = std.posix.system.close(self.fd);
         }
     }
 
     pub fn read(self: FileDescriptor, buffer: []u8) !usize {
         if (comptime isUnix()) {
-            return std.posix.read(@as(std.posix.fd_t, self.fd), buffer);
+            if (!self.isValid()) return error.InvalidArgument;
+            while (true) {
+                const rc = std.posix.system.read(self.fd, buffer.ptr, buffer.len);
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => return @intCast(rc),
+                    .INTR => continue,
+                    .AGAIN => return error.WouldBlock,
+                    .ACCES => return error.PermissionDenied,
+                    .ISDIR => return error.IsADirectory,
+                    else => return error.InvalidArgument,
+                }
+            }
         }
         return error.OperationNotSupported;
     }
 
     pub fn write(self: FileDescriptor, data: []const u8) !usize {
         if (comptime isUnix()) {
-            return std.posix.write(@as(std.posix.fd_t, self.fd), data);
+            if (!self.isValid()) return error.InvalidArgument;
+            while (true) {
+                const rc = std.posix.system.write(self.fd, data.ptr, data.len);
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => return @intCast(rc),
+                    .INTR => continue,
+                    .AGAIN => return error.WouldBlock,
+                    .PIPE => return error.BrokenPipe,
+                    .NOSPC => return error.NoSpaceLeft,
+                    .ACCES => return error.PermissionDenied,
+                    else => return error.InvalidArgument,
+                }
+            }
         }
         return error.OperationNotSupported;
     }
@@ -98,10 +122,10 @@ pub const Credentials = struct {
         }
 
         return .{
-            .uid = std.posix.getuid(),
-            .gid = std.posix.getgid(),
-            .euid = std.posix.geteuid(),
-            .egid = std.posix.getegid(),
+            .uid = std.posix.system.getuid(),
+            .gid = std.posix.system.getgid(),
+            .euid = std.posix.system.geteuid(),
+            .egid = std.posix.system.getegid(),
         };
     }
 
@@ -122,24 +146,31 @@ pub const ResourceLimit = enum {
     process_count,
 };
 
+fn toPosixRlimitResource(resource: ResourceLimit) std.posix.rlimit_resource {
+    return switch (resource) {
+        .cpu_time => .CPU,
+        .file_size => .FSIZE,
+        .data_segment => .DATA,
+        .stack_size => .STACK,
+        .core_file => .CORE,
+        .open_files => .NOFILE,
+        .virtual_memory => .AS,
+        .process_count => .NPROC,
+    };
+}
+
 pub fn getResourceLimit(resource: ResourceLimit) !struct { soft: u64, hard: u64 } {
     if (comptime !isUnix()) {
         return error.OperationNotSupported;
     }
 
-    const rlimit_resource = switch (resource) {
-        .cpu_time => std.posix.rlimit_resource.CPU,
-        .file_size => std.posix.rlimit_resource.FSIZE,
-        .data_segment => std.posix.rlimit_resource.DATA,
-        .stack_size => std.posix.rlimit_resource.STACK,
-        .core_file => std.posix.rlimit_resource.CORE,
-        .open_files => std.posix.rlimit_resource.NOFILE,
-        .virtual_memory => std.posix.rlimit_resource.AS,
-        .process_count => std.posix.rlimit_resource.NPROC,
-    };
-
-    const rlim = try std.posix.getrlimit(rlimit_resource);
-    return .{ .soft = rlim.cur, .hard = rlim.max };
+    var rlim: std.posix.rlimit = undefined;
+    const rc = std.posix.system.getrlimit(toPosixRlimitResource(resource), &rlim);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => return .{ .soft = rlim.cur, .hard = rlim.max },
+        .PERM => return error.PermissionDenied,
+        else => return error.InvalidArgument,
+    }
 }
 
 pub fn setResourceLimit(resource: ResourceLimit, soft: u64, hard: u64) !void {
@@ -147,28 +178,27 @@ pub fn setResourceLimit(resource: ResourceLimit, soft: u64, hard: u64) !void {
         return error.OperationNotSupported;
     }
 
-    const rlimit_resource = switch (resource) {
-        .cpu_time => std.posix.rlimit_resource.CPU,
-        .file_size => std.posix.rlimit_resource.FSIZE,
-        .data_segment => std.posix.rlimit_resource.DATA,
-        .stack_size => std.posix.rlimit_resource.STACK,
-        .core_file => std.posix.rlimit_resource.CORE,
-        .open_files => std.posix.rlimit_resource.NOFILE,
-        .virtual_memory => std.posix.rlimit_resource.AS,
-        .process_count => std.posix.rlimit_resource.NPROC,
-    };
+    // Soft limit must never exceed hard limit
+    if (soft > hard) {
+        return error.InvalidArgument;
+    }
 
     const rlim = std.posix.rlimit{
         .cur = soft,
         .max = hard,
     };
 
-    try std.posix.setrlimit(rlimit_resource, rlim);
+    const rc = std.posix.system.setrlimit(toPosixRlimitResource(resource), &rlim);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => return,
+        .PERM => return error.PermissionDenied,
+        else => return error.InvalidArgument,
+    }
 }
 
 // Utility functions
 pub fn getPageSize() usize {
-    return std.mem.page_size;
+    return std.heap.pageSize();
 }
 
 pub fn getCpuCount() !usize {

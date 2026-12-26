@@ -39,7 +39,7 @@ pub fn build(b: *std.Build) void {
 
     // Add kernel dependencies
     const basics_module = b.createModule(.{
-        .root_source_file = b.path("../../packages/basics/src/basics.zig"),
+        .root_source_file = b.path("../basics/src/basics.zig"),
         .target = kernel_target,
         .optimize = optimize,
     });
@@ -204,6 +204,19 @@ pub fn build(b: *std.Build) void {
 
     const run_boot_tests = b.addRunArtifact(boot_tests);
 
+    // Shared test support modules
+    const testing_module = b.createModule(.{
+        .root_source_file = b.path("../testing/modern_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const memory_module = b.createModule(.{
+        .root_source_file = b.path("src/memory.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    memory_module.addImport("basics", basics_module);
+
     // Memory tests
     const memory_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -212,9 +225,34 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    memory_tests.root_module.addImport("kernel", kernel_module);
+    memory_tests.root_module.addImport("testing", testing_module);
+    memory_tests.root_module.addImport("memory", memory_module);
 
     const run_memory_tests = b.addRunArtifact(memory_tests);
+
+    // Paging tests
+    const paging_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/test_paging.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    paging_tests.root_module.addImport("testing", testing_module);
+
+    const run_paging_tests = b.addRunArtifact(paging_tests);
+
+    // Scheduler tests
+    const scheduler_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/test_scheduler.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    scheduler_tests.root_module.addImport("testing", testing_module);
+
+    const run_scheduler_tests = b.addRunArtifact(scheduler_tests);
 
     // Integration tests
     const integration_tests = b.addTest(.{
@@ -224,7 +262,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    integration_tests.root_module.addImport("kernel", kernel_module);
+    integration_tests.root_module.addImport("testing", testing_module);
 
     const run_integration_tests = b.addRunArtifact(integration_tests);
 
@@ -233,6 +271,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_multiboot2_tests.step);
     test_step.dependOn(&run_boot_tests.step);
     test_step.dependOn(&run_memory_tests.step);
+    test_step.dependOn(&run_paging_tests.step);
+    test_step.dependOn(&run_scheduler_tests.step);
     test_step.dependOn(&run_integration_tests.step);
 
     // ========================================================================
@@ -243,7 +283,7 @@ pub fn build(b: *std.Build) void {
         "sh",
         "-c",
         b.fmt("echo 'Kernel built successfully!' && " ++
-            "echo 'Size: '$(stat -f%z {s}/home-kernel.elf) bytes && " ++
+            "echo \"Size: $(wc -c < {s}/home-kernel.elf | tr -d ' ') bytes\" && " ++
             "echo 'Target: x86_64-freestanding' && " ++
             "echo 'Optimize: {s}'", .{
             b.getInstallPath(.bin, ""),

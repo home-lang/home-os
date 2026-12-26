@@ -2,6 +2,7 @@
 // Provides device authentication, port control, and anti-BadUSB protection
 
 const std = @import("std");
+const compat = @import("compat.zig");
 
 pub const auth = @import("auth.zig");
 pub const policy = @import("policy.zig");
@@ -97,18 +98,14 @@ pub const DeviceID = struct {
 
     pub fn format(
         self: *const DeviceID,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-        try writer.print("{s} {s} ({X:0>4}:{X:0>4}) [{}]", .{
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
+        try writer.print("{s} {s} ({X:0>4}:{X:0>4}) [{s}]", .{
             self.getManufacturer(),
             self.getProduct(),
             self.vendor_id,
             self.product_id,
-            self.device_class,
+            @tagName(self.device_class),
         });
     }
 };
@@ -132,7 +129,7 @@ pub const Device = struct {
         return .{
             .id = id,
             .status = .connected,
-            .connect_time = std.time.timestamp(),
+            .connect_time = compat.nowSeconds(compat.io()),
             .port_number = port_number,
         };
     }

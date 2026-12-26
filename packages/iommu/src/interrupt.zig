@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const iommu = @import("iommu.zig");
+const compat = @import("compat.zig");
 
 /// Interrupt remapping table entry (IRTE)
 pub const IRTE = struct {
@@ -70,7 +71,7 @@ pub const InterruptRemappingTable = struct {
     entries: []IRTE,
     size: usize, // Number of entries (must be power of 2)
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
+    mutex: std.Io.Mutex,
 
     pub fn init(allocator: std.mem.Allocator, size: usize) !InterruptRemappingTable {
         // Size must be power of 2
@@ -87,7 +88,7 @@ pub const InterruptRemappingTable = struct {
             .entries = entries,
             .size = size,
             .allocator = allocator,
-            .mutex = std.Thread.Mutex{},
+            .mutex = .init,
         };
     }
 
@@ -98,8 +99,9 @@ pub const InterruptRemappingTable = struct {
     pub fn getEntry(self: *InterruptRemappingTable, index: usize) ?*IRTE {
         if (index >= self.size) return null;
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return &self.entries[index];
     }
@@ -107,15 +109,17 @@ pub const InterruptRemappingTable = struct {
     pub fn setEntry(self: *InterruptRemappingTable, index: usize, entry: IRTE) !void {
         if (index >= self.size) return error.IndexOutOfBounds;
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         self.entries[index] = entry;
     }
 
     pub fn allocateEntry(self: *InterruptRemappingTable) ?usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         // Atomically find and reserve first free entry under table.mutex
         for (self.entries, 0..) |*entry, i| {
@@ -131,15 +135,17 @@ pub const InterruptRemappingTable = struct {
     pub fn freeEntry(self: *InterruptRemappingTable, index: usize) !void {
         if (index >= self.size) return error.IndexOutOfBounds;
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         self.entries[index] = IRTE.init();
     }
 
     pub fn getPresentCount(self: *InterruptRemappingTable) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         var count: usize = 0;
         for (self.entries) |entry| {
@@ -200,7 +206,7 @@ pub const InterruptRemappingManager = struct {
     enabled: bool,
     device_mappings: std.AutoHashMap(iommu.DeviceID, usize), // Device -> IRTE index
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
+    mutex: std.Io.Mutex,
 
     pub fn init(allocator: std.mem.Allocator, table_size: usize) !InterruptRemappingManager {
         return .{
@@ -208,7 +214,7 @@ pub const InterruptRemappingManager = struct {
             .enabled = false,
             .device_mappings = std.AutoHashMap(iommu.DeviceID, usize).init(allocator),
             .allocator = allocator,
-            .mutex = std.Thread.Mutex{},
+            .mutex = .init,
         };
     }
 
@@ -218,21 +224,17 @@ pub const InterruptRemappingManager = struct {
     }
 
     pub fn enable(self: *InterruptRemappingManager) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         self.enabled = true;
-
-        // In production, would program IOMMU registers:
-        // 1. Write interrupt remapping table address
-        // 2. Set table size
-        // 3. Enable interrupt remapping
-        // 4. Enable extended interrupt mode if supported
     }
 
     pub fn disable(self: *InterruptRemappingManager) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         self.enabled = false;
     }
@@ -243,8 +245,9 @@ pub const InterruptRemappingManager = struct {
         destination: u32,
         vector: u8,
     ) !usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         // Allocate and reserve IRTE atomically
         const index = self.table.allocateEntry() orelse return error.NoFreeEntries;
@@ -270,8 +273,9 @@ pub const InterruptRemappingManager = struct {
         self: *InterruptRemappingManager,
         device_id: iommu.DeviceID,
     ) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         if (self.device_mappings.get(device_id)) |index| {
             try self.table.freeEntry(index);
@@ -283,8 +287,9 @@ pub const InterruptRemappingManager = struct {
         self: *InterruptRemappingManager,
         device_id: iommu.DeviceID,
     ) ?usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.device_mappings.get(device_id);
     }
@@ -294,8 +299,9 @@ pub const InterruptRemappingManager = struct {
     }
 
     pub fn getMappedDeviceCount(self: *InterruptRemappingManager) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.device_mappings.count();
     }

@@ -27,6 +27,7 @@ pub const RemoteClient = struct {
     config: RemoteConfig,
     status: std.atomic.Value(ConnectionStatus),
     auth_key: ?auth.AuthKey,
+    auth_mutex: std.Io.Mutex,
     sequence: std.atomic.Value(u64),
     allocator: std.mem.Allocator,
 
@@ -35,12 +36,31 @@ pub const RemoteClient = struct {
             .config = config,
             .status = std.atomic.Value(ConnectionStatus).init(.disconnected),
             .auth_key = null,
+            .auth_mutex = .init,
             .sequence = std.atomic.Value(u64).init(0),
             .allocator = allocator,
         };
     }
 
+    pub fn deinit(self: *RemoteClient) void {
+        const io = compat.io();
+        self.auth_mutex.lockUncancelable(io);
+        defer self.auth_mutex.unlock(io);
+
+        if (self.auth_key) |*k| {
+            std.crypto.secureZero(u8, std.mem.asBytes(k));
+            self.auth_key = null;
+        }
+    }
+
     pub fn setAuthKey(self: *RemoteClient, key: auth.AuthKey) void {
+        const io = compat.io();
+        self.auth_mutex.lockUncancelable(io);
+        defer self.auth_mutex.unlock(io);
+
+        if (self.auth_key) |*old| {
+            std.crypto.secureZero(u8, std.mem.asBytes(old));
+        }
         self.auth_key = key;
     }
 
@@ -71,8 +91,14 @@ pub const RemoteClient = struct {
         const formatted = try message.formatRFC5424(self.allocator);
         defer self.allocator.free(formatted);
 
-        // If authentication enabled, add HMAC
-        if (self.auth_key) |*key| {
+        // Snapshot auth_key under mutex and securely zero stack copy afterwards
+        const io = compat.io();
+        self.auth_mutex.lockUncancelable(io);
+        var key_copy = self.auth_key;
+        self.auth_mutex.unlock(io);
+
+        if (key_copy) |*key| {
+            defer std.crypto.secureZero(u8, std.mem.asBytes(key));
             const seq = self.sequence.fetchAdd(1, .monotonic);
             const auth_log = try auth.authenticateLog(message, key, seq);
 
@@ -93,6 +119,7 @@ pub const RemoteClient = struct {
 pub const RemoteServer = struct {
     config: RemoteConfig,
     auth_key: ?auth.AuthKey,
+    auth_mutex: std.Io.Mutex,
     received_count: std.atomic.Value(u64),
     allocator: std.mem.Allocator,
 
@@ -100,12 +127,31 @@ pub const RemoteServer = struct {
         return .{
             .config = config,
             .auth_key = null,
+            .auth_mutex = .init,
             .received_count = std.atomic.Value(u64).init(0),
             .allocator = allocator,
         };
     }
 
+    pub fn deinit(self: *RemoteServer) void {
+        const io = compat.io();
+        self.auth_mutex.lockUncancelable(io);
+        defer self.auth_mutex.unlock(io);
+
+        if (self.auth_key) |*k| {
+            std.crypto.secureZero(u8, std.mem.asBytes(k));
+            self.auth_key = null;
+        }
+    }
+
     pub fn setAuthKey(self: *RemoteServer, key: auth.AuthKey) void {
+        const io = compat.io();
+        self.auth_mutex.lockUncancelable(io);
+        defer self.auth_mutex.unlock(io);
+
+        if (self.auth_key) |*old| {
+            std.crypto.secureZero(u8, std.mem.asBytes(old));
+        }
         self.auth_key = key;
     }
 
@@ -153,19 +199,23 @@ pub const LogForwarder = struct {
             msg.deinit();
         }
         self.retry_queue.deinit(self.allocator);
+        self.client.deinit();
     }
 
     pub fn forwardLog(self: *LogForwarder, message: *const syslog.LogMessage) !void {
+        // Always attempt at least once so retry_attempts == 0 never silently drops logs
+        const max_attempts: u32 = @max(@as(u32, 1), self.retry_attempts);
         var attempts: u32 = 0;
-        while (attempts < self.retry_attempts) : (attempts += 1) {
+        while (attempts < max_attempts) : (attempts += 1) {
             self.client.sendLog(message) catch |err| {
-                if (attempts + 1 >= self.retry_attempts) {
+                if (attempts + 1 >= max_attempts) {
                     // Queue for later retry
                     try self.queueMessage(message);
                     return err;
                 }
-                // Retry after delay
-                try compat.sleepMilliseconds(100 * (attempts + 1));
+                // Overflow-safe u64 backoff delay
+                const delay_ms: u64 = @as(u64, 100) * @as(u64, attempts + 1);
+                try compat.sleepMilliseconds(@intCast(@min(delay_ms, 30_000)));
                 continue;
             };
             return;
@@ -177,14 +227,18 @@ pub const LogForwarder = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
+        if (self.max_queue_size == 0) {
+            return error.QueueFull;
+        }
+
         if (self.retry_queue.items.len >= self.max_queue_size) {
             // Drop oldest message
             var oldest = self.retry_queue.orderedRemove(0);
             oldest.deinit();
         }
 
-        // Duplicate message for queue
-        const msg_copy = try syslog.LogMessage.init(
+        // Duplicate message for queue with errdefer cleanup on append OOM
+        var msg_copy = try syslog.LogMessage.init(
             self.allocator,
             message.facility,
             message.severity,
@@ -193,6 +247,7 @@ pub const LogForwarder = struct {
             message.process_id,
             message.message,
         );
+        errdefer msg_copy.deinit();
 
         try self.retry_queue.append(self.allocator, msg_copy);
     }

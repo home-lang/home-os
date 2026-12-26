@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const iommu = @import("iommu.zig");
+const compat = @import("compat.zig");
 
 /// Domain type
 pub const DomainType = enum {
@@ -35,7 +36,7 @@ pub const Domain = struct {
     devices: std.ArrayList(iommu.DeviceID),
     mappings: std.ArrayList(Mapping),
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
+    mutex: std.Io.Mutex,
     geometry: Geometry,
 
     pub const Geometry = struct {
@@ -68,7 +69,7 @@ pub const Domain = struct {
             .devices = std.ArrayList(iommu.DeviceID).empty,
             .mappings = std.ArrayList(Mapping).empty,
             .allocator = allocator,
-            .mutex = std.Thread.Mutex{},
+            .mutex = .init,
             .geometry = Geometry.init(),
         };
     }
@@ -79,8 +80,9 @@ pub const Domain = struct {
     }
 
     pub fn attachDevice(self: *Domain, device_id: iommu.DeviceID) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         // Check if already attached
         for (self.devices.items) |dev| {
@@ -91,8 +93,9 @@ pub const Domain = struct {
     }
 
     pub fn detachDevice(self: *Domain, device_id: iommu.DeviceID) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         var i: usize = 0;
         while (i < self.devices.items.len) {
@@ -116,8 +119,9 @@ pub const Domain = struct {
         const end_iova = std.math.add(u64, iova, size_u64) catch return error.AddressOverflow;
         _ = std.math.add(u64, paddr, size_u64) catch return error.AddressOverflow;
 
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         // Validate geometry (overflow-safe)
         if (self.geometry.force_aperture) {
@@ -144,8 +148,9 @@ pub const Domain = struct {
     }
 
     pub fn unmap(self: *Domain, iova: u64, size: usize) !void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         var i: usize = 0;
         while (i < self.mappings.items.len) {
@@ -161,8 +166,9 @@ pub const Domain = struct {
     }
 
     pub fn lookup(self: *Domain, iova: u64) ?Mapping {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         for (self.mappings.items) |mapping| {
             if (mapping.contains(iova)) {
@@ -182,15 +188,17 @@ pub const Domain = struct {
     }
 
     pub fn getDeviceCount(self: *Domain) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.devices.items.len;
     }
 
     pub fn getMappingCount(self: *Domain) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.mappings.items.len;
     }
@@ -222,14 +230,14 @@ pub const DomainAllocator = struct {
     domains: std.AutoHashMap(u16, *Domain),
     next_id: u16,
     allocator: std.mem.Allocator,
-    mutex: std.Thread.Mutex,
+    mutex: std.Io.Mutex,
 
     pub fn init(allocator: std.mem.Allocator) DomainAllocator {
         return .{
             .domains = std.AutoHashMap(u16, *Domain).init(allocator),
             .next_id = 1, // Domain 0 is usually reserved
             .allocator = allocator,
-            .mutex = std.Thread.Mutex{},
+            .mutex = .init,
         };
     }
 
@@ -243,8 +251,9 @@ pub const DomainAllocator = struct {
     }
 
     pub fn allocate(self: *DomainAllocator, domain_type: DomainType) !*Domain {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         // Probe IDs 1..65535 (skipping reserved ID 0) for an unused domain ID
         var candidate: u16 = if (self.next_id == 0) 1 else self.next_id;
@@ -273,8 +282,9 @@ pub const DomainAllocator = struct {
     }
 
     pub fn free(self: *DomainAllocator, domain: *Domain) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         _ = self.domains.remove(domain.id);
         domain.deinit();
@@ -282,15 +292,17 @@ pub const DomainAllocator = struct {
     }
 
     pub fn get(self: *DomainAllocator, id: u16) ?*Domain {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.domains.get(id);
     }
 
     pub fn count(self: *DomainAllocator) usize {
-        self.mutex.lock();
-        defer self.mutex.unlock();
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         return self.domains.count();
     }
