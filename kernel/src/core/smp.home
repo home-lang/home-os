@@ -103,48 +103,40 @@ struct SMPState {
 
 var smp_state: SMPState = undefined
 
-// Atomic operations (using Home's built-in atomics)
+// Atomic operations (portable across x86_64 and ARM64)
 fn atomic_load(ptr: u64): u64 {
-  var result: u64 = 0
-  asm volatile (
-    "movq (%[ptr]), %[result]"
-    : [result] "=r" (result)
-    : [ptr] "r" (ptr)
-    : "memory"
-  )
-  return result
+  if @targetIs("x86_64") {
+    var result: u64 = 0
+    asm volatile (
+      "movq (%[ptr]), %[result]"
+      : [result] "=r" (result)
+      : [ptr] "r" (ptr)
+      : "memory"
+    )
+    return result
+  }
+  return foundation.atomic_load_u64(ptr)
 }
 
 fn atomic_store(ptr: u64, value: u64) {
-  asm volatile (
-    "movq %[value], (%[ptr])"
-    :
-    : [ptr] "r" (ptr), [value] "r" (value)
-    : "memory"
-  )
+  if @targetIs("x86_64") {
+    asm volatile (
+      "movq %[value], (%[ptr])"
+      :
+      : [ptr] "r" (ptr), [value] "r" (value)
+      : "memory"
+    )
+    return
+  }
+  foundation.atomic_store_u64(ptr, value)
 }
 
 fn atomic_compare_exchange(ptr: u64, expected: u64, desired: u64): u32 {
-  var success: u8 = 0
-  asm volatile (
-    "lock cmpxchgq %[desired], (%[ptr])\n"
-    "sete %[success]"
-    : [success] "=r" (success)
-    : [ptr] "r" (ptr), "a" (expected), [desired] "r" (desired)
-    : "memory", "cc"
-  )
-  return success
+  return foundation.atomic_cas_u64(ptr, expected, desired)
 }
 
 fn atomic_fetch_add(ptr: u64, value: u64): u64 {
-  var result: u64 = value
-  asm volatile (
-    "lock xaddq %[value], (%[ptr])"
-    : [value] "+r" (result)
-    : [ptr] "r" (ptr)
-    : "memory", "cc"
-  )
-  return result
+  return foundation.atomic_fetch_add_u64(ptr, value)
 }
 
 // Get current CPU ID (clamped to valid range [0, MAX_CPUS))
@@ -351,8 +343,10 @@ export fn smp_schedule() {
   var cpu_id: u32 = smp_current_cpu()
   var rq: *CPURunQueue = smp_current_runqueue()
 
-  var current_task: u64 = rq.current_task
   var next_task: u64 = smp_dequeue_task(cpu_id)
+
+  spinlock.spinlock_acquire_irq(&rq.lock)
+  var current_task: u64 = rq.current_task
 
   if next_task == 0 {
     // No tasks available - switch to idle task
@@ -364,30 +358,41 @@ export fn smp_schedule() {
     rq.running_tasks = 1
   }
 
-  if current_task != next_task {
-    // Context switch required
-    rq.current_task = next_task
-    smp_state.context_switches = smp_state.context_switches + 1
+  if current_task == next_task {
+    spinlock.spinlock_release_irq(&rq.lock)
+    return
+  }
 
-    var from_pid: u64 = 0
-    var to_pid: u64 = 0
+  // Record outgoing task and publish incoming task before switching contexts.
+  rq.current_task = next_task
+  var from_pid: u64 = 0
+  var to_pid: u64 = 0
+  var requeue_prev: u32 = 0
 
-    // Re-enqueue current task if it's still runnable
-    if current_task != 0 {
-      var current: *Task = @ptrFromInt(current_task)
-      from_pid = @as(u64, current.pid)
-      if current_task != rq.idle_task and current.state == TASK_STATE_RUNNING {
-        current.state = TASK_STATE_RUNNABLE
-        smp_enqueue_task(current_task, cpu_id)
-      }
+  if current_task != 0 {
+    var current: *Task = @ptrFromInt(current_task)
+    from_pid = @as(u64, current.pid)
+    if current_task != rq.idle_task and current.state == TASK_STATE_RUNNING {
+      requeue_prev = 1
     }
-    if next_task != 0 {
-      var next: *Task = @ptrFromInt(next_task)
-      to_pid = @as(u64, next.pid)
-    }
+  }
+  if next_task != 0 {
+    var next: *Task = @ptrFromInt(next_task)
+    to_pid = @as(u64, next.pid)
+  }
+  spinlock.spinlock_release_irq(&rq.lock)
 
-    // Perform context switch passing PIDs (process_switch_context expects PID values)
-    process.process_switch_context(from_pid, to_pid)
+  foundation.atomic_fetch_add_u64(@intFromPtr(&smp_state.context_switches), 1)
+
+  // Perform context switch FIRST so no other CPU can steal and run `current_task`
+  // on the same live kernel stack while we are still switching off it.
+  process.process_switch_context(from_pid, to_pid)
+
+  // Now that we have switched off `current_task`'s stack, safely re-enqueue it.
+  if requeue_prev != 0 {
+    var prev_t: *Task = @ptrFromInt(current_task)
+    prev_t.state = TASK_STATE_RUNNABLE
+    smp_enqueue_task(current_task, cpu_id)
   }
 }
 
@@ -473,29 +478,29 @@ fn smp_migrate_tasks(from_cpu: u32, to_cpu: u32, count: u32) {
 
 // Timer tick handler (called on each CPU)
 export fn smp_tick() {
-  var cpu_id: u32 = smp_current_cpu()
   var rq: *CPURunQueue = smp_current_runqueue()
+  var need_sched: u32 = 0
 
+  spinlock.spinlock_acquire_irq(&rq.lock)
   rq.tick_count = rq.tick_count + 1
 
-  // Update time accounting
+  // Update time accounting under per-CPU lock
   if rq.current_task == 0 or rq.current_task == rq.idle_task {
     rq.idle_time = rq.idle_time + 1
   } else {
     var task: *Task = @ptrFromInt(rq.current_task)
-    // Update task time slice and vruntime
     if task.time_slice > 0 {
       task.time_slice = task.time_slice - 1
     }
     task.vruntime = task.vruntime + 1
-  }
-
-  // Trigger scheduling if time slice expired
-  if rq.current_task != 0 and rq.current_task != rq.idle_task {
-    var current: *Task = @ptrFromInt(rq.current_task)
-    if current.time_slice == 0 {
-      smp_schedule()
+    if task.time_slice == 0 {
+      need_sched = 1
     }
+  }
+  spinlock.spinlock_release_irq(&rq.lock)
+
+  if need_sched != 0 {
+    smp_schedule()
   }
 
   // Periodic load balancing

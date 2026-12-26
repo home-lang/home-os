@@ -2,6 +2,7 @@
 // Provides deterministic low-latency scheduling for real-time applications
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
 import "../sync/spinlock.home" as spinlock
 import "./scheduler.home" as scheduler
 
@@ -191,6 +192,7 @@ var hr_timers: [HrTimer; 128] = undefined
 var hr_timer_count: u32 = 0
 var rt_state: RtSchedulerState = undefined
 var rt_mutex_guard: spinlock.Spinlock = undefined
+var rt_table_lock: spinlock.Spinlock = undefined
 
 // Current preemption count (per-CPU in real implementation)
 var preempt_count: u32 = 0
@@ -213,6 +215,7 @@ export fn preempt_rt_init(): u32 {
     }
 
     spinlock.spinlock_init(&rt_mutex_guard)
+    spinlock.spinlock_init(&rt_table_lock)
 
     // Initialize RT tasks
     var i: u32 = 0
@@ -318,6 +321,7 @@ export fn rt_task_create(task_id: u32, policy: u8, priority: u8): u32 {
         return 0xFFFFFFFF
     }
 
+    spinlock.spinlock_acquire_irq(&rt_table_lock)
     let idx: u32 = rt_task_count
     if idx < MAX_RT_TASKS {
         if idx < rt_tasks.len {
@@ -343,6 +347,7 @@ export fn rt_task_create(task_id: u32, policy: u8, priority: u8): u32 {
             rt_tasks[idx].active = 1
 
             rt_task_count = idx + 1
+            spinlock.spinlock_release_irq(&rt_table_lock)
 
             foundation.serial_write_string("[PREEMPT_RT] RT task created: ")
             foundation.serial_write_hex(task_id)
@@ -353,6 +358,7 @@ export fn rt_task_create(task_id: u32, policy: u8, priority: u8): u32 {
             return idx
         }
     }
+    spinlock.spinlock_release_irq(&rt_table_lock)
     return 0xFFFFFFFF
 }
 
@@ -389,6 +395,7 @@ export fn rt_task_set_affinity(handle: u32, cpu_mask: u64) {
 
 // Record task scheduling latency
 export fn rt_task_record_latency(handle: u32, latency_ns: u64) {
+    spinlock.spinlock_acquire_irq(&rt_table_lock)
     if handle < rt_task_count {
         if handle < rt_tasks.len {
             if rt_tasks[handle].active != 0 {
@@ -400,13 +407,19 @@ export fn rt_task_record_latency(handle: u32, latency_ns: u64) {
                     rt_tasks[handle].max_latency_ns = latency_ns
                 }
 
+                // Overflow-free incremental running average:
+                // new_avg = prev_avg + (sample - prev_avg) / n
                 let samples: u64 = rt_tasks[handle].latency_samples + 1
                 rt_tasks[handle].latency_samples = samples
                 if samples <= 1 {
                     rt_tasks[handle].avg_latency_ns = latency_ns
                 } else {
-                    var total: u64 = rt_tasks[handle].avg_latency_ns * (samples - 1)
-                    rt_tasks[handle].avg_latency_ns = (total + latency_ns) / samples
+                    let prev_avg: u64 = rt_tasks[handle].avg_latency_ns
+                    if latency_ns >= prev_avg {
+                        rt_tasks[handle].avg_latency_ns = prev_avg + (latency_ns - prev_avg) / samples
+                    } else {
+                        rt_tasks[handle].avg_latency_ns = prev_avg - (prev_avg - latency_ns) / samples
+                    }
                 }
 
                 // Update global histogram
@@ -414,6 +427,7 @@ export fn rt_task_record_latency(handle: u32, latency_ns: u64) {
             }
         }
     }
+    spinlock.spinlock_release_irq(&rt_table_lock)
 }
 
 // Record latency in histogram in-place
@@ -448,6 +462,7 @@ fn record_latency(hist: u64, latency_ns: u64) {
 
 // Create RT-mutex
 export fn rt_mutex_create(): u32 {
+    spinlock.spinlock_acquire_irq(&rt_mutex_guard)
     let idx: u32 = rt_mutex_count
     if idx < MAX_RT_MUTEXES {
         if idx < rt_mutexes.len {
@@ -469,79 +484,85 @@ export fn rt_mutex_create(): u32 {
             }
 
             rt_mutex_count = idx + 1
-
+            spinlock.spinlock_release_irq(&rt_mutex_guard)
             return idx
         }
     }
+    spinlock.spinlock_release_irq(&rt_mutex_guard)
     return 0xFFFFFFFF
 }
 
 // Lock RT-mutex with priority inheritance
 export fn rt_mutex_lock(handle: u32, task_id: u32, task_priority: u8): u32 {
-    if handle < rt_mutex_count {
-        if handle < rt_mutexes.len {
-            spinlock.spinlock_acquire_irq(&rt_mutex_guard)
-            if rt_mutexes[handle].active == 0 {
-                spinlock.spinlock_release_irq(&rt_mutex_guard)
-                return 0
-            }
-
-            // Check if mutex is free
-            if rt_mutexes[handle].owner == 0xFFFFFFFF {
-                // Acquire mutex
-                rt_mutexes[handle].owner = task_id
-                rt_mutexes[handle].original_priority = task_priority
-                rt_mutexes[handle].boosted_priority = task_priority
-                rt_mutexes[handle].lock_count = 1
-                spinlock.spinlock_release_irq(&rt_mutex_guard)
-                return 1
-            }
-
-            // Check for recursive lock
-            if rt_mutexes[handle].owner == task_id {
-                rt_mutexes[handle].lock_count = rt_mutexes[handle].lock_count + 1
-                spinlock.spinlock_release_irq(&rt_mutex_guard)
-                return 1
-            }
-
-            // Mutex is held by another task - implement priority inheritance
-            var boost_owner: u32 = 0xFFFFFFFF
-            if task_priority > rt_mutexes[handle].boosted_priority {
-                rt_mutexes[handle].boosted_priority = task_priority
-                rt_state.priority_inversions = rt_state.priority_inversions + 1
-                boost_owner = rt_mutexes[handle].owner
-            }
-
-            // Add to waiters list (deduplicated)
-            var already_waiting: u32 = 0
-            let wc: u32 = @as(u32, rt_mutexes[handle].waiter_count)
-            var wi: u32 = 0
-            while wi < wc {
-                let wii: u32 = wi
-                if wii < rt_mutexes[handle].waiters.len {
-                    if rt_mutexes[handle].waiters[wii] == task_id {
-                        already_waiting = 1
-                        break
-                    }
-                }
-                wi = wi + 1
-            }
-            if already_waiting == 0 {
-                if wc < rt_mutexes[handle].waiters.len {
-                    rt_mutexes[handle].waiters[wc] = task_id
-                    rt_mutexes[handle].waiter_count = @truncate(wc + 1, u8)
-                }
-            }
-
+    if handle < MAX_RT_MUTEXES and handle < rt_mutexes.len {
+        spinlock.spinlock_acquire_irq(&rt_mutex_guard)
+        if handle >= rt_mutex_count or rt_mutexes[handle].active == 0 {
             spinlock.spinlock_release_irq(&rt_mutex_guard)
-
-            if boost_owner != 0xFFFFFFFF {
-                boost_task_priority(boost_owner, task_priority)
-            }
-
-            scheduler.scheduler_sleep(task_id)
-            return 0  // Blocked
+            return 0
         }
+
+        // Check if mutex is free
+        if rt_mutexes[handle].owner == 0xFFFFFFFF {
+            // Acquire mutex
+            rt_mutexes[handle].owner = task_id
+            rt_mutexes[handle].original_priority = task_priority
+            rt_mutexes[handle].boosted_priority = task_priority
+            rt_mutexes[handle].lock_count = 1
+            spinlock.spinlock_release_irq(&rt_mutex_guard)
+            return 1
+        }
+
+        // Check for recursive lock
+        if rt_mutexes[handle].owner == task_id {
+            rt_mutexes[handle].lock_count = rt_mutexes[handle].lock_count + 1
+            spinlock.spinlock_release_irq(&rt_mutex_guard)
+            return 1
+        }
+
+        // Add to waiters list (deduplicated). If waiter table is full, fail
+        // cleanly instead of sleeping unlinked forever.
+        var already_waiting: u32 = 0
+        let wc: u32 = @as(u32, rt_mutexes[handle].waiter_count)
+        var wi: u32 = 0
+        while wi < wc {
+            let wii: u32 = wi
+            if wii < rt_mutexes[handle].waiters.len {
+                if rt_mutexes[handle].waiters[wii] == task_id {
+                    already_waiting = 1
+                    break
+                }
+            }
+            wi = wi + 1
+        }
+        if already_waiting == 0 {
+            if wc >= rt_mutexes[handle].waiters.len {
+                spinlock.spinlock_release_irq(&rt_mutex_guard)
+                return 0xFFFFFFFF  // Wait queue full (-ENOMEM/-EAGAIN)
+            }
+            rt_mutexes[handle].waiters[wc] = task_id
+            rt_mutexes[handle].waiter_count = @truncate(wc + 1, u8)
+        }
+
+        // Mutex is held by another task - implement priority inheritance
+        var boost_owner: u32 = 0xFFFFFFFF
+        if task_priority > rt_mutexes[handle].boosted_priority {
+            rt_mutexes[handle].boosted_priority = task_priority
+            rt_state.priority_inversions = rt_state.priority_inversions + 1
+            boost_owner = rt_mutexes[handle].owner
+        }
+
+        // Transition task to BLOCKED *before* releasing rt_mutex_guard so a
+        // concurrent rt_mutex_unlock cannot wake us before we sleep (lost wakeup).
+        process.process_set_state(task_id, 3)
+
+        spinlock.spinlock_release_irq(&rt_mutex_guard)
+
+        if boost_owner != 0xFFFFFFFF {
+            boost_task_priority(boost_owner, task_priority)
+        }
+
+        scheduler.schedule()
+        return 0  // Blocked
     }
     return 0
 }

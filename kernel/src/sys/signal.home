@@ -101,20 +101,27 @@ var signal_states: [ProcessSignalState; 256] = undefined
 // parallelism across targets while serialising each target's state.
 var signal_slot_lock: spinlock.Spinlock = undefined
 var signal_locks: [spinlock.Spinlock; 256] = undefined
-var signal_locks_initialized: u32 = 0
+// 0 = uninitialized, 1 = initializing, 2 = ready (CAS-guarded against SMP race)
+var signal_locks_state: u32 = 0
 
 fn ensure_signal_locks_initialized() {
-  if signal_locks_initialized == 1 { return }
-  spinlock.spinlock_init(&signal_slot_lock)
-  var i: u32 = 0
-  while i < 256 {
-    let idx: u32 = i
-    if idx < signal_locks.len {
-      spinlock.spinlock_init(&signal_locks[idx])
+  if foundation.atomic_load_u32(@intFromPtr(&signal_locks_state)) == 2 { return }
+  if foundation.atomic_cas_u32(@intFromPtr(&signal_locks_state), 0, 1) == 1 {
+    spinlock.spinlock_init(&signal_slot_lock)
+    var i: u32 = 0
+    while i < 256 {
+      let idx: u32 = i
+      if idx < signal_locks.len {
+        spinlock.spinlock_init(&signal_locks[idx])
+      }
+      i = i + 1
     }
-    i = i + 1
+    foundation.atomic_store_u32(@intFromPtr(&signal_locks_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&signal_locks_state)) != 2 {
+      foundation.cpu_pause()
+    }
   }
-  signal_locks_initialized = 1
 }
 var signal_initialized: u32 = 0
 
@@ -192,14 +199,17 @@ export fn signal_init() {
 // SIGNAL ACTIONS
 // ============================================================================
 
-// Map an arbitrary PID (including PIDs >= MAX_PROCESSES) to its signal_states slot.
-var signal_slot_pid: [MAX_PROCESSES]u32 = [0; MAX_PROCESSES]
+// Map an arbitrary PID (including PID 0 and PIDs >= MAX_PROCESSES) to its
+// signal_states slot. Free sentinel is 0xFFFFFFFF so PID 0 never collides.
+const SIGNAL_SLOT_FREE: u32 = 0xFFFFFFFF
+var signal_slot_pid: [MAX_PROCESSES]u32 = [0xFFFFFFFF; MAX_PROCESSES]
 
 fn pid_to_slot(pid: u32): u32 {
+  if pid == SIGNAL_SLOT_FREE { return MAX_PROCESSES }
   ensure_signal_locks_initialized()
   spinlock.spinlock_acquire_irq(&signal_slot_lock)
   if pid < MAX_PROCESSES and pid < signal_slot_pid.len {
-    if signal_slot_pid[pid] == 0 or signal_slot_pid[pid] == pid {
+    if signal_slot_pid[pid] == SIGNAL_SLOT_FREE or signal_slot_pid[pid] == pid {
       signal_slot_pid[pid] = pid
       spinlock.spinlock_release_irq(&signal_slot_lock)
       return pid
@@ -214,7 +224,7 @@ fn pid_to_slot(pid: u32): u32 {
         spinlock.spinlock_release_irq(&signal_slot_lock)
         return idx
       }
-      if free_slot == MAX_PROCESSES and signal_slot_pid[idx] == 0 {
+      if free_slot == MAX_PROCESSES and signal_slot_pid[idx] == SIGNAL_SLOT_FREE {
         free_slot = idx
       }
     }
@@ -601,15 +611,12 @@ export fn signal_fork(parent_pid: u32, child_pid: u32) {
   if pslot >= MAX_PROCESSES or cslot >= MAX_PROCESSES or pslot >= signal_states.len or cslot >= signal_states.len or pslot >= signal_locks.len or cslot >= signal_locks.len { return }
 
   ensure_signal_locks_initialized()
-  // Acquire locks in canonical slot order to prevent ABBA deadlock.
-  if pslot < cslot {
-    spinlock.spinlock_acquire(&signal_locks[pslot])
-    spinlock.spinlock_acquire(&signal_locks[cslot])
-  } else if cslot < pslot {
-    spinlock.spinlock_acquire(&signal_locks[cslot])
-    spinlock.spinlock_acquire(&signal_locks[pslot])
-  } else {
-    spinlock.spinlock_acquire(&signal_locks[pslot])
+  // Acquire locks in canonical slot order with IRQ disable to match signal_send/deliver/exit.
+  let first_slot: u32 = if pslot <= cslot { pslot } else { cslot }
+  let second_slot: u32 = if pslot <= cslot { cslot } else { pslot }
+  spinlock.spinlock_acquire_irq(&signal_locks[first_slot])
+  if first_slot != second_slot {
+    spinlock.spinlock_acquire_irq(&signal_locks[second_slot])
   }
 
   // Copy signal handlers from parent
@@ -627,10 +634,10 @@ export fn signal_fork(parent_pid: u32, child_pid: u32) {
   signal_states[cslot].queue_head = 0
   signal_states[cslot].queue_tail = 0
 
-  if pslot != cslot {
-    spinlock.spinlock_release(&signal_locks[cslot])
+  if first_slot != second_slot {
+    spinlock.spinlock_release_irq(&signal_locks[second_slot])
   }
-  spinlock.spinlock_release(&signal_locks[pslot])
+  spinlock.spinlock_release_irq(&signal_locks[first_slot])
 }
 
 // Reset signal handlers on exec
@@ -639,7 +646,7 @@ export fn signal_exec(pid: u32) {
   if slot >= MAX_PROCESSES or slot >= signal_states.len or slot >= signal_locks.len { return }
 
   ensure_signal_locks_initialized()
-  spinlock.spinlock_acquire(&signal_locks[slot])
+  spinlock.spinlock_acquire_irq(&signal_locks[slot])
 
   var i: u32 = 0
   while i < MAX_SIGNALS {
@@ -658,7 +665,7 @@ export fn signal_exec(pid: u32) {
   signal_states[slot].queue_head = 0
   signal_states[slot].queue_tail = 0
 
-  spinlock.spinlock_release(&signal_locks[slot])
+  spinlock.spinlock_release_irq(&signal_locks[slot])
 }
 
 // Clean up signal state when process exits
@@ -691,7 +698,7 @@ export fn signal_exit(pid: u32) {
   spinlock.spinlock_release_irq(&signal_locks[slot])
 
   spinlock.spinlock_acquire_irq(&signal_slot_lock)
-  if slot < signal_slot_pid.len { signal_slot_pid[slot] = 0 }
+  if slot < signal_slot_pid.len { signal_slot_pid[slot] = SIGNAL_SLOT_FREE }
   spinlock.spinlock_release_irq(&signal_slot_lock)
 }
 
@@ -738,22 +745,30 @@ export fn signal_wait(pid: u32, mask: u64): u32 {
   let slot: u32 = pid_to_slot(pid)
   if slot >= MAX_PROCESSES or slot >= signal_states.len or slot >= signal_locks.len { return 0 }
 
-  // Temporarily set signal mask and read old_mask atomically
-  var old_mask: u64 = signal_setmask(pid, mask)
+  ensure_signal_locks_initialized()
+  let safe_mask: u64 = mask & ~((@as(u64, 1) << SIGKILL) | (@as(u64, 1) << SIGSTOP))
 
-  // Check for already pending signals
-  var pending: u64 = signal_pending(pid)
-  if pending != 0 {
-    signal_setmask(pid, old_mask)
-    return signal_deliver(pid)
+  // Atomically install temporary mask, re-check pending signals, and mark BLOCKED
+  // under signal_locks[slot] so a concurrent signal_send cannot lose the wakeup.
+  spinlock.spinlock_acquire_irq(&signal_locks[slot])
+  let old_mask: u64 = signal_states[slot].blocked_mask
+  signal_states[slot].blocked_mask = safe_mask
+
+  loop {
+    let pending: u64 = signal_states[slot].pending_mask & ~signal_states[slot].blocked_mask
+    if pending != 0 {
+      signal_states[slot].blocked_mask = old_mask
+      spinlock.spinlock_release_irq(&signal_locks[slot])
+      return signal_deliver(pid)
+    }
+    process.process_set_state(pid, 3)  // BLOCKED
+    spinlock.spinlock_release_irq(&signal_locks[slot])
+
+    // Yield / wait for an interrupt or wakeup before re-checking pending signals
+    foundation.hlt()
+
+    spinlock.spinlock_acquire_irq(&signal_locks[slot])
   }
-
-  // Block process until signal arrives
-  process.process_set_state(pid, 3)  // BLOCKED
-
-  // When woken up, restore mask and deliver signal
-  signal_setmask(pid, old_mask)
-  return signal_deliver(pid)
 }
 
 // ============================================================================
@@ -781,12 +796,12 @@ export fn signal_deliver_pending(pid: u32): u32 {
   if slot >= MAX_PROCESSES or slot >= signal_states.len or slot >= signal_locks.len { return 0 }
 
   ensure_signal_locks_initialized()
-  spinlock.spinlock_acquire(&signal_locks[slot])
+  spinlock.spinlock_acquire_irq(&signal_locks[slot])
 
   // Deliverable = pending AND not blocked. Nothing to do otherwise.
   var deliverable: u64 = signal_states[slot].pending_mask & ~signal_states[slot].blocked_mask
   if deliverable == 0 {
-    spinlock.spinlock_release(&signal_locks[slot])
+    spinlock.spinlock_release_irq(&signal_locks[slot])
     return 0
   }
 
@@ -801,7 +816,7 @@ export fn signal_deliver_pending(pid: u32): u32 {
   }
 
   if signum >= 64 or signum >= MAX_SIGNALS {
-    spinlock.spinlock_release(&signal_locks[slot])
+    spinlock.spinlock_release_irq(&signal_locks[slot])
     return 0
   }
 
@@ -809,7 +824,7 @@ export fn signal_deliver_pending(pid: u32): u32 {
 
   // Consume the exact matching queued entry under lock via dequeue_signal.
   let _ = dequeue_signal(slot, signum)
-  spinlock.spinlock_release(&signal_locks[slot])
+  spinlock.spinlock_release_irq(&signal_locks[slot])
 
   // Explicitly ignored signals (except SIGKILL=9 and SIGSTOP=19) are dropped
   // instead of taking the default fatal action.

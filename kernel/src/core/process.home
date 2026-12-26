@@ -3,6 +3,7 @@
 
 import "foundation.home" as foundation
 import "memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 
 // ============================================================================
 // CONSTANTS
@@ -76,6 +77,20 @@ var process_count: u32 = 0
 var current_pid: u32 = 0
 var next_pid: u32 = 1
 var scheduler_initialized: u32 = 0
+var process_lock: spinlock.Spinlock = undefined
+var process_lock_state: u32 = 0
+
+fn ensure_process_lock() {
+  if foundation.atomic_load_u32(@intFromPtr(&process_lock_state)) == 2 { return }
+  if foundation.atomic_cas_u32(@intFromPtr(&process_lock_state), 0, 1) == 1 {
+    spinlock.spinlock_init(&process_lock)
+    foundation.atomic_store_u32(@intFromPtr(&process_lock_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&process_lock_state)) != 2 {
+      foundation.cpu_pause()
+    }
+  }
+}
 
 // ============================================================================
 // PROCESS LOOKUP AND ACCESSORS
@@ -238,8 +253,29 @@ export fn sys_kill(pid: u32, sig: u32): u32 {
 // Non-blocking when WNOHANG (bit 0) is set or when no wait queue exists.
 // Returns reaped PID, 0 if live child(ren) remain, or 0xFFFFFFFF (-ECHILD).
 export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
-  var slot: u32 = 0xFFFFFFFF
   if options == 0xFFFFFFFF { return 0xFFFFFFFF }
+
+  // Validate caller-supplied `status` pointer BEFORE reaping any zombie so an
+  // invalid user pointer returns an error without silently destroying the child.
+  if status != 0 {
+    if status < 0x40000000 or status > 0x4FFFFFFC {
+      return 0xFFFFFFFF
+    }
+    if @targetIs("x86_64") {
+      let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+      if cr3 != 0 {
+        if memory.vmm_space_check_page(cr3, status, 1) == 0 or
+           memory.vmm_space_check_page(cr3, status + 3, 1) == 0 {
+          return 0xFFFFFFFF
+        }
+      }
+    }
+  }
+
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
+
+  var slot: u32 = 0xFFFFFFFF
   if pid == 0xFFFFFFFF {
     var has_child: u32 = 0
     var i: u32 = 0
@@ -257,52 +293,62 @@ export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
       i = i + 1
     }
     if slot >= process_table.len {
+      spinlock.spinlock_release_irq(&process_lock)
       if has_child == 1 { return 0 }
       return 0xFFFFFFFF
     }
   } else {
     let found: u32 = slot_of(pid)
-    if found >= process_table.len { return 0xFFFFFFFF }
-    // Enforce parent-child ownership so unrelated processes cannot reap another's child
-    if process_table[found].parent_pid != current_pid { return 0xFFFFFFFF }
+    if found >= process_table.len {
+      spinlock.spinlock_release_irq(&process_lock)
+      return 0xFFFFFFFF
+    }
+    if process_table[found].parent_pid != current_pid {
+      spinlock.spinlock_release_irq(&process_lock)
+      return 0xFFFFFFFF
+    }
     if process_table[found].state != PROCESS_ZOMBIE {
+      spinlock.spinlock_release_irq(&process_lock)
       return 0
     }
     slot = found
   }
+
   let s: u32 = slot
-  if s >= process_table.len { return 0xFFFFFFFF }
-  // Only write exit status to a valid, mapped, writable user-space address in [0x40000000, 0x50000000).
-  if status != 0 {
-    if status >= 0x40000000 and status <= 0x4FFFFFFC {
-      var writable: u32 = 1
-      if @targetIs("x86_64") {
-        let cr3: u64 = foundation.read_cr3() & ~@as(u64, 0xFFF)
-        if cr3 != 0 {
-          if memory.vmm_space_check_page(cr3, status, 1) == 0 or
-             memory.vmm_space_check_page(cr3, status + 3, 1) == 0 {
-            writable = 0
-          }
-        }
-      }
-      if writable == 1 {
-        unsafe { @as(*u32, @ptrFromInt(status)).* = process_table[s].exit_code }
-      }
-    }
+  if s >= process_table.len {
+    spinlock.spinlock_release_irq(&process_lock)
+    return 0xFFFFFFFF
   }
-  var reaped: u32 = process_table[s].pid
-  // Release kernel stack and full user address space owned by the reaped zombie.
-  if process_table[s].stack_phys != 0 and process_table[s].stack_pages > 0 {
-    memory.pmm_free_pages(process_table[s].stack_phys, @as(u64, process_table[s].stack_pages))
-    process_table[s].stack_phys = 0
-    process_table[s].stack_pages = 0
-  }
-  if process_table[s].page_table != 0 {
-    memory.vmm_destroy_user_space(process_table[s].page_table)
-    process_table[s].page_table = 0
-  }
+
+  let reaped: u32 = process_table[s].pid
+  let exit_code: u32 = process_table[s].exit_code
+  let stack_phys: u64 = process_table[s].stack_phys
+  let stack_pages: u32 = process_table[s].stack_pages
+  let page_table: u64 = process_table[s].page_table
+
+  process_table[s].stack_phys = 0
+  process_table[s].stack_pages = 0
+  process_table[s].page_table = 0
   process_table[s].state = PROCESS_UNUSED
   if process_count > 0 { process_count = process_count - 1 }
+
+  spinlock.spinlock_release_irq(&process_lock)
+
+  // Write exit status to validated user memory with SMAP bracketed.
+  if status != 0 {
+    foundation.asm_stac()
+    unsafe { @as(*u32, @ptrFromInt(status)).* = exit_code }
+    foundation.asm_clac()
+  }
+
+  // Release kernel stack and full user address space outside process_lock.
+  if stack_phys != 0 and stack_pages > 0 {
+    memory.pmm_free_pages(stack_phys, @as(u64, stack_pages))
+  }
+  if page_table != 0 {
+    memory.vmm_destroy_user_space(page_table)
+  }
+
   return reaped
 }
 
@@ -513,39 +559,52 @@ export fn process_create(entry_point: u64): u32 {
 }
 
 export fn process_destroy(pid: u32): u32 {
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
+
   var i: u32 = 0
-  
   while i < process_table.len {
     let idx: u32 = i
     if idx < process_table.len {
       if process_table[idx].pid == pid and process_table[idx].state != PROCESS_UNUSED {
-        // Free stack pages
-        var k: u32 = 0
-        while k < process_table[idx].stack_pages {
-          memory.pmm_free_page(process_table[idx].stack_phys + (@as(u64, k) * 4096))
-          k = k + 1
+        // Never free the active CR3 or live kernel stack of the currently running
+        // task — defer resource reclamation by marking ZOMBIE for the parent/reaper.
+        if pid == current_pid and current_pid != 0 {
+          process_table[idx].state = PROCESS_ZOMBIE
+          spinlock.spinlock_release_irq(&process_lock)
+          scheduler_switch()
+          return 0
         }
 
-        // Free full user address space (all intermediate page tables & user pages)
-        if process_table[idx].page_table != 0 {
-          memory.vmm_destroy_user_space(process_table[idx].page_table)
-          process_table[idx].page_table = 0
-        }
+        let stack_phys: u64 = process_table[idx].stack_phys
+        let stack_pages: u32 = process_table[idx].stack_pages
+        let page_table: u64 = process_table[idx].page_table
 
-        // Mark as unused
+        process_table[idx].stack_phys = 0
+        process_table[idx].stack_pages = 0
+        process_table[idx].page_table = 0
         process_table[idx].state = PROCESS_UNUSED
         if process_count > 0 { process_count = process_count - 1 }
+
+        spinlock.spinlock_release_irq(&process_lock)
+
+        if stack_phys != 0 and stack_pages > 0 {
+          memory.pmm_free_pages(stack_phys, @as(u64, stack_pages))
+        }
+        if page_table != 0 {
+          memory.vmm_destroy_user_space(page_table)
+        }
 
         foundation.serial_write_string("[Process] Destroyed PID ")
         foundation.serial_write_u64(pid)
         foundation.serial_write_string("\n")
-        
         return 0
       }
     }
     i = i + 1
   }
-  
+
+  spinlock.spinlock_release_irq(&process_lock)
   return 1  // Not found
 }
 
@@ -664,29 +723,24 @@ export fn sys_exit(exit_code: u32) {
 }
 
 export fn sys_wait(pid: u32): u32 {
-  // Wait for child process (enforce parent ownership)
-  var i: u32 = 0
-  
-  while i < process_table.len {
-    let idx: u32 = i
-    if idx < process_table.len {
-      if process_table[idx].state != PROCESS_UNUSED and
-         process_table[idx].pid == pid and
-         process_table[idx].parent_pid == current_pid {
-        while process_table[idx].state != PROCESS_ZOMBIE {
-          // Yield CPU
-          scheduler_switch()
-        }
-        
-        // Clean up zombie
-        process_destroy(pid)
-        return 0
-      }
+  ensure_process_lock()
+  // Wait for child process (enforce parent ownership) without tight busy-spinning.
+  loop {
+    spinlock.spinlock_acquire_irq(&process_lock)
+    let idx: u32 = slot_of(pid)
+    if idx >= process_table.len or process_table[idx].parent_pid != current_pid {
+      spinlock.spinlock_release_irq(&process_lock)
+      return 1
     }
-    i = i + 1
+    if process_table[idx].state == PROCESS_ZOMBIE {
+      spinlock.spinlock_release_irq(&process_lock)
+      process_destroy(pid)
+      return 0
+    }
+    spinlock.spinlock_release_irq(&process_lock)
+    scheduler_switch()
+    foundation.hlt()
   }
-  
-  return 1
 }
 
 export fn sys_getpid(): u32 {
@@ -784,13 +838,33 @@ export fn process_get_current(): u32 {
 }
 
 export fn process_wait(pid: u32): u32 {
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
   let idx: u32 = slot_of(pid)
-  if idx >= process_table.len { return 0 }
-  if process_table[idx].state == PROCESS_ZOMBIE {
-    process_table[idx].state = PROCESS_UNUSED
-    if process_count > 0 { process_count = process_count - 1 }
+  if idx >= process_table.len {
+    spinlock.spinlock_release_irq(&process_lock)
     return 0
   }
+  if process_table[idx].state == PROCESS_ZOMBIE {
+    let stack_phys: u64 = process_table[idx].stack_phys
+    let stack_pages: u32 = process_table[idx].stack_pages
+    let page_table: u64 = process_table[idx].page_table
+    process_table[idx].stack_phys = 0
+    process_table[idx].stack_pages = 0
+    process_table[idx].page_table = 0
+    process_table[idx].state = PROCESS_UNUSED
+    if process_count > 0 { process_count = process_count - 1 }
+    spinlock.spinlock_release_irq(&process_lock)
+
+    if stack_phys != 0 and stack_pages > 0 {
+      memory.pmm_free_pages(stack_phys, @as(u64, stack_pages))
+    }
+    if page_table != 0 {
+      memory.vmm_destroy_user_space(page_table)
+    }
+    return 0
+  }
+  spinlock.spinlock_release_irq(&process_lock)
   return 1
 }
 
