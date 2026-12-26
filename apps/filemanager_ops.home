@@ -221,6 +221,39 @@ fn fm_join_path(base: u64, entry: u64, out_buf: u64): u32 {
   return 0
 }
 
+// Return 1 if `child` is strictly inside `parent` (e.g. parent="/a", child="/a/b"),
+// preventing runaway recursive directory copies like `cp -r /a /a/b`.
+fn fm_is_descendant_path(parent: u64, child: u64): u32 {
+  if parent == 0 or child == 0 { return 0 }
+  var ip: u32 = 0
+  var ic: u32 = 0
+  while ip < 4096 and ic < 4096 {
+    var cp: u8 = unsafe { @as(*u8, @ptrFromInt(parent + @as(u64, ip))).* }
+    var cc: u8 = unsafe { @as(*u8, @ptrFromInt(child + @as(u64, ic))).* }
+
+    while cp == '/' and ip + 1 < 4096 and unsafe { @as(*u8, @ptrFromInt(parent + @as(u64, ip + 1))).* } == '/' {
+      ip = ip + 1
+    }
+    while cc == '/' and ic + 1 < 4096 and unsafe { @as(*u8, @ptrFromInt(child + @as(u64, ic + 1))).* } == '/' {
+      ic = ic + 1
+    }
+    if cp == '/' and ip > 0 and ip + 1 < 4096 and unsafe { @as(*u8, @ptrFromInt(parent + @as(u64, ip + 1))).* } == 0 {
+      cp = 0
+    }
+
+    if cp == 0 {
+      // Matched entire parent: child is descendant if parent was "/" or next char in child is '/'
+      if cc == '/' { return 1 }
+      if ip == 1 and unsafe { @as(*u8, @ptrFromInt(parent)).* } == '/' and cc != 0 { return 1 }
+      return 0
+    }
+    if cp != cc { return 0 }
+    ip = ip + 1
+    ic = ic + 1
+  }
+  return 0
+}
+
 // Copy directory recursively with depth bound and heap-allocated path buffers
 export fn fm_copy_directory(src: u64, dest: u64): u32 {
   return fm_copy_directory_depth(src, dest, 0)
@@ -228,7 +261,10 @@ export fn fm_copy_directory(src: u64, dest: u64): u32 {
 
 fn fm_copy_directory_depth(src: u64, dest: u64, depth: u32): u32 {
   if src == 0 or dest == 0 { return 1 }
-  if fm_paths_equivalent(src, dest) == 1 { return 1 }
+  if fm_paths_equivalent(src, dest) == 1 or fm_is_descendant_path(src, dest) == 1 {
+    foundation.serial_write_string("[FileManager] Refusing to copy directory into itself\n")
+    return 1
+  }
   if depth >= MAX_COPY_DEPTH {
     foundation.serial_write_string("[FileManager] Max directory copy depth exceeded\n")
     return 1
@@ -243,94 +279,96 @@ fn fm_copy_directory_depth(src: u64, dest: u64, depth: u32): u32 {
   if fm_create_directory(dest) != 0 {
     return 1
   }
-  
-  // Open source directory
-  var dir_fd: u32 = filesystem.vfs_open(src, 0, 0)
-  if dir_fd == 0 or dir_fd == 0xFFFFFFFF {
-    return 1
-  }
 
-  // Heap-allocate path & entry buffers to avoid ~8.7 KB/frame recursive stack blowup
-  var entry_buf: u64 = memory.kmalloc(512)
+  // Heap-allocate directory entries and path buffers to avoid recursive stack blowup
+  let dir_buf_size: u64 = 256 * @sizeOf(filesystem.DirEntryInfo)
+  var dir_buf: u64 = memory.kmalloc(dir_buf_size)
   var src_path: u64 = memory.kmalloc(4096)
   var dest_path: u64 = memory.kmalloc(4096)
-  if entry_buf == 0 or src_path == 0 or dest_path == 0 {
-    if entry_buf != 0 { memory.kfree(entry_buf) }
+  if dir_buf == 0 or src_path == 0 or dest_path == 0 {
+    if dir_buf != 0 { memory.kfree(dir_buf) }
     if src_path != 0 { memory.kfree(src_path) }
     if dest_path != 0 { memory.kfree(dest_path) }
-    filesystem.vfs_close(dir_fd)
     return 1
   }
+  memory.memset(dir_buf, 0, dir_buf_size)
+
+  let entries_ptr: *[filesystem.DirEntryInfo; 256] = @ptrFromInt(dir_buf)
+  let entry_count: u32 = filesystem.vfs_readdir(src, entries_ptr, 256)
 
   var result: u32 = 0
-  loop {
-    var bytes_read: u32 = filesystem.vfs_read(dir_fd, entry_buf, 511)
-    if bytes_read == 0 { break }
-    if bytes_read > 511 { bytes_read = 511 }
-    unsafe { @as(*u8, @ptrFromInt(entry_buf + @as(u64, bytes_read))).* = 0 }
-    
-    // Skip . and ..
-    var e0: u8 = unsafe { @as(*u8, @ptrFromInt(entry_buf)).* }
-    if e0 == '.' {
-      var e1: u8 = unsafe { @as(*u8, @ptrFromInt(entry_buf + 1)).* }
-      if e1 == 0 { continue }
-      if e1 == '.' and unsafe { @as(*u8, @ptrFromInt(entry_buf + 2)).* } == 0 { continue }
+  var idx: u32 = 0
+  while idx < entry_count {
+    let ent: *filesystem.DirEntryInfo = @ptrFromInt(dir_buf + @as(u64, idx) * @sizeOf(filesystem.DirEntryInfo))
+    let name_addr: u64 = @intFromPtr(&ent.name)
+
+    // Skip empty, "." and ".."
+    var e0: u8 = unsafe { @as(*u8, @ptrFromInt(name_addr)).* }
+    if e0 == 0 {
+      idx = idx + 1
+      continue
     }
-    
+    if e0 == '.' {
+      var e1: u8 = unsafe { @as(*u8, @ptrFromInt(name_addr + 1)).* }
+      if e1 == 0 {
+        idx = idx + 1
+        continue
+      }
+      if e1 == '.' and unsafe { @as(*u8, @ptrFromInt(name_addr + 2)).* } == 0 {
+        idx = idx + 1
+        continue
+      }
+    }
+
     // Build full paths and fail rather than silently truncating
-    if fm_join_path(src, entry_buf, src_path) != 0 or fm_join_path(dest, entry_buf, dest_path) != 0 {
+    if fm_join_path(src, name_addr, src_path) != 0 or fm_join_path(dest, name_addr, dest_path) != 0 {
       foundation.serial_write_string("[FileManager] Path exceeds maximum length\n")
       result = 1
       break
     }
-    
-    // Check if directory
-    var stat_buffer: [u8; 128]
-    let stat_addr: u64 = @intFromPtr(&stat_buffer)
-    if filesystem.vfs_stat(src_path, stat_addr) == 0 {
-      var is_dir: u32 = unsafe { @as(*volatile u32, @ptrFromInt(stat_addr + 8)).* }
-      
-      if is_dir == 1 {
-        // Recursively copy directory
+
+    // Check if directory using typed filesystem.StatInfo
+    var st: filesystem.StatInfo = undefined
+    if filesystem.vfs_stat(src_path, &st) == 0 {
+      if st.file_type == 2 {
         if fm_copy_directory_depth(src_path, dest_path, depth + 1) != 0 {
           result = 1
           break
         }
       } else {
-        // Copy file
         if fm_copy_file(src_path, dest_path) != 0 {
           result = 1
           break
         }
       }
     }
+    idx = idx + 1
   }
   
-  memory.kfree(entry_buf)
+  memory.kfree(dir_buf)
   memory.kfree(src_path)
   memory.kfree(dest_path)
-  filesystem.vfs_close(dir_fd)
   if result == 0 {
     foundation.serial_write_string("[FileManager] Directory copied successfully\n")
   }
   return result
 }
 
-// Get file info
+// Get file info using typed filesystem.StatInfo
 export fn fm_get_file_info(path: u64, size_out: u64, is_dir_out: u64, mtime_out: u64): u32 {
   if path == 0 { return 1 }
-  var stat_buffer: [u8; 128]
-  let stat_addr: u64 = @intFromPtr(&stat_buffer)
+  var st: filesystem.StatInfo = undefined
   
-  if filesystem.vfs_stat(path, stat_addr) == 0 {
+  if filesystem.vfs_stat(path, &st) == 0 {
     if size_out != 0 {
-      unsafe { @as(*u64, @ptrFromInt(size_out)).* = @as(*u64, @ptrFromInt(stat_addr)).* }
+      unsafe { @as(*u64, @ptrFromInt(size_out)).* = st.size }
     }
     if is_dir_out != 0 {
-      unsafe { @as(*u32, @ptrFromInt(is_dir_out)).* = @as(*u32, @ptrFromInt(stat_addr + 8)).* }
+      let is_dir: u32 = if st.file_type == 2 { 1 } else { 0 }
+      unsafe { @as(*u32, @ptrFromInt(is_dir_out)).* = is_dir }
     }
     if mtime_out != 0 {
-      unsafe { @as(*u64, @ptrFromInt(mtime_out)).* = @as(*u64, @ptrFromInt(stat_addr + 16)).* }
+      unsafe { @as(*u64, @ptrFromInt(mtime_out)).* = st.mtime }
     }
     return 0
   }
@@ -338,51 +376,39 @@ export fn fm_get_file_info(path: u64, size_out: u64, is_dir_out: u64, mtime_out:
   return 1
 }
 
-// Search files
+// Search files using vfs_readdir
 export fn fm_search_files(dir: u64, pattern: u64, results: u64, max_results: u32): u32 {
-  if dir == 0 or pattern == 0 or results == 0 { return 0 }
+  if dir == 0 or pattern == 0 or results == 0 or max_results == 0 { return 0 }
   var count: u32 = 0
-  
-  // Open directory
-  var dir_fd: u32 = filesystem.vfs_open(dir, 0, 0)
-  if dir_fd == 0 or dir_fd == 0xFFFFFFFF {
-    return 0
-  }
-  
-  // Read entries
-  var entry_buffer: [u8; 512] = [0; 512]
-  loop {
-    if count >= max_results { break }
-    
-    var bytes_read: u32 = filesystem.vfs_read(dir_fd, @intFromPtr(&entry_buffer), 511)
-    if bytes_read == 0 { break }
-    if bytes_read > 511 { bytes_read = 511 }
-    let br: u32 = bytes_read
-    if br < entry_buffer.len {
-      entry_buffer[br] = 0
-    }
-    
-    // Simple pattern matching (contains)
-    if fm_string_contains(@intFromPtr(&entry_buffer), pattern) == 1 {
-      // Copy to results
+
+  let dir_buf_size: u64 = 256 * @sizeOf(filesystem.DirEntryInfo)
+  var dir_buf: u64 = memory.kmalloc(dir_buf_size)
+  if dir_buf == 0 { return 0 }
+  memory.memset(dir_buf, 0, dir_buf_size)
+
+  let entries_ptr: *[filesystem.DirEntryInfo; 256] = @ptrFromInt(dir_buf)
+  let entry_count: u32 = filesystem.vfs_readdir(dir, entries_ptr, 256)
+
+  var idx: u32 = 0
+  while idx < entry_count and count < max_results {
+    let ent: *filesystem.DirEntryInfo = @ptrFromInt(dir_buf + @as(u64, idx) * @sizeOf(filesystem.DirEntryInfo))
+    let name_addr: u64 = @intFromPtr(&ent.name)
+
+    if fm_string_contains(name_addr, pattern) == 1 {
       var i: u32 = 0
       while i < 255 {
-        let idx: u32 = i
-        if idx < entry_buffer.len {
-          let ch: u8 = entry_buffer[idx]
-          if ch == 0 { break }
-          unsafe { @as(*u8, @ptrFromInt(results + @as(u64, count) * 256 + @as(u64, idx))).* = ch }
-        } else {
-          break
-        }
+        let ch: u8 = unsafe { @as(*u8, @ptrFromInt(name_addr + @as(u64, i))).* }
+        if ch == 0 { break }
+        unsafe { @as(*u8, @ptrFromInt(results + @as(u64, count) * 256 + @as(u64, i))).* = ch }
         i = i + 1
       }
       unsafe { @as(*u8, @ptrFromInt(results + @as(u64, count) * 256 + @as(u64, i))).* = 0 }
       count = count + 1
     }
+    idx = idx + 1
   }
-  
-  filesystem.vfs_close(dir_fd)
+
+  memory.kfree(dir_buf)
   return count
 }
 
