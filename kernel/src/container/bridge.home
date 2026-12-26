@@ -3,6 +3,8 @@
 
 const basics = @import("basics")
 const net = @import("net")
+import "../security/random.home" as random
+import "../sync/spinlock.home" as spinlock
 
 // Maximum limits
 const MAX_BRIDGES: u32 = 16
@@ -192,19 +194,19 @@ struct BridgeRegistry {
 }
 
 var registry: BridgeRegistry = undefined
+var bridge_lock: spinlock.Spinlock = spinlock.Spinlock {
+    locked: 0,
+    owner_cpu: 0xFFFFFFFF,
+    irq_flags: 0,
+    lock_count: 0,
+    contention_count: 0
+}
 
-// Generate random MAC address (locally administered)
+// Generate cryptographically random MAC address (locally administered unicast)
 fn generate_mac(): MacAddress {
-    var mac: MacAddress = undefined
-    // Use simple RNG for now
-    var seed: u32 = (basics.get_ticks() as u32) ^ 0xDEADBEEF
-    var i: u32 = 0
-    while i < 6 {
-        seed = seed * 1103515245 + 12345
-        mac.bytes[i] = ((seed >> 16) & 0xFF) as u8
-        i = i + 1
-    }
-    // Set locally administered bit, clear multicast bit
+    var mac: MacAddress = MacAddress { bytes: [0, 0, 0, 0, 0, 0] }
+    random.random_get_bytes(@intFromPtr(&mac.bytes[0]), 6)
+    // Set locally administered bit (bit 1), clear multicast bit (bit 0)
     mac.bytes[0] = (mac.bytes[0] & 0xFE) | 0x02
     return mac
 }
@@ -285,7 +287,10 @@ export fn bridge_init(): void {
 
 // Create a new bridge
 export fn bridge_create(name: *u8): u32 {
+    if name == null { return 0 }
+    spinlock.spinlock_acquire(&bridge_lock)
     if registry.bridge_count >= MAX_BRIDGES {
+        spinlock.spinlock_release(&bridge_lock)
         return 0
     }
 
@@ -294,6 +299,7 @@ export fn bridge_create(name: *u8): u32 {
     while i < registry.bridge_count {
         if registry.bridges[i] != null {
             if basics.strcmp(&registry.bridges[i].name, name) == 0 {
+                spinlock.spinlock_release(&bridge_lock)
                 return 0  // Name already exists
             }
         }
@@ -303,13 +309,14 @@ export fn bridge_create(name: *u8): u32 {
     // Allocate bridge
     let br = basics.alloc(Bridge) as *Bridge
     if br == null {
+        spinlock.spinlock_release(&bridge_lock)
         return 0
     }
 
     basics.memset(br, 0, @sizeOf(Bridge))
 
     // Initialize bridge
-    let name_len = basics.strlen(name)
+    var name_len = basics.strlen(name)
     if name_len > 31 { name_len = 31 }
     basics.memcpy(&br.name, name, name_len)
 
@@ -328,8 +335,10 @@ export fn bridge_create(name: *u8): u32 {
     // Register bridge
     registry.bridges[registry.bridge_count] = br
     registry.bridge_count = registry.bridge_count + 1
+    let new_id: u32 = br.id
+    spinlock.spinlock_release(&bridge_lock)
 
-    return br.id
+    return new_id
 }
 
 // Delete bridge
@@ -673,7 +682,7 @@ fn nat_add_dnat(host_port: u16, dst_ip: *IPv4Address, dst_port: u16, protocol: u
 // Firewall
 // ============================================
 
-// Add firewall rule
+// Add firewall rule (validates IP strings strictly, inserts sorted by priority, locked)
 export fn firewall_add_rule(
     chain: u32,
     action: u32,
@@ -683,11 +692,39 @@ export fn firewall_add_rule(
     dst_port: u16,
     protocol: u8
 ): u32 {
-    if registry.firewall_rule_count >= MAX_FIREWALL_RULES {
+    if chain > CHAIN_POSTROUTING { return 0 }
+    var parsed_src: IPv4Address = IPv4Address { bytes: [0, 0, 0, 0] }
+    var parsed_dst: IPv4Address = IPv4Address { bytes: [0, 0, 0, 0] }
+    if src_ip != null and !parse_ipv4_checked(src_ip, &parsed_src) {
+        return 0
+    }
+    if dst_ip != null and !parse_ipv4_checked(dst_ip, &parsed_dst) {
         return 0
     }
 
-    let rule = &registry.firewall_rules[registry.firewall_rule_count]
+    spinlock.spinlock_acquire(&bridge_lock)
+    if registry.firewall_rule_count >= MAX_FIREWALL_RULES {
+        spinlock.spinlock_release(&bridge_lock)
+        return 0
+    }
+
+    // Find insertion index to keep rules ordered by ascending priority (lower = higher precedence)
+    var insert_at: u32 = registry.firewall_rule_count
+    var i: u32 = 0
+    while i < registry.firewall_rule_count {
+        if priority < registry.firewall_rules[i].priority {
+            insert_at = i
+            break
+        }
+        i = i + 1
+    }
+    var shift: u32 = registry.firewall_rule_count
+    while shift > insert_at {
+        registry.firewall_rules[shift] = registry.firewall_rules[shift - 1]
+        shift = shift - 1
+    }
+
+    let rule = &registry.firewall_rules[insert_at]
     basics.memset(rule, 0, @sizeOf(FirewallRule))
 
     rule.id = registry.next_fw_id
@@ -698,12 +735,12 @@ export fn firewall_add_rule(
     rule.priority = priority
 
     if src_ip != null {
-        rule.src_ip = parse_ipv4(src_ip)
+        rule.src_ip = parsed_src
         rule.src_mask = IPv4Address { bytes: [255, 255, 255, 255] }
     }
 
     if dst_ip != null {
-        rule.dst_ip = parse_ipv4(dst_ip)
+        rule.dst_ip = parsed_dst
         rule.dst_mask = IPv4Address { bytes: [255, 255, 255, 255] }
     }
 
@@ -713,30 +750,119 @@ export fn firewall_add_rule(
     rule.active = true
 
     registry.firewall_rule_count = registry.firewall_rule_count + 1
-    return rule.id
+    let rid: u32 = rule.id
+    spinlock.spinlock_release(&bridge_lock)
+    return rid
 }
 
 // Delete firewall rule
 export fn firewall_delete_rule(rule_id: u32): bool {
+    spinlock.spinlock_acquire(&bridge_lock)
     var i: u32 = 0
     while i < registry.firewall_rule_count {
         if registry.firewall_rules[i].id == rule_id {
             registry.firewall_rules[i].active = false
+            spinlock.spinlock_release(&bridge_lock)
             return true
         }
         i = i + 1
     }
+    spinlock.spinlock_release(&bridge_lock)
     return false
 }
 
 // Flush all rules in a chain
 export fn firewall_flush_chain(chain: u32): void {
+    spinlock.spinlock_acquire(&bridge_lock)
     var i: u32 = 0
     while i < registry.firewall_rule_count {
         if registry.firewall_rules[i].chain == chain {
             registry.firewall_rules[i].active = false
         }
         i = i + 1
+    }
+    spinlock.spinlock_release(&bridge_lock)
+}
+
+// Recompute IPv4 header checksum after DNAT mutation
+fn bridge_recompute_ipv4_csum(base: u64, ip_off: u64, ihl: u32): void {
+    unsafe {
+        @as(*u8, @ptrFromInt(base + ip_off + 10)).* = 0
+        @as(*u8, @ptrFromInt(base + ip_off + 11)).* = 0
+    }
+    var sum: u32 = 0
+    var i: u32 = 0
+    while i + 1 < ihl {
+        let hi: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + ip_off + @as(u64, i))).* })
+        let lo: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + ip_off + @as(u64, i + 1))).* })
+        sum = sum + ((hi << 8) | lo)
+        i = i + 2
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16)
+    }
+    let csum: u16 = @as(u16, (~sum) & 0xFFFF)
+    unsafe {
+        @as(*u8, @ptrFromInt(base + ip_off + 10)).* = @as(u8, (csum >> 8) & 0xFF)
+        @as(*u8, @ptrFromInt(base + ip_off + 11)).* = @as(u8, csum & 0xFF)
+    }
+}
+
+// Recompute TCP/UDP L4 checksum (including IPv4 pseudo-header) after DNAT mutation
+fn bridge_recompute_l4_csum(base: u64, ip_off: u64, l4_off: u64, len: u32, proto: u8): void {
+    if l4_off >= @as(u64, len) { return }
+    let l4_len: u32 = len - @as(u32, l4_off)
+    var csum_off: u32 = 0
+    if proto == PROTO_TCP {
+        if l4_len < 20 { return }
+        csum_off = 16
+    } else if proto == PROTO_UDP {
+        if l4_len < 8 { return }
+        // UDP checksum 0 means checksum unused in IPv4; preserve 0
+        let u0: u8 = unsafe { @as(*u8, @ptrFromInt(base + l4_off + 6)).* }
+        let u1: u8 = unsafe { @as(*u8, @ptrFromInt(base + l4_off + 7)).* }
+        if u0 == 0 and u1 == 0 { return }
+        csum_off = 6
+    } else {
+        return
+    }
+
+    unsafe {
+        @as(*u8, @ptrFromInt(base + l4_off + @as(u64, csum_off))).* = 0
+        @as(*u8, @ptrFromInt(base + l4_off + @as(u64, csum_off + 1))).* = 0
+    }
+
+    var sum: u32 = 0
+    // IPv4 pseudo-header: src IP (4B), dst IP (4B), proto, L4 length
+    var i: u32 = 12
+    while i < 20 {
+        let hi: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + ip_off + @as(u64, i))).* })
+        let lo: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + ip_off + @as(u64, i + 1))).* })
+        sum = sum + ((hi << 8) | lo)
+        i = i + 2
+    }
+    sum = sum + @as(u32, proto) + l4_len
+
+    // L4 header + payload
+    i = 0
+    while i + 1 < l4_len {
+        let hi: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + l4_off + @as(u64, i))).* })
+        let lo: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + l4_off + @as(u64, i + 1))).* })
+        sum = sum + ((hi << 8) | lo)
+        i = i + 2
+    }
+    if (l4_len & 1) != 0 {
+        let last: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + l4_off + @as(u64, l4_len - 1))).* })
+        sum = sum + (last << 8)
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16)
+    }
+    var csum: u16 = @as(u16, (~sum) & 0xFFFF)
+    if proto == PROTO_UDP and csum == 0 { csum = 0xFFFF }
+    unsafe {
+        @as(*u8, @ptrFromInt(base + l4_off + @as(u64, csum_off))).* = @as(u8, (csum >> 8) & 0xFF)
+        @as(*u8, @ptrFromInt(base + l4_off + @as(u64, csum_off + 1))).* = @as(u8, csum & 0xFF)
     }
 }
 
@@ -790,6 +916,7 @@ fn bridge_filter_and_nat(packet: *u8, len: u32): bool {
     }
 
     // 1. Evaluate PREROUTING DNAT rules before firewall forward filtering
+    spinlock.spinlock_acquire(&bridge_lock)
     if has_l4_ports {
         var ni: u32 = 0
         while ni < registry.nat_rule_count {
@@ -805,6 +932,9 @@ fn bridge_filter_and_nat(packet: *u8, len: u32): bool {
                     unsafe { @as(*u8, @ptrFromInt(base + l4_off + 2)).* = @as(u8, (nr.nat_port >> 8) & 0xFF) }
                     unsafe { @as(*u8, @ptrFromInt(base + l4_off + 3)).* = @as(u8, nr.nat_port & 0xFF) }
                     dst_port = nr.nat_port
+                    // Recompute IPv4 header and TCP/UDP L4 checksums after DNAT rewrite
+                    bridge_recompute_ipv4_csum(base, ip_off, ihl)
+                    bridge_recompute_l4_csum(base, ip_off, l4_off, len, proto)
                     break
                 }
             }
@@ -812,11 +942,11 @@ fn bridge_filter_and_nat(packet: *u8, len: u32): bool {
         }
     }
 
-    // 2. Evaluate active firewall rules (DROP/REJECT rules block forwarding)
+    // 2. Evaluate active CHAIN_FORWARD firewall rules in ascending priority order
     var fi: u32 = 0
     while fi < registry.firewall_rule_count {
         let fr = &registry.firewall_rules[fi]
-        if fr.active {
+        if fr.active and fr.chain == CHAIN_FORWARD {
             var matched: bool = true
             if fr.protocol != 0 and fr.protocol != proto { matched = false }
             if matched and !ip_matches_masked(&src_ip, &fr.src_ip, &fr.src_mask) { matched = false }
@@ -830,15 +960,18 @@ fn bridge_filter_and_nat(packet: *u8, len: u32): bool {
                 fr.packets = fr.packets + 1
                 fr.bytes = fr.bytes + @as(u64, len)
                 if fr.action == ACTION_DROP or fr.action == ACTION_REJECT {
+                    spinlock.spinlock_release(&bridge_lock)
                     return false
                 }
                 if fr.action == ACTION_ACCEPT {
+                    spinlock.spinlock_release(&bridge_lock)
                     return true
                 }
             }
         }
         fi = fi + 1
     }
+    spinlock.spinlock_release(&bridge_lock)
 
     return true
 }
@@ -941,6 +1074,9 @@ export fn bridge_list(): void {
 
 // Get bridge statistics
 export fn bridge_get_stats(bridge_id: u32, rx_pkts: *u64, tx_pkts: *u64, rx_bytes: *u64, tx_bytes: *u64): bool {
+    if rx_pkts == null or tx_pkts == null or rx_bytes == null or tx_bytes == null {
+        return false
+    }
     let br = find_bridge(bridge_id)
     if br == null {
         return false

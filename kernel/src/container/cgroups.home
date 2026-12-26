@@ -2,21 +2,32 @@
 // Comprehensive resource management and accounting for containers
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
 import "../sync/spinlock.home" as spinlock
 
-var cg_lock: spinlock.Spinlock = undefined
-var cg_lock_init_done: u32 = 0
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
+
+var cg_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 fn cg_lock_acquire() {
-  if cg_lock_init_done == 0 {
-    spinlock.spinlock_init(&cg_lock)
-    cg_lock_init_done = 1
-  }
   spinlock.spinlock_acquire(&cg_lock)
 }
 
 fn cg_lock_release() {
   spinlock.spinlock_release(&cg_lock)
+}
+
+fn cg_caller_has_admin(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }  // Kernel bootstrap context
+  return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT)
 }
 
 // Cgroup subsystem types (controllers)
@@ -407,17 +418,43 @@ fn cgroup_create_root(): u32 {
   return 0xFFFFFFFF
 }
 
-// Create a new cgroup
+// Create a new cgroup (requires CAP_SYS_ADMIN, locked, reuses destroyed slots)
 export fn cgroup_create(name: u64, parent: u32): u32 {
   if name == 0 { return 0xFFFFFFFF }
-  let cg_id: u32 = cgroup_count
-  if cg_id >= cgroups.len { return 0xFFFFFFFF }
-  if parent >= cgroup_count && parent != 0xFFFFFFFF { return 0xFFFFFFFF }
+  if cg_caller_has_admin() == 0 { return 0xFFFFFFFF }
+  cg_lock_acquire()
+  if parent >= cgroup_count && parent != 0xFFFFFFFF {
+    cg_lock_release()
+    return 0xFFFFFFFF
+  }
+
+  // Reuse an inactive non-root slot before growing cgroup_count
+  var slot: u32 = 0xFFFFFFFF
+  var s: u32 = 1
+  while s < cgroup_count and s < cgroups.len {
+    if cgroups[s].active == 0 and cgroups[s].process_count == 0 and cgroups[s].child_count == 0 {
+      slot = s
+      break
+    }
+    s = s + 1
+  }
+  var reusing: u32 = 1
+  if slot == 0xFFFFFFFF {
+    reusing = 0
+    slot = cgroup_count
+  }
+  let cg_id: u32 = slot
+  if cg_id >= cgroups.len {
+    cg_lock_release()
+    return 0xFFFFFFFF
+  }
 
   let parent_id: u32 = if parent == 0xFFFFFFFF { 0 } else { parent }
   let pcg: *Cgroup = get_cg(parent_id)
-  if @intFromPtr(pcg) == 0 { return 0xFFFFFFFF }
-  if pcg.child_count >= MAX_CHILDREN { return 0xFFFFFFFF }
+  if @intFromPtr(pcg) == 0 or pcg.active == 0 or pcg.child_count >= MAX_CHILDREN {
+    cg_lock_release()
+    return 0xFFFFFFFF
+  }
 
   if cg_id < cgroups.len {
     let cg: *Cgroup = &cgroups[cg_id]
@@ -452,7 +489,9 @@ export fn cgroup_create(name: u64, parent: u32): u32 {
     cg.populated = 0
     cg.notify_on_release = 0
 
-    cgroup_count = cg_id + 1
+    if reusing == 0 {
+      cgroup_count = cg_id + 1
+    }
     cg_stats.total_created = cg_stats.total_created + 1
 
     // Update max depth
@@ -460,12 +499,14 @@ export fn cgroup_create(name: u64, parent: u32): u32 {
     if depth > cg_stats.max_depth {
       cg_stats.max_depth = depth
     }
+    cg_lock_release()
 
     foundation.serial_write_string("[Cgroups] Created: ")
     foundation.serial_write_string("\n")
 
     return cg_id
   }
+  cg_lock_release()
   return 0xFFFFFFFF
 }
 
@@ -698,28 +739,35 @@ export fn cgroup_set_cpu_limit(cg_id: u32, shares: u32, quota_us: i64, period_us
 }
 
 export fn cgroup_set_cpu_shares(cg_id: u32, shares: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_CPU) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_CPU) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.cpu.shares = shares
+  cg_lock_release()
   return 1
 }
 
 // CPU controller: set bandwidth limit
 export fn cgroup_set_cpu_quota(cg_id: u32, quota_us: i64, period_us: u64): u32 {
-  let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_CPU) == 0 { return 0 }
-
-  // Reject a zero period — cgroup_cpu_should_throttle() uses it as a
-  // divisor and would divide by zero otherwise.
+  if cg_caller_has_admin() == 0 { return 0 }
   if period_us == 0 { return 0 }
+  cg_lock_acquire()
+  let cg: *Cgroup = get_cg(cg_id)
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_CPU) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.cpu.cfs_quota_us = quota_us
   cg.cpu.cfs_period_us = period_us
   cg.cpu.period_start_us = foundation.timer_get_ticks() * 1000
   cg.cpu.period_usage_us = 0
+  cg_lock_release()
 
   foundation.serial_write_string("[Cgroups] CPU quota set for ")
   foundation.serial_write_string(@intFromPtr(&cg.name[0]))
@@ -788,10 +836,13 @@ export fn cgroup_cpu_should_throttle(cg_id: u32): u32 {
 
 // cpuset controller: set allowed CPUs
 export fn cgroup_set_cpuset_cpus(cg_id: u32, cpus: u64): u32 {
-  if cpus == 0 { return 0 }
+  if cpus == 0 or cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_CPUSET) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_CPUSET) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   // Parse CPU mask (simplified - just take first 256 bits)
   var i: u32 = 0
@@ -811,17 +862,23 @@ export fn cgroup_set_cpuset_cpus(cg_id: u32, cpus: u64): u32 {
     }
     i = i + 1
   }
+  cg_lock_release()
 
   return 1
 }
 
 // Memory controller: set limit
 export fn cgroup_set_memory_limit(cg_id: u32, limit_bytes: u64): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_MEMORY) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_MEMORY) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.memory.limit_bytes = limit_bytes
+  cg_lock_release()
 
   foundation.serial_write_string("[Cgroups] Memory limit set for ")
   foundation.serial_write_string(@intFromPtr(&cg.name[0]))
@@ -834,31 +891,46 @@ export fn cgroup_set_memory_limit(cg_id: u32, limit_bytes: u64): u32 {
 
 // Memory controller: set soft limit
 export fn cgroup_set_memory_soft_limit(cg_id: u32, soft_limit_bytes: u64): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_MEMORY) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_MEMORY) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.memory.soft_limit_bytes = soft_limit_bytes
+  cg_lock_release()
   return 1
 }
 
 // Memory controller: set swap limit
 export fn cgroup_set_swap_limit(cg_id: u32, swap_limit_bytes: u64): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_MEMORY) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_MEMORY) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.memory.swap_limit_bytes = swap_limit_bytes
+  cg_lock_release()
   return 1
 }
 
 // Memory controller: set high watermark
 export fn cgroup_set_memory_high(cg_id: u32, high_bytes: u64): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_MEMORY) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_MEMORY) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.memory.high_bytes = high_bytes
+  cg_lock_release()
   return 1
 }
 
@@ -942,24 +1014,34 @@ export fn cgroup_memory_under_pressure(cg_id: u32): u32 {
 
 // I/O controller: set weight
 export fn cgroup_set_io_weight(cg_id: u32, weight: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_IO) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_IO) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.io.weight = weight
+  cg_lock_release()
   return 1
 }
 
 // I/O controller: set max bandwidth
 export fn cgroup_set_io_max(cg_id: u32, rbps: u64, wbps: u64, riops: u64, wiops: u64): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_IO) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_IO) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.io.max_rbps = rbps
   cg.io.max_wbps = wbps
   cg.io.max_riops = riops
   cg.io.max_wiops = wiops
+  cg_lock_release()
 
   return 1
 }
@@ -982,20 +1064,28 @@ export fn cgroup_io_charge(cg_id: u32, read_bytes: u64, write_bytes: u64, read_i
 
 // PIDs controller: set limit
 export fn cgroup_set_pids_max(cg_id: u32, max_pids: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_PIDS) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_PIDS) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cg.pids.max = max_pids
+  cg_lock_release()
   return 1
 }
 
 // Devices controller: add device rule
 export fn cgroup_devices_add(cg_id: u32, dev_type: u8, major: u32, minor: u32, permissions: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_DEVICES) == 0 { return 0 }
-  if cg.devices.device_count >= MAX_DEVICES { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_DEVICES) == 0 or cg.devices.device_count >= MAX_DEVICES {
+    cg_lock_release()
+    return 0
+  }
 
   var idx: u32 = cg.devices.device_count
   cg.devices.devices[idx].dev_type = dev_type
@@ -1005,16 +1095,22 @@ export fn cgroup_devices_add(cg_id: u32, dev_type: u8, major: u32, minor: u32, p
   cg.devices.devices[idx].valid = 1
 
   cg.devices.device_count = cg.devices.device_count + 1
+  cg_lock_release()
 
   return 1
 }
 
 // Devices controller: configure default policy (0 = deny by default, 1 = allow by default)
 export fn cgroup_devices_set_default_allow(cg_id: u32, allow: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_DEVICES) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_DEVICES) == 0 {
+    cg_lock_release()
+    return 0
+  }
   cg.devices.default_allow = if allow != 0 { 1 } else { 0 }
+  cg_lock_release()
   return 1
 }
 
@@ -1049,56 +1145,51 @@ export fn cgroup_devices_check(cg_id: u32, dev_type: u8, major: u32, minor: u32,
   return cg.devices.default_allow
 }
 
-// Freezer controller: freeze cgroup
+// Freezer controller: freeze cgroup (requires CAP_SYS_ADMIN)
 export fn cgroup_freeze(cg_id: u32): u32 {
-  if cg_id == 0 { return 0 }  // Cannot freeze root
+  if cg_id == 0 or cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
+  let ok: u32 = cgroup_freeze_locked(cg_id)
+  cg_lock_release()
+  return ok
+}
+
+fn cgroup_freeze_locked(cg_id: u32): u32 {
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_FREEZER) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_FREEZER) == 0 { return 0 }
 
   cg.freezer.self_freezing = 1
-  cg.freezer.state = FREEZER_FREEZING
-
-  // In real implementation, signal all processes to freeze
-
   cg.freezer.state = FREEZER_FROZEN
 
-  // Propagate to children
   var i: u32 = 0
   while i < cg.child_count and i < MAX_CHILDREN {
     var child: u32 = cg.children[i]
     let ccg: *Cgroup = get_cg(child)
     if @intFromPtr(ccg) != 0 {
       ccg.freezer.parent_freezing = 1
-      cgroup_freeze(child)
+      _ = cgroup_freeze_locked(child)
     }
     i = i + 1
   }
-
-  foundation.serial_write_string("[Cgroups] Frozen: ")
-  foundation.serial_write_string(@intFromPtr(&cg.name[0]))
-  foundation.serial_write_string("\n")
-
   return 1
 }
 
-// Freezer controller: thaw cgroup
+// Freezer controller: thaw cgroup (requires CAP_SYS_ADMIN)
 export fn cgroup_thaw(cg_id: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
+  let ok: u32 = cgroup_thaw_locked(cg_id)
+  cg_lock_release()
+  return ok
+}
+
+fn cgroup_thaw_locked(cg_id: u32): u32 {
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_FREEZER) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_FREEZER) == 0 { return 0 }
 
   cg.freezer.self_freezing = 0
-
-  // Only thaw if parent is not frozen
   if cg.freezer.parent_freezing == 0 {
-    cg.freezer.state = FREEZER_THAWED
-
-    // In real implementation, signal all processes to resume
-
     cg.freezer.state = FREEZER_RUNNING
-
-    // Propagate to children
     var i: u32 = 0
     while i < cg.child_count and i < MAX_CHILDREN {
       var child: u32 = cg.children[i]
@@ -1106,30 +1197,30 @@ export fn cgroup_thaw(cg_id: u32): u32 {
       if @intFromPtr(ccg) != 0 {
         ccg.freezer.parent_freezing = 0
         if ccg.freezer.self_freezing == 0 {
-          cgroup_thaw(child)
+          _ = cgroup_thaw_locked(child)
         }
       }
       i = i + 1
     }
   }
-
-  foundation.serial_write_string("[Cgroups] Thawed: ")
-  foundation.serial_write_string(@intFromPtr(&cg.name[0]))
-  foundation.serial_write_string("\n")
-
   return 1
 }
 
-// Enable/disable subtree controllers
+// Enable/disable subtree controllers (requires CAP_SYS_ADMIN, locked)
 export fn cgroup_set_subtree_control(cg_id: u32, enable: u32, disable: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 {
+    cg_lock_release()
+    return 0
+  }
 
-  // Can only enable controllers that parent has enabled
   var available: u32 = cg.enabled_controllers
   var new_enable: u32 = enable & available
 
   cg.subtree_control = (cg.subtree_control | new_enable) & ~disable
+  cg_lock_release()
 
   return 1
 }
@@ -1153,13 +1244,15 @@ export fn cgroup_find(path: u64): u32 {
   return 0xFFFFFFFF
 }
 
-// Destroy cgroup
+// Destroy cgroup (requires CAP_SYS_ADMIN, locked)
 export fn cgroup_destroy(cg_id: u32): u32 {
-  if cg_id == 0 { return 0 }  // Cannot destroy root
+  if cg_id == 0 or cg_caller_has_admin() == 0 { return 0 }
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if cg.process_count > 0 { return 0 }  // Must be empty
-  if cg.child_count > 0 { return 0 }  // Must have no children
+  if @intFromPtr(cg) == 0 or cg.active == 0 or cg.process_count > 0 or cg.child_count > 0 {
+    cg_lock_release()
+    return 0
+  }
 
   // Remove from parent's children
   var parent: u32 = cg.parent
@@ -1186,6 +1279,7 @@ export fn cgroup_destroy(cg_id: u32): u32 {
 
   cg.active = 0
   cg_stats.total_destroyed = cg_stats.total_destroyed + 1
+  cg_lock_release()
 
   foundation.serial_write_string("[Cgroups] Destroyed: ")
   foundation.serial_write_string(@intFromPtr(&cg.name[0]))

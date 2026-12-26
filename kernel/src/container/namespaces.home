@@ -10,14 +10,15 @@ const CAP_SETGID_BIT: u64 = 1 << 6
 const CAP_SETUID_BIT: u64 = 1 << 7
 const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
 
-var ns_lock: spinlock.Spinlock = undefined
-var ns_lock_init_done: u32 = 0
+var ns_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 fn ns_lock_acquire() {
-  if ns_lock_init_done == 0 {
-    spinlock.spinlock_init(&ns_lock)
-    ns_lock_init_done = 1
-  }
   spinlock.spinlock_acquire(&ns_lock)
 }
 
@@ -315,15 +316,41 @@ fn namespace_create_root(): u32 {
   return 0xFFFFFFFF
 }
 
-// Create a new namespace with specified types
+// Create a new namespace with specified types (locked, reuses destroyed slots)
 export fn namespace_create(types: u32, parent_ns: u32): u32 {
-  let ns_id: u32 = namespace_count
-  if ns_id >= namespaces.len { return 0xFFFFFFFF }
-  if parent_ns >= namespace_count && parent_ns != 0xFFFFFFFF { return 0xFFFFFFFF }
+  ns_lock_acquire()
+  if parent_ns >= namespace_count && parent_ns != 0xFFFFFFFF {
+    ns_lock_release()
+    return 0xFFFFFFFF
+  }
+
+  // Reuse an inactive non-root slot before growing namespace_count
+  var slot: u32 = 0xFFFFFFFF
+  var s: u32 = 1
+  while s < namespace_count and s < namespaces.len {
+    if namespaces[s].active == 0 and namespaces[s].ref_count == 0 {
+      slot = s
+      break
+    }
+    s = s + 1
+  }
+  var reusing: u32 = 1
+  if slot == 0xFFFFFFFF {
+    reusing = 0
+    slot = namespace_count
+  }
+  let ns_id: u32 = slot
+  if ns_id >= namespaces.len {
+    ns_lock_release()
+    return 0xFFFFFFFF
+  }
 
   let parent_id: u32 = if parent_ns == 0xFFFFFFFF { 0 } else { parent_ns }
   let parent: *Namespace = get_ns(parent_id)
-  if @intFromPtr(parent) == 0 { return 0xFFFFFFFF }
+  if @intFromPtr(parent) == 0 {
+    ns_lock_release()
+    return 0xFFFFFFFF
+  }
 
   if ns_id < namespaces.len {
     let ns: *Namespace = &namespaces[ns_id]
@@ -456,8 +483,11 @@ export fn namespace_create(types: u32, parent_ns: u32): u32 {
     ns.ref_count = 1
     ns.active = 1
 
-    namespace_count = ns_id + 1
+    if reusing == 0 {
+      namespace_count = ns_id + 1
+    }
     ns_stats.total_created = ns_stats.total_created + 1
+    ns_lock_release()
 
     foundation.serial_write_string("[Namespaces] Created namespace ")
     foundation.serial_write_hex(ns_id)
@@ -467,6 +497,7 @@ export fn namespace_create(types: u32, parent_ns: u32): u32 {
 
     return ns_id
   }
+  ns_lock_release()
   return 0xFFFFFFFF
 }
 
@@ -605,6 +636,36 @@ export fn namespace_set_domainname(ns_id: u32, domainname: u64, len: u32): u32 {
   return 1
 }
 
+// Verify that every ID in [outside_id, outside_id + count - 1] is covered by
+// valid mappings in the parent user namespace (prevents nested userns UID/GID escape).
+fn parent_covers_range(pns: *Namespace, is_gid: u32, outside_id: u32, count: u32): u32 {
+  if count == 0 { return 0 }
+  let mcount: u32 = if is_gid != 0 { pns.gid_mapping_count } else { pns.uid_mapping_count }
+  var cur: u64 = @as(u64, outside_id)
+  let end: u64 = @as(u64, outside_id) + @as(u64, count)
+  var guard: u32 = 0
+  while cur < end and guard < MAX_UID_MAPPINGS {
+    var advanced: u32 = 0
+    var i: u32 = 0
+    while i < mcount and i < MAX_UID_MAPPINGS {
+      let m: IdMapping = if is_gid != 0 { pns.gid_mappings[i] } else { pns.uid_mappings[i] }
+      if m.valid == 1 and m.count > 0 {
+        let m_start: u64 = @as(u64, m.inside_id)
+        let m_end: u64 = m_start + @as(u64, m.count)
+        if cur >= m_start and cur < m_end {
+          cur = m_end
+          advanced = 1
+          break
+        }
+      }
+      i = i + 1
+    }
+    if advanced == 0 { return 0 }
+    guard = guard + 1
+  }
+  return if cur >= end { 1 } else { 0 }
+}
+
 // Add UID mapping to user namespace (write-once + overflow checks + CAP_SETUID or single self-UID mapping)
 export fn namespace_add_uid_map(ns_id: u32, inside_id: u32, outside_id: u32, count: u32): u32 {
   if count == 0 { return 0 }
@@ -635,11 +696,11 @@ export fn namespace_add_uid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
     }
   }
 
-  // Validate parent userns has outside_id range mapped if parent is a non-root userns
+  // Validate parent userns covers the FULL [outside_id, outside_id + count - 1] range
   let parent_id: u32 = ns.parent_ns
   let pns: *Namespace = get_ns(parent_id)
   if parent_id != 0 and @intFromPtr(pns) != 0 and (pns.types & NS_USER) != 0 {
-    if namespace_map_uid(parent_id, outside_id) == 65534 and outside_id != 65534 {
+    if parent_covers_range(pns, 0, outside_id, count) == 0 {
       ns_lock_release()
       return 0
     }
@@ -690,7 +751,7 @@ export fn namespace_add_gid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
   let parent_id: u32 = ns.parent_ns
   let pns: *Namespace = get_ns(parent_id)
   if parent_id != 0 and @intFromPtr(pns) != 0 and (pns.types & NS_USER) != 0 {
-    if namespace_map_gid(parent_id, outside_id) == 65534 and outside_id != 65534 {
+    if parent_covers_range(pns, 1, outside_id, count) == 0 {
       ns_lock_release()
       return 0
     }
@@ -772,10 +833,14 @@ export fn namespace_map_gid(ns_id: u32, inside_gid: u32): u32 {
   return 65534  // nogroup
 }
 
-// PID namespace: allocate PID
+// PID namespace: allocate PID (locked)
 export fn namespace_alloc_pid(ns_id: u32): u32 {
+  ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return 0 }
+  if @intFromPtr(ns) == 0 or ns.active == 0 {
+    ns_lock_release()
+    return 0
+  }
 
   var pid: u32 = ns.next_pid
   ns.next_pid = ns.next_pid + 1
@@ -784,6 +849,7 @@ export fn namespace_alloc_pid(ns_id: u32): u32 {
   if pid == 1 {
     ns.init_pid = 1
   }
+  ns_lock_release()
 
   return pid
 }
@@ -936,23 +1002,35 @@ export fn namespace_set_time_offset(ns_id: u32, boottime_sec: i64, boottime_nsec
   return 1
 }
 
-// Add process to namespace
+// Add process to namespace (locked)
 export fn namespace_add_process(ns_id: u32, pid: u32): u32 {
+  ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return 0 }
-  if ns.process_count >= MAX_PROCESSES_PER_NS { return 0 }
+  if @intFromPtr(ns) == 0 or ns.active == 0 {
+    ns_lock_release()
+    return 0
+  }
+  if ns.process_count >= MAX_PROCESSES_PER_NS {
+    ns_lock_release()
+    return 0
+  }
 
   ns.processes[ns.process_count] = pid
   ns.process_count = ns.process_count + 1
   ns.ref_count = ns.ref_count + 1
+  ns_lock_release()
 
   return 1
 }
 
-// Remove process from namespace
+// Remove process from namespace (locked)
 export fn namespace_remove_process(ns_id: u32, pid: u32): u32 {
+  ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return 0 }
+  if @intFromPtr(ns) == 0 {
+    ns_lock_release()
+    return 0
+  }
 
   var i: u32 = 0
   while i < ns.process_count and i < MAX_PROCESSES_PER_NS {
@@ -971,20 +1049,29 @@ export fn namespace_remove_process(ns_id: u32, pid: u32): u32 {
         ns.ref_count = ns.ref_count - 1
       }
 
+      ns_lock_release()
       return 1
     }
     i = i + 1
   }
 
+  ns_lock_release()
   return 0
 }
 
-// Destroy namespace (if ref count is 0)
+// Destroy namespace (if ref count is 0, locked)
 export fn namespace_destroy(ns_id: u32): u32 {
   if ns_id == 0 { return 0 }  // Cannot destroy root namespace
+  ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return 0 }
-  if ns.ref_count > 0 { return 0 }
+  if @intFromPtr(ns) == 0 or ns.active == 0 {
+    ns_lock_release()
+    return 0
+  }
+  if ns.ref_count > 0 {
+    ns_lock_release()
+    return 0
+  }
 
   ns.active = 0
   ns_stats.total_destroyed = ns_stats.total_destroyed + 1
@@ -1014,6 +1101,7 @@ export fn namespace_destroy(ns_id: u32): u32 {
   if (ns.types & NS_TIME) != 0 && ns_stats.time_ns_count > 0 {
     ns_stats.time_ns_count = ns_stats.time_ns_count - 1
   }
+  ns_lock_release()
 
   foundation.serial_write_string("[Namespaces] Destroyed namespace ")
   foundation.serial_write_hex(ns_id)
