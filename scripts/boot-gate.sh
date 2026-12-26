@@ -420,7 +420,7 @@ feeder_pid=$!
     -drive file="$usbdisk",format=raw,if=none,id=usbstick,cache=writethrough \
     -device usb-storage,bus=xhci.0,drive=usbstick \
     -device usb-mouse,bus=xhci.0 \
-    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$ECHO_FWD_PORT-:7002 \
+    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$ECHO_FWD_PORT-:7002,guestfwd=tcp:10.0.2.2:7001-tcp:127.0.0.1:$ECHO_HOST_PORT" \
     -device e1000,netdev=n0 \
     -monitor "telnet:127.0.0.1:$MONITOR_PORT,server,nowait" \
     -display none -vga std -no-reboot -m 256M < "$feed_fifo" > "$log" 2>&1 &
@@ -510,7 +510,7 @@ keypress_pid=$!
     # kernel still had sixty commands to go and then dialled a port nothing
     # was listening on.
     while [ "$nwait" -lt "$FEED_TIMEOUT" ]; do
-        if [ -s "$log" ] && grep -qF '[NET] listening on 7002' "$log" 2>/dev/null; then
+        if [ -s "$log" ] && grep -qaF '[NET] listening on 7002' "$log" 2>/dev/null; then
             break
         fi
         sleep 1
@@ -627,8 +627,30 @@ done < "$MILESTONES"
 # is what an uninitialised or unmapped framebuffer produces, and it is
 # indistinguishable from a working one by serial output alone.
 if [ -s "$SHOT" ]; then
-    distinct="$(od -An -tx1 -v -j 15 "$SHOT" 2>/dev/null | tr -s ' ' '\n' \
-                | grep -v '^$' | sort -u | wc -l | tr -d ' ')"
+    distinct="$(python3 - "$SHOT" 2>/dev/null <<'PPMCHECK'
+import sys
+data = open(sys.argv[1], "rb").read()
+# Parse binary P6 PPM header: magic, width, height, maxval (skipping whitespace & # comments)
+i, n, tokens = 0, len(data), []
+while len(tokens) < 4 and i < n:
+    while i < n and data[i] in b" \t\r\n":
+        i += 1
+    if i < n and data[i:i+1] == b"#":
+        while i < n and data[i:i+1] != b"\n":
+            i += 1
+        continue
+    start = i
+    while i < n and data[i] not in b" \t\r\n#":
+        i += 1
+    if i > start:
+        tokens.append(data[start:i])
+# Skip the single whitespace byte separating maxval from raster payload
+if i < n and data[i] in b" \t\r\n":
+    i += 1
+body = data[i:] if len(tokens) == 4 and tokens[0] == b"P6" else b""
+print(len(set(body)))
+PPMCHECK
+)"
     if [ "${distinct:-0}" -lt 2 ]; then
         echo "" >&2
         echo "RATCHET BROKEN: the framebuffer screenshot is a single flat colour." >&2

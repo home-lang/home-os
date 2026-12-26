@@ -26,14 +26,17 @@ SERIAL_LOG="$WORK_DIR/home-os-boot.log"
 while [[ $# -gt 0 ]]; do
   case $1 in
     --machine)
+      if [[ $# -lt 2 ]]; then echo "Error: --machine requires an argument" >&2; exit 1; fi
       MACHINE="$2"
       shift 2
       ;;
     --kernel)
+      if [[ $# -lt 2 ]]; then echo "Error: --kernel requires an argument" >&2; exit 1; fi
       KERNEL="$2"
       shift 2
       ;;
     --timeout)
+      if [[ $# -lt 2 ]]; then echo "Error: --timeout requires an argument" >&2; exit 1; fi
       TIMEOUT="$2"
       shift 2
       ;;
@@ -43,6 +46,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ ! "$TIMEOUT" =~ ^[0-9]+$ ]] || (( TIMEOUT <= 0 )); then
+  echo "Error: --timeout must be a positive integer (got '$TIMEOUT')" >&2
+  exit 1
+fi
 
 if [ -z "$KERNEL" ]; then
   echo "Error: --kernel is required"
@@ -63,9 +71,9 @@ case $MACHINE in
     QEMU_MACHINE="raspi4b"
     ;;
   raspi5)
-    # QEMU doesn't have raspi5 yet, use raspi4b as closest
-    QEMU_MACHINE="raspi4b"
-    echo "Warning: Using raspi4b machine for Pi 5 (not yet supported in QEMU)"
+    echo "Error: QEMU has no raspi5 machine model (BCM2712/RP1 is incompatible with raspi4b)." >&2
+    echo "Use ./scripts/boot-gate-aarch64.sh for QEMU virt ARM64 boot testing." >&2
+    exit 1
     ;;
   *)
     echo "Error: Unknown machine: $MACHINE"
@@ -121,14 +129,21 @@ expect {
   }
   "Kernel panic" {
     send_user "\n✗ Kernel panic detected\n"
+    catch { exec kill -9 [exp_pid] }
+    catch { close }
+    catch { wait }
     exit 1
   }
   timeout {
     send_user "\n✗ Boot timeout\n"
+    catch { exec kill -9 [exp_pid] }
+    catch { close }
+    catch { wait }
     exit 1
   }
   eof {
     send_user "\n✗ Unexpected EOF\n"
+    catch { wait }
     exit 1
   }
 }

@@ -58,7 +58,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLAN = os.path.join(REPO, "docs", "MASTER_PLAN.md")
 OUT = os.path.join(REPO, "IMPLEMENTATION_STATUS.md")
 
-SOURCE_DIRS = ["kernel", "userland", "apps", "libs", "installer"]
+SOURCE_DIRS = ["kernel", "userland", "apps", "libs", "installer", "tools"]
 
 
 def find_compiler():
@@ -668,6 +668,8 @@ def main():
         ok_n, total_n = ratchet
         done = "✅ green" if ok_n == total_n else f"🟡 {ok_n}/{total_n}"
         w(f"| 0.5 | `mvk-compiles` | {done} |")
+    else:
+        w("| 0.5 | `mvk-compiles` | ⬜ unverified |")
     # One row per gate, measured. This was a literal list with "⬜ not started"
     # written into every row, which had been wrong for three phases: the boot
     # gate has been round-tripping ext2, echoing TCP both ways, capturing the

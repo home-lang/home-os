@@ -89,13 +89,13 @@ qemu_pid=$!
 deadline=$(( SECONDS + TIMEOUT ))
 found=1
 while [ "$SECONDS" -lt "$deadline" ]; do
-    if grep -qF "$EXPECT" "$LOG" 2>/dev/null; then
+    if grep -qaF -e "$EXPECT" "$LOG" 2>/dev/null; then
         found=0
         break
     fi
     if ! kill -0 "$qemu_pid" 2>/dev/null; then
         # QEMU exited; give the log one last look.
-        grep -qF "$EXPECT" "$LOG" 2>/dev/null && found=0
+        grep -qaF -e "$EXPECT" "$LOG" 2>/dev/null && found=0
         break
     fi
     sleep 0.25

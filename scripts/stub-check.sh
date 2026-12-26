@@ -17,7 +17,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PLAN="$REPO_ROOT/docs/MASTER_PLAN.md"
-SEARCH_DIRS=(kernel apps libs installer)
+SEARCH_DIRS=(kernel userland apps libs installer tools)
 LIST=0
 [ "${1:-}" = "--list" ] && LIST=1
 

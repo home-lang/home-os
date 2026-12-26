@@ -456,6 +456,8 @@ cmd_standalone() {
     mkdir -p "$BUILD_DIR" "$ISO_DIR/boot/grub"
     cd "$KERNEL_DIR"
 
+    local opt_flag="${OPT_FLAG:--O ReleaseSafe}"
+
     log_info "Step 1: Compiling $kernel_entry with Home compiler..."
     "$HOME_COMPILER" build "$kernel_entry" --kernel -o "$BUILD_DIR/kernel_main.s"
     if grep -qE '# (ERROR|unsupported)' "$BUILD_DIR/kernel_main.s"; then
@@ -469,12 +471,34 @@ cmd_standalone() {
     echo "..."
     echo ""
 
-    log_info "Step 2: Assembling + linking with Zig..."
+    log_info "Step 2: Assembling + linking with Zig ($opt_flag)..."
+    local asm_inputs=("src/boot.s")
+    if [ -f "src/arch/x86_64/idt_stubs.s" ]; then
+        asm_inputs+=("src/arch/x86_64/idt_stubs.s")
+    fi
+    # Compile additional Appendix A modules alongside entry when present
+    local extra_s=()
+    if [ "$kernel_entry" = "src/main.home" ] && [ -f "$REPO_ROOT/scripts/appendix-a-files.txt" ]; then
+        mkdir -p "$BUILD_DIR/mods"
+        local mod mod_name mod_s
+        while IFS= read -r mod; do
+            case "$mod" in ''|\#*) continue ;; esac
+            [ "$mod" = "kernel/src/main.home" ] && continue
+            [ -f "$REPO_ROOT/$mod" ] || continue
+            mod_name="$(echo "$mod" | sed 's|/|_|g; s|\.home$||')"
+            mod_s="$BUILD_DIR/mods/${mod_name}.s"
+            "$HOME_COMPILER" build "$REPO_ROOT/$mod" --kernel -o "$mod_s"
+            extra_s+=("$mod_s")
+        done < "$REPO_ROOT/scripts/appendix-a-files.txt"
+    fi
+
+    # shellcheck disable=SC2086
     "$ZIG" build-exe \
-        src/boot.s \
+        "${asm_inputs[@]}" \
         "$BUILD_DIR/kernel_main.s" \
+        ${extra_s[@]+"${extra_s[@]}"} \
         -target x86_64-freestanding \
-        -O ReleaseSafe \
+        $opt_flag \
         -T linker.ld \
         --name home-kernel \
         -femit-bin="$BUILD_DIR/home-kernel.elf"
@@ -482,10 +506,29 @@ cmd_standalone() {
 
     cp "$BUILD_DIR/home-kernel.elf" "$ISO_DIR/boot/"
 
+    if [ ! -f "$ISO_DIR/boot/grub/grub.cfg" ]; then
+        cat > "$ISO_DIR/boot/grub/grub.cfg" <<'GRUBCFG'
+set timeout=3
+set default=0
+
+menuentry "HomeOS" {
+    multiboot2 /boot/home-kernel.elf
+    boot
+}
+GRUBCFG
+    fi
+
     log_info "Step 3: Creating bootable ISO..."
     if grub_bin="$(find_grub_mkrescue)"; then
         log_info "Using: $grub_bin"
-        "$grub_bin" -o "$BUILD_DIR/home-os.iso" "$ISO_DIR" 2>&1 | grep -v "warning:" || true
+        if ! "$grub_bin" -o "$BUILD_DIR/home-os.iso" "$ISO_DIR"; then
+            log_error "grub-mkrescue failed to create $BUILD_DIR/home-os.iso"
+            exit 1
+        fi
+        if [ ! -s "$BUILD_DIR/home-os.iso" ]; then
+            log_error "grub-mkrescue produced an empty ISO: $BUILD_DIR/home-os.iso"
+            exit 1
+        fi
         log_success "ISO created: $BUILD_DIR/home-os.iso"
         ls -lh "$BUILD_DIR/home-os.iso"
     else
@@ -1104,9 +1147,19 @@ INIT
 #!/bin/sh
 case "$1" in
     bound|renew)
-        ifconfig $interface $ip netmask $subnet
-        [ -n "$router" ] && route add default gw $router
-        [ -n "$dns" ] && echo "nameserver $dns" > /etc/resolv.conf
+        ifconfig "$interface" "$ip" netmask "$subnet"
+        if [ -n "$router" ]; then
+            for gw in $router; do
+                route add default gw "$gw"
+                break
+            done
+        fi
+        if [ -n "$dns" ]; then
+            : > /etc/resolv.conf
+            for ns in $dns; do
+                printf 'nameserver %s\n' "$ns" >> /etc/resolv.conf
+            done
+        fi
         ;;
 esac
 DHCP
@@ -1186,22 +1239,17 @@ CMDLINE
     echo ""
 
     if [ $create_image -eq 1 ]; then
-        log_info "Creating SD card image..."
-        if [ $dry_run -eq 0 ]; then
-            dd if=/dev/zero of="$build_dir/$image_name" bs=1M count=$image_size_mb 2>/dev/null
-            log_success "Created: $build_dir/$image_name (${image_size_mb}MB)"
-        else
-            log_warn "[dry-run] Would create: $build_dir/$image_name"
-        fi
+        log_error "Pi 3 SD card image creation is not yet implemented (refusing to emit an all-zero unbootable image)."
+        log_error "Use './scripts/build.sh rpi5 --profile=serial' for supported Raspberry Pi bring-up."
+        exit 1
     fi
 
     echo ""
-    log_success "Build configuration complete!"
+    log_success "Pi 3 minimal configuration generated in: $build_dir"
     echo ""
     echo "Next steps:"
-    echo "  1. Build kernel: ./scripts/build.sh unified --target=rpi3 --profile=pi3-minimal"
-    echo "  2. Flash to SD:  dd if=$build_dir/$image_name of=/dev/sdX bs=4M"
-    echo "  3. Boot Pi 3 and connect via serial console"
+    echo "  - For supported ARM64 / Pi bring-up: ./scripts/build.sh rpi5 --profile=serial"
+    echo "  - For QEMU ARM64 verification:       ./scripts/boot-gate-aarch64.sh"
 }
 
 # ---------------------------------------------------------------------------
@@ -1249,6 +1297,7 @@ cmd_legacy_boot() {
     require_tool ld
     require_tool dd
     require_tool objcopy
+    require_tool xxd
     log_success "Build tools available"
 
     log_info "Building MBR boot sector..."
@@ -1291,7 +1340,7 @@ cmd_legacy_boot() {
     stage2_sectors=$(( (stage2_size + 511) / 512 ))
     stage2_padded=$(( stage2_sectors * 512 ))
 
-    dd if=/dev/zero of="$build_dir/stage2_padded.bin" bs=1 count=$stage2_padded 2>/dev/null
+    dd if=/dev/zero of="$build_dir/stage2_padded.bin" bs=512 count="$stage2_sectors" 2>/dev/null
     dd if="$build_dir/stage2.bin" of="$build_dir/stage2_padded.bin" conv=notrunc 2>/dev/null
 
     log_info "Stage 2 padded to $stage2_sectors sectors ($stage2_padded bytes)"
@@ -1313,7 +1362,12 @@ cmd_legacy_boot() {
 
     log_info "Image size: $image_size bytes"
 
-    dd if=/dev/zero of="$build_dir/home-os-legacy.img" bs=1 count=$image_size 2>/dev/null
+    if command -v truncate >/dev/null 2>&1; then
+        rm -f "$build_dir/home-os-legacy.img"
+        truncate -s "$image_size" "$build_dir/home-os-legacy.img"
+    else
+        dd if=/dev/zero of="$build_dir/home-os-legacy.img" bs=512 count="$(( image_size / 512 ))" 2>/dev/null
+    fi
     dd if="$build_dir/mbr.bin" of="$build_dir/home-os-legacy.img" bs=512 conv=notrunc 2>/dev/null
     dd if="$build_dir/stage2_padded.bin" of="$build_dir/home-os-legacy.img" bs=512 seek=1 conv=notrunc 2>/dev/null
 
@@ -1399,9 +1453,7 @@ cmd_initramfs() {
     rm -rf "$build_dir"
     mkdir -p "$build_dir"/{bin,sbin,lib,dev,proc,sys,etc,tmp,var/run}
     mkdir -p "$build_dir/lib/modules" "$build_dir/lib/firmware"
-
-    log_info "Creating device nodes..."
-    ( cd "$build_dir/dev" && touch null zero console tty tty0 tty1 )
+    # Leave /dev empty for devtmpfs/mknod at boot (never touch regular files under /dev)
 
     log_info "Creating init script..."
     case "$profile" in
@@ -1572,21 +1624,15 @@ INITEOF
         exit 1
     fi
 
-    cat > "$build_dir/sbin/switch_root" <<'SREOF'
-#!/bin/sh
-# Minimal switch_root implementation
-NEWROOT="$1"
-INIT="$2"
-
-cd "$NEWROOT"
-mount --move /dev "$NEWROOT/dev" 2>/dev/null || true
-mount --move /proc "$NEWROOT/proc" 2>/dev/null || true
-mount --move /sys "$NEWROOT/sys" 2>/dev/null || true
-
-exec chroot "$NEWROOT" "$INIT"
-SREOF
-
-    chmod +x "$build_dir/sbin/switch_root"
+    if [ -x "$build_dir/bin/busybox" ]; then
+        ln -sf ../bin/busybox "$build_dir/sbin/switch_root"
+    elif command -v switch_root >/dev/null 2>&1; then
+        cp "$(command -v switch_root)" "$build_dir/sbin/switch_root"
+        chmod +x "$build_dir/sbin/switch_root"
+    else
+        log_error "No real switch_root binary found (install busybox or util-linux switch_root)"
+        exit 1
+    fi
 
     if [ "$include_modules" = true ]; then
         log_info "Including kernel modules..."
@@ -1621,7 +1667,7 @@ EOF
 
     log_info "Creating cpio archive..."
     mkdir -p "$PROJECT_BUILD_DIR"
-    ( cd "$build_dir" && find . | cpio -o -H newc > "$PROJECT_BUILD_DIR/initramfs.cpio" 2>/dev/null )
+    ( cd "$build_dir" && find . -print | LC_ALL=C sort | cpio -o -H newc -R 0:0 > "$PROJECT_BUILD_DIR/initramfs.cpio" )
 
     log_info "Compressing initramfs..."
     case "$compress" in
@@ -1933,8 +1979,8 @@ EOF
         fi
 
         if [ -n "$home_entry" ] && [ -f "$home_compiler" ]; then
-            log_info "Compiling kernel with Home compiler (entry: $home_entry)..."
-            HOME_COMPILER="$home_compiler" cmd_standalone
+            log_info "Compiling kernel with Home compiler (entry: $home_entry, opt: $opt_flag)..."
+            HOME_COMPILER="$home_compiler" OPT_FLAG="$opt_flag" cmd_standalone
             if [ -f "$KERNEL_DIR/build/home-kernel.elf" ]; then
                 cp "$KERNEL_DIR/build/home-kernel.elf" "$target_dir/"
             fi
@@ -1980,14 +2026,12 @@ EOF
     }
 
     unified_build_all() {
-        log_info "Building all targets..."
+        log_info "Building all implemented targets (x86-64, rpi5)..."
         local orig_target="$target"
         target="x86-64"; unified_build_x86
-        target="rpi3";   unified_build_rpi3
-        target="rpi4";   unified_build_rpi4
         target="rpi5";   unified_build_rpi5
         target="$orig_target"
-        log_success "All targets built successfully"
+        log_success "All implemented targets built successfully"
     }
 
     unified_run_qemu() {

@@ -68,16 +68,14 @@ home-os provides a POSIX-compatible system call interface. System calls are the 
 |--------|------|-------------|
 HEADER
 
-    # Extract syscall definitions (include digits for SYS_WAIT4, SYS_PREAD64, etc.)
-    grep -E "^(export )?const SYS_[A-Z0-9_]+:" "$SYSCALL_FILE" 2>/dev/null | \
-    while read -r line; do
-        # Parse: const SYS_NAME: u32 = NUMBER
-        name=$(echo "$line" | grep -oE "SYS_[A-Z0-9_]+" | head -1)
-        number=$(echo "$line" | grep -oE "= [0-9]+" | grep -oE "[0-9]+")
+    # Extract syscall definitions (include digits and decimal/hex numbers without failing pipefail)
+    (grep -E "^(export )?const SYS_[A-Z0-9_]+:" "$SYSCALL_FILE" 2>/dev/null || true) | \
+    while IFS= read -r line; do
+        name="$(printf '%s\n' "$line" | grep -oE "SYS_[A-Z0-9_]+" | head -1 || true)"
+        number="$(printf '%s\n' "$line" | sed -nE 's/.*=[[:space:]]*(0[xX][0-9a-fA-F]+|[0-9]+).*/\1/p' | head -1 || true)"
 
         if [ -n "$name" ] && [ -n "$number" ]; then
-            # Convert SYS_READ to read
-            friendly_name=$(echo "$name" | sed 's/^SYS_//' | tr '[:upper:]' '[:lower:]')
+            friendly_name="$(printf '%s\n' "$name" | sed 's/^SYS_//' | tr '[:upper:]' '[:lower:]')"
             echo "| $number | $friendly_name | \`$name\` |" >> "$OUTPUT_FILE"
         fi
     done
@@ -221,8 +219,9 @@ HEADER
         for driver in $drivers; do
             local driver_file="$DRIVERS_DIR/${driver}.home"
             if [ -f "$driver_file" ]; then
-                # Extract first comment line as description
-                local desc=$(head -5 "$driver_file" | grep -E "^// " | head -1 | sed 's/^\/\/ //')
+                # Extract first comment line as description (safe under pipefail when absent)
+                local desc
+                desc="$(awk 'NR<=5 && /^\/\/ / { sub(/^\/\/ /, ""); print; exit }' "$driver_file")"
                 [ -z "$desc" ] && desc="$driver driver"
                 echo "| $driver | \`${driver}.home\` | $desc |" >> "$OUTPUT_FILE"
             fi
@@ -248,8 +247,9 @@ DETAILS
         echo "**File:** \`kernel/src/drivers/${basename}.home\`" >> "$OUTPUT_FILE"
         echo "" >> "$OUTPUT_FILE"
 
-        # Extract description from file header
-        local desc=$(head -10 "$driver_file" | grep -E "^// " | head -3 | sed 's/^\/\/ //')
+        # Extract description from file header (safe under pipefail when absent)
+        local desc
+        desc="$(awk 'NR<=10 && /^\/\/ / { sub(/^\/\/ /, ""); print; c++; if (c>=3) exit }' "$driver_file")"
         if [ -n "$desc" ]; then
             echo "$desc" >> "$OUTPUT_FILE"
             echo "" >> "$OUTPUT_FILE"
@@ -326,7 +326,8 @@ HEADER
             for module in "$dir"*.home; do
                 [ -f "$module" ] || continue
                 local name=$(basename "$module" .home)
-                local desc=$(head -3 "$module" | grep -E "^// " | head -1 | sed 's/^\/\/ //' | cut -c1-60)
+                local desc
+                desc="$(awk 'NR<=3 && /^\/\/ / { sub(/^\/\/ /, ""); print substr($0, 1, 60); exit }' "$module")"
                 [ -z "$desc" ] && desc="-"
                 echo "| \`$name\` | $desc |" >> "$OUTPUT_FILE"
             done
