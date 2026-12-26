@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const iommu = @import("iommu.zig");
-const compat = @import("compat.zig");
 
 /// Interrupt remapping table entry (IRTE)
 pub const IRTE = struct {
@@ -99,7 +98,7 @@ pub const InterruptRemappingTable = struct {
     pub fn getEntry(self: *InterruptRemappingTable, index: usize) ?*IRTE {
         if (index >= self.size) return null;
 
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -109,7 +108,7 @@ pub const InterruptRemappingTable = struct {
     pub fn setEntry(self: *InterruptRemappingTable, index: usize, entry: IRTE) !void {
         if (index >= self.size) return error.IndexOutOfBounds;
 
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -117,7 +116,7 @@ pub const InterruptRemappingTable = struct {
     }
 
     pub fn allocateEntry(self: *InterruptRemappingTable) ?usize {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -135,7 +134,7 @@ pub const InterruptRemappingTable = struct {
     pub fn freeEntry(self: *InterruptRemappingTable, index: usize) !void {
         if (index >= self.size) return error.IndexOutOfBounds;
 
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -143,7 +142,7 @@ pub const InterruptRemappingTable = struct {
     }
 
     pub fn getPresentCount(self: *InterruptRemappingTable) usize {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -224,7 +223,7 @@ pub const InterruptRemappingManager = struct {
     }
 
     pub fn enable(self: *InterruptRemappingManager) void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -232,7 +231,7 @@ pub const InterruptRemappingManager = struct {
     }
 
     pub fn disable(self: *InterruptRemappingManager) void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -245,7 +244,7 @@ pub const InterruptRemappingManager = struct {
         destination: u32,
         vector: u8,
     ) !usize {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -273,7 +272,7 @@ pub const InterruptRemappingManager = struct {
         self: *InterruptRemappingManager,
         device_id: iommu.DeviceID,
     ) !void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -287,7 +286,7 @@ pub const InterruptRemappingManager = struct {
         self: *InterruptRemappingManager,
         device_id: iommu.DeviceID,
     ) ?usize {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -299,7 +298,7 @@ pub const InterruptRemappingManager = struct {
     }
 
     pub fn getMappedDeviceCount(self: *InterruptRemappingManager) usize {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 

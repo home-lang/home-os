@@ -4,7 +4,6 @@
 const std = @import("std");
 const iommu = @import("iommu.zig");
 const domain = @import("domain.zig");
-const compat = @import("compat.zig");
 
 /// DMA Remapping Hardware Unit
 pub const DRHD = struct {
@@ -57,7 +56,7 @@ pub const DMAREngine = struct {
     }
 
     pub fn enable(self: *DMAREngine) !void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -75,7 +74,7 @@ pub const DMAREngine = struct {
     }
 
     pub fn disable(self: *DMAREngine) void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -87,7 +86,7 @@ pub const DMAREngine = struct {
     }
 
     pub fn setRootTable(self: *DMAREngine, root_table: *RootTable) !void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -279,7 +278,7 @@ pub const DMARManager = struct {
     }
 
     pub fn addEngine(self: *DMARManager, engine: DMAREngine) !void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -291,7 +290,7 @@ pub const DMARManager = struct {
         device_id: iommu.DeviceID,
         domain_id: u16,
     ) !void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -299,7 +298,7 @@ pub const DMARManager = struct {
     }
 
     pub fn detachDevice(self: *DMARManager, device_id: iommu.DeviceID) !void {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -307,7 +306,7 @@ pub const DMARManager = struct {
     }
 
     pub fn getDeviceDomain(self: *DMARManager, device_id: iommu.DeviceID) ?u16 {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
@@ -315,7 +314,7 @@ pub const DMARManager = struct {
     }
 
     pub fn getDeviceCount(self: *DMARManager) usize {
-        const io = compat.io();
+        const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
