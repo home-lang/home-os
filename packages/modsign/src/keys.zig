@@ -157,12 +157,7 @@ pub const PrivateKey = struct {
     }
 
     fn parseAlgorithmTag(tag: []const u8) ?modsign.SignatureAlgorithm {
-        inline for (@typeInfo(modsign.SignatureAlgorithm).@"enum".fields) |field| {
-            if (std.mem.eql(u8, tag, field.name)) {
-                return @enumFromInt(field.value);
-            }
-        }
-        return null;
+        return std.meta.stringToEnum(modsign.SignatureAlgorithm, tag);
     }
 
     /// Load private key from PEM file (securely zeroes all temporary secret buffers)

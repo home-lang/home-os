@@ -69,6 +69,7 @@ pub const Context = struct {
 
     pub fn init(allocator: std.mem.Allocator) !*Context {
         const ctx = try allocator.create(Context);
+        errdefer allocator.destroy(ctx);
         ctx.* = .{
             .allocator = allocator,
             .capabilities = try Capabilities.detect(),

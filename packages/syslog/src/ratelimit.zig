@@ -81,11 +81,14 @@ pub const RateLimiter = struct {
     }
 };
 
-/// Per-source rate limiter
+/// Per-source rate limiter (bounded map to prevent unbounded memory growth DoS)
 pub const PerSourceLimiter = struct {
+    pub const DEFAULT_MAX_SOURCES: usize = 4096;
+
     limiters: std.StringHashMap(RateLimiter),
     default_capacity: u32,
     default_rate: u32,
+    max_sources: usize,
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex,
 
@@ -94,6 +97,7 @@ pub const PerSourceLimiter = struct {
             .limiters = std.StringHashMap(RateLimiter).init(allocator),
             .default_capacity = capacity,
             .default_rate = rate,
+            .max_sources = DEFAULT_MAX_SOURCES,
             .allocator = allocator,
             .mutex = .init,
         };
@@ -114,6 +118,26 @@ pub const PerSourceLimiter = struct {
 
         if (self.limiters.getPtr(source)) |existing| {
             return existing.tryAcquire();
+        }
+
+        // Enforce maximum tracked sources: evict inactive entries first
+        if (self.limiters.count() >= self.max_sources) {
+            var evict_key: ?[]const u8 = null;
+            var iter = self.limiters.iterator();
+            while (iter.next()) |entry| {
+                if (entry.value_ptr.getAvailableTokens() >= self.default_capacity) {
+                    evict_key = entry.key_ptr.*;
+                    break;
+                }
+            }
+            if (evict_key) |k| {
+                if (self.limiters.fetchRemove(k)) |removed| {
+                    self.allocator.free(removed.key);
+                }
+            } else {
+                // All tracked sources are actively rate-limited: fail closed
+                return false;
+            }
         }
 
         const owned_key = try self.allocator.dupe(u8, source);

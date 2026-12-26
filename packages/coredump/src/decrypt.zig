@@ -10,6 +10,9 @@ fn readExactAt(file: std.Io.File, io: std.Io, buffer: []u8, offset: u64) !void {
     if (try file.readPositionalAll(io, buffer, offset) != buffer.len) return error.UnexpectedEof;
 }
 
+/// Maximum encrypted dump payload accepted by `loadDump` (100 MiB) to prevent OOM DoS
+pub const MAX_LOAD_DUMP_SIZE: usize = 100 * 1024 * 1024;
+
 /// Load encrypted dump from file
 pub fn loadDump(allocator: std.mem.Allocator, path: []const u8) !encrypt.EncryptedDump {
     const io = compat.io();
@@ -26,20 +29,21 @@ pub fn loadDump(allocator: std.mem.Allocator, path: []const u8) !encrypt.Encrypt
         return error.InvalidDumpFile;
     }
 
-    // Read version
+    // Read version (1 = uncompressed, 2 = RLE-compressed)
     var encoded_u16: [2]u8 = undefined;
     try readExactAt(file, io, &encoded_u16, offset);
     offset += encoded_u16.len;
     const version = std.mem.readInt(u16, &encoded_u16, .little);
-    if (version != 1) {
+    if (version != 1 and version != 2) {
         return error.UnsupportedVersion;
     }
+    const compressed = (version == 2);
 
     // Read algorithm (reject invalid enum tags instead of panicking)
     var algorithm_byte: [1]u8 = undefined;
     try readExactAt(file, io, &algorithm_byte, offset);
     offset += algorithm_byte.len;
-    const algorithm = std.meta.intToEnum(coredump.EncryptionAlgorithm, algorithm_byte[0]) catch {
+    const algorithm = std.enums.fromInt(coredump.EncryptionAlgorithm, algorithm_byte[0]) orelse {
         return error.InvalidAlgorithm;
     };
 
@@ -73,6 +77,7 @@ pub fn loadDump(allocator: std.mem.Allocator, path: []const u8) !encrypt.Encrypt
     offset += encoded_u64.len;
     const data_len_u64 = std.mem.readInt(u64, &encoded_u64, .little);
     const data_len = std.math.cast(usize, data_len_u64) orelse return error.DumpTooLarge;
+    if (data_len > MAX_LOAD_DUMP_SIZE) return error.DumpTooLarge;
     const stat = try file.stat(io);
     if (data_len_u64 > stat.size -| offset) return error.UnexpectedEof;
 
@@ -88,8 +93,38 @@ pub fn loadDump(allocator: std.mem.Allocator, path: []const u8) !encrypt.Encrypt
         .nonce = nonce,
         .encrypted_data = encrypted_data,
         .auth_tag = auth_tag,
+        .compressed = compressed,
         .allocator = allocator,
     };
+}
+
+/// Decompress RLE-encoded payload emitted by `encrypt.compressAndEncrypt`
+fn decompress(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer {
+        std.crypto.secureZero(u8, out.items);
+        out.deinit(allocator);
+    }
+
+    var i: usize = 0;
+    while (i < data.len) {
+        const b = data[i];
+        if (b == 0xFF) {
+            if (i + 2 >= data.len) return error.InvalidCompressedData;
+            const count: usize = data[i + 1];
+            const val = data[i + 2];
+            if (count == 0) return error.InvalidCompressedData;
+            if (out.items.len + count > MAX_LOAD_DUMP_SIZE) return error.DumpTooLarge;
+            try out.appendNTimes(allocator, val, count);
+            i += 3;
+        } else {
+            if (out.items.len + 1 > MAX_LOAD_DUMP_SIZE) return error.DumpTooLarge;
+            try out.append(allocator, b);
+            i += 1;
+        }
+    }
+
+    return out.toOwnedSlice(allocator);
 }
 
 /// Decrypt core dump
@@ -98,16 +133,28 @@ pub fn decryptDump(
     encrypted: *const encrypt.EncryptedDump,
     key: *const keys.EncryptionKey,
 ) ![]u8 {
-    // Verify key matches
-    if (!std.mem.eql(u8, &encrypted.key_id, &key.key_id)) {
+    // Constant-time key ID verification
+    if (!std.crypto.timing_safe.eql([16]u8, encrypted.key_id, key.key_id)) {
         return error.KeyMismatch;
+    }
+
+    // Enforce algorithm match between dump metadata and decryption key
+    if (encrypted.metadata.algorithm != key.algorithm) {
+        return error.AlgorithmMismatch;
     }
 
     // Allocate plaintext buffer
     const plaintext = try allocator.alloc(u8, encrypted.encrypted_data.len);
-    errdefer allocator.free(plaintext);
+    errdefer {
+        std.crypto.secureZero(u8, plaintext);
+        allocator.free(plaintext);
+    }
 
-    const aad = encrypted.metadata.serialize();
+    const meta_aad = encrypted.metadata.serialize();
+    var comp_aad: [coredump.DumpMetadata.WIRE_SIZE + 1]u8 = undefined;
+    @memcpy(comp_aad[0..coredump.DumpMetadata.WIRE_SIZE], &meta_aad);
+    comp_aad[coredump.DumpMetadata.WIRE_SIZE] = 1;
+    const aad: []const u8 = if (encrypted.compressed) comp_aad[0..] else meta_aad[0..];
 
     // Decrypt based on algorithm
     switch (key.algorithm) {
@@ -116,7 +163,7 @@ pub fn decryptDump(
                 plaintext,
                 encrypted.encrypted_data,
                 encrypted.auth_tag,
-                &aad,
+                aad,
                 encrypted.nonce,
                 key.key_data[0..32].*,
             );
@@ -126,11 +173,19 @@ pub fn decryptDump(
                 plaintext,
                 encrypted.encrypted_data,
                 encrypted.auth_tag,
-                &aad,
+                aad,
                 encrypted.nonce,
                 key.key_data[0..32].*,
             );
         },
+    }
+
+    if (encrypted.compressed) {
+        defer {
+            std.crypto.secureZero(u8, plaintext);
+            allocator.free(plaintext);
+        }
+        return try decompress(allocator, plaintext);
     }
 
     return plaintext;
@@ -161,15 +216,10 @@ pub const DumpAnalysis = struct {
 
     pub fn format(
         self: DumpAnalysis,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         try writer.print("Dump Analysis:\n", .{});
-        try writer.print("  {}\n", .{self.metadata});
+        try writer.print("  {f}\n", .{self.metadata});
         try writer.print("  Data Size: {d} bytes\n", .{self.data_size});
         try writer.print("  Encrypted: {}\n", .{self.encrypted});
 
@@ -217,21 +267,32 @@ pub fn extractMetadata(path: []const u8) !coredump.DumpMetadata {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
-    // Read header
-    var magic: [8]u8 = undefined;
-    if (try file.readPositionalAll(io, &magic, 0) != magic.len) return error.UnexpectedEof;
+    // Read and validate header prefix (magic + version + algorithm)
+    var prefix: [11]u8 = undefined;
+    if (try file.readPositionalAll(io, &prefix, 0) != prefix.len) return error.UnexpectedEof;
 
-    if (!std.mem.eql(u8, &magic, "HOMECORE")) {
+    if (!std.mem.eql(u8, prefix[0..8], "HOMECORE")) {
         return error.InvalidDumpFile;
     }
+    const version = std.mem.readInt(u16, prefix[8..10], .little);
+    if (version != 1 and version != 2) {
+        return error.UnsupportedVersion;
+    }
+    const header_algo = std.enums.fromInt(coredump.EncryptionAlgorithm, prefix[10]) orelse {
+        return error.InvalidAlgorithm;
+    };
 
-    // Read metadata using explicit wire format
+    // Read metadata using explicit wire format and validate algorithm consistency
     var metadata_bytes: [coredump.DumpMetadata.WIRE_SIZE]u8 = undefined;
     const metadata_offset = 8 + 2 + 1 + 16 + 12 + 16;
     if (try file.readPositionalAll(io, &metadata_bytes, metadata_offset) != metadata_bytes.len)
         return error.UnexpectedEof;
 
-    return try coredump.DumpMetadata.deserialize(&metadata_bytes);
+    const metadata = try coredump.DumpMetadata.deserialize(&metadata_bytes);
+    if (metadata.algorithm != header_algo) {
+        return error.InvalidMetadata;
+    }
+    return metadata;
 }
 
 test "encrypt and decrypt roundtrip" {

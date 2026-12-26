@@ -49,11 +49,11 @@ pub const EncryptedLog = struct {
     }
 
     pub fn getHostname(self: *const EncryptedLog) []const u8 {
-        return self.hostname[0..self.hostname_len];
+        return self.hostname[0..@min(self.hostname_len, self.hostname.len)];
     }
 
     pub fn getAppName(self: *const EncryptedLog) []const u8 {
-        return self.app_name[0..self.app_name_len];
+        return self.app_name[0..@min(self.app_name_len, self.app_name.len)];
     }
 };
 
@@ -233,7 +233,19 @@ pub fn redactSensitive(allocator: std.mem.Allocator, message: []const u8) ![]u8 
     return redacted;
 }
 
-/// Check if log should be encrypted based on content
+fn containsIgnoreCaseAscii(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Check if log should be encrypted based on content (zero-allocation, never fails open on OOM)
 pub fn shouldEncrypt(message: *const syslog.LogMessage) bool {
     // Encrypt auth and authpriv facilities
     if (message.facility == .auth or message.facility == .authpriv) {
@@ -245,7 +257,7 @@ pub fn shouldEncrypt(message: *const syslog.LogMessage) bool {
         return true;
     }
 
-    // Check for sensitive keywords
+    // Check for sensitive keywords without heap allocation
     const sensitive_keywords = [_][]const u8{
         "password",
         "token",
@@ -255,11 +267,8 @@ pub fn shouldEncrypt(message: *const syslog.LogMessage) bool {
         "auth",
     };
 
-    const lower_msg = std.ascii.allocLowerString(message.allocator, message.message) catch return false;
-    defer message.allocator.free(lower_msg);
-
     for (sensitive_keywords) |keyword| {
-        if (std.mem.indexOf(u8, lower_msg, keyword) != null) {
+        if (containsIgnoreCaseAscii(message.message, keyword)) {
             return true;
         }
     }

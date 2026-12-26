@@ -107,30 +107,41 @@ pub const ProcessSnapshot = struct {
         var buffer = std.ArrayList(u8).empty;
         defer buffer.deinit(allocator);
 
-        // Write PID, TID, signal
-        try buffer.appendSlice(allocator, &std.mem.toBytes(self.pid));
-        try buffer.appendSlice(allocator, &std.mem.toBytes(self.tid));
-        try buffer.appendSlice(allocator, &std.mem.toBytes(self.signal));
+        var buf4: [4]u8 = undefined;
+        var buf8: [8]u8 = undefined;
 
-        // Write registers
+        // Write PID, TID, signal in deterministic little-endian format
+        std.mem.writeInt(u32, &buf4, self.pid, .little);
+        try buffer.appendSlice(allocator, &buf4);
+        std.mem.writeInt(u32, &buf4, self.tid, .little);
+        try buffer.appendSlice(allocator, &buf4);
+        std.mem.writeInt(u32, &buf4, self.signal, .little);
+        try buffer.appendSlice(allocator, &buf4);
+
+        // Write registers as fixed-width u64 little-endian
         for (self.registers) |reg| {
-            try buffer.appendSlice(allocator, &std.mem.toBytes(reg));
+            std.mem.writeInt(u64, &buf8, reg, .little);
+            try buffer.appendSlice(allocator, &buf8);
         }
 
         // Write region count (validate fits in u32)
         if (self.regions.items.len > std.math.maxInt(u32)) return error.TooManyRegions;
         const region_count: u32 = @intCast(self.regions.items.len);
-        try buffer.appendSlice(allocator, &std.mem.toBytes(region_count));
+        std.mem.writeInt(u32, &buf4, region_count, .little);
+        try buffer.appendSlice(allocator, &buf4);
 
-        // Write each region
+        // Write each region using fixed-width little-endian fields (no arch-dependent usize/u3)
         for (self.regions.items) |*region| {
-            try buffer.appendSlice(allocator, &std.mem.toBytes(@intFromEnum(region.type)));
-            try buffer.appendSlice(allocator, &std.mem.toBytes(region.start_addr));
-            try buffer.appendSlice(allocator, &std.mem.toBytes(region.end_addr));
-            try buffer.appendSlice(allocator, &std.mem.toBytes(region.permissions));
+            try buffer.append(allocator, @as(u8, @intFromEnum(region.type)));
+            std.mem.writeInt(u64, &buf8, @intCast(region.start_addr), .little);
+            try buffer.appendSlice(allocator, &buf8);
+            std.mem.writeInt(u64, &buf8, @intCast(region.end_addr), .little);
+            try buffer.appendSlice(allocator, &buf8);
+            try buffer.append(allocator, region.permissions);
 
-            const size: u64 = region.size();
-            try buffer.appendSlice(allocator, &std.mem.toBytes(size));
+            const size: u64 = @intCast(region.size());
+            std.mem.writeInt(u64, &buf8, size, .little);
+            try buffer.appendSlice(allocator, &buf8);
             try buffer.appendSlice(allocator, region.data);
         }
 
@@ -144,21 +155,28 @@ pub fn captureProcess(allocator: std.mem.Allocator, pid: u32, config: coredump.D
     errdefer snapshot.deinit();
 
     // In production, would read from /proc/[pid]/maps and /proc/[pid]/mem
-    // For demonstration, create dummy regions
+    // For demonstration, create dummy regions respecting config.max_dump_size
+    var total_captured: usize = 0;
 
     if (config.encrypt_stack) {
+        const stack_size: usize = 0x1000;
+        if (total_captured +| stack_size > config.max_dump_size) return error.DumpTooLarge;
         var stack = try MemoryRegion.init(allocator, .stack, 0x7fff_0000, 0x7fff_1000, 0x6);
         errdefer stack.deinit();
         // Fill with dummy data
         @memset(stack.data, 0xAA);
         try snapshot.addRegion(stack);
+        total_captured += stack_size;
     }
 
     if (config.encrypt_heap) {
+        const heap_size: usize = 0x1000;
+        if (total_captured +| heap_size > config.max_dump_size) return error.DumpTooLarge;
         var heap = try MemoryRegion.init(allocator, .heap, 0x0000_1000, 0x0000_2000, 0x6);
         errdefer heap.deinit();
         @memset(heap.data, 0xBB);
         try snapshot.addRegion(heap);
+        total_captured += heap_size;
     }
 
     if (config.encrypt_registers) {
@@ -214,7 +232,7 @@ fn redactSensitivePatterns(data: []u8) void {
         if (matched_len > 0) {
             var val_end = i + matched_len;
             while (val_end < data.len and !isCoredumpDelimiter(data[val_end])) : (val_end += 1) {}
-            @memset(data[i + matched_len .. val_end], 0);
+            std.crypto.secureZero(u8, data[i + matched_len .. val_end]);
             i = if (val_end > 0) val_end - 1 else i;
         }
     }

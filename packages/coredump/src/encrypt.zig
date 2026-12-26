@@ -12,6 +12,7 @@ pub const EncryptedDump = struct {
     nonce: [12]u8,
     encrypted_data: []u8,
     auth_tag: [16]u8,
+    compressed: bool = false,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *EncryptedDump) void {
@@ -19,12 +20,12 @@ pub const EncryptedDump = struct {
     }
 };
 
-/// Encrypt core dump data
-pub fn encryptDump(
+fn encryptDumpInternal(
     allocator: std.mem.Allocator,
     dump_data: []const u8,
     metadata: coredump.DumpMetadata,
     key: *const keys.EncryptionKey,
+    compressed: bool,
 ) !EncryptedDump {
     if (key.isExpired()) {
         return error.KeyExpired;
@@ -43,7 +44,11 @@ pub fn encryptDump(
     // Bind key algorithm into metadata before deterministic wire serialization (AAD)
     var bound_metadata = metadata;
     bound_metadata.algorithm = key.algorithm;
-    const aad = bound_metadata.serialize();
+    const meta_aad = bound_metadata.serialize();
+    var comp_aad: [coredump.DumpMetadata.WIRE_SIZE + 1]u8 = undefined;
+    @memcpy(comp_aad[0..coredump.DumpMetadata.WIRE_SIZE], &meta_aad);
+    comp_aad[coredump.DumpMetadata.WIRE_SIZE] = 1;
+    const aad: []const u8 = if (compressed) comp_aad[0..] else meta_aad[0..];
 
     // Encrypt based on algorithm
     switch (key.algorithm) {
@@ -52,7 +57,7 @@ pub fn encryptDump(
                 encrypted_data,
                 &auth_tag,
                 dump_data,
-                &aad,
+                aad,
                 nonce,
                 key.key_data[0..32].*,
             );
@@ -62,7 +67,7 @@ pub fn encryptDump(
                 encrypted_data,
                 &auth_tag,
                 dump_data,
-                &aad,
+                aad,
                 nonce,
                 key.key_data[0..32].*,
             );
@@ -75,8 +80,19 @@ pub fn encryptDump(
         .nonce = nonce,
         .encrypted_data = encrypted_data,
         .auth_tag = auth_tag,
+        .compressed = compressed,
         .allocator = allocator,
     };
+}
+
+/// Encrypt core dump data
+pub fn encryptDump(
+    allocator: std.mem.Allocator,
+    dump_data: []const u8,
+    metadata: coredump.DumpMetadata,
+    key: *const keys.EncryptionKey,
+) !EncryptedDump {
+    return encryptDumpInternal(allocator, dump_data, metadata, key, false);
 }
 
 /// Save encrypted dump to file
@@ -92,9 +108,10 @@ pub fn saveDump(dump: *const EncryptedDump, path: []const u8) !void {
     // Write file header
     try file.writeStreamingAll(io, "HOMECORE");
 
-    // Version
+    // Version (1 = raw plaintext, 2 = RLE-compressed plaintext)
     var encoded_u16: [2]u8 = undefined;
-    std.mem.writeInt(u16, &encoded_u16, 1, .little);
+    const version: u16 = if (dump.compressed) 2 else 1;
+    std.mem.writeInt(u16, &encoded_u16, version, .little);
     try file.writeStreamingAll(io, &encoded_u16);
 
     // Algorithm
@@ -122,7 +139,9 @@ pub fn saveDump(dump: *const EncryptedDump, path: []const u8) !void {
     try file.writeStreamingAll(io, dump.encrypted_data);
 }
 
-/// Compress and encrypt dump
+/// Compress and encrypt dump (authenticated version-2 compressed envelope).
+/// Note: pre-encryption compression can expose plaintext compressibility via ciphertext length;
+/// prefer `encryptDump` directly when length-leakage is in scope.
 pub fn compressAndEncrypt(
     allocator: std.mem.Allocator,
     dump_data: []const u8,
@@ -131,10 +150,13 @@ pub fn compressAndEncrypt(
 ) !EncryptedDump {
     // Compress data first
     const compressed = try compress(allocator, dump_data);
-    defer allocator.free(compressed);
+    defer {
+        std.crypto.secureZero(u8, compressed);
+        allocator.free(compressed);
+    }
 
-    // Then encrypt
-    return try encryptDump(allocator, compressed, metadata, key);
+    // Then encrypt with authenticated compressed flag (v2)
+    return try encryptDumpInternal(allocator, compressed, metadata, key, true);
 }
 
 /// Simple compression using RLE-style approach
@@ -171,28 +193,54 @@ fn compress(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     return compressed.toOwnedSlice(allocator);
 }
 
-/// Redact sensitive data from dump
+/// Redact sensitive data from dump (case-insensitive, unbounded value length, and PEM private keys)
 pub fn redactSensitive(allocator: std.mem.Allocator, dump_data: []const u8) ![]u8 {
     const redacted = try allocator.dupe(u8, dump_data);
 
-    // Redact patterns that look like:
-    // - SSH keys (-----BEGIN)
-    // - Passwords (password=, pwd=)
-    // - API keys (api_key=, token=)
-    // - Credit cards (16 digits)
-
     const prefixes = [_][]const u8{
         "password=",
+        "passwd=",
         "pwd=",
         "api_key=",
+        "apikey=",
         "token=",
+        "secret=",
+        "bearer ",
     };
+
+    const pem_begin = "-----BEGIN ";
+    const pem_priv_marker = "PRIVATE KEY-----";
+    const pem_end = "-----END ";
 
     var i: usize = 0;
     while (i < redacted.len) {
+        // Redact PEM private key blocks end-to-end
+        if (i + pem_begin.len <= redacted.len and std.ascii.eqlIgnoreCase(redacted[i..][0..pem_begin.len], pem_begin)) {
+            const line_end = std.mem.indexOfScalarPos(u8, redacted, i, '\n') orelse redacted.len;
+            const header_line = redacted[i..line_end];
+            var is_private_key = false;
+            var h: usize = 0;
+            while (h + pem_priv_marker.len <= header_line.len) : (h += 1) {
+                if (std.ascii.eqlIgnoreCase(header_line[h..][0..pem_priv_marker.len], pem_priv_marker)) {
+                    is_private_key = true;
+                    break;
+                }
+            }
+            if (is_private_key) {
+                const body_start = if (line_end < redacted.len) line_end + 1 else redacted.len;
+                var block_end = redacted.len;
+                if (std.mem.indexOfPos(u8, redacted, body_start, pem_end)) |end_pos| {
+                    block_end = std.mem.indexOfScalarPos(u8, redacted, end_pos, '\n') orelse redacted.len;
+                }
+                @memset(redacted[i..block_end], 'X');
+                i = block_end;
+                continue;
+            }
+        }
+
         var matched_len: usize = 0;
         for (prefixes) |prefix| {
-            if (i + prefix.len <= redacted.len and std.mem.eql(u8, redacted[i..][0..prefix.len], prefix)) {
+            if (i + prefix.len <= redacted.len and std.ascii.eqlIgnoreCase(redacted[i..][0..prefix.len], prefix)) {
                 matched_len = prefix.len;
                 break;
             }
@@ -200,9 +248,9 @@ pub fn redactSensitive(allocator: std.mem.Allocator, dump_data: []const u8) ![]u
         if (matched_len > 0) {
             const val_start = i + matched_len;
             var val_end = val_start;
-            while (val_end < redacted.len and val_end - val_start < 64) {
+            while (val_end < redacted.len) {
                 const c = redacted[val_end];
-                if (c == '&' or c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '"' or c == '\'' or c == 0) {
+                if (c == '&' or c == ' ' or c == '\t' or c == '\r' or c == '\n' or c == '"' or c == '\'' or c == ';' or c == 0) {
                     break;
                 }
                 val_end += 1;

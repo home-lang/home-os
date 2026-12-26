@@ -294,6 +294,10 @@ test "load default config" {
 }
 
 test {
+    std.testing.refAllDecls(uefi);
+    std.testing.refAllDecls(config);
+    std.testing.refAllDecls(loader);
+    std.testing.refAllDecls(menu);
     std.testing.refAllDecls(secure);
     std.testing.refAllDecls(secure.SecureBootDB);
     std.testing.refAllDecls(secure.SecureBootVerifier);

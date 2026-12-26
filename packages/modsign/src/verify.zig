@@ -195,12 +195,7 @@ pub const KeyRing = struct {
                     if (std.mem.startsWith(u8, pem_content, "Algorithm:")) {
                         const nl = std.mem.indexOfScalar(u8, pem_content, '\n') orelse return error.InvalidPemFormat;
                         const alg_name = std.mem.trim(u8, pem_content["Algorithm:".len..nl], " \t\r");
-                        inline for (@typeInfo(modsign.SignatureAlgorithm).@"enum".fields) |field| {
-                            if (std.mem.eql(u8, alg_name, field.name)) {
-                                explicit_algorithm = @enumFromInt(field.value);
-                            }
-                        }
-                        if (explicit_algorithm == null) return error.InvalidAlgorithm;
+                        explicit_algorithm = std.meta.stringToEnum(modsign.SignatureAlgorithm, alg_name) orelse return error.InvalidAlgorithm;
                         pem_content = pem_content[nl + 1 ..];
                     }
 

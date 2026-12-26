@@ -142,7 +142,7 @@ pub const DumpMetadata = struct {
         const timestamp = std.mem.readInt(i64, bytes[off..][0..8], .little);
         off += 8;
 
-        const algorithm = std.meta.intToEnum(EncryptionAlgorithm, bytes[off]) catch {
+        const algorithm = std.enums.fromInt(EncryptionAlgorithm, bytes[off]) orelse {
             return error.InvalidAlgorithm;
         };
         off += 1;
@@ -171,13 +171,8 @@ pub const DumpMetadata = struct {
 
     pub fn format(
         self: DumpMetadata,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         try writer.print("Core Dump (PID={d}, Process={s}, Signal={d}, Time={d})", .{
             self.pid,
             self.getProcessName(),

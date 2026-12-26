@@ -9,7 +9,7 @@ const compat = @import("compat.zig");
 /// Display dump information
 pub fn printDumpInfo(dump: *const encrypt.EncryptedDump, writer: anytype) !void {
     try writer.print("Encrypted Core Dump:\n", .{});
-    try writer.print("  {}\n", .{dump.metadata});
+    try writer.print("  {f}\n", .{dump.metadata});
     try writer.print("  Algorithm: {s}\n", .{dump.metadata.algorithm.name()});
     try writer.print("  Key ID: ", .{});
     for (dump.key_id) |byte| {
@@ -21,7 +21,7 @@ pub fn printDumpInfo(dump: *const encrypt.EncryptedDump, writer: anytype) !void 
 
 /// Display dump analysis
 pub fn printAnalysis(analysis: *const decrypt.DumpAnalysis, writer: anytype) !void {
-    try writer.print("{}", .{analysis});
+    try writer.print("{f}", .{analysis.*});
 }
 
 /// Get dump file extension
@@ -77,14 +77,14 @@ pub const DumpStatistics = struct {
             .encrypted_dumps = 0,
             .total_size = 0,
             .oldest_timestamp = std.math.maxInt(i64),
-            .newest_timestamp = 0,
+            .newest_timestamp = std.math.minInt(i64),
         };
     }
 
     pub fn update(self: *DumpStatistics, metadata: *const coredump.DumpMetadata, size: usize, encrypted: bool) void {
         self.total_dumps += 1;
         if (encrypted) self.encrypted_dumps += 1;
-        self.total_size += size;
+        self.total_size +|= size;
 
         if (metadata.timestamp < self.oldest_timestamp) {
             self.oldest_timestamp = metadata.timestamp;
@@ -96,13 +96,8 @@ pub const DumpStatistics = struct {
 
     pub fn format(
         self: DumpStatistics,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         try writer.print("Core Dump Statistics:\n", .{});
         try writer.print("  Total Dumps: {d}\n", .{self.total_dumps});
         try writer.print("  Encrypted: {d}\n", .{self.encrypted_dumps});
@@ -165,10 +160,10 @@ pub fn verifyDumpIntegrity(path: []const u8) !bool {
     if (!std.mem.eql(u8, header[0..8], "HOMECORE")) return false;
 
     const version = std.mem.readInt(u16, header[8..10], .little);
-    if (version != 1) return false;
+    if (version != 1 and version != 2) return false;
 
     // Validate algorithm enum byte
-    _ = std.meta.intToEnum(coredump.Algorithm, header[10]) catch return false;
+    const header_algo = std.enums.fromInt(coredump.EncryptionAlgorithm, header[10]) orelse return false;
 
     // Validate auth_tag is non-zero (at offset 8+2+1+16+12 = 39..55)
     var tag_nonzero = false;
@@ -179,6 +174,11 @@ pub fn verifyDumpIntegrity(path: []const u8) !bool {
         }
     }
     if (!tag_nonzero) return false;
+
+    // Deserialize and validate DumpMetadata and algorithm consistency
+    const meta_start: usize = 55;
+    const meta = coredump.DumpMetadata.deserialize(header[meta_start..][0..coredump.DumpMetadata.WIRE_SIZE]) catch return false;
+    if (meta.algorithm != header_algo) return false;
 
     const data_len_offset = HEADER_LEN - 8;
     const data_len = std.mem.readInt(u64, header[data_len_offset..HEADER_LEN], .little);
@@ -234,7 +234,7 @@ test "scan and inspect dump files" {
     var valid_dump: [HEADER_LEN + 7]u8 = @splat(0);
     @memcpy(valid_dump[0..8], "HOMECORE");
     std.mem.writeInt(u16, valid_dump[8..10], 1, .little);
-    valid_dump[10] = @intFromEnum(coredump.Algorithm.aes_256_gcm);
+    valid_dump[10] = @intFromEnum(coredump.EncryptionAlgorithm.aes_256_gcm);
     valid_dump[39] = 0xAA; // non-zero auth_tag
     std.mem.writeInt(u64, valid_dump[HEADER_LEN - 8 .. HEADER_LEN], 7, .little);
     @memcpy(valid_dump[HEADER_LEN..], "payload");

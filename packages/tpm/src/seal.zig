@@ -5,10 +5,15 @@ const pcr = @import("pcr.zig");
 const compat = @import("compat.zig");
 
 /// Internal TPM-held Storage Root Key (SRK) - never exported in SealedData
+var srk_mutex: std.Io.Mutex = .init;
 var storage_root_key: [32]u8 = @splat(0);
 var srk_initialized: bool = false;
 
 fn getStorageRootKey() ![32]u8 {
+    const io = compat.io();
+    srk_mutex.lockUncancelable(io);
+    defer srk_mutex.unlock(io);
+
     if (!srk_initialized) {
         try compat.randomSecure(&storage_root_key);
         srk_initialized = true;
@@ -58,11 +63,26 @@ pub const SealedData = struct {
     }
 };
 
-fn computePcrPolicyDigest(expected_pcrs: []const pcr.PcrValue, auth_value: ?[]const u8) [32]u8 {
+fn computePcrPolicyDigest(
+    pcr_selection: pcr.PcrSelection,
+    pcrs: []const pcr.PcrValue,
+    auth_value: ?[]const u8,
+) [32]u8 {
     var digest: [32]u8 = undefined;
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    for (expected_pcrs) |pcr_val| {
-        hasher.update(pcr_val.getValue());
+    // Bind PCR selection bitmap and canonical (index, value) pairs so clearing pcr_selection
+    // or permuting/dropping PCRs invalidates the policy digest and AEAD AAD.
+    hasher.update(&pcr_selection.mask);
+    var idx: u8 = 0;
+    while (idx < 24) : (idx += 1) {
+        if (!pcr_selection.isSelected(idx)) continue;
+        for (pcrs) |pcr_val| {
+            if (pcr_val.index == idx) {
+                hasher.update(&.{pcr_val.index});
+                hasher.update(pcr_val.getValue());
+                break;
+            }
+        }
     }
     hasher.final(&digest);
 
@@ -81,17 +101,22 @@ fn sealInternal(
     pcr_indices: []const pcr.PcrIndex,
     auth_value: ?[]const u8,
 ) !SealedData {
+    if (pcr_indices.len == 0) {
+        return error.NoPcrsSelected;
+    }
+
     var sealed = SealedData.init(allocator);
     errdefer sealed.deinit();
 
-    // Read current PCR values
+    // Read current PCR values (deduplicating selection cleanly)
     for (pcr_indices) |index| {
+        if (sealed.pcr_selection.isSelected(index)) continue;
         const pcr_value = try pcr.readPcr(allocator, index);
         try sealed.addExpectedPcr(pcr_value);
     }
 
-    // Compute policy digest bound to PCR state (and optional auth value)
-    sealed.policy_digest = computePcrPolicyDigest(sealed.expected_pcrs.items, auth_value);
+    // Compute policy digest bound to pcr_selection + canonical PCR state (and optional auth value)
+    sealed.policy_digest = computePcrPolicyDigest(sealed.pcr_selection, sealed.expected_pcrs.items, auth_value);
 
     // Encrypt with AES-256-GCM under the TPM-held storage root key, binding policy_digest as AAD
     const srk = try getStorageRootKey();
@@ -122,13 +147,20 @@ pub fn seal(
 fn unsealInternal(
     allocator: std.mem.Allocator,
     sealed: *const SealedData,
-    expected_policy: [32]u8,
+    auth_value: ?[]const u8,
 ) ![]u8 {
-    // Read current PCR values
+    // Read selected PCR indices and reject empty or mismatched selection
     const indices = try sealed.pcr_selection.getSelectedIndices(allocator);
     defer allocator.free(indices);
 
-    // Verify PCRs match expected values
+    if (indices.len == 0 or indices.len != sealed.expected_pcrs.items.len) {
+        return error.InvalidPcrSelection;
+    }
+
+    var current_pcrs = std.ArrayList(pcr.PcrValue).empty;
+    defer current_pcrs.deinit(allocator);
+
+    // Read live PCRs and verify every selected PCR matches expected values
     for (indices) |index| {
         const current = try pcr.readPcr(allocator, index);
 
@@ -146,13 +178,16 @@ fn unsealInternal(
         if (!found) {
             return error.PcrNotFound;
         }
+        try current_pcrs.append(allocator, current);
     }
 
-    if (!std.crypto.timing_safe.eql([32]u8, expected_policy, sealed.policy_digest)) {
+    // Recompute policy digest directly from CURRENTLY READ PCRs + pcr_selection
+    const live_policy = computePcrPolicyDigest(sealed.pcr_selection, current_pcrs.items, auth_value);
+    if (!std.crypto.timing_safe.eql([32]u8, live_policy, sealed.policy_digest)) {
         return error.AuthorizationFailed;
     }
 
-    // Decrypt using TPM-held storage key and verify AEAD tag + policy AAD
+    // Decrypt using TPM-held storage key and verify AEAD tag + live policy AAD
     const srk = try getStorageRootKey();
     const unsealed = try allocator.alloc(u8, sealed.data.len);
     errdefer allocator.free(unsealed);
@@ -161,7 +196,7 @@ fn unsealInternal(
         unsealed,
         sealed.data,
         sealed.auth_tag,
-        &expected_policy,
+        &live_policy,
         sealed.nonce,
         srk,
     ) catch return error.AuthenticationFailed;
@@ -174,8 +209,7 @@ pub fn unseal(
     allocator: std.mem.Allocator,
     sealed: *const SealedData,
 ) ![]u8 {
-    const policy = computePcrPolicyDigest(sealed.expected_pcrs.items, null);
-    return unsealInternal(allocator, sealed, policy);
+    return unsealInternal(allocator, sealed, null);
 }
 
 /// Seal data with authorization
@@ -194,8 +228,7 @@ pub fn unsealWithAuth(
     sealed: *const SealedData,
     auth_value: []const u8,
 ) ![]u8 {
-    const policy_check = computePcrPolicyDigest(sealed.expected_pcrs.items, auth_value);
-    return unsealInternal(allocator, sealed, policy_check);
+    return unsealInternal(allocator, sealed, auth_value);
 }
 
 test "seal and unseal" {

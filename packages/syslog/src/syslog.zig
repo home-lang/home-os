@@ -42,7 +42,7 @@ pub const Severity = enum(u8) {
     }
 
     pub fn fromInt(value: u8) !Severity {
-        return std.meta.intToEnum(Severity, value);
+        return std.enums.fromInt(Severity, value) orelse error.InvalidEnumTag;
     }
 };
 

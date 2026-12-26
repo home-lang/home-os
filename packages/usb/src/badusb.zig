@@ -99,6 +99,7 @@ pub const Detector = struct {
     max_keystroke_rate: f64, // keystrokes/sec
     max_reconnect_rate: f64, // connections/sec
     class_switch_threshold: u32, // max class changes
+    max_profiles: usize, // bounded profile table to prevent unbounded map growth DoS
 
     pub fn init(allocator: std.mem.Allocator) Detector {
         return initWithIo(allocator, compat.io());
@@ -113,6 +114,7 @@ pub const Detector = struct {
             .max_keystroke_rate = 100.0, // Humans typically < 10 keys/sec
             .max_reconnect_rate = 0.1, // 1 connection per 10 seconds
             .class_switch_threshold = 1, // No class switching allowed
+            .max_profiles = 4096,
         };
     }
 
@@ -126,6 +128,21 @@ pub const Detector = struct {
 
         var profile = self.findProfile(device_id);
         if (profile == null) {
+            // Evict oldest profile when at capacity to bound memory usage
+            if (self.profiles.count() >= self.max_profiles) {
+                var oldest_key: ?usb.DeviceID = null;
+                var oldest_ts: i64 = std.math.maxInt(i64);
+                var iter = self.profiles.iterator();
+                while (iter.next()) |entry| {
+                    if (entry.value_ptr.last_connection < oldest_ts) {
+                        oldest_ts = entry.value_ptr.last_connection;
+                        oldest_key = entry.key_ptr.*;
+                    }
+                }
+                if (oldest_key) |k| {
+                    _ = self.profiles.remove(k);
+                }
+            }
             const gop = try self.profiles.getOrPut(device_id.*);
             if (!gop.found_existing) gop.value_ptr.* = DeviceProfile.init(device_id.*);
             profile = gop.value_ptr;

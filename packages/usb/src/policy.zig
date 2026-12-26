@@ -120,11 +120,11 @@ pub const PolicyEngine = struct {
         try self.ports.append(self.allocator, port);
     }
 
-    pub fn getPortByNumber(self: *PolicyEngine, port_number: u8) ?*Port {
+    pub fn getPortByNumber(self: *PolicyEngine, port_number: u8) ?Port {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        for (self.ports.items) |*port| {
+        for (self.ports.items) |port| {
             if (port.number == port_number) return port;
         }
         return null;
@@ -208,6 +208,9 @@ pub const PolicyEngine = struct {
             if (port.status == .disabled) {
                 return error.PortDisabled;
             }
+            if (port.status == .auth_required) {
+                return error.AuthRequired;
+            }
         }
 
         // Enforce device policy (deny if disallowed in enforcing/paranoid modes)
@@ -237,12 +240,20 @@ pub const PolicyEngine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        // Update port
-        for (self.ports.items) |*port| {
-            if (port.number == port_number) {
-                port.connected_device = null;
-                break;
+        if (self.ports.items.len > 0) {
+            var matched = false;
+            for (self.ports.items) |*port| {
+                if (port.number == port_number) {
+                    if (port.connected_device) |connected| {
+                        if (connected.eql(device)) {
+                            port.connected_device = null;
+                            matched = true;
+                        }
+                    }
+                    break;
+                }
             }
+            if (!matched) return error.DeviceNotConnected;
         }
 
         // Update class count
@@ -329,7 +340,7 @@ test "port control" {
 
     // Enable port 2
     try engine.enablePort(2);
-    try testing.expectEqual(PortStatus.enabled, port2.status);
+    try testing.expectEqual(PortStatus.enabled, engine.getPortByNumber(2).?.status);
 }
 
 fn populatePolicyForAllocationFailure(allocator: std.mem.Allocator) !void {

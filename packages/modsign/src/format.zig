@@ -144,7 +144,7 @@ pub const ModuleInfo = struct {
         const sig_bytes = data[sig_start..magic_start];
 
         if (sig_bytes.len > 33) {
-            info.algorithm = std.meta.intToEnum(modsign.SignatureAlgorithm, sig_bytes[0]) catch null;
+            info.algorithm = std.enums.fromInt(modsign.SignatureAlgorithm, sig_bytes[0]);
             var key_id: [32]u8 = undefined;
             @memcpy(&key_id, sig_bytes[1..33]);
             info.key_id = key_id;

@@ -148,11 +148,12 @@ pub const Key = struct {
     }
 
     pub fn setAuth(self: *Key, auth: []const u8) !void {
+        const new_auth = try self.allocator.dupe(u8, auth);
         if (self.auth_value.len > 0) {
-            @memset(self.auth_value, 0);
+            std.crypto.secureZero(u8, self.auth_value);
             self.allocator.free(self.auth_value);
         }
-        self.auth_value = try self.allocator.dupe(u8, auth);
+        self.auth_value = new_auth;
     }
 
     pub fn getPublicKey(self: *const Key) []const u8 {
@@ -202,6 +203,7 @@ pub fn createKey(
     const handle: KeyHandle = 0x80000001; // Simulated transient handle
 
     var key = try Key.init(allocator, handle, key_type, algorithm, attributes);
+    errdefer key.deinit();
 
     if (auth_value) |auth| {
         try key.setAuth(auth);

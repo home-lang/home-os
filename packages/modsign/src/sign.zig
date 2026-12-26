@@ -198,7 +198,7 @@ pub fn deserializeSignature(allocator: std.mem.Allocator, bytes: []const u8) !mo
     var offset: usize = 0;
 
     // Algorithm (reject out-of-range enum tags instead of panicking)
-    const algorithm = std.meta.intToEnum(modsign.SignatureAlgorithm, bytes[offset]) catch {
+    const algorithm = std.enums.fromInt(modsign.SignatureAlgorithm, bytes[offset]) orelse {
         return error.InvalidAlgorithm;
     };
     offset += 1;

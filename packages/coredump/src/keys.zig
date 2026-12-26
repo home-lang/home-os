@@ -45,7 +45,7 @@ pub const EncryptionKey = struct {
 
     pub fn deinit(self: *EncryptionKey) void {
         // Securely zero key material
-        @memset(self.key_data, 0);
+        std.crypto.secureZero(u8, self.key_data);
         self.allocator.free(self.key_data);
     }
 
@@ -55,11 +55,31 @@ pub const EncryptionKey = struct {
     }
 
     pub fn setExpiration(self: *EncryptionKey, days: u32) void {
-        const seconds_per_day = 24 * 60 * 60;
-        self.expires_at = self.created_at + (@as(i64, days) * seconds_per_day);
+        const seconds_per_day: i64 = 24 * 60 * 60;
+        const delta: i64 = @as(i64, days) *| seconds_per_day;
+        self.expires_at = self.created_at +| delta;
     }
 
-    /// Save key to file (encrypted with password)
+    const KEY_HEADER_SIZE: usize = 8 + 16 + 1 + 16 + 8 + 8;
+
+    fn buildKeyHeaderAad(
+        salt: *const [16]u8,
+        algorithm: coredump.EncryptionAlgorithm,
+        key_id: *const [16]u8,
+        created_at: i64,
+        expires_at: i64,
+    ) [KEY_HEADER_SIZE]u8 {
+        var hdr: [KEY_HEADER_SIZE]u8 = undefined;
+        @memcpy(hdr[0..8], "HOMEKEY2");
+        @memcpy(hdr[8..24], salt);
+        hdr[24] = @intFromEnum(algorithm);
+        @memcpy(hdr[25..41], key_id);
+        std.mem.writeInt(i64, hdr[41..49], created_at, .little);
+        std.mem.writeInt(i64, hdr[49..57], expires_at, .little);
+        return hdr;
+    }
+
+    /// Save key to file (encrypted with password, authenticating full header as AAD)
     pub fn saveToFile(self: *const EncryptionKey, path: []const u8, password: []const u8) !void {
         const io = compat.io();
         const private_permissions: std.Io.File.Permissions = if (@bitSizeOf(std.Io.File.Permissions) == 0)
@@ -77,26 +97,20 @@ pub const EncryptionKey = struct {
         defer std.crypto.secureZero(u8, &derived_key);
         try deriveKeyFromPassword(password, &salt, &derived_key);
 
-        // Encrypt key data
+        // Encrypt key data binding the complete header as AEAD AAD
         var nonce: [12]u8 = undefined;
         try compat.randomSecure(&nonce);
+
+        const header_aad = buildKeyHeaderAad(&salt, self.algorithm, &self.key_id, self.created_at, self.expires_at);
 
         const encrypted_len = self.key_data.len + 16; // + auth tag
         const encrypted = try self.allocator.alloc(u8, encrypted_len);
         defer self.allocator.free(encrypted);
 
-        try encryptData(self.key_data, encrypted, &derived_key, &nonce);
+        try encryptData(self.key_data, encrypted, &header_aad, &derived_key, &nonce);
 
-        // Write header (v2 includes per-file 16-byte salt)
-        try file.writeStreamingAll(io, "HOMEKEY2");
-        try file.writeStreamingAll(io, &salt);
-        try file.writeStreamingAll(io, &.{@intFromEnum(self.algorithm)});
-        try file.writeStreamingAll(io, &self.key_id);
-        var encoded_int: [8]u8 = undefined;
-        std.mem.writeInt(i64, &encoded_int, self.created_at, .little);
-        try file.writeStreamingAll(io, &encoded_int);
-        std.mem.writeInt(i64, &encoded_int, self.expires_at, .little);
-        try file.writeStreamingAll(io, &encoded_int);
+        // Write authenticated header + nonce + ciphertext
+        try file.writeStreamingAll(io, &header_aad);
         try file.writeStreamingAll(io, &nonce);
         try file.writeStreamingAll(io, encrypted);
     }
@@ -104,7 +118,10 @@ pub const EncryptionKey = struct {
     /// Load key from file
     pub fn loadFromFile(allocator: std.mem.Allocator, path: []const u8, password: []const u8) !EncryptionKey {
         const contents = try std.Io.Dir.cwd().readFileAlloc(compat.io(), path, allocator, .limited(1024));
-        defer allocator.free(contents);
+        defer {
+            std.crypto.secureZero(u8, contents);
+            allocator.free(contents);
+        }
         var reader = std.Io.Reader.fixed(contents);
 
         // Read and verify header
@@ -116,7 +133,7 @@ pub const EncryptionKey = struct {
         var salt: [16]u8 = undefined;
         try reader.readSliceAll(&salt);
 
-        const algorithm = std.meta.intToEnum(coredump.EncryptionAlgorithm, try reader.takeByte()) catch {
+        const algorithm = std.enums.fromInt(coredump.EncryptionAlgorithm, try reader.takeByte()) orelse {
             return error.InvalidAlgorithm;
         };
 
@@ -129,24 +146,31 @@ pub const EncryptionKey = struct {
         var nonce: [12]u8 = undefined;
         try reader.readSliceAll(&nonce);
 
-        // Read encrypted key
+        // Read encrypted key and reject any trailing bytes
         const key_size = algorithm.keySize();
         const encrypted_len = key_size + 16;
         const encrypted = try allocator.alloc(u8, encrypted_len);
         defer allocator.free(encrypted);
 
         try reader.readSliceAll(encrypted);
+        if (reader.bufferedLen() != 0) {
+            return error.InvalidKeyFile;
+        }
 
         // Derive decryption key with per-file salt
         var derived_key: [32]u8 = undefined;
         defer std.crypto.secureZero(u8, &derived_key);
         try deriveKeyFromPassword(password, &salt, &derived_key);
 
-        // Decrypt key data
+        // Decrypt key data verifying complete header AAD
+        const header_aad = buildKeyHeaderAad(&salt, algorithm, &key_id, created_at, expires_at);
         const key_data = try allocator.alloc(u8, key_size);
-        errdefer allocator.free(key_data);
+        errdefer {
+            std.crypto.secureZero(u8, key_data);
+            allocator.free(key_data);
+        }
 
-        try decryptData(encrypted, key_data, &derived_key, &nonce);
+        try decryptData(encrypted, key_data, &header_aad, &derived_key, &nonce);
 
         return .{
             .algorithm = algorithm,
@@ -171,26 +195,26 @@ fn deriveKeyFromPassword(password: []const u8, salt: []const u8, key_out: *[32]u
     );
 }
 
-/// Encrypt data using ChaCha20-Poly1305
-fn encryptData(plaintext: []const u8, ciphertext: []u8, key: *const [32]u8, nonce: *const [12]u8) !void {
+/// Encrypt data using ChaCha20-Poly1305 with authenticated header AAD
+fn encryptData(plaintext: []const u8, ciphertext: []u8, aad: []const u8, key: *const [32]u8, nonce: *const [12]u8) !void {
     std.crypto.aead.chacha_poly.ChaCha20Poly1305.encrypt(
         ciphertext[0..plaintext.len],
         ciphertext[plaintext.len..][0..16],
         plaintext,
-        "",
+        aad,
         nonce.*,
         key.*,
     );
 }
 
-/// Decrypt data using ChaCha20-Poly1305
-fn decryptData(ciphertext: []const u8, plaintext: []u8, key: *const [32]u8, nonce: *const [12]u8) !void {
+/// Decrypt data using ChaCha20-Poly1305 with authenticated header AAD
+fn decryptData(ciphertext: []const u8, plaintext: []u8, aad: []const u8, key: *const [32]u8, nonce: *const [12]u8) !void {
     const tag_start = ciphertext.len - 16;
     try std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(
         plaintext,
         ciphertext[0..tag_start],
         ciphertext[tag_start..][0..16].*,
-        "",
+        aad,
         nonce.*,
         key.*,
     );
@@ -231,6 +255,7 @@ pub const KeyRing = struct {
 
         for (self.keys.items) |*key| {
             if (std.mem.eql(u8, &key.key_id, &active_id)) {
+                if (key.isExpired()) return null;
                 return key;
             }
         }
@@ -275,6 +300,11 @@ pub const KeyRing = struct {
         while (i < self.keys.items.len) {
             if (self.keys.items[i].isExpired()) {
                 var removed = self.keys.orderedRemove(i);
+                if (self.active_key_id) |active_id| {
+                    if (std.mem.eql(u8, &removed.key_id, &active_id)) {
+                        self.active_key_id = null;
+                    }
+                }
                 removed.deinit();
             } else {
                 i += 1;
