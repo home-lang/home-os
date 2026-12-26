@@ -379,6 +379,7 @@ export function runAudit(repoRoot: string): AuditReport {
   }
 
   for (const gateScript of [
+    "scripts/lib/home-compiler.sh",
     "scripts/parse-rate.sh",
     "scripts/typecheck.sh",
     "scripts/stub-check.sh",
