@@ -40,6 +40,8 @@ pub struct pthread_mutexattr_t {
 
 pub struct pthread_cond_t {
     seq: u32
+    broadcast_seq: u32
+    pending_signals: u32
     mutex: *pthread_mutex_t
     waiters: u32
 }
@@ -66,6 +68,7 @@ pub struct pthread_barrier_t {
     count: u32
     current: u32
     seq: u32
+    active_waiters: u32
     lock: u32
 }
 
@@ -126,12 +129,14 @@ const PTHREAD_ONCE_INIT: pthread_once_t = pthread_once_t{ done: 0, lock: 0 }
 
 const MAX_KEYS: u32 = 128
 const MAX_THREADS: u32 = 1024
+const PTHREAD_DESTRUCTOR_ITERATIONS: u32 = 4
 
 // ============================================
 // Thread-local Storage
 // ============================================
 
 var keys: [MAX_KEYS]pthread_key_t
+var keys_used: [MAX_KEYS]bool = [false; MAX_KEYS]
 var key_count: u32 = 0
 
 struct ThreadData {
@@ -152,6 +157,7 @@ struct ThreadData {
     tls: [MAX_KEYS]*void
     cancelstate: i32
     canceltype: i32
+    errno_val: i32
 }
 
 struct CleanupHandler {
@@ -174,7 +180,8 @@ fn unlock_threads(): void {
     basics.atomic_store_i32(&threads_lock, 0)
 }
 
-// Reclaim detached threads that have already exited (never freed on their own stack).
+// Reclaim detached threads only after the kernel confirms the thread is no
+// longer executing on td.stack (prevents stack UAF while exiting).
 // Caller must hold threads_lock.
 fn reap_detached_locked(): void {
     var i: u32 = 0
@@ -182,7 +189,7 @@ fn reap_detached_locked(): void {
         let idx: u32 = i
         if idx < threads.len {
             let td = &threads[idx]
-            if td.in_use and td.detached and td.exited {
+            if td.in_use and td.detached and td.exited and basics.thread_is_alive(td.thread_id) == 0 {
                 if td.owns_stack and td.stack != null {
                     basics.free(td.stack)
                     td.stack = null
@@ -190,6 +197,7 @@ fn reap_detached_locked(): void {
                 td.in_use = false
                 td.exited = false
                 td.detached = false
+                td.errno_val = 0
             }
         }
         i = i + 1
@@ -201,17 +209,58 @@ fn get_current_thread(): *ThreadData {
     if tid == 0 {
         return null
     }
+    lock_threads()
     var i: u32 = 0
     while i < thread_count {
         let idx: u32 = i
         if idx < threads.len {
             if threads[idx].in_use and threads[idx].thread_id == tid {
-                return &threads[idx]
+                let td = &threads[idx]
+                unlock_threads()
+                return td
             }
         }
         i = i + 1
     }
+    unlock_threads()
     return null
+}
+
+// Per-thread errno storage lookup used by errno.home::__errno_location().
+export fn __pthread_errno_location(): *i32 {
+    let cur = get_current_thread()
+    if cur != null {
+        return &cur.errno_val
+    }
+    return null
+}
+
+// Run POSIX TLS destructors: clear td.tls[key] BEFORE invoking destructor and
+// iterate up to PTHREAD_DESTRUCTOR_ITERATIONS times.
+fn run_tls_destructors(td: *ThreadData): void {
+    if td == null { return }
+    var iter: u32 = 0
+    while iter < PTHREAD_DESTRUCTOR_ITERATIONS {
+        var any_ran: bool = false
+        var i: u32 = 0
+        while i < MAX_KEYS {
+            let val: *void = td.tls[i]
+            if val != null {
+                lock_threads()
+                let used: bool = keys_used[i]
+                let dtor = if used { keys[i].destructor } else { null }
+                unlock_threads()
+                if used and dtor != null {
+                    td.tls[i] = null
+                    dtor(val)
+                    any_ran = true
+                }
+            }
+            i = i + 1
+        }
+        if !any_ran { break }
+        iter = iter + 1
+    }
 }
 
 // ============================================
@@ -262,6 +311,7 @@ export fn pthread_create(thread: *pthread_t, attr: *const pthread_attr_t, start_
     td.cleanup_count = 0
     td.cancelstate = PTHREAD_CANCEL_ENABLE
     td.canceltype = PTHREAD_CANCEL_DEFERRED
+    td.errno_val = 0
 
     // Set up stack and record ownership so caller-supplied stacks are never freed
     let stack_size = if attr != null and attr.stacksize > 0 { attr.stacksize } else { 65536 }
@@ -323,20 +373,11 @@ fn thread_entry(data: *void): *void {
         handler.routine(handler.arg)
     }
 
-    // Run TLS destructors
-    var i: u32 = 0
-    while i < key_count {
-        let ki: u32 = i
-        if ki < keys.len {
-            if td.tls[ki] != null and keys[ki].destructor != null {
-                keys[ki].destructor(td.tls[ki])
-            }
-        }
-        i = i + 1
-    }
+    // Run TLS destructors (clears slot before invoking destructor, up to PTHREAD_DESTRUCTOR_ITERATIONS)
+    run_tls_destructors(td)
 
     // Never free td.stack while still executing on it; mark exited so another
-    // thread reclaims the detached stack safely after exit.
+    // thread reclaims the detached stack safely after kernel exit.
     td.exited = true
     return result
 }
@@ -353,17 +394,7 @@ export fn pthread_exit(value_ptr: *void): never {
             handler.routine(handler.arg)
         }
 
-        // Run TLS destructors
-        var i: u32 = 0
-        while i < key_count {
-            let ki: u32 = i
-            if ki < keys.len {
-                if cur.tls[ki] != null and keys[ki].destructor != null {
-                    keys[ki].destructor(cur.tls[ki])
-                }
-            }
-            i = i + 1
-        }
+        run_tls_destructors(cur)
         cur.exited = true
     }
 
@@ -564,26 +595,30 @@ export fn pthread_mutex_lock(mutex: *pthread_mutex_t): i32 {
         return 22  // EINVAL
     }
     let self_tid: pthread_t = pthread_self()
+    let cur_owner: pthread_t = basics.atomic_load_u64(&mutex.owner)
 
     // Check for recursive lock
-    if mutex.type == PTHREAD_MUTEX_RECURSIVE and mutex.owner == self_tid {
+    if mutex.type == PTHREAD_MUTEX_RECURSIVE and cur_owner == self_tid {
         mutex.count = mutex.count + 1
         return 0
     }
 
     // Check for deadlock
-    if mutex.type == PTHREAD_MUTEX_ERRORCHECK and mutex.owner == self_tid {
+    if mutex.type == PTHREAD_MUTEX_ERRORCHECK and cur_owner == self_tid {
         return 35  // EDEADLK
     }
 
-    // Spin until lock acquired (update waiter count atomically)
-    while basics.atomic_cmpxchg(&mutex.lock, 0, 1) != 0 {
+    // Fast path
+    if basics.atomic_cmpxchg(&mutex.lock, 0, 1) != 0 {
+        // Keep waiting count elevated across the entire spin loop so destroy sees EBUSY
         basics.atomic_fetch_add(&mutex.waiting, 1)
-        basics.thread_yield()
+        while basics.atomic_cmpxchg(&mutex.lock, 0, 1) != 0 {
+            basics.thread_yield()
+        }
         basics.atomic_fetch_sub(&mutex.waiting, 1)
     }
 
-    mutex.owner = self_tid
+    basics.atomic_store_u64(&mutex.owner, self_tid)
     mutex.count = 1
     return 0
 }
@@ -594,7 +629,7 @@ export fn pthread_mutex_trylock(mutex: *pthread_mutex_t): i32 {
     }
     let self_tid: pthread_t = pthread_self()
 
-    if mutex.type == PTHREAD_MUTEX_RECURSIVE and mutex.owner == self_tid {
+    if mutex.type == PTHREAD_MUTEX_RECURSIVE and basics.atomic_load_u64(&mutex.owner) == self_tid {
         mutex.count = mutex.count + 1
         return 0
     }
@@ -603,7 +638,7 @@ export fn pthread_mutex_trylock(mutex: *pthread_mutex_t): i32 {
         return 16  // EBUSY
     }
 
-    mutex.owner = self_tid
+    basics.atomic_store_u64(&mutex.owner, self_tid)
     mutex.count = 1
     return 0
 }
@@ -612,26 +647,36 @@ export fn pthread_mutex_timedlock(mutex: *pthread_mutex_t, abstime: *const time.
     if mutex == null or abstime == null {
         return 22  // EINVAL
     }
+    if abstime.tv_nsec < 0 or abstime.tv_nsec >= 1_000_000_000 {
+        return 22  // EINVAL
+    }
     let self_tid: pthread_t = pthread_self()
+    let cur_owner: pthread_t = basics.atomic_load_u64(&mutex.owner)
 
-    if mutex.type == PTHREAD_MUTEX_RECURSIVE and mutex.owner == self_tid {
+    if mutex.type == PTHREAD_MUTEX_RECURSIVE and cur_owner == self_tid {
         mutex.count = mutex.count + 1
         return 0
     }
-
-    var now: time.timespec
-    time.clock_gettime(0, &now)  // CLOCK_REALTIME
-
-    while basics.atomic_cmpxchg(&mutex.lock, 0, 1) != 0 {
-        time.clock_gettime(0, &now)
-        if now.tv_sec > abstime.tv_sec or
-           (now.tv_sec == abstime.tv_sec and now.tv_nsec >= abstime.tv_nsec) {
-            return 110  // ETIMEDOUT
-        }
-        basics.thread_yield()
+    if mutex.type == PTHREAD_MUTEX_ERRORCHECK and cur_owner == self_tid {
+        return 35  // EDEADLK
     }
 
-    mutex.owner = self_tid
+    var now: time.timespec
+    if basics.atomic_cmpxchg(&mutex.lock, 0, 1) != 0 {
+        basics.atomic_fetch_add(&mutex.waiting, 1)
+        while basics.atomic_cmpxchg(&mutex.lock, 0, 1) != 0 {
+            time.clock_gettime(0, &now)
+            if now.tv_sec > abstime.tv_sec or
+               (now.tv_sec == abstime.tv_sec and now.tv_nsec >= abstime.tv_nsec) {
+                basics.atomic_fetch_sub(&mutex.waiting, 1)
+                return 110  // ETIMEDOUT
+            }
+            basics.thread_yield()
+        }
+        basics.atomic_fetch_sub(&mutex.waiting, 1)
+    }
+
+    basics.atomic_store_u64(&mutex.owner, self_tid)
     mutex.count = 1
     return 0
 }
@@ -642,13 +687,13 @@ export fn pthread_mutex_unlock(mutex: *pthread_mutex_t): i32 {
     }
     let self_tid: pthread_t = pthread_self()
 
-    if mutex.owner != self_tid or mutex.count == 0 {
+    if basics.atomic_load_u64(&mutex.owner) != self_tid or mutex.count == 0 {
         return 1  // EPERM
     }
 
     mutex.count = mutex.count - 1
     if mutex.count == 0 {
-        mutex.owner = 0
+        basics.atomic_store_u64(&mutex.owner, 0)
         basics.atomic_store(&mutex.lock, 0)
     }
 
@@ -700,6 +745,8 @@ export fn pthread_cond_init(cond: *pthread_cond_t, attr: *const pthread_condattr
         return 22  // EINVAL
     }
     cond.seq = 0
+    cond.broadcast_seq = 0
+    cond.pending_signals = 0
     cond.mutex = null
     cond.waiters = 0
     return 0
@@ -709,35 +756,59 @@ export fn pthread_cond_destroy(cond: *pthread_cond_t): i32 {
     if cond == null {
         return 22  // EINVAL
     }
-    if cond.waiters != 0 {
+    if basics.atomic_load(&cond.waiters) != 0 {
         return 16  // EBUSY
     }
     return 0
+}
+
+fn cond_try_consume_signal(cond: *pthread_cond_t): bool {
+    loop {
+        let p: u32 = basics.atomic_load(&cond.pending_signals)
+        if p == 0 { return false }
+        if basics.atomic_cmpxchg(&cond.pending_signals, p, p - 1) == p {
+            return true
+        }
+    }
 }
 
 export fn pthread_cond_wait(cond: *pthread_cond_t, mutex: *pthread_mutex_t): i32 {
     if cond == null or mutex == null {
         return 22  // EINVAL
     }
-    let seq = cond.seq
+    let self_tid: pthread_t = pthread_self()
+    if basics.atomic_load_u64(&mutex.owner) != self_tid or mutex.count == 0 {
+        return 1  // EPERM
+    }
+
+    let bseq: u32 = basics.atomic_load(&cond.broadcast_seq)
     cond.mutex = mutex
     basics.atomic_fetch_add(&cond.waiters, 1)
 
+    // Fully release recursive mutex across wait and restore its recursion count on wakeup
+    let saved_count: u32 = mutex.count
+    mutex.count = 1
     let unlock_err = pthread_mutex_unlock(mutex)
     if unlock_err != 0 {
+        mutex.count = saved_count
         basics.atomic_fetch_sub(&cond.waiters, 1)
         return unlock_err
     }
 
-    // Wait for signal
-    while cond.seq == seq {
+    // Wait atomically for either a broadcast or a single-waiter signal ticket
+    loop {
+        if basics.atomic_load(&cond.broadcast_seq) != bseq { break }
+        if cond_try_consume_signal(cond) { break }
         basics.thread_yield()
     }
 
     basics.atomic_fetch_sub(&cond.waiters, 1)
-    pthread_mutex_lock(mutex)
+    let lock_err = pthread_mutex_lock(mutex)
+    if lock_err == 0 {
+        mutex.count = saved_count
+    }
 
-    return 0
+    return lock_err
 }
 
 export fn pthread_cond_timedwait(cond: *pthread_cond_t, mutex: *pthread_mutex_t, abstime: *const time.timespec): i32 {
@@ -747,41 +818,58 @@ export fn pthread_cond_timedwait(cond: *pthread_cond_t, mutex: *pthread_mutex_t,
     if abstime.tv_nsec < 0 or abstime.tv_nsec >= 1_000_000_000 {
         return 22  // EINVAL
     }
-    let seq = cond.seq
+    let self_tid: pthread_t = pthread_self()
+    if basics.atomic_load_u64(&mutex.owner) != self_tid or mutex.count == 0 {
+        return 1  // EPERM
+    }
+
+    let bseq: u32 = basics.atomic_load(&cond.broadcast_seq)
     cond.mutex = mutex
     basics.atomic_fetch_add(&cond.waiters, 1)
 
+    let saved_count: u32 = mutex.count
+    mutex.count = 1
     let unlock_err = pthread_mutex_unlock(mutex)
     if unlock_err != 0 {
+        mutex.count = saved_count
         basics.atomic_fetch_sub(&cond.waiters, 1)
         return unlock_err
     }
 
     var now: time.timespec
-    time.clock_gettime(0, &now)
-
-    while cond.seq == seq {
+    var timed_out: bool = false
+    loop {
+        if basics.atomic_load(&cond.broadcast_seq) != bseq { break }
+        if cond_try_consume_signal(cond) { break }
         time.clock_gettime(0, &now)
         if now.tv_sec > abstime.tv_sec or
            (now.tv_sec == abstime.tv_sec and now.tv_nsec >= abstime.tv_nsec) {
-            basics.atomic_fetch_sub(&cond.waiters, 1)
-            pthread_mutex_lock(mutex)
-            return 110  // ETIMEDOUT
+            timed_out = true
+            break
         }
         basics.thread_yield()
     }
 
     basics.atomic_fetch_sub(&cond.waiters, 1)
-    pthread_mutex_lock(mutex)
+    let lock_err = pthread_mutex_lock(mutex)
+    if lock_err == 0 {
+        mutex.count = saved_count
+    }
+    if timed_out {
+        return 110  // ETIMEDOUT
+    }
 
-    return 0
+    return lock_err
 }
 
 export fn pthread_cond_signal(cond: *pthread_cond_t): i32 {
     if cond == null {
         return 22  // EINVAL
     }
-    basics.atomic_fetch_add(&cond.seq, 1)
+    if basics.atomic_load(&cond.waiters) > 0 {
+        basics.atomic_fetch_add(&cond.pending_signals, 1)
+        basics.atomic_fetch_add(&cond.seq, 1)
+    }
     return 0
 }
 
@@ -789,6 +877,7 @@ export fn pthread_cond_broadcast(cond: *pthread_cond_t): i32 {
     if cond == null {
         return 22  // EINVAL
     }
+    basics.atomic_fetch_add(&cond.broadcast_seq, 1)
     basics.atomic_fetch_add(&cond.seq, 1)
     return 0
 }
@@ -813,9 +902,15 @@ export fn pthread_rwlock_destroy(rwlock: *pthread_rwlock_t): i32 {
     if rwlock == null {
         return 22  // EINVAL
     }
-    if rwlock.readers != 0 or rwlock.writer != 0 {
+    if basics.atomic_cmpxchg(&rwlock.lock, 0, 1) != 0 {
         return 16  // EBUSY
     }
+    if rwlock.readers != 0 or rwlock.writer != 0 or
+       rwlock.pending_readers != 0 or rwlock.pending_writers != 0 {
+        basics.atomic_store(&rwlock.lock, 0)
+        return 16  // EBUSY
+    }
+    basics.atomic_store(&rwlock.lock, 0)
     return 0
 }
 
@@ -888,6 +983,11 @@ export fn pthread_rwlock_wrlock(rwlock: *pthread_rwlock_t): i32 {
             waiting = false
         }
 
+        if rwlock.writer == self_tid {
+            basics.atomic_store(&rwlock.lock, 0)
+            return 35  // EDEADLK
+        }
+
         if rwlock.readers == 0 and rwlock.writer == 0 {
             rwlock.writer = self_tid
             basics.atomic_store(&rwlock.lock, 0)
@@ -953,6 +1053,7 @@ export fn pthread_barrier_init(barrier: *pthread_barrier_t, attr: *const pthread
     barrier.count = count
     barrier.current = 0
     barrier.seq = 0
+    barrier.active_waiters = 0
     barrier.lock = 0
     return 0
 }
@@ -961,6 +1062,14 @@ export fn pthread_barrier_destroy(barrier: *pthread_barrier_t): i32 {
     if barrier == null {
         return 22  // EINVAL
     }
+    if basics.atomic_cmpxchg(&barrier.lock, 0, 1) != 0 {
+        return 16  // EBUSY
+    }
+    if barrier.current != 0 or basics.atomic_load(&barrier.active_waiters) != 0 {
+        basics.atomic_store(&barrier.lock, 0)
+        return 16  // EBUSY
+    }
+    basics.atomic_store(&barrier.lock, 0)
     return 0
 }
 
@@ -974,22 +1083,24 @@ export fn pthread_barrier_wait(barrier: *pthread_barrier_t): i32 {
 
     barrier.current = barrier.current + 1
     let current = barrier.current
-    let seq = barrier.seq
+    let seq = basics.atomic_load(&barrier.seq)
 
     if current == barrier.count {
         // Last thread to arrive
         barrier.current = 0
-        barrier.seq = barrier.seq + 1
+        basics.atomic_store(&barrier.seq, seq + 1)
         basics.atomic_store(&barrier.lock, 0)
         return PTHREAD_BARRIER_SERIAL_THREAD
     }
 
+    basics.atomic_fetch_add(&barrier.active_waiters, 1)
     basics.atomic_store(&barrier.lock, 0)
 
-    // Wait for all threads
-    while barrier.seq == seq {
+    // Wait with acquire-atomic load on barrier.seq
+    while basics.atomic_load(&barrier.seq) == seq {
         basics.thread_yield()
     }
+    basics.atomic_fetch_sub(&barrier.active_waiters, 1)
 
     return 0
 }
@@ -1046,10 +1157,10 @@ export fn pthread_spin_unlock(lock: *pthread_spinlock_t): i32 {
 // ============================================
 
 export fn pthread_once(once_control: *pthread_once_t, init_routine: fn(): void): i32 {
-    if once_control == null {
+    if once_control == null or init_routine == null {
         return 22  // EINVAL
     }
-    if once_control.done != 0 {
+    if basics.atomic_load(&once_control.done) != 0 {
         return 0
     }
 
@@ -1057,9 +1168,9 @@ export fn pthread_once(once_control: *pthread_once_t, init_routine: fn(): void):
         basics.thread_yield()
     }
 
-    if once_control.done == 0 {
+    if basics.atomic_load(&once_control.done) == 0 {
         init_routine()
-        once_control.done = 1
+        basics.atomic_store(&once_control.done, 1)
     }
 
     basics.atomic_store(&once_control.lock, 0)
@@ -1075,21 +1186,30 @@ export fn pthread_key_create(key: *pthread_key_t, destructor: fn(*void): void): 
         return 22  // EINVAL
     }
     lock_threads()
-    if key_count >= MAX_KEYS {
+
+    // Reuse a freed key slot before exhausting MAX_KEYS
+    var idx: u32 = MAX_KEYS
+    var i: u32 = 0
+    while i < MAX_KEYS and i < keys.len {
+        if !keys_used[i] {
+            idx = i
+            break
+        }
+        i = i + 1
+    }
+    if idx >= MAX_KEYS or idx >= keys.len {
         unlock_threads()
         return 11  // EAGAIN
     }
 
-    let idx: u32 = key_count
-    if idx >= keys.len {
-        unlock_threads()
-        return 11  // EAGAIN
-    }
-    key_count = idx + 1
-
+    keys_used[idx] = true
     keys[idx].seq = idx
     keys[idx].destructor = destructor
+    if idx + 1 > key_count {
+        key_count = idx + 1
+    }
     key.seq = idx
+    key.destructor = destructor
     unlock_threads()
 
     return 0
@@ -1097,15 +1217,33 @@ export fn pthread_key_create(key: *pthread_key_t, destructor: fn(*void): void): 
 
 export fn pthread_key_delete(key: pthread_key_t): i32 {
     let seq: u32 = key.seq
-    if seq >= key_count or seq >= keys.len {
+    lock_threads()
+    if seq >= MAX_KEYS or seq >= keys.len or !keys_used[seq] {
+        unlock_threads()
         return 22  // EINVAL
     }
+    keys_used[seq] = false
     keys[seq].destructor = null
+    // Scrub stale values from all live threads so a recycled slot starts clean
+    var t: u32 = 0
+    while t < thread_count and t < threads.len {
+        if threads[t].in_use {
+            threads[t].tls[seq] = null
+        }
+        t = t + 1
+    }
+    unlock_threads()
     return 0
 }
 
 export fn pthread_setspecific(key: pthread_key_t, value: *const void): i32 {
-    if key.seq >= key_count {
+    if key.seq >= MAX_KEYS {
+        return 22  // EINVAL
+    }
+    lock_threads()
+    let valid: bool = keys_used[key.seq]
+    unlock_threads()
+    if !valid {
         return 22  // EINVAL
     }
     let cur = get_current_thread()
@@ -1116,7 +1254,13 @@ export fn pthread_setspecific(key: pthread_key_t, value: *const void): i32 {
 }
 
 export fn pthread_getspecific(key: pthread_key_t): *void {
-    if key.seq >= key_count {
+    if key.seq >= MAX_KEYS {
+        return null
+    }
+    lock_threads()
+    let valid: bool = keys_used[key.seq]
+    unlock_threads()
+    if !valid {
         return null
     }
     let cur = get_current_thread()
@@ -1131,11 +1275,14 @@ export fn pthread_getspecific(key: pthread_key_t): *void {
 // ============================================
 
 export fn pthread_cancel(thread: pthread_t): i32 {
+    lock_threads()
     let td = find_thread(thread)
-    if td == null {
+    if td == null or !td.in_use {
+        unlock_threads()
         return 3  // ESRCH
     }
     td.canceled = true
+    unlock_threads()
     return 0
 }
 

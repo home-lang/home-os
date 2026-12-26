@@ -1,11 +1,38 @@
-// HomeOS libc - AArch64 frameless setjmp / longjmp
-// ABI: AAPCS64 (x0 = jmp_buf*, w1 = val)
-// jmp_buf layout: x19..x28, x29(fp), x30(lr), sp, d8..d15
+// HomeOS libc - AArch64 frameless setjmp / sigsetjmp / longjmp
+// ABI: AAPCS64 (x0 = jmp_buf*, w1 = savesigs / val)
+// jmp_buf layout: x19..x28(0..79), x29(80), x30(88), sp(96), d8..d15(104..167),
+//                 sigmask_saved(168), sigmask(176..)
 
 .section .text
+.global setjmp
+.type setjmp, @function
+.global _setjmp
+.type _setjmp, @function
+setjmp:
+_setjmp:
+    cbz x0, .Lsetjmp_null
+    str wzr, [x0, #168]
+    b asm_setjmp
+
+.global sigsetjmp
+.type sigsetjmp, @function
+sigsetjmp:
+    cbz x0, .Lsetjmp_null
+    cbnz w1, .Lsigsetjmp_save_mask
+    str wzr, [x0, #168]
+    b asm_setjmp
+.Lsigsetjmp_save_mask:
+    // Save caller fp/lr across helper call and restore exact caller frame
+    // before tail-branching into frameless asm_setjmp.
+    stp x29, x30, [sp, #-16]!
+    bl __libc_sigsetjmp_save_mask
+    ldp x29, x30, [sp], #16
+    b asm_setjmp
+
 .global asm_setjmp
 .type asm_setjmp, @function
 asm_setjmp:
+    cbz x0, .Lsetjmp_null
     stp x19, x20, [x0, #0]
     stp x21, x22, [x0, #16]
     stp x23, x24, [x0, #32]
@@ -20,10 +47,14 @@ asm_setjmp:
     stp d14, d15, [x0, #152]
     mov w0, #0
     ret
+.Lsetjmp_null:
+    mov w0, #0
+    ret
 
 .global asm_longjmp
 .type asm_longjmp, @function
 asm_longjmp:
+    cbz x0, .Llongjmp_trap
     ldp x19, x20, [x0, #0]
     ldp x21, x22, [x0, #16]
     ldp x23, x24, [x0, #32]
@@ -39,3 +70,5 @@ asm_longjmp:
     cmp w1, #0
     csinc w0, w1, wzr, ne
     ret
+.Llongjmp_trap:
+    brk #0
