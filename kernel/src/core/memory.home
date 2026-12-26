@@ -169,11 +169,20 @@ fn pmm_test_bit(page: u32): u32 {
 
 export fn pmm_alloc_page(): u64 {
   let flags: u64 = pmm_lock_acquire()
-  // Start scanning from the hint so we skip already-full regions.
+  // Start scanning from the hint and skip full bitmap bytes (8 pages/step).
   var page: u32 = pmm_hint
 
   while page < pmm_total_pages {
     let cur: u32 = page
+    if (cur & 7) == 0 {
+      let bidx: u32 = cur >> 3
+      if bidx < pmm_bitmap.len {
+        if pmm_bitmap[bidx] == 0xFF {
+          page = cur + 8
+          continue
+        }
+      }
+    }
     if pmm_test_bit(cur) == 0 {
       pmm_set_bit(cur)
       if cur < pmm_page_ref.len { pmm_page_ref[cur] = 1 }
@@ -185,10 +194,20 @@ export fn pmm_alloc_page(): u64 {
     page = page + 1
   }
 
-  // Wrap around and scan from 0 to hint.
-  page = 0
+  // Wrap around from the first allocatable page up to hint.
+  let min_page: u32 = @as(u32, PMM_RESERVED_BELOW >> 12)
+  page = min_page
   while page < pmm_hint {
     let cur: u32 = page
+    if (cur & 7) == 0 {
+      let bidx: u32 = cur >> 3
+      if bidx < pmm_bitmap.len {
+        if pmm_bitmap[bidx] == 0xFF {
+          page = cur + 8
+          continue
+        }
+      }
+    }
     if pmm_test_bit(cur) == 0 {
       pmm_set_bit(cur)
       if cur < pmm_page_ref.len { pmm_page_ref[cur] = 1 }
@@ -237,32 +256,52 @@ export fn pmm_alloc_pages(count: u64): u64 {
 
   let flags: u64 = pmm_lock_acquire()
   let need: u32 = @as(u32, count)
-  var page: u32 = 0
-  while page <= pmm_total_pages - need {
-    // Scan for a run of `need` free pages starting here.
-    var run: u32 = 0
-    while run < need {
-      let idx: u32 = page + run
-      if pmm_test_bit(idx) != 0 { break }
-      run = run + 1
-    }
-
-    if run == need {
-      var i: u32 = 0
-      while i < need {
-        let idx: u32 = page + i
-        pmm_set_bit(idx)
-        if idx < pmm_page_ref.len { pmm_page_ref[idx] = 1 }
-        i = i + 1
+  let limit: u32 = pmm_total_pages - need
+  let min_page: u32 = @as(u32, PMM_RESERVED_BELOW >> 12)
+  // Start from pmm_hint (skipping 16,384+ reserved/allocated pages), then wrap.
+  var pass: u32 = 0
+  while pass < 2 {
+    var page: u32 = if pass == 0 { pmm_hint } else { min_page }
+    var pass_end: u32 = limit
+    if pass != 0 and pmm_hint < limit { pass_end = pmm_hint }
+    if page < min_page { page = min_page }
+    while page <= pass_end {
+      if (page & 7) == 0 {
+        let bidx: u32 = page >> 3
+        if bidx < pmm_bitmap.len {
+          if pmm_bitmap[bidx] == 0xFF {
+            page = page + 8
+            continue
+          }
+        }
       }
-      pmm_used_pages = pmm_used_pages + need
-      pmm_lock_release(flags)
-      return @as(u64, page) * PAGE_SIZE
-    }
+      // Scan for a run of `need` free pages starting here.
+      var run: u32 = 0
+      while run < need {
+        let idx: u32 = page + run
+        if pmm_test_bit(idx) != 0 { break }
+        run = run + 1
+      }
 
-    // Resume past the page that ended the run, not at page+1: every start
-    // inside a failed run fails for the same reason.
-    page = page + run + 1
+      if run == need {
+        var i: u32 = 0
+        while i < need {
+          let idx: u32 = page + i
+          pmm_set_bit(idx)
+          if idx < pmm_page_ref.len { pmm_page_ref[idx] = 1 }
+          i = i + 1
+        }
+        pmm_used_pages = pmm_used_pages + need
+        if page == pmm_hint { pmm_hint = page + need }
+        pmm_lock_release(flags)
+        return @as(u64, page) * PAGE_SIZE
+      }
+
+      // Resume past the page that ended the run, not at page+1: every start
+      // inside a failed run fails for the same reason.
+      page = page + run + 1
+    }
+    pass = pass + 1
   }
   pmm_lock_release(flags)
   return 0
@@ -909,6 +948,7 @@ struct HeapBlock {
 }
 
 var heap_head: u64 = 0
+var heap_rover: u64 = 0
 var heap_initialized: u32 = 0
 var heap_lock_flag: u32 = 0
 
@@ -942,6 +982,7 @@ export fn heap_init() {
   
   // Initialize first block (next lives at natural 8-byte aligned offset +16)
   heap_head = HEAP_START
+  heap_rover = heap_head
   var block: u64 = heap_head
   @as(*u64, @ptrFromInt(block)).* = HEAP_SIZE - @sizeOf(HeapBlock)  // size
   @as(*volatile u32, @ptrFromInt(block + 8)).* = 0  // used
@@ -952,6 +993,38 @@ export fn heap_init() {
   foundation.serial_write_string("[Heap] Initialized\n")
 }
 
+fn heap_try_alloc_range(start: u64, stop: u64, aligned_size: u64): u64 {
+  var current: u64 = start
+  while current != 0 and current != stop {
+    var block_size: u64 = unsafe { @as(*u64, @ptrFromInt(current)).* }
+    var block_used: u32 = unsafe { @as(*volatile u32, @ptrFromInt(current + 8)).* }
+    var block_next: u64 = unsafe { @as(*u64, @ptrFromInt(current + 16)).* }
+
+    if block_used == 0 and block_size >= aligned_size {
+      @as(*volatile u32, @ptrFromInt(current + 8)).* = 1
+
+      if block_size >= aligned_size + @sizeOf(HeapBlock) + 64 {
+        var new_block: u64 = current + @sizeOf(HeapBlock) + aligned_size
+        @as(*u64, @ptrFromInt(new_block)).* = block_size - aligned_size - @sizeOf(HeapBlock)
+        @as(*volatile u32, @ptrFromInt(new_block + 8)).* = 0
+        @as(*u32, @ptrFromInt(new_block + 12)).* = 0
+        @as(*u64, @ptrFromInt(new_block + 16)).* = block_next
+
+        @as(*u64, @ptrFromInt(current)).* = aligned_size
+        @as(*u64, @ptrFromInt(current + 16)).* = new_block
+        heap_rover = new_block
+      } else {
+        heap_rover = if block_next != 0 { block_next } else { heap_head }
+      }
+
+      return current + @sizeOf(HeapBlock)
+    }
+
+    current = block_next
+  }
+  return 0
+}
+
 fn kmalloc_unlocked(size: u64): u64 {
   if size == 0 { return 0 }
   if heap_initialized == 0 { return 0 }
@@ -960,36 +1033,20 @@ fn kmalloc_unlocked(size: u64): u64 {
   if size > HEAP_SIZE { return 0 }
   var aligned_size: u64 = (size + 7) & ~7
 
-  var current: u64 = heap_head
-  
-  while current != 0 {
-    var block_size: u64 = unsafe { @as(*u64, @ptrFromInt(current)).* }
-    var block_used: u32 = unsafe { @as(*volatile u32, @ptrFromInt(current + 8)).* }
-    var block_next: u64 = unsafe { @as(*u64, @ptrFromInt(current + 16)).* }
-    
-    if block_used == 0 and block_size >= aligned_size {
-      // Found suitable block
-      @as(*volatile u32, @ptrFromInt(current + 8)).* = 1  // Mark as used
-      
-      // Split block if there's enough space
-      if block_size >= aligned_size + @sizeOf(HeapBlock) + 64 {
-        var new_block: u64 = current + @sizeOf(HeapBlock) + aligned_size
-        @as(*u64, @ptrFromInt(new_block)).* = block_size - aligned_size - @sizeOf(HeapBlock)
-        @as(*volatile u32, @ptrFromInt(new_block + 8)).* = 0
-        @as(*u32, @ptrFromInt(new_block + 12)).* = 0
-        @as(*u64, @ptrFromInt(new_block + 16)).* = block_next
-        
-        @as(*u64, @ptrFromInt(current)).* = aligned_size
-        @as(*u64, @ptrFromInt(current + 16)).* = new_block
-      }
-      
-      return current + @sizeOf(HeapBlock)
-    }
-    
-    current = block_next
+  // Next-fit fast path from heap_rover (O(1) amortized for sequential allocs).
+  let start: u64 = if heap_rover != 0 { heap_rover } else { heap_head }
+  let hit1: u64 = heap_try_alloc_range(start, 0, aligned_size)
+  if hit1 != 0 { return hit1 }
+
+  // Wrap around from heap_head up to start.
+  if start != heap_head {
+    let hit2: u64 = heap_try_alloc_range(heap_head, start, aligned_size)
+    if hit2 != 0 { return hit2 }
   }
-  
-  return 0  // Out of memory
+
+  // Lazy full coalesce on fragmentation miss, then retry once.
+  coalesce_free_blocks()
+  return heap_try_alloc_range(heap_head, 0, aligned_size)
 }
 
 export fn kmalloc(size: u64): u64 {
@@ -1007,8 +1064,22 @@ fn kfree_unlocked(ptr: u64) {
   var block: u64 = ptr - @sizeOf(HeapBlock)
   @as(*volatile u32, @ptrFromInt(block + 8)).* = 0
 
-  // Coalesce adjacent free blocks
-  coalesce_free_blocks()
+  // O(1) immediate forward coalesce with adjacent free successor blocks;
+  // full backward coalescing runs lazily on fragmentation miss or heap_compact.
+  var cur_size: u64 = unsafe { @as(*u64, @ptrFromInt(block)).* }
+  var next_blk: u64 = unsafe { @as(*u64, @ptrFromInt(block + 16)).* }
+  while next_blk != 0 {
+    let next_used: u32 = unsafe { @as(*volatile u32, @ptrFromInt(next_blk + 8)).* }
+    if next_used != 0 { break }
+    let next_size: u64 = unsafe { @as(*u64, @ptrFromInt(next_blk)).* }
+    let next_next: u64 = unsafe { @as(*u64, @ptrFromInt(next_blk + 16)).* }
+    cur_size = cur_size + @sizeOf(HeapBlock) + next_size
+    @as(*u64, @ptrFromInt(block)).* = cur_size
+    @as(*u64, @ptrFromInt(block + 16)).* = next_next
+    if heap_rover == next_blk { heap_rover = block }
+    next_blk = next_next
+  }
+  if heap_rover == 0 { heap_rover = block }
 }
 
 export fn kfree(ptr: u64) {
@@ -1049,6 +1120,7 @@ fn coalesce_free_blocks() {
 
     current = current_next
   }
+  heap_rover = heap_head
 }
 
 // Get heap statistics (null-checked, dereferences *u64 parameters directly)
@@ -1269,22 +1341,52 @@ export fn kcalloc(count: u64, size: u64): u64 {
 // MEMORY UTILITIES
 // ============================================================================
 
+// Word-sized, 32-byte unrolled memset: peels leading unaligned bytes,
+// fills 32 bytes (4x u64) per loop iteration, then drains trailing words/bytes.
 export fn memset(addr: u64, value: u8, size: u64) {
-  var i: u64 = 0
-  while i < size {
-    unsafe { @as(*u8, @ptrFromInt(addr + i)).* = value }
-    i = i + 1
+  if size == 0 or addr == 0 { return }
+  var p: u64 = addr
+  var rem: u64 = size
+
+  // Peel unaligned prefix up to 8-byte boundary
+  while rem > 0 and (p & 7) != 0 {
+    unsafe { @as(*u8, @ptrFromInt(p)).* = value }
+    p = p + 1
+    rem = rem - 1
+  }
+
+  if rem >= 8 {
+    let b: u64 = @as(u64, value)
+    let w: u64 = b * 0x0101010101010101
+    while rem >= 32 {
+      unsafe {
+        @as(*u64, @ptrFromInt(p)).* = w
+        @as(*u64, @ptrFromInt(p + 8)).* = w
+        @as(*u64, @ptrFromInt(p + 16)).* = w
+        @as(*u64, @ptrFromInt(p + 24)).* = w
+      }
+      p = p + 32
+      rem = rem - 32
+    }
+    while rem >= 8 {
+      unsafe { @as(*u64, @ptrFromInt(p)).* = w }
+      p = p + 8
+      rem = rem - 8
+    }
+  }
+
+  while rem > 0 {
+    unsafe { @as(*u8, @ptrFromInt(p)).* = value }
+    p = p + 1
+    rem = rem - 1
   }
 }
 
-// Word-sized memcpy. Copies 8 bytes at a time when both source and
-// destination are 8-byte aligned and the region is large enough; falls
-// back to a byte loop for the leading/trailing unaligned fragments and
-// for small copies. Correctly handles overlapping regions where dst is
-// below src (shift-down), which is the common ring-buffer drain case.
+// Word-sized, 32-byte unrolled memcpy with alignment peeling.
+// Peels leading bytes when dst and src share 8-byte alignment offset, then
+// copies 32 bytes (4x u64) per iteration. Handles overlapping dst > src safely.
 export fn mem_copy(dst: u64, src: u64, size: u64) {
-  if size == 0 { return }
-  if dst == src { return }
+  if size == 0 or dst == src { return }
 
   // Overlap that would corrupt source when dst > src: copy backwards.
   if dst > src and dst < src + size {
@@ -1297,34 +1399,49 @@ export fn mem_copy(dst: u64, src: u64, size: u64) {
     return
   }
 
-  // Fast path: both pointers 8-byte aligned, bulk copy as u64 words.
-  if (dst & 7) == 0 and (src & 7) == 0 and size >= 8 {
-    var words: u64 = size >> 3
-    var i: u64 = 0
-    while i < words {
-      let off: u64 = i << 3
-      let w: u64 = unsafe { @as(*u64, @ptrFromInt(src + off)).* }
-      unsafe { @as(*u64, @ptrFromInt(dst + off)).* = w }
-      i = i + 1
+  var d: u64 = dst
+  var s: u64 = src
+  var rem: u64 = size
+
+  // Fast path: matching low-3-bit alignment allows peeling to 8-byte boundary
+  if (d & 7) == (s & 7) and rem >= 16 {
+    while (d & 7) != 0 {
+      let b: u8 = unsafe { @as(*u8, @ptrFromInt(s)).* }
+      unsafe { @as(*u8, @ptrFromInt(d)).* = b }
+      d = d + 1
+      s = s + 1
+      rem = rem - 1
     }
-    // Trailing bytes.
-    var copied: u64 = words << 3
-    var j: u64 = 0
-    var tail: u64 = size - copied
-    while j < tail {
-      let b: u8 = unsafe { @as(*u8, @ptrFromInt(src + copied + j)).* }
-      unsafe { @as(*u8, @ptrFromInt(dst + copied + j)).* = b }
-      j = j + 1
+    while rem >= 32 {
+      unsafe {
+        let w0: u64 = @as(*u64, @ptrFromInt(s)).*
+        let w1: u64 = @as(*u64, @ptrFromInt(s + 8)).*
+        let w2: u64 = @as(*u64, @ptrFromInt(s + 16)).*
+        let w3: u64 = @as(*u64, @ptrFromInt(s + 24)).*
+        @as(*u64, @ptrFromInt(d)).* = w0
+        @as(*u64, @ptrFromInt(d + 8)).* = w1
+        @as(*u64, @ptrFromInt(d + 16)).* = w2
+        @as(*u64, @ptrFromInt(d + 24)).* = w3
+      }
+      d = d + 32
+      s = s + 32
+      rem = rem - 32
     }
-    return
+    while rem >= 8 {
+      let w: u64 = unsafe { @as(*u64, @ptrFromInt(s)).* }
+      unsafe { @as(*u64, @ptrFromInt(d)).* = w }
+      d = d + 8
+      s = s + 8
+      rem = rem - 8
+    }
   }
 
-  // Unaligned or tiny: byte copy.
-  var i: u64 = 0
-  while i < size {
-    let b: u8 = unsafe { @as(*u8, @ptrFromInt(src + i)).* }
-    unsafe { @as(*u8, @ptrFromInt(dst + i)).* = b }
-    i = i + 1
+  while rem > 0 {
+    let b: u8 = unsafe { @as(*u8, @ptrFromInt(s)).* }
+    unsafe { @as(*u8, @ptrFromInt(d)).* = b }
+    d = d + 1
+    s = s + 1
+    rem = rem - 1
   }
 }
 
