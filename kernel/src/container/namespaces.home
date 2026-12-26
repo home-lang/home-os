@@ -316,8 +316,12 @@ fn namespace_create_root(): u32 {
   return 0xFFFFFFFF
 }
 
-// Create a new namespace with specified types (locked, reuses destroyed slots)
+// Create a new namespace with specified types (requires CAP_SYS_ADMIN for non-userns, locked, reuses destroyed slots)
 export fn namespace_create(types: u32, parent_ns: u32): u32 {
+  if types == 0 { return 0xFFFFFFFF }
+  if (types & ~NS_USER) != 0 and caller_has_sys_admin() == 0 {
+    return 0xFFFFFFFF
+  }
   ns_lock_acquire()
   if parent_ns >= namespace_count && parent_ns != 0xFFFFFFFF {
     ns_lock_release()
@@ -520,7 +524,7 @@ export fn namespace_clone(flags: u32, parent_ns: u32): u32 {
   return namespace_create(types, parent_ns)
 }
 
-// Enter a namespace (setns equivalent) - requires CAP_SYS_ADMIN
+// Enter a namespace (setns equivalent) - requires CAP_SYS_ADMIN, tracks member PID
 export fn namespace_enter(ns_id: u32, ns_type: u32): u32 {
   if caller_has_sys_admin() == 0 { return 0 }
   ns_lock_acquire()
@@ -536,6 +540,27 @@ export fn namespace_enter(ns_id: u32, ns_type: u32): u32 {
     return 0
   }
 
+  let caller: u32 = process.process_get_current()
+  if caller != 0 {
+    var already: u32 = 0
+    var i: u32 = 0
+    while i < ns.process_count and i < MAX_PROCESSES_PER_NS {
+      if ns.processes[i] == caller {
+        already = 1
+        break
+      }
+      i = i + 1
+    }
+    if already == 0 {
+      if ns.process_count >= MAX_PROCESSES_PER_NS {
+        ns_lock_release()
+        return 0
+      }
+      ns.processes[ns.process_count] = caller
+      ns.process_count = ns.process_count + 1
+    }
+  }
+
   ns.ref_count = ns.ref_count + 1
   ns_lock_release()
 
@@ -546,18 +571,48 @@ export fn namespace_enter(ns_id: u32, ns_type: u32): u32 {
   return 1
 }
 
-// Leave a namespace
+// Leave a namespace - requires membership or CAP_SYS_ADMIN so arbitrary processes cannot drive ref_count to 0
 export fn namespace_leave(ns_id: u32): u32 {
+  if ns_id == 0 { return 0 }
+  let is_admin: u32 = caller_has_sys_admin()
+  let caller: u32 = process.process_get_current()
+
   ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 {
+  if @intFromPtr(ns) == 0 or ns.active == 0 {
     ns_lock_release()
     return 0
   }
 
-  if ns.ref_count > 0 {
-    ns.ref_count = ns.ref_count - 1
+  // Check if caller is a recorded member; remove membership if found
+  var found: u32 = 0
+  if caller != 0 {
+    var i: u32 = 0
+    while i < ns.process_count and i < MAX_PROCESSES_PER_NS {
+      if ns.processes[i] == caller {
+        var j: u32 = i
+        while j + 1 < ns.process_count and j + 1 < MAX_PROCESSES_PER_NS {
+          ns.processes[j] = ns.processes[j + 1]
+          j = j + 1
+        }
+        if ns.process_count > 0 { ns.process_count = ns.process_count - 1 }
+        found = 1
+        break
+      }
+      i = i + 1
+    }
   }
+
+  if found == 0 and is_admin == 0 {
+    ns_lock_release()
+    return 0
+  }
+
+  if ns.ref_count == 0 {
+    ns_lock_release()
+    return 0
+  }
+  ns.ref_count = ns.ref_count - 1
   ns_lock_release()
 
   return 1
@@ -694,7 +749,7 @@ export fn namespace_add_uid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
     let has_cap: u32 = capabilities.cap_has_capability(caller, CAP_SETUID_BIT)
     if has_cap == 0 {
       let caller_uid: u32 = process.process_get_uid(caller)
-      if count != 1 or outside_id != caller_uid {
+      if ns.owner_uid != caller_uid or count != 1 or outside_id != caller_uid {
         ns_lock_release()
         return 0
       }
@@ -745,8 +800,9 @@ export fn namespace_add_gid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
   if caller != 0 {
     let has_cap: u32 = capabilities.cap_has_capability(caller, CAP_SETGID_BIT)
     if has_cap == 0 {
+      let caller_uid: u32 = process.process_get_uid(caller)
       let caller_gid: u32 = process.process_get_gid(caller)
-      if count != 1 or outside_id != caller_gid or ns.deny_setgroups == 0 {
+      if ns.owner_uid != caller_uid or count != 1 or outside_id != caller_gid or ns.deny_setgroups == 0 {
         ns_lock_release()
         return 0
       }
@@ -774,27 +830,35 @@ export fn namespace_add_gid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
   return 1
 }
 
-// Map UID from inside namespace to outside
+// Map UID from inside namespace iteratively through all ancestor user namespaces up to root 0
 export fn namespace_map_uid(ns_id: u32, inside_uid: u32): u32 {
-  let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return inside_uid }
-  if (ns.types & NS_USER) == 0 { return inside_uid }
-
-  var i: u32 = 0
-  while i < ns.uid_mapping_count and i < MAX_UID_MAPPINGS {
-    var m: IdMapping = ns.uid_mappings[i]
-    if m.valid == 1 {
-      // Compute the range end as a delta off inside_uid so a mapping
-      // whose inside_id + count overflows u32 doesn't create a false
-      // wrap-around match.
-      if inside_uid >= m.inside_id and m.count > inside_uid - m.inside_id {
-        return m.outside_id + (inside_uid - m.inside_id)
+  var cur_id: u32 = ns_id
+  var cur_uid: u32 = inside_uid
+  var depth: u32 = 0
+  while cur_id != 0 and cur_id != 0xFFFFFFFF and depth < 64 {
+    let ns: *Namespace = get_ns(cur_id)
+    if @intFromPtr(ns) == 0 { return 65534 }
+    if (ns.types & NS_USER) != 0 {
+      var mapped: u32 = 0
+      var i: u32 = 0
+      while i < ns.uid_mapping_count and i < MAX_UID_MAPPINGS {
+        var m: IdMapping = ns.uid_mappings[i]
+        if m.valid == 1 {
+          if cur_uid >= m.inside_id and m.count > cur_uid - m.inside_id {
+            cur_uid = m.outside_id + (cur_uid - m.inside_id)
+            mapped = 1
+            break
+          }
+        }
+        i = i + 1
       }
+      if mapped == 0 { return 65534 }
     }
-    i = i + 1
+    if ns.parent_ns == cur_id { break }
+    cur_id = ns.parent_ns
+    depth = depth + 1
   }
-
-  return 65534  // nobody
+  return cur_uid
 }
 
 // Map UID from outside namespace to inside
@@ -817,25 +881,35 @@ export fn namespace_unmap_uid(ns_id: u32, outside_uid: u32): u32 {
   return 65534  // nobody
 }
 
-// Map GID from inside namespace to outside
+// Map GID from inside namespace iteratively through all ancestor user namespaces up to root 0
 export fn namespace_map_gid(ns_id: u32, inside_gid: u32): u32 {
-  let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return inside_gid }
-  if (ns.types & NS_USER) == 0 { return inside_gid }
-
-  var i: u32 = 0
-  while i < ns.gid_mapping_count and i < MAX_UID_MAPPINGS {
-    var m: IdMapping = ns.gid_mappings[i]
-    if m.valid == 1 {
-      // Overflow-safe range check matching namespace_map_uid.
-      if inside_gid >= m.inside_id && (inside_gid - m.inside_id) < m.count {
-        return m.outside_id + (inside_gid - m.inside_id)
+  var cur_id: u32 = ns_id
+  var cur_gid: u32 = inside_gid
+  var depth: u32 = 0
+  while cur_id != 0 and cur_id != 0xFFFFFFFF and depth < 64 {
+    let ns: *Namespace = get_ns(cur_id)
+    if @intFromPtr(ns) == 0 { return 65534 }
+    if (ns.types & NS_USER) != 0 {
+      var mapped: u32 = 0
+      var i: u32 = 0
+      while i < ns.gid_mapping_count and i < MAX_UID_MAPPINGS {
+        var m: IdMapping = ns.gid_mappings[i]
+        if m.valid == 1 {
+          if cur_gid >= m.inside_id && (cur_gid - m.inside_id) < m.count {
+            cur_gid = m.outside_id + (cur_gid - m.inside_id)
+            mapped = 1
+            break
+          }
+        }
+        i = i + 1
       }
+      if mapped == 0 { return 65534 }
     }
-    i = i + 1
+    if ns.parent_ns == cur_id { break }
+    cur_id = ns.parent_ns
+    depth = depth + 1
   }
-
-  return 65534  // nogroup
+  return cur_gid
 }
 
 // PID namespace: allocate PID (locked)
@@ -866,12 +940,14 @@ export fn namespace_pid_to_global(ns_id: u32, ns_pid: u32): u64 {
   return ns.pid_offset + @as(u64, ns_pid)
 }
 
-// PID namespace: translate global PID to namespace local
+// PID namespace: translate global PID to namespace local (with upper bound check)
 export fn namespace_pid_from_global(ns_id: u32, global_pid: u64): u32 {
   let ns: *Namespace = get_ns(ns_id)
   if @intFromPtr(ns) == 0 { return @truncate(global_pid, u32) }
   if global_pid < ns.pid_offset { return 0 }
-  return @truncate(global_pid - ns.pid_offset, u32)
+  let delta: u64 = global_pid - ns.pid_offset
+  if delta >= NS_PID_RESERVATION_SIZE { return 0 }
+  return @truncate(delta, u32)
 }
 
 // Mount namespace: add mount (requires CAP_SYS_ADMIN)
@@ -1064,14 +1140,24 @@ export fn namespace_remove_process(ns_id: u32, pid: u32): u32 {
   return 0
 }
 
-// Destroy namespace (if ref count is 0, locked)
+// Destroy namespace (requires CAP_SYS_ADMIN or userns owner, ref count 0, locked)
 export fn namespace_destroy(ns_id: u32): u32 {
   if ns_id == 0 { return 0 }  // Cannot destroy root namespace
+  let is_admin: u32 = caller_has_sys_admin()
+  let caller: u32 = process.process_get_current()
+  let caller_uid: u32 = if caller != 0 { process.process_get_uid(caller) } else { 0 }
+
   ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
   if @intFromPtr(ns) == 0 or ns.active == 0 {
     ns_lock_release()
     return 0
+  }
+  if is_admin == 0 {
+    if (ns.types & NS_USER) == 0 or ns.owner_uid != caller_uid {
+      ns_lock_release()
+      return 0
+    }
   }
   if ns.ref_count > 0 {
     ns_lock_release()

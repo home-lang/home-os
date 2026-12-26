@@ -594,9 +594,16 @@ fn cgroup_inherit_controllers(cg: *Cgroup, pcg: *Cgroup) {
   cg.net.rx_packets = 0
   cg.net.tx_packets = 0
 
-  // Devices controller - inherit permissions
+  // Devices controller - deep-copy parent permissions & rules so explicit DENY rules are inherited
   cg.devices.default_allow = pcg.devices.default_allow
-  cg.devices.device_count = 0
+  var dev_n: u32 = pcg.devices.device_count
+  if dev_n > MAX_DEVICES { dev_n = MAX_DEVICES }
+  var di: u32 = 0
+  while di < dev_n {
+    cg.devices.devices[di] = pcg.devices.devices[di]
+    di = di + 1
+  }
+  cg.devices.device_count = dev_n
 
   // Freezer
   cg.freezer.state = pcg.freezer.state
@@ -614,8 +621,9 @@ fn cgroup_inherit_controllers(cg: *Cgroup, pcg: *Cgroup) {
   cg.hugetlb.failcnt_1gb = 0
 }
 
-// Add process to cgroup (locked, idempotent, checks pids.max across all ancestors)
+// Add process to cgroup (requires CAP_SYS_ADMIN, locked, idempotent, checks pids.max across all ancestors)
 export fn cgroup_add_process(cg_id: u32, pid: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
   cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 or cg.active == 0 {
@@ -681,8 +689,9 @@ export fn cgroup_add_process(cg_id: u32, pid: u32): u32 {
   return 1
 }
 
-// Remove process from cgroup
+// Remove process from cgroup (requires CAP_SYS_ADMIN)
 export fn cgroup_remove_process(cg_id: u32, pid: u32): u32 {
+  if cg_caller_has_admin() == 0 { return 0 }
   cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 {
@@ -768,7 +777,8 @@ export fn cgroup_set_cpu_quota(cg_id: u32, quota_us: i64, period_us: u64): u32 {
 
   cg.cpu.cfs_quota_us = quota_us
   cg.cpu.cfs_period_us = period_us
-  cg.cpu.period_start_us = foundation.timer_get_ticks() * 1000
+  // System timer runs at 100 Hz (10,000 us per tick)
+  cg.cpu.period_start_us = foundation.timer_get_ticks() * 10000
   cg.cpu.period_usage_us = 0
   cg_lock_release()
 
@@ -782,7 +792,7 @@ export fn cgroup_set_cpu_quota(cg_id: u32, quota_us: i64, period_us: u64): u32 {
 fn cgroup_cpu_advance_period(cg: *Cgroup) {
   let period_us: u64 = cg.cpu.cfs_period_us
   if period_us > 0 {
-    let now_us: u64 = foundation.timer_get_ticks() * 1000
+    let now_us: u64 = foundation.timer_get_ticks() * 10000
     if cg.cpu.period_start_us == 0 {
       cg.cpu.period_start_us = now_us
       cg.cpu.period_usage_us = 0
@@ -800,8 +810,8 @@ fn cgroup_cpu_advance_period(cg: *Cgroup) {
   }
 }
 
-// CPU controller: update accounting
-export fn cgroup_cpu_charge(cg_id: u32, usage_usec: u64, user_usec: u64, system_usec: u64) {
+fn cgroup_cpu_charge_locked(cg_id: u32, usage_usec: u64, user_usec: u64, system_usec: u64, depth: u32) {
+  if depth >= 64 { return }
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 { return }
 
@@ -814,27 +824,48 @@ export fn cgroup_cpu_charge(cg_id: u32, usage_usec: u64, user_usec: u64, system_
 
   // Propagate to parent
   if cg.parent != 0xFFFFFFFF {
-    cgroup_cpu_charge(cg.parent, usage_usec, user_usec, system_usec)
+    cgroup_cpu_charge_locked(cg.parent, usage_usec, user_usec, system_usec, depth + 1)
   }
 }
 
-// CPU controller: check if throttled (explicit wall-clock period window, no modulo burst bypass)
-export fn cgroup_cpu_should_throttle(cg_id: u32): u32 {
-  let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if (cg.enabled_controllers & CGROUP_CPU) == 0 { return 0 }
+// CPU controller: update accounting (synchronized)
+export fn cgroup_cpu_charge(cg_id: u32, usage_usec: u64, user_usec: u64, system_usec: u64) {
+  cg_lock_acquire()
+  cgroup_cpu_charge_locked(cg_id, usage_usec, user_usec, system_usec, 0)
+  cg_lock_release()
+}
 
-  if cg.cpu.cfs_quota_us < 0 { return 0 }  // Unlimited
-  if cg.cpu.cfs_period_us == 0 { return 0 }
+// CPU controller: check if throttled (explicit wall-clock period window, synchronized)
+export fn cgroup_cpu_should_throttle(cg_id: u32): u32 {
+  cg_lock_acquire()
+  let cg: *Cgroup = get_cg(cg_id)
+  if @intFromPtr(cg) == 0 {
+    cg_lock_release()
+    return 0
+  }
+  if (cg.enabled_controllers & CGROUP_CPU) == 0 {
+    cg_lock_release()
+    return 0
+  }
+
+  if cg.cpu.cfs_quota_us < 0 {
+    cg_lock_release()
+    return 0
+  }
+  if cg.cpu.cfs_period_us == 0 {
+    cg_lock_release()
+    return 0
+  }
 
   cgroup_cpu_advance_period(cg)
 
+  var throttled: u32 = 0
   if cg.cpu.period_usage_us >= int_to_u64(cg.cpu.cfs_quota_us) {
     cg.cpu.nr_throttled = cg.cpu.nr_throttled + 1
-    return 1
+    throttled = 1
   }
-
-  return 0
+  cg_lock_release()
+  return throttled
 }
 
 // cpuset controller: set allowed CPUs
@@ -970,10 +1001,11 @@ export fn cgroup_memory_charge(cg_id: u32, bytes: u64): u32 {
     // CAS failed — another CPU charged concurrently. Retry.
   }
 
-  // Propagate to parent; roll back child charge if parent rejects.
+  // Propagate to parent; roll back ONLY this cgroup's local charge if parent rejects
+  // so we never double-uncharge ancestors that rejected the allocation.
   if cg.parent != 0xFFFFFFFF {
     if cgroup_memory_charge(cg.parent, bytes) == 0 {
-      cgroup_memory_uncharge(cg_id, bytes)
+      cgroup_memory_uncharge_local(cg_id, bytes)
       return 0
     }
   }
@@ -981,9 +1013,8 @@ export fn cgroup_memory_charge(cg_id: u32, bytes: u64): u32 {
   return 1
 }
 
-// Memory controller: uncharge memory atomically via CAS saturating subtraction
-// Prevents losing concurrent charge updates under SMP.
-export fn cgroup_memory_uncharge(cg_id: u32, bytes: u64) {
+// Non-recursive local uncharge for rollback when an ancestor charge fails
+fn cgroup_memory_uncharge_local(cg_id: u32, bytes: u64) {
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 { return }
 
@@ -995,6 +1026,15 @@ export fn cgroup_memory_uncharge(cg_id: u32, bytes: u64) {
       break
     }
   }
+}
+
+// Memory controller: uncharge memory atomically via CAS saturating subtraction
+// Prevents losing concurrent charge updates under SMP.
+export fn cgroup_memory_uncharge(cg_id: u32, bytes: u64) {
+  let cg: *Cgroup = get_cg(cg_id)
+  if @intFromPtr(cg) == 0 { return }
+
+  cgroup_memory_uncharge_local(cg_id, bytes)
 
   // Propagate to parent
   if cg.parent != 0xFFFFFFFF {
@@ -1049,8 +1089,8 @@ export fn cgroup_set_io_max(cg_id: u32, rbps: u64, wbps: u64, riops: u64, wiops:
   return 1
 }
 
-// I/O controller: charge I/O
-export fn cgroup_io_charge(cg_id: u32, read_bytes: u64, write_bytes: u64, read_ios: u64, write_ios: u64) {
+fn cgroup_io_charge_locked(cg_id: u32, read_bytes: u64, write_bytes: u64, read_ios: u64, write_ios: u64, depth: u32) {
+  if depth >= 64 { return }
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 { return }
 
@@ -1061,8 +1101,15 @@ export fn cgroup_io_charge(cg_id: u32, read_bytes: u64, write_bytes: u64, read_i
 
   // Propagate to parent
   if cg.parent != 0xFFFFFFFF {
-    cgroup_io_charge(cg.parent, read_bytes, write_bytes, read_ios, write_ios)
+    cgroup_io_charge_locked(cg.parent, read_bytes, write_bytes, read_ios, write_ios, depth + 1)
   }
+}
+
+// I/O controller: charge I/O (synchronized)
+export fn cgroup_io_charge(cg_id: u32, read_bytes: u64, write_bytes: u64, read_ios: u64, write_ios: u64) {
+  cg_lock_acquire()
+  cgroup_io_charge_locked(cg_id, read_bytes, write_bytes, read_ios, write_ios, 0)
+  cg_lock_release()
 }
 
 // PIDs controller: set limit
@@ -1117,35 +1164,52 @@ export fn cgroup_devices_set_default_allow(cg_id: u32, allow: u32): u32 {
   return 1
 }
 
-// Devices controller: check access (fail closed when a matching rule lacks required permissions)
-export fn cgroup_devices_check(cg_id: u32, dev_type: u8, major: u32, minor: u32, access: u32): u32 {
-  let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
+fn cgroup_devices_check_single(cg: *Cgroup, dev_type: u8, major: u32, minor: u32, access: u32): u32 {
   if (cg.enabled_controllers & CGROUP_DEVICES) == 0 { return 1 }
 
-  // Check against device list
   var i: u32 = 0
   while i < cg.devices.device_count and i < MAX_DEVICES {
     if cg.devices.devices[i].valid == 1 {
       var d: DeviceEntry = cg.devices.devices[i]
 
-      // Check if rule matches
       var type_match: u32 = if d.dev_type == DEV_TYPE_ALL || d.dev_type == dev_type { 1 } else { 0 }
       var major_match: u32 = if d.major == 0xFFFFFFFF || d.major == major { 1 } else { 0 }
       var minor_match: u32 = if d.minor == 0xFFFFFFFF || d.minor == minor { 1 } else { 0 }
 
       if type_match == 1 && major_match == 1 && minor_match == 1 {
         if (d.permissions & access) == access {
-          return 1  // Access allowed
+          return 1
         }
-        return 0  // Matching rule explicitly denies requested access (do not fall through)
+        return 0
       }
     }
     i = i + 1
   }
 
-  // Fall back to default policy only when no rule matched
   return cg.devices.default_allow
+}
+
+// Devices controller: check access hierarchically across cg_id and all ancestors
+// so a child cgroup can never grant access denied by an ancestor.
+export fn cgroup_devices_check(cg_id: u32, dev_type: u8, major: u32, minor: u32, access: u32): u32 {
+  cg_lock_acquire()
+  var cur: u32 = cg_id
+  var depth: u32 = 0
+  while cur != 0xFFFFFFFF and depth < 64 {
+    let cg: *Cgroup = get_cg(cur)
+    if @intFromPtr(cg) == 0 {
+      cg_lock_release()
+      return 0
+    }
+    if cgroup_devices_check_single(cg, dev_type, major, minor, access) == 0 {
+      cg_lock_release()
+      return 0
+    }
+    cur = cg.parent
+    depth = depth + 1
+  }
+  cg_lock_release()
+  return 1
 }
 
 // Freezer controller: freeze cgroup (requires CAP_SYS_ADMIN)
