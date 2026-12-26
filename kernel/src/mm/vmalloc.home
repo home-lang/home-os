@@ -5,8 +5,30 @@ import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../sync/spinlock.home" as spinlock
 import "../arch/x86_64/apic.home" as apic
+import "../arch/x86_64/smp.home" as x86_smp
+import "../arch/x86_64/interrupts.home" as interrupts
 
 const IPI_TLB_SHOOTDOWN: u32 = 0xFE
+const VMALLOC_PAGE_FLAGS: u64 = (1 << 0) | (1 << 1) | (1 << 63)  // PRESENT | WRITE | NX
+
+var tlb_shootdown_start: u64 = 0
+var tlb_shootdown_pages: u64 = 0
+var tlb_shootdown_acks: u32 = 0
+
+// IDT vector 0xFE handler: invalidates pending vmalloc VA range on remote CPUs and acknowledges
+export fn vmalloc_tlb_shootdown_isr() {
+  let start: u64 = foundation.atomic_load_u64(@intFromPtr(&tlb_shootdown_start))
+  let pages: u64 = foundation.atomic_load_u64(@intFromPtr(&tlb_shootdown_pages))
+  var i: u64 = 0
+  while i < pages {
+    foundation.invlpg(start + i * 4096)
+    i = i + 1
+  }
+  foundation.atomic_add_u32(@intFromPtr(&tlb_shootdown_acks), 1)
+  if @targetIs("x86_64") {
+    apic.apic_eoi()
+  }
+}
 
 const VMALLOC_START: u64 = 0xFFFF_8000_0000_0000
 const VMALLOC_END: u64 = 0xFFFF_C000_0000_0000
@@ -38,19 +60,47 @@ export fn vmalloc_init() {
   vmalloc_initialized = 1
   vmalloc_next = VMALLOC_START
   vmalloc_region_count = 0
+  if @targetIs("x86_64") {
+    interrupts.idt_set_gate(@as(u64, IPI_TLB_SHOOTDOWN), @intFromPtr(&vmalloc_tlb_shootdown_isr))
+  }
   foundation.serial_write_string("[Vmalloc] Initialized\n")
 }
 
 // Invalidate TLB entries for a newly mapped/unmapped vmalloc page range on
-// this CPU and broadcast a TLB shootdown IPI to remote CPUs on x86_64.
+// all CPUs with synchronous remote-CPU ACK barrier (x86_64) or IS-domain tlbi (ARM64).
 fn flush_tlb_range_all_cpus(start: u64, pages: u64) {
+  if @targetIs("aarch64") {
+    var i: u64 = 0
+    while i < pages {
+      let va_arg: u64 = (start + i * 4096) >> 12
+      unsafe { asm!("tlbi vaae1is, {}", in(reg) va_arg) }
+      i = i + 1
+    }
+    unsafe { asm!("dsb ish") }
+    unsafe { asm!("isb") }
+    return
+  }
+
   var i: u64 = 0
   while i < pages {
     foundation.invlpg(start + i * 4096)
     i = i + 1
   }
   if @targetIs("x86_64") {
-    apic.apic_broadcast_ipi(IPI_TLB_SHOOTDOWN)
+    let total_cpus: u32 = x86_smp.smp_get_cpu_count()
+    if total_cpus > 1 {
+      let expected_acks: u32 = total_cpus - 1
+      foundation.atomic_store_u64(@intFromPtr(&tlb_shootdown_start), start)
+      foundation.atomic_store_u64(@intFromPtr(&tlb_shootdown_pages), pages)
+      foundation.atomic_store_u32(@intFromPtr(&tlb_shootdown_acks), 0)
+      foundation.memory_barrier()
+      apic.apic_broadcast_ipi(IPI_TLB_SHOOTDOWN)
+      var spins: u32 = 0
+      while foundation.atomic_load_u32(@intFromPtr(&tlb_shootdown_acks)) < expected_acks and spins < 1000000 {
+        foundation.cpu_pause()
+        spins = spins + 1
+      }
+    }
   }
 }
 
@@ -61,7 +111,7 @@ export fn vmalloc(size: u64): u64 {
   var pages: u64 = (size + 4095) >> 12
   var total_bytes: u64 = pages << 12
 
-  spinlock.spinlock_acquire(&vmalloc_lock)
+  let irq_flags: u64 = spinlock.spinlock_acquire_irq(&vmalloc_lock)
 
   // Reserve a tracking slot BEFORE allocating/mapping pages so vfree() can
   // never fail to find a live region.
@@ -79,24 +129,24 @@ export fn vmalloc(size: u64): u64 {
   }
   if slot == 0xFFFFFFFF {
     if vmalloc_region_count >= VMALLOC_MAX_LIVE or vmalloc_region_count >= vmalloc_regions.len {
-      spinlock.spinlock_release(&vmalloc_lock)
+      spinlock.spinlock_release_irq(&vmalloc_lock, irq_flags)
       return 0
     }
     slot = vmalloc_region_count
   }
   if slot >= vmalloc_regions.len {
-    spinlock.spinlock_release(&vmalloc_lock)
+    spinlock.spinlock_release_irq(&vmalloc_lock, irq_flags)
     return 0
   }
 
   // Refuse requests that would push the bump pointer past the end of
   // the vmalloc virtual region.
   if vmalloc_next > VMALLOC_END {
-    spinlock.spinlock_release(&vmalloc_lock)
+    spinlock.spinlock_release_irq(&vmalloc_lock, irq_flags)
     return 0
   }
   if VMALLOC_END - vmalloc_next < total_bytes {
-    spinlock.spinlock_release(&vmalloc_lock)
+    spinlock.spinlock_release_irq(&vmalloc_lock, irq_flags)
     return 0
   }
 
@@ -105,7 +155,7 @@ export fn vmalloc(size: u64): u64 {
   var i: u64 = 0
   while i < pages {
     var paddr: u64 = memory.pmm_alloc_page()
-    if paddr == 0 or memory.vmm_map_page(vaddr + (i * 4096), paddr, 3) != 0 {
+    if paddr == 0 or memory.vmm_map_page(vaddr + (i * 4096), paddr, VMALLOC_PAGE_FLAGS) != 0 {
       if paddr != 0 { memory.pmm_free_page(paddr) }
       // Roll back pages we already mapped to avoid leaking physical frames.
       var j: u64 = 0
@@ -118,7 +168,7 @@ export fn vmalloc(size: u64): u64 {
         j = j + 1
       }
       if i > 0 { flush_tlb_range_all_cpus(vaddr, i) }
-      spinlock.spinlock_release(&vmalloc_lock)
+      spinlock.spinlock_release_irq(&vmalloc_lock, irq_flags)
       return 0
     }
     i = i + 1
@@ -137,7 +187,7 @@ export fn vmalloc(size: u64): u64 {
     vmalloc_regions[final_slot].in_use = 1
   }
 
-  spinlock.spinlock_release(&vmalloc_lock)
+  spinlock.spinlock_release_irq(&vmalloc_lock, irq_flags)
   return vaddr
 }
 
@@ -160,7 +210,7 @@ export fn vfree(addr: u64, size: u64) {
   if vmalloc_initialized == 0 { return }
   if addr == 0 { return }
 
-  spinlock.spinlock_acquire(&vmalloc_lock)
+  let irq_flags: u64 = spinlock.spinlock_acquire_irq(&vmalloc_lock)
 
   // Validate that this address was actually returned by vmalloc().
   // Silently refusing an invalid or already-freed address prevents
@@ -168,7 +218,7 @@ export fn vfree(addr: u64, size: u64) {
   var slot: u32 = find_region(addr)
   if slot == 0xFFFFFFFF or slot >= vmalloc_regions.len {
     foundation.serial_write_string("[Vmalloc] vfree() on unknown addr — ignored\n")
-    spinlock.spinlock_release(&vmalloc_lock)
+    spinlock.spinlock_release_irq(&vmalloc_lock, irq_flags)
     return
   }
 
@@ -224,5 +274,5 @@ export fn vfree(addr: u64, size: u64) {
     vmalloc_next = addr
   }
 
-  spinlock.spinlock_release(&vmalloc_lock)
+  spinlock.spinlock_release_irq(&vmalloc_lock, irq_flags)
 }

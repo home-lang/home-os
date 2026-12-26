@@ -564,7 +564,8 @@ fn map_vma_pages(as: *UserAddressSpace, vma: *VMA): bool {
     var writable: bool = (vma.flags & VMA_WRITE) != 0
     var no_exec: bool = (vma.flags & VMA_EXEC) == 0
 
-    // Switch to target address space
+    // Switch to target address space (IRQs masked across temporary CR3 switch)
+    let irq_flags: u64 = foundation.irq_save()
     var old_pml4: u64 = vmm.getCurrentAddressSpace()
     vmm.switchAddressSpace(as.pml4)
 
@@ -573,8 +574,8 @@ fn map_vma_pages(as: *UserAddressSpace, vma: *VMA): bool {
             break
         }
 
-        // Allocate physical page; on OOM roll back every page mapped so far
-        var phys: u64 = pmm.alloc_page()
+        // Allocate physical page via core PMM (initializes refcount = 1 for COW safety)
+        var phys: u64 = memory.pmm_alloc_page()
         if phys == 0 {
             foundation.serial_write_string("[USER_SPACE] ERROR: Out of physical memory\n")
             var rollback: u64 = vma.start
@@ -582,12 +583,13 @@ fn map_vma_pages(as: *UserAddressSpace, vma: *VMA): bool {
                 var rphys: u64 = vmm.getPhysicalAddr(rollback)
                 if rphys != 0 {
                     vmm.unmapPage(rollback)
-                    pmm.free_page(rphys)
+                    memory.pmm_free_page(rphys)
                     if as.resident > 0 { as.resident = as.resident - 1 }
                 }
                 rollback = rollback + PAGE_SIZE
             }
             vmm.switchAddressSpace(old_pml4)
+            foundation.irq_restore(irq_flags)
             return false
         }
 
@@ -605,11 +607,13 @@ fn map_vma_pages(as: *UserAddressSpace, vma: *VMA): bool {
 
     // Restore address space
     vmm.switchAddressSpace(old_pml4)
+    foundation.irq_restore(irq_flags)
     return true
 }
 
 fn unmap_vma_range(as: *UserAddressSpace, start: u64, end: u64) {
     var addr: u64 = start
+    let irq_flags: u64 = foundation.irq_save()
     var old_pml4: u64 = vmm.getCurrentAddressSpace()
     vmm.switchAddressSpace(as.pml4)
 
@@ -621,11 +625,8 @@ fn unmap_vma_range(as: *UserAddressSpace, start: u64, end: u64) {
         var phys: u64 = vmm.getPhysicalAddr(addr)
         if phys != 0 {
             vmm.unmapPage(addr)
-            if memory.pmm_ref_get(phys) > 1 {
-                memory.pmm_ref_dec(phys)
-            } else {
-                pmm.free_page(phys)
-            }
+            // memory.pmm_free_page atomically decrements pmm_page_ref and frees only at 0
+            memory.pmm_free_page(phys)
             stats.pages_unmapped = stats.pages_unmapped + 1
             if as.resident > 0 { as.resident = as.resident - 1 }
         }
@@ -634,12 +635,14 @@ fn unmap_vma_range(as: *UserAddressSpace, start: u64, end: u64) {
     }
 
     vmm.switchAddressSpace(old_pml4)
+    foundation.irq_restore(irq_flags)
 }
 
 fn unmap_vma_pages(as: *UserAddressSpace, vma: *VMA) {
     var addr: u64 = vma.start
 
     // Switch to target address space
+    let irq_flags: u64 = foundation.irq_save()
     var old_pml4: u64 = vmm.getCurrentAddressSpace()
     vmm.switchAddressSpace(as.pml4)
 
@@ -655,12 +658,8 @@ fn unmap_vma_pages(as: *UserAddressSpace, vma: *VMA) {
             // Unmap the page
             vmm.unmapPage(addr)
 
-            // Decrement per-page refcount; only free physical frame when last mapping drops.
-            if memory.pmm_ref_get(phys) > 1 {
-                memory.pmm_ref_dec(phys)
-            } else {
-                pmm.free_page(phys)
-            }
+            // Decrement per-page refcount; frees physical frame only when last reference drops.
+            memory.pmm_free_page(phys)
 
             stats.pages_unmapped = stats.pages_unmapped + 1
             if as.resident > 0 { as.resident = as.resident - 1 }
@@ -671,6 +670,7 @@ fn unmap_vma_pages(as: *UserAddressSpace, vma: *VMA) {
 
     // Restore address space
     vmm.switchAddressSpace(old_pml4)
+    foundation.irq_restore(irq_flags)
 }
 
 fn mark_vma_cow(as: *UserAddressSpace, vma: *VMA) {
@@ -950,14 +950,16 @@ export fn user_brk(as: *UserAddressSpace, new_brk: u64): u64 {
             heap_vma.vma_type = VMA_TYPE_HEAP
 
             add_vma_to_list(as, heap_vma)
-            map_vma_pages(as, heap_vma)
+            if !map_vma_pages(as, heap_vma) {
+                remove_vma_from_list(as, heap_vma)
+                free_vma(heap_vma)
+                return as.heap_end
+            }
         } else {
-            // Expand existing heap VMA
+            // Expand existing heap VMA (roll back completely on OOM)
             var old_end: u64 = heap_vma.end
-            heap_vma.end = aligned_brk
-
-            // Map new pages
             var addr: u64 = old_end
+            let irq_flags: u64 = foundation.irq_save()
             var old_pml4: u64 = vmm.getCurrentAddressSpace()
             vmm.switchAddressSpace(as.pml4)
 
@@ -966,20 +968,34 @@ export fn user_brk(as: *UserAddressSpace, new_brk: u64): u64 {
                     break
                 }
 
-                var phys: u64 = pmm.alloc_page()
-                if phys != 0 {
-                    // Zero the page
-                    foundation.mem_set(phys, 0, PAGE_SIZE)
-
-                    vmm.mapPageNX(addr, phys, true, true)
-                    stats.pages_mapped = stats.pages_mapped + 1
-                    as.resident = as.resident + 1
+                var phys: u64 = memory.pmm_alloc_page()
+                if phys == 0 {
+                    var rb: u64 = old_end
+                    while rb < addr {
+                        var rphys: u64 = vmm.getPhysicalAddr(rb)
+                        if rphys != 0 {
+                            vmm.unmapPage(rb)
+                            memory.pmm_free_page(rphys)
+                            if as.resident > 0 { as.resident = as.resident - 1 }
+                        }
+                        rb = rb + PAGE_SIZE
+                    }
+                    vmm.switchAddressSpace(old_pml4)
+                    foundation.irq_restore(irq_flags)
+                    return as.heap_end
                 }
+
+                foundation.mem_set(phys, 0, PAGE_SIZE)
+                vmm.mapPageNX(addr, phys, true, true)
+                stats.pages_mapped = stats.pages_mapped + 1
+                as.resident = as.resident + 1
 
                 addr = addr + PAGE_SIZE
             }
 
             vmm.switchAddressSpace(old_pml4)
+            foundation.irq_restore(irq_flags)
+            heap_vma.end = aligned_brk
         }
 
         stats.heap_expansions = stats.heap_expansions + 1
@@ -1142,12 +1158,10 @@ export fn expand_stack(as: *UserAddressSpace, fault_addr: u64): bool {
         return false
     }
 
-    // Expand VMA
+    // Expand VMA with OOM rollback so stack_bottom never advances over unmapped holes
     var old_bottom: u64 = stack_vma.start
-    stack_vma.start = new_bottom
-
-    // Map new pages
     var addr: u64 = new_bottom
+    let irq_flags: u64 = foundation.irq_save()
     var old_pml4: u64 = vmm.getCurrentAddressSpace()
     vmm.switchAddressSpace(as.pml4)
 
@@ -1156,21 +1170,35 @@ export fn expand_stack(as: *UserAddressSpace, fault_addr: u64): bool {
             break
         }
 
-        var phys: u64 = pmm.alloc_page()
-        if phys != 0 {
-            // Zero the page
-            foundation.mem_set(phys, 0, PAGE_SIZE)
-
-            vmm.mapPageNX(addr, phys, true, true)
-            stats.pages_mapped = stats.pages_mapped + 1
-            as.resident = as.resident + 1
+        var phys: u64 = memory.pmm_alloc_page()
+        if phys == 0 {
+            var rb: u64 = new_bottom
+            while rb < addr {
+                var rphys: u64 = vmm.getPhysicalAddr(rb)
+                if rphys != 0 {
+                    vmm.unmapPage(rb)
+                    memory.pmm_free_page(rphys)
+                    if as.resident > 0 { as.resident = as.resident - 1 }
+                }
+                rb = rb + PAGE_SIZE
+            }
+            vmm.switchAddressSpace(old_pml4)
+            foundation.irq_restore(irq_flags)
+            return false
         }
+
+        foundation.mem_set(phys, 0, PAGE_SIZE)
+        vmm.mapPageNX(addr, phys, true, true)
+        stats.pages_mapped = stats.pages_mapped + 1
+        as.resident = as.resident + 1
 
         addr = addr + PAGE_SIZE
     }
 
     vmm.switchAddressSpace(old_pml4)
+    foundation.irq_restore(irq_flags)
 
+    stack_vma.start = new_bottom
     as.stack_bottom = new_bottom
     as.total_vm = as.total_vm + (old_bottom - new_bottom)
     stats.stack_expansions = stats.stack_expansions + 1
@@ -1200,13 +1228,15 @@ export fn handle_cow_fault(as: *UserAddressSpace, fault_addr: u64): bool {
     // Get page-aligned address
     var page_addr: u64 = fault_addr & (~(PAGE_SIZE - 1))
 
-    // Save current address space and switch to target
+    // Save current address space and switch to target (IRQs masked)
+    let irq_flags: u64 = foundation.irq_save()
     var old_pml4: u64 = vmm.getCurrentAddressSpace()
     vmm.switchAddressSpace(as.pml4)
     var old_phys: u64 = vmm.getPhysicalAddr(page_addr)
 
     if old_phys == 0 {
         vmm.switchAddressSpace(old_pml4)
+        foundation.irq_restore(irq_flags)
         return false
     }
 
@@ -1215,32 +1245,31 @@ export fn handle_cow_fault(as: *UserAddressSpace, fault_addr: u64): bool {
     if memory.pmm_ref_get(old_phys) <= 1 {
         vmm.setPageFlags(page_addr, true, true, (vma.flags & VMA_EXEC) == 0)
         vmm.switchAddressSpace(old_pml4)
+        foundation.irq_restore(irq_flags)
         stats.cow_faults = stats.cow_faults + 1
         return true
     }
 
-    // Allocate new physical page for copy-on-write
-    var new_phys: u64 = pmm.alloc_page()
+    // Allocate new physical page via core PMM (refcount = 1)
+    var new_phys: u64 = memory.pmm_alloc_page()
     if new_phys == 0 {
         vmm.switchAddressSpace(old_pml4)
+        foundation.irq_restore(irq_flags)
         return false
     }
 
     // Copy page contents
     foundation.mem_copy(new_phys, old_phys, PAGE_SIZE)
 
-    // Remap with new physical page (now writable, preserving VMA_EXEC)
+    // Remap with new physical page (user=true, writable=true, honoring VMA_EXEC)
     vmm.unmapPage(page_addr)
-    vmm.mapPageNX(page_addr, new_phys, true, (vma.flags & VMA_EXEC) == 0)
+    vmm.mapPageWithFlags(page_addr, new_phys, true, true, (vma.flags & VMA_EXEC) == 0)
 
-    // Release reference to old physical frame so COW never leaks pages
-    if memory.pmm_ref_get(old_phys) > 1 {
-        memory.pmm_ref_dec(old_phys)
-    } else {
-        pmm.free_page(old_phys)
-    }
+    // Release reference to old physical frame (pmm_free_page decrements refcount & frees at 0)
+    memory.pmm_free_page(old_phys)
 
     vmm.switchAddressSpace(old_pml4)
+    foundation.irq_restore(irq_flags)
 
     stats.cow_faults = stats.cow_faults + 1
 

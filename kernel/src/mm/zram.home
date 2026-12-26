@@ -195,15 +195,54 @@ export fn zram_write_page(page_index: u32, data: *u8): u32 {
     return 1
   }
 
+  // Perform zero-check, LZ4 compression, and replacement allocation OUTSIDE
+  // the IRQ-disabled zram_lock to avoid IRQ latency spikes and heap lock-order hazards.
+  let zero_page: u32 = is_zero_page(data, ZRAM_PAGE_SIZE)
+  var stored_size: u32 = 0
+  var is_compressed: u32 = 0
+  var storage_addr: u64 = 0
+
+  if zero_page == 0 {
+    stored_size = ZRAM_PAGE_SIZE
+    var comp_buffer: u64 = 0
+    if zram_dev.compression_algo == ZRAM_COMP_LZ4 {
+      comp_buffer = memory.kmalloc(ZRAM_PAGE_SIZE)
+      if comp_buffer != 0 {
+        let csize: u32 = zram_compress_lz4(data, ZRAM_PAGE_SIZE, @ptrFromInt(comp_buffer), ZRAM_PAGE_SIZE)
+        if csize > 0 and csize < ZRAM_PAGE_SIZE {
+          stored_size = csize
+          is_compressed = 1
+        } else {
+          memory.kfree(comp_buffer)
+          comp_buffer = 0
+        }
+      }
+    }
+
+    storage_addr = memory.kmalloc(@as(u64, stored_size))
+    if storage_addr == 0 {
+      if comp_buffer != 0 { memory.kfree(comp_buffer) }
+      return 1
+    }
+
+    if is_compressed == 1 {
+      memory.memcpy(storage_addr, comp_buffer, @as(u64, stored_size))
+      memory.kfree(comp_buffer)
+    } else {
+      memory.memcpy(storage_addr, @intFromPtr(data), ZRAM_PAGE_SIZE)
+    }
+  }
+
+  var old_phys_to_free: u64 = 0
   spinlock.spinlock_acquire_irq(&zram_lock)
 
   // Get page table entry
   let entry: *ZramPageEntry = @ptrFromInt(@intFromPtr(zram_dev.page_table) + (@as(u64, page_index) * @sizeOf(ZramPageEntry)))
 
-  // Check for zero page (optimization) — safe to replace existing entry now
-  if is_zero_page(data, ZRAM_PAGE_SIZE) == 1 {
+  // Handle zero page
+  if zero_page == 1 {
     if (entry.flags & ZRAM_FLAG_ALLOCATED) != 0 {
-      zram_free_page_internal(entry)
+      old_phys_to_free = zram_detach_page_locked(entry)
     }
     entry.flags = ZRAM_FLAG_ALLOCATED | ZRAM_FLAG_ZERO_PAGE
     entry.physical_addr = 0
@@ -211,30 +250,11 @@ export fn zram_write_page(page_index: u32, data: *u8): u32 {
     zram_dev.pages_zero = zram_dev.pages_zero + 1
     zram_stats_writes = zram_stats_writes + 1
     spinlock.spinlock_release_irq(&zram_lock)
+    if old_phys_to_free != 0 { memory.kfree(old_phys_to_free) }
     return 0
   }
 
-  // Try LZ4 compression when configured (ZSTD/NONE store raw uncompressed pages)
-  var stored_size: u32 = ZRAM_PAGE_SIZE
-  var is_compressed: u32 = 0
-  var comp_buffer: u64 = 0
-
-  if zram_dev.compression_algo == ZRAM_COMP_LZ4 {
-    comp_buffer = memory.kmalloc(ZRAM_PAGE_SIZE)
-    if comp_buffer != 0 {
-      let csize: u32 = zram_compress_lz4(data, ZRAM_PAGE_SIZE, @ptrFromInt(comp_buffer), ZRAM_PAGE_SIZE)
-      if csize > 0 and csize < ZRAM_PAGE_SIZE {
-        stored_size = csize
-        is_compressed = 1
-      } else {
-        memory.kfree(comp_buffer)
-        comp_buffer = 0
-      }
-    }
-  }
-
-  // Account for existing slot's storage before checking capacity, so an OOM failure
-  // never destroys the previously stored swap page.
+  // Account for existing slot's storage before checking capacity
   var existing_bytes: u64 = 0
   if (entry.flags & ZRAM_FLAG_ALLOCATED) != 0 and (entry.flags & ZRAM_FLAG_ZERO_PAGE) == 0 {
     existing_bytes = @as(u64, entry.compressed_size)
@@ -247,30 +267,15 @@ export fn zram_write_page(page_index: u32, data: *u8): u32 {
 
   if @as(u64, stored_size) > zram_dev.storage_capacity or
      projected_used > zram_dev.storage_capacity - @as(u64, stored_size) {
-    if comp_buffer != 0 { memory.kfree(comp_buffer) }
+    spinlock.spinlock_release_irq(&zram_lock)
+    memory.kfree(storage_addr)
     foundation.serial_write_string("[ZRAM] Out of storage space\n")
-    spinlock.spinlock_release_irq(&zram_lock)
     return 1
   }
 
-  // Allocate replacement per-page buffer BEFORE freeing the old backing buffer.
-  let storage_addr: u64 = memory.kmalloc(@as(u64, stored_size))
-  if storage_addr == 0 {
-    if comp_buffer != 0 { memory.kfree(comp_buffer) }
-    spinlock.spinlock_release_irq(&zram_lock)
-    return 1
-  }
-
-  if is_compressed == 1 {
-    memory.memcpy(storage_addr, comp_buffer, @as(u64, stored_size))
-    memory.kfree(comp_buffer)
-  } else {
-    memory.memcpy(storage_addr, @intFromPtr(data), ZRAM_PAGE_SIZE)
-  }
-
-  // Commit: now safely release the old backing buffer and install the new one.
+  // Commit: detach old backing buffer and install new one
   if (entry.flags & ZRAM_FLAG_ALLOCATED) != 0 {
-    zram_free_page_internal(entry)
+    old_phys_to_free = zram_detach_page_locked(entry)
   }
 
   if is_compressed == 1 {
@@ -289,6 +294,7 @@ export fn zram_write_page(page_index: u32, data: *u8): u32 {
   zram_stats_uncompressed_bytes = zram_stats_uncompressed_bytes + ZRAM_PAGE_SIZE
 
   spinlock.spinlock_release_irq(&zram_lock)
+  if old_phys_to_free != 0 { memory.kfree(old_phys_to_free) }
   return 0
 }
 
@@ -346,18 +352,28 @@ export fn zram_read_page(page_index: u32, data: *u8): u32 {
   return 0
 }
 
-// Free a ZRAM page internally (caller holds zram_lock)
-fn zram_free_page_internal(entry: *ZramPageEntry) {
+// Detach a ZRAM page entry under zram_lock and return backing buffer address to free outside lock
+fn zram_detach_page_locked(entry: *ZramPageEntry): u64 {
+  var old_addr: u64 = 0
   if (entry.flags & ZRAM_FLAG_ZERO_PAGE) != 0 {
     if zram_dev.pages_zero > 0 { zram_dev.pages_zero = zram_dev.pages_zero - 1 }
   } else {
-    if entry.physical_addr != 0 {
-      memory.kfree(entry.physical_addr)
-    }
-    if zram_dev.storage_used >= @as(u64, entry.compressed_size) {
-      zram_dev.storage_used = zram_dev.storage_used - @as(u64, entry.compressed_size)
+    old_addr = entry.physical_addr
+    let csz: u64 = @as(u64, entry.compressed_size)
+    if zram_dev.storage_used >= csz {
+      zram_dev.storage_used = zram_dev.storage_used - csz
     } else {
       zram_dev.storage_used = 0
+    }
+    if zram_stats_compressed_bytes >= csz {
+      zram_stats_compressed_bytes = zram_stats_compressed_bytes - csz
+    } else {
+      zram_stats_compressed_bytes = 0
+    }
+    if zram_stats_uncompressed_bytes >= ZRAM_PAGE_SIZE {
+      zram_stats_uncompressed_bytes = zram_stats_uncompressed_bytes - ZRAM_PAGE_SIZE
+    } else {
+      zram_stats_uncompressed_bytes = 0
     }
     if zram_dev.pages_stored > 0 { zram_dev.pages_stored = zram_dev.pages_stored - 1 }
   }
@@ -365,6 +381,15 @@ fn zram_free_page_internal(entry: *ZramPageEntry) {
   entry.flags = 0
   entry.physical_addr = 0
   entry.compressed_size = 0
+  return old_addr
+}
+
+// Free a ZRAM page internally (caller holds zram_lock)
+fn zram_free_page_internal(entry: *ZramPageEntry) {
+  let old_addr: u64 = zram_detach_page_locked(entry)
+  if old_addr != 0 {
+    memory.kfree(old_addr)
+  }
 }
 
 // Free a ZRAM page
@@ -381,8 +406,9 @@ export fn zram_free_page(page_index: u32): u32 {
     return 1  // Already free
   }
 
-  zram_free_page_internal(entry)
+  let old_addr: u64 = zram_detach_page_locked(entry)
   spinlock.spinlock_release_irq(&zram_lock)
+  if old_addr != 0 { memory.kfree(old_addr) }
   return 0
 }
 
@@ -430,12 +456,22 @@ export fn zram_get_stats() {
 
 // Get current usage
 export fn zram_get_usage(): u64 {
-  return zram_dev.storage_used
+  spinlock.spinlock_acquire_irq(&zram_lock)
+  let used: u64 = zram_dev.storage_used
+  spinlock.spinlock_release_irq(&zram_lock)
+  return used
 }
 
-// Get free space
+// Get free space (under lock with saturation)
 export fn zram_get_free(): u64 {
-  return zram_dev.storage_capacity - zram_dev.storage_used
+  spinlock.spinlock_acquire_irq(&zram_lock)
+  let free_bytes: u64 = if zram_dev.storage_capacity >= zram_dev.storage_used {
+    zram_dev.storage_capacity - zram_dev.storage_used
+  } else {
+    0
+  }
+  spinlock.spinlock_release_irq(&zram_lock)
+  return free_bytes
 }
 
 // Get compression ratio (percentage)
