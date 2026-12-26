@@ -316,6 +316,8 @@ enter_usermode:
     push %r13
     push %r14
     push %r15
+    pushfq
+    cli
     /* Out of the argument registers first, before anything below uses one as
      * scratch. The context save that follows needs %rax and %rcx, and %rcx is
      * carrying argv: saving the context before this move handed every program
@@ -474,6 +476,8 @@ enter_usermode_resume:
     push %r13
     push %r14
     push %r15
+    pushfq
+    cli
 
     mov saved_depth(%rip), %rax
     cmp $KERNEL_CONTEXT_MAX, %rax
@@ -497,6 +501,14 @@ enter_usermode_resume:
     mov %ax, %es
     mov %ax, %fs
     mov %ax, %gs
+
+    /* Scrub kernel callee-saved registers not present in the syscall frame so
+     * ring-3 cannot observe kernel pointers across enter_usermode_resume. */
+    xor %rbx, %rbx
+    xor %r12, %r12
+    xor %r13, %r13
+    xor %r14, %r14
+    xor %r15, %r15
 
     /* The frame's lowest slot is the %rax pushed last by syscall_entry, so
      * that comes off first. The order below is the push order reversed, and
@@ -530,10 +542,12 @@ enter_usermode_resume:
 enter_usermode_too_deep:
     /* Nested too far. Halting is the honest answer: the alternative is to
      * overwrite a saved context and return somewhere that no longer exists. */
+    cli
     hlt
     jmp enter_usermode_too_deep
 
 return_to_kernel_underflow:
+    cli
     hlt
     jmp return_to_kernel_underflow
 
@@ -554,14 +568,14 @@ return_to_kernel:
     mov %rax, saved_depth(%rip)
     lea saved_kernel_rsp(%rip), %rcx
     mov (%rcx,%rax,8), %rsp
+    /* Restore caller RFLAGS (including original IF) and callee-saved regs */
+    popfq
     pop %r15
     pop %r14
     pop %r13
     pop %r12
     pop %rbp
     pop %rbx
-    /* Re-enable interrupts only after kernel stack & saved_depth are consistent */
-    sti
     ret
 
 .section .bss

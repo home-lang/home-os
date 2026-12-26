@@ -43,6 +43,7 @@
 .set SAVE_KERNEL_GS_BASE, S3_SAVE + 176
 .set SAVE_CR0, S3_SAVE + 184
 .set SAVE_BOOT_CR3, S3_SAVE + 192
+.set SAVE_RFLAGS, S3_SAVE + 200
 
 .section .text
 .code64
@@ -68,6 +69,17 @@ asm_s3_suspend:
     pushq %r13
     pushq %r14
     pushq %r15
+
+    /* Capture argument registers BEFORE any scratch uses %ecx/%edx below. */
+    movq %rdi, %r10          /* pm1a port  */
+    movq %rsi, %r11          /* pm1a value */
+    movq %rdx, %r8           /* pm1b port  */
+    movq %rcx, %r9           /* pm1b value */
+
+    /* Save caller RFLAGS so interrupt state is restored across S3. */
+    pushfq
+    popq %rax
+    movq %rax, SAVE_RFLAGS
 
     /* The state the trampoline restores. */
     movq %cr0, %rax
@@ -104,11 +116,6 @@ asm_s3_suspend:
     movq %rax, SAVE_TR
 
     /* Save EFER (including NXE/SCE) and SYSCALL/GS MSRs. */
-    movq %rdi, %r10          /* pm1a port  */
-    movq %rsi, %r11          /* pm1a value */
-    movq %rdx, %r8           /* pm1b port  */
-    movq %rcx, %r9           /* pm1b value */
-
     movl $0xC0000080, %ecx   /* IA32_EFER */
     rdmsr
     movl %eax, SAVE_EFER
@@ -164,12 +171,11 @@ asm_s3_suspend:
     outw %ax, %dx
 
 .Ls3_wait:
-    /* The transition is not instantaneous. Halting is what a suspending
-     * machine should be doing; the counter bounds how long "not suspending"
-     * takes to become an answer. */
+    /* The transition is not instantaneous. Use a bounded pause loop rather
+     * than hlt so a firmware that ignores PM1a with IF=0 cannot hang forever. */
     movq $0x2000000, %rcx
 .Ls3_spin:
-    hlt
+    pause
     decq %rcx
     jnz .Ls3_spin
 
@@ -242,6 +248,10 @@ asm_s3_suspend:
     movl SAVE_KERNEL_GS_BASE, %eax
     movl SAVE_KERNEL_GS_BASE + 4, %edx
     wrmsr
+
+    movq SAVE_RFLAGS, %rax
+    pushq %rax
+    popfq
 
     movq $1, %rax
 
@@ -327,6 +337,11 @@ s3_trampoline_start:
     movw %ax, %fs
     movw %ax, %gs
     movw %ax, %ss
+
+    /* Restore CR4 BEFORE loading full 64-bit CR3 so CR4.PCIDE is active if
+     * SAVE_CR3 carries a non-zero PCID, preventing a #GP fault. */
+    movq SAVE_CR4, %rax
+    movq %rax, %cr4
 
     /* Reload the full 64-bit CR3 (handles PML4 >= 4 GiB and full PCID bits). */
     movq SAVE_CR3, %rax

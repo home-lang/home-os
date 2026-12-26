@@ -240,6 +240,7 @@ get_memory_map:
     push %ebx
     push %ecx
     push %edx
+    push %bp
 
     xor %ax, %ax
     mov %ax, %es
@@ -274,6 +275,7 @@ get_memory_map:
     movl $0, (E820_BUFFER)
     mov %bp, (E820_BUFFER)
 
+    pop %bp
     pop %edx
     pop %ecx
     pop %ebx
@@ -392,6 +394,12 @@ protected_mode_entry:
     cpuid
     test $(1 << 29), %edx   /* LM bit */
     jz no_long_mode_32
+    /* Record NX capability (bit 20) in %esi before enabling EFER */
+    xor %esi, %esi
+    test $(1 << 20), %edx   /* NX bit */
+    jz .no_nx_bit_32
+    mov $(1 << 11), %esi    /* EFER.NXE */
+.no_nx_bit_32:
 
     /* Set up page tables for long mode */
     call setup_page_tables
@@ -405,10 +413,11 @@ protected_mode_entry:
     or $(1 << 5), %eax      /* PAE bit */
     mov %eax, %cr4
 
-    /* Enable long mode in EFER MSR */
+    /* Enable long mode (and NXE when CPU supports it) in EFER MSR */
     mov $0xC0000080, %ecx   /* EFER MSR */
     rdmsr
-    or $(1 << 8), %eax      /* LM bit */
+    or $(1 << 8), %eax      /* LME bit */
+    or %esi, %eax           /* NXE bit when supported */
     wrmsr
 
     /* Enable paging (enters long mode) */
@@ -479,21 +488,23 @@ long_mode_entry:
     mov %ax, %gs
     mov %ax, %ss
 
-    /* Set up 64-bit stack */
+    /* Set up 64-bit stack (16-byte aligned before call; call pushes 8 bytes
+     * so entry sees SysV ABI RSP % 16 == 8) */
     mov $0x7C00, %rsp
 
     /* Print 'L' to show we're in long mode */
     movl $0x0F4C0F4C, 0xB8004   /* 'LL' after 'PP' */
 
     /* Prepare arguments for kernel_main */
-    /* RDI = magic number (custom for legacy boot) */
+    /* RDI = magic number (aligned with bootloader.home BOOT_MAGIC) */
     /* RSI = pointer to boot info structure */
-    mov $0x48424F4F, %edi       /* 'HBOO' - Home Boot magic */
+    mov $0xB007CAFE, %edi       /* HomeOS BootInfo magic */
     mov $boot_info, %rsi
 
-    /* Jump to kernel */
+    /* Call kernel entry so SysV ABI stack alignment (RSP % 16 == 8) holds */
     mov $KERNEL_LOAD_ADDR, %rax
-    jmp *%rax
+    call *%rax
+    jmp .halt64
 
 /* 64-bit halt loop */
 .halt64:

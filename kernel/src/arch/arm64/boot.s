@@ -22,12 +22,17 @@
 .global _start
 
 _start:
-    /* Park every core but the first. On the Pi the firmware releases the
-       secondaries into this same entry point, and without this they would all
-       race through the same stack and BSS zeroing. SMP bring-up
-       (home-lang/home-os#64) replaces the parking loop with a spin table. */
+    /* Park every core but the first. On the Pi 5 (BCM2712 Cortex-A76),
+       MPIDR_EL1.MT (bit 24) is 1 so Aff0 is 0 on all 4 cores and the core
+       index lives in Aff1 (bits [15:8]); check MT before extracting CPU ID. */
     mrs     x4, mpidr_el1
+    tst     x4, #(1 << 24)
+    b.eq    1f
+    ubfx    x4, x4, #8, #8
+    b       2f
+1:
     and     x4, x4, #0xff
+2:
     cbnz    x4, park_secondary
 
     /* Mask every interrupt: there are no vectors installed yet, so anything
@@ -153,9 +158,15 @@ secondary_at_el1:
     msr     cpacr_el1, x4
     isb
 
-    /* Select 16 KB stack slot for cpu_id = MPIDR_EL1 & 0xFF (bounds-checked < 4) */
+    /* Select 16 KB stack slot for cpu_id (Aff1 when MPIDR_EL1.MT=1, else Aff0) */
     mrs     x4, mpidr_el1
+    tst     x4, #(1 << 24)
+    b.eq    3f
+    ubfx    x4, x4, #8, #8
+    b       4f
+3:
     and     x4, x4, #0xff
+4:
     cmp     x4, #4
     b.hs    halt_forever
 

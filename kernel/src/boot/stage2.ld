@@ -28,18 +28,20 @@ SECTIONS
         *(.data.*)
     }
 
-    /* BSS section for page tables - must be page aligned */
-    . = ALIGN(4096);
-    .bss : {
+    __stage2_loaded_end = .;
+
+    /* Ensure the disk-loaded Stage 2 binary does not exceed 16KB (32 sectors) */
+    ASSERT(__stage2_loaded_end <= 0x7E00 + 0x4000, "Stage 2 bootloader exceeds 16KB!")
+
+    /* BSS section for page tables - page aligned at 0x10000 (NOLOAD, outside 16KB image) */
+    . = 0x10000;
+    .bss (NOLOAD) : ALIGN(4096) {
         __bss_start = .;
         *(.bss)
         *(.bss.*)
         *(COMMON)
         __bss_end = .;
     }
-
-    /* Ensure we don't exceed 16KB */
-    ASSERT(. <= 0x7E00 + 0x4000, "Stage 2 bootloader exceeds 16KB!")
 
     /DISCARD/ : {
         *(.eh_frame)

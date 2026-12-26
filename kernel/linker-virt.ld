@@ -13,6 +13,13 @@
 
 ENTRY(_start)
 
+PHDRS
+{
+    text PT_LOAD FLAGS(5);   /* Read + Execute (.text.boot, .text, .vectors) */
+    rodata PT_LOAD FLAGS(4); /* Read only (.rodata — W^X separation) */
+    data PT_LOAD FLAGS(6);   /* Read + Write (.data, .bss, .stack) */
+}
+
 SECTIONS
 {
     . = 0x40080000;
@@ -25,17 +32,22 @@ SECTIONS
         KEEP(*(.text.boot))
         *(.text)
         *(.text.*)
-    }
+    } :text
+
+    /* Exception vectors (executable, 2KB aligned for VBAR_EL1) */
+    .vectors ALIGN(2048) : {
+        *(.vectors)
+    } :text
 
     .rodata ALIGN(4K) : {
         *(.rodata)
         *(.rodata.*)
-    }
+    } :rodata
 
     .data ALIGN(4K) : {
         *(.data)
         *(.data.*)
-    }
+    } :data
 
     /* boot.s zeroes everything between these two symbols, so they must
        bracket .bss exactly. The zeroing loop stores a word at a time, so 8
@@ -51,7 +63,7 @@ SECTIONS
         *(.bss)
         *(.bss.*)
         *(COMMON)
-    }
+    } :data
     . = ALIGN(8);
     __bss_end = .;
 

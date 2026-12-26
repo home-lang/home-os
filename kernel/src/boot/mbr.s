@@ -99,12 +99,27 @@ load_stage2_lba:
     jc disk_error
     ret
 
-/* Load Stage 2 using CHS (legacy read) */
+/* Load Stage 2 using CHS (legacy read with proper LBA->CHS geometry conversion) */
 load_stage2_chs:
-    /* Read sectors one at a time for compatibility */
-    mov $STAGE2_SECTORS, %cx    /* Sectors to read */
-    mov $STAGE2_SECTOR, %al     /* Starting sector (1-indexed for CHS) */
-    add $1, %al                 /* CHS sectors start at 1 */
+    /* Query drive geometry via BIOS int 13h AH=08h (fallback: 18 SPT, 2 heads) */
+    mov $18, %si                /* Default sectors per track */
+    mov $2, %di                 /* Default head count */
+    push %es
+    mov $0x08, %ah
+    mov boot_drive, %dl
+    int $0x13
+    pop %es
+    jc .chs_geom_done
+    and $0x3F, %cx              /* CL[5:0] = sectors per track */
+    test %cx, %cx
+    jz .chs_geom_done
+    mov %cx, %si                /* SI = sectors per track */
+    movzx %dh, %di
+    inc %di                     /* DI = number of heads (DH + 1) */
+.chs_geom_done:
+
+    mov $STAGE2_SECTORS, %cx    /* Remaining sectors to read */
+    mov $STAGE2_SECTOR, %ax     /* Current LBA */
     mov $STAGE2_LOAD_ADDR, %bx  /* Destination buffer */
 
 .read_loop:
@@ -112,14 +127,21 @@ load_stage2_chs:
     push %ax
     push %bx
 
-    /* Convert LBA to CHS (simplified for first track) */
-    /* Sector = LBA + 1 (for CHS) */
-    /* Head = 0, Cylinder = 0 for sectors < 63 */
-    mov %al, %cl            /* Sector number (1-63) */
-    xor %ch, %ch            /* Cylinder 0 */
-    xor %dh, %dh            /* Head 0 */
+    /* LBA -> CHS:
+     *   temp = LBA / SPT,  S = (LBA % SPT) + 1
+     *   C = temp / Heads,  H = temp % Heads */
+    xor %dx, %dx
+    div %si                     /* AX = temp, DX = LBA % SPT */
+    inc %dx                     /* DX = sector (1-based) */
+    mov %dl, %cl                /* CL[5:0] = sector */
+    xor %dx, %dx
+    div %di                     /* AX = cylinder, DX = head */
+    mov %al, %ch                /* CH = low 8 bits of cylinder */
+    shl $6, %ah
+    or %ah, %cl                 /* CL[7:6] = high 2 bits of cylinder */
+    mov %dl, %dh                /* DH = head */
     mov boot_drive, %dl
-    mov $0x0201, %ax        /* Read 1 sector */
+    mov $0x0201, %ax            /* AH=02 read, AL=1 sector */
     int $0x13
     jc disk_error
 
@@ -127,8 +149,8 @@ load_stage2_chs:
     pop %ax
     pop %cx
 
-    /* Advance to next sector */
-    inc %al
+    /* Advance to next LBA and buffer offset */
+    inc %ax
     add $512, %bx
     loop .read_loop
 
