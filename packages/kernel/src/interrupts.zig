@@ -107,7 +107,7 @@ pub fn loadIdt(pointer: *const IdtPointer) void {
     asm volatile ("lidt (%[ptr])"
         :
         : [ptr] "r" (pointer),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
@@ -117,7 +117,7 @@ pub fn storeIdt() IdtPointer {
     asm volatile ("sidt (%[ptr])"
         :
         : [ptr] "r" (&pointer),
-        : "memory"
+        : .{ .memory = true }
     );
     return pointer;
 }
@@ -261,9 +261,14 @@ pub const PageFaultError = packed struct(u64) {
 // Interrupt Handler Types
 // ============================================================================
 
-pub const ExceptionHandler = *const fn (*InterruptFrame) callconv(.Interrupt) void;
-pub const ExceptionHandlerWithError = *const fn (*InterruptFrameWithError) callconv(.Interrupt) void;
-pub const IrqHandler = *const fn (*InterruptFrame) callconv(.Interrupt) void;
+const interrupt_cc = if (@import("builtin").cpu.arch == .x86_64)
+    @import("std").builtin.CallingConvention.x86_64_interrupt
+else
+    @import("std").builtin.CallingConvention.c;
+
+pub const ExceptionHandler = *const fn (*InterruptFrame) callconv(interrupt_cc) void;
+pub const ExceptionHandlerWithError = *const fn (*InterruptFrameWithError) callconv(interrupt_cc) void;
+pub const IrqHandler = *const fn (*InterruptFrame) callconv(interrupt_cc) void;
 
 // ============================================================================
 // IDT Manager
@@ -275,18 +280,18 @@ pub const Idt = struct {
     entries: [NUM_ENTRIES]IdtEntry,
     pointer: IdtPointer,
 
-    /// Initialize IDT with all entries set to default handler
+    /// Initialize IDT with all entries set to appropriate default handlers
     pub fn init() Idt {
         var idt = Idt{
             .entries = @as([NUM_ENTRIES]IdtEntry, @splat(Basics.mem.zeroes(IdtEntry))),
             .pointer = undefined,
         };
 
-        // Set default handler for all entries
+        // Install error-code-aware default handler on exceptions that push an error code
         for (&idt.entries, 0..) |*entry, i| {
-            const handler_addr = @intFromPtr(&defaultHandler);
+            const has_err = i < 32 and @as(Exception, @enumFromInt(@as(u8, @intCast(i)))).hasErrorCode();
+            const handler_addr = if (has_err) @intFromPtr(&defaultErrorHandler) else @intFromPtr(&defaultHandler);
             entry.* = IdtEntry.interrupt(handler_addr, 0x08, 0, 0);
-            _ = i;
         }
 
         idt.pointer = IdtPointer.init(&idt.entries);
@@ -307,13 +312,9 @@ pub const Idt = struct {
         self.entries[vector] = IdtEntry.interrupt(handler_addr, 0x08, 0, 0);
     }
 
-    /// Set IRQ handler
+    /// Set IRQ handler (runtime bounds check for IRQ 0-15)
     pub fn setIrq(self: *Idt, irq: u8, handler: IrqHandler) void {
-        comptime {
-            if (irq >= 16) {
-                @compileError("IRQ must be 0-15");
-            }
-        }
+        if (irq >= 16) return;
         const vector = 32 + irq; // IRQs start at vector 32
         const handler_addr = @intFromPtr(handler);
         self.entries[vector] = IdtEntry.interrupt(handler_addr, 0x08, 0, 0);
@@ -336,9 +337,14 @@ pub const Idt = struct {
 // Default Handlers
 // ============================================================================
 
-fn defaultHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+fn defaultHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     _ = frame;
     // Default handler - just return
+}
+
+fn defaultErrorHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
+    _ = frame_with_error;
+    // Error-code-aware default handler so CPU-pushed error code is popped before iretq
 }
 
 // ============================================================================
@@ -346,62 +352,53 @@ fn defaultHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
 // ============================================================================
 
 /// Divide by zero handler
-pub fn divideByZeroHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn divideByZeroHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Divide by Zero at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
     @panic("Divide by zero");
 }
 
 /// Debug exception handler
-pub fn debugHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn debugHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Debug at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
 }
 
 /// Breakpoint handler
-pub fn breakpointHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn breakpointHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Breakpoint at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
 }
 
 /// Invalid opcode handler
-pub fn invalidOpcodeHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn invalidOpcodeHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Invalid Opcode at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
     @panic("Invalid opcode");
 }
 
 /// Double fault handler
-pub fn doubleFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(.Interrupt) void {
+pub fn doubleFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Double Fault (error code: 0x{x})\n", .{frame_with_error.error_code});
     Basics.debug.print("{}\n", .{frame_with_error.frame});
     @panic("Double fault");
 }
 
 /// General protection fault handler
-pub fn generalProtectionFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(.Interrupt) void {
+pub fn generalProtectionFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: General Protection Fault (error code: 0x{x})\n", .{frame_with_error.error_code});
     Basics.debug.print("{}\n", .{frame_with_error.frame});
     @panic("General protection fault");
 }
 
 /// Page fault handler
-pub fn pageFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(.Interrupt) void {
+pub fn pageFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     const error_code: PageFaultError = @bitCast(frame_with_error.error_code);
     const faulting_address = assembly.readCr2();
 
-    // Check if this might be a COW fault
-    if (error_code.protection_violation and error_code.write) {
+    // Check if this might be a COW fault (present == 1 means protection violation)
+    if (error_code.present and error_code.write) {
         // This could be a COW page fault
-        // In a full implementation, we'd get the current process's COW handler here
-        // For now, we'll just document what should happen:
-
-        // var cow_handler = getCurrentProcess().cow_handler;
-        // if (cow_handler.handleFault(faulting_address, true)) {
-        //     return; // COW fault handled, resume execution
-        // }
-
-        // If COW handler returns false, it's a real protection fault
     }
 
     Basics.debug.print("EXCEPTION: Page Fault at address 0x{x}\n", .{faulting_address});
@@ -411,70 +408,70 @@ pub fn pageFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(.In
 }
 
 /// Stack segment fault handler
-pub fn stackSegmentFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(.Interrupt) void {
+pub fn stackSegmentFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Stack Segment Fault (error code: 0x{x})\n", .{frame_with_error.error_code});
     Basics.debug.print("{}\n", .{frame_with_error.frame});
     @panic("Stack segment fault");
 }
 
 /// Overflow handler
-pub fn overflowHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn overflowHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Overflow at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
     @panic("Overflow");
 }
 
 /// Bound range exceeded handler
-pub fn boundRangeExceededHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn boundRangeExceededHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Bound Range Exceeded at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
     @panic("Bound range exceeded");
 }
 
 /// Device not available handler (FPU/SSE)
-pub fn deviceNotAvailableHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn deviceNotAvailableHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Device Not Available at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
     @panic("Device not available");
 }
 
 /// Invalid TSS handler
-pub fn invalidTssHandler(frame_with_error: *InterruptFrameWithError) callconv(.Interrupt) void {
+pub fn invalidTssHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Invalid TSS (error code: 0x{x})\n", .{frame_with_error.error_code});
     Basics.debug.print("{}\n", .{frame_with_error.frame});
     @panic("Invalid TSS");
 }
 
 /// Segment not present handler
-pub fn segmentNotPresentHandler(frame_with_error: *InterruptFrameWithError) callconv(.Interrupt) void {
+pub fn segmentNotPresentHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Segment Not Present (error code: 0x{x})\n", .{frame_with_error.error_code});
     Basics.debug.print("{}\n", .{frame_with_error.frame});
     @panic("Segment not present");
 }
 
 /// x87 Floating-Point Exception handler
-pub fn x87FloatingPointHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn x87FloatingPointHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: x87 Floating-Point Exception at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
     @panic("x87 floating-point exception");
 }
 
 /// Alignment Check handler
-pub fn alignmentCheckHandler(frame_with_error: *InterruptFrameWithError) callconv(.Interrupt) void {
+pub fn alignmentCheckHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Alignment Check (error code: 0x{x})\n", .{frame_with_error.error_code});
     Basics.debug.print("{}\n", .{frame_with_error.frame});
     @panic("Alignment check");
 }
 
 /// Machine Check handler
-pub fn machineCheckHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn machineCheckHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Machine Check at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
     @panic("Machine check");
 }
 
 /// SIMD Floating-Point Exception handler
-pub fn simdFloatingPointHandler(frame: *InterruptFrame) callconv(.Interrupt) void {
+pub fn simdFloatingPointHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: SIMD Floating-Point Exception at 0x{x}\n", .{frame.instruction_pointer});
     Basics.debug.print("{}\n", .{frame});
     @panic("SIMD floating-point exception");
@@ -485,9 +482,17 @@ pub fn simdFloatingPointHandler(frame: *InterruptFrame) callconv(.Interrupt) voi
 // ============================================================================
 
 const atomic = Basics.atomic;
+const MAX_NESTING_CPUS: usize = 256;
 
-/// Per-CPU interrupt nesting counter (prevents recursive interrupt overflow)
-threadlocal var interrupt_nesting_count: u32 = 0;
+/// Per-CPU atomic interrupt nesting counters (avoids TLS dependency in freestanding kernel)
+var interrupt_nesting_counts: [MAX_NESTING_CPUS]atomic.Value(u32) =
+    @as([MAX_NESTING_CPUS]atomic.Value(u32), @splat(atomic.Value(u32).init(0)));
+
+fn currentNestingSlot() usize {
+    const apic = @import("apic.zig");
+    const cpu_id = apic.getCpuId();
+    return if (cpu_id < MAX_NESTING_CPUS) cpu_id else 0;
+}
 
 /// Maximum allowed interrupt nesting depth
 const MAX_INTERRUPT_NESTING: u32 = 16;
@@ -498,25 +503,28 @@ const STACK_RED_ZONE_SIZE: usize = 4096;
 /// Interrupt Nesting Guard
 pub const InterruptNestingGuard = struct {
     entered: bool,
+    cpu_slot: usize,
 
     /// Enter interrupt context with nesting check
     pub fn enter() !InterruptNestingGuard {
-        interrupt_nesting_count += 1;
+        const slot = currentNestingSlot();
+        const depth = interrupt_nesting_counts[slot].fetchAdd(1, .acq_rel) + 1;
 
-        if (interrupt_nesting_count > MAX_INTERRUPT_NESTING) {
+        if (depth > MAX_INTERRUPT_NESTING) {
             Basics.debug.print("FATAL: Interrupt nesting depth exceeded ({} > {})\n",
-                .{interrupt_nesting_count, MAX_INTERRUPT_NESTING});
+                .{ depth, MAX_INTERRUPT_NESTING });
             @panic("Interrupt nesting overflow");
         }
 
-        return .{ .entered = true };
+        return .{ .entered = true, .cpu_slot = slot };
     }
 
     /// Exit interrupt context
     pub fn exit(self: *InterruptNestingGuard) void {
         if (self.entered) {
-            if (interrupt_nesting_count > 0) {
-                interrupt_nesting_count -= 1;
+            const cur = interrupt_nesting_counts[self.cpu_slot].load(.acquire);
+            if (cur > 0) {
+                _ = interrupt_nesting_counts[self.cpu_slot].fetchSub(1, .acq_rel);
             }
             self.entered = false;
         }
@@ -524,7 +532,7 @@ pub const InterruptNestingGuard = struct {
 
     /// Get current nesting depth
     pub fn getNestingDepth() u32 {
-        return interrupt_nesting_count;
+        return interrupt_nesting_counts[currentNestingSlot()].load(.acquire);
     }
 };
 
@@ -693,14 +701,17 @@ pub const InterruptManager = struct {
 
     /// Register IRQ handler
     pub fn registerIrq(self: *InterruptManager, irq: u8, handler: IrqHandler) void {
+        if (irq >= 16) return;
         self.idt.setIrq(irq, handler);
         self.handlers[32 + irq] = handler;
         PIC.clearMask(irq);
     }
 
-    /// Unregister IRQ handler
+    /// Unregister IRQ handler and restore default IDT entry
     pub fn unregisterIrq(self: *InterruptManager, irq: u8) void {
+        if (irq >= 16) return;
         PIC.setMask(irq);
+        self.idt.setIrq(irq, defaultHandler);
         self.handlers[32 + irq] = null;
     }
 

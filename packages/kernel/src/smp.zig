@@ -15,8 +15,10 @@ const assembly = @import("asm.zig");
 // ============================================================================
 
 pub const PerCpuData = struct {
-    /// CPU ID (from Local APIC)
+    /// Logical CPU ID
     cpu_id: u32,
+    /// Hardware Local APIC ID
+    apic_id: u32,
     /// Processor ID (ACPI)
     processor_id: u8,
     /// Is this CPU online?
@@ -32,13 +34,14 @@ pub const PerCpuData = struct {
     /// CPU-local allocator
     allocator: Basics.Allocator,
 
-    pub fn init(cpu_id: u32, processor_id: u8, is_bsp: bool, allocator: Basics.Allocator) !PerCpuData {
+    pub fn init(cpu_id: u32, apic_id: u32, processor_id: u8, is_bsp: bool, allocator: Basics.Allocator) !PerCpuData {
         // Allocate kernel stack (16KB)
         const kernel_stack = try allocator.alloc(u8, 16384);
         errdefer allocator.free(kernel_stack);
 
         return PerCpuData{
             .cpu_id = cpu_id,
+            .apic_id = apic_id,
             .processor_id = processor_id,
             .online = atomic.AtomicBool.init(false),
             .is_bsp = is_bsp,
@@ -73,7 +76,7 @@ pub const PerCpuData = struct {
 pub const CpuInfo = struct {
     cpu_id: u32,
     processor_id: u8,
-    apic_id: u8,
+    apic_id: u32,
     enabled: bool,
     is_bsp: bool,
 };
@@ -120,38 +123,45 @@ pub const SmpContext = struct {
         const local_apic = apic.getLocalApic() orelse return error.NoApic;
         const bsp_apic_id = local_apic.getCpuId();
 
-        // Parse MADT entries
-        var offset: u32 = 0;
+        // Parse MADT entries with strict bounds and non-zero length checks
+        var offset: usize = 0;
         const entries = madt.getEntries();
-        const total_size = madt.getEntriesSize();
+        const total_size: usize = madt.getEntriesSize();
+        const hdr_size = @sizeOf(acpi.MadtEntryHeader);
 
-        while (offset < total_size) {
-            const header: *const acpi.MadtEntryHeader = @ptrCast(entries + offset);
+        while (offset + hdr_size <= total_size) {
+            const header: *align(1) const acpi.MadtEntryHeader = @ptrCast(entries + offset);
+            if (header.length < hdr_size or offset + header.length > total_size) {
+                break;
+            }
 
             if (header.entry_type == @intFromEnum(acpi.MadtEntryType.LocalApic)) {
-                const local_apic_entry: *const acpi.MadtLocalApic = @ptrCast(header);
+                if (header.length >= @sizeOf(acpi.MadtLocalApic)) {
+                    const local_apic_entry: *align(1) const acpi.MadtLocalApic = @ptrCast(header);
 
-                if (local_apic_entry.isEnabled()) {
-                    try cpu_list.append(.{
-                        .cpu_id = @intCast(cpu_list.items.len),
-                        .processor_id = local_apic_entry.processor_id,
-                        .apic_id = local_apic_entry.apic_id,
-                        .enabled = true,
-                        .is_bsp = local_apic_entry.apic_id == bsp_apic_id,
-                    });
+                    if (local_apic_entry.isEnabled()) {
+                        try cpu_list.append(.{
+                            .cpu_id = @intCast(cpu_list.items.len),
+                            .processor_id = local_apic_entry.processor_id,
+                            .apic_id = local_apic_entry.apic_id,
+                            .enabled = true,
+                            .is_bsp = local_apic_entry.apic_id == bsp_apic_id,
+                        });
+                    }
                 }
             } else if (header.entry_type == @intFromEnum(acpi.MadtEntryType.ProcessorLocalX2Apic)) {
-                // Handle x2APIC entries for systems with > 255 CPUs
-                const x2apic_entry: *const acpi.MadtLocalX2Apic = @ptrCast(header);
+                if (header.length >= @sizeOf(acpi.MadtLocalX2Apic)) {
+                    const x2apic_entry: *align(1) const acpi.MadtLocalX2Apic = @ptrCast(header);
 
-                if (x2apic_entry.isEnabled()) {
-                    try cpu_list.append(.{
-                        .cpu_id = @intCast(cpu_list.items.len),
-                        .processor_id = @truncate(x2apic_entry.processor_id),
-                        .apic_id = @truncate(x2apic_entry.x2apic_id),
-                        .enabled = true,
-                        .is_bsp = x2apic_entry.x2apic_id == bsp_apic_id,
-                    });
+                    if (x2apic_entry.isEnabled()) {
+                        try cpu_list.append(.{
+                            .cpu_id = @intCast(cpu_list.items.len),
+                            .processor_id = @truncate(x2apic_entry.processor_id),
+                            .apic_id = x2apic_entry.x2apic_id,
+                            .enabled = true,
+                            .is_bsp = x2apic_entry.x2apic_id == bsp_apic_id,
+                        });
+                    }
                 }
             }
 
@@ -171,18 +181,20 @@ pub const SmpContext = struct {
 
             var per_cpu = try PerCpuData.init(
                 info.cpu_id,
+                info.apic_id,
                 info.processor_id,
                 info.is_bsp,
                 self.allocator,
             );
-
-            self.per_cpu_data[info.cpu_id] = per_cpu;
 
             if (info.is_bsp) {
                 self.bsp_id = info.cpu_id;
                 per_cpu.markOnline();
                 _ = self.online_count.fetchAdd(1, .Release);
             }
+
+            // Store AFTER markOnline so stored BSP slot reflects online == true
+            self.per_cpu_data[info.cpu_id] = per_cpu;
         }
 
         self.cpu_count.store(cpu_info.len, .Release);
@@ -209,9 +221,10 @@ pub const SmpContext = struct {
         if (cpu_data.is_bsp) return error.CannotStartBsp;
 
         const local_apic = apic.getLocalApic() orelse return error.NoApic;
+        const target_apic_id = cpu_data.apic_id;
 
-        // Send INIT IPI
-        local_apic.sendInitIpi(cpu_id);
+        // Send INIT IPI to hardware APIC ID
+        local_apic.sendInitIpi(target_apic_id);
 
         // Wait 10ms using timer ticks (1 tick = 1ms)
         const timer = @import("timer.zig");
@@ -220,10 +233,9 @@ pub const SmpContext = struct {
             assembly.pause();
         }
 
-        // Send Startup IPI with trampoline address (page 0)
-        // The trampoline code should be at physical address 0x8000 (page 8)
+        // Send Startup IPI with trampoline address (physical 0x8000 = page 8)
         const startup_page: u8 = 0x08;
-        local_apic.sendStartupIpi(cpu_id, startup_page);
+        local_apic.sendStartupIpi(target_apic_id, startup_page);
 
         // Wait 200us
         for (0..200_000) |_| {
@@ -231,7 +243,7 @@ pub const SmpContext = struct {
         }
 
         // Send second Startup IPI (as per Intel spec)
-        local_apic.sendStartupIpi(cpu_id, startup_page);
+        local_apic.sendStartupIpi(target_apic_id, startup_page);
 
         // Wait for AP to come online (with timeout)
         var timeout: u32 = 1000;
@@ -278,33 +290,48 @@ pub const SmpContext = struct {
         return self.online_count.load(.Acquire);
     }
 
-    /// Pending IPI function to execute
+    /// Synchronized cross-CPU function call IPI state
+    var ipi_lock = sync.Spinlock.init();
     var pending_ipi_func: ?*const fn (cpu_id: u32) void = null;
+    var pending_ipi_acks = atomic.AtomicUsize.init(0);
+
+    /// Called by remote CPUs on vector 0xFD to execute and acknowledge cross-CPU function IPIs
+    pub fn handleFunctionIpi() void {
+        const func = pending_ipi_func;
+        if (func) |f| {
+            f(apic.getCpuId());
+        }
+        _ = pending_ipi_acks.fetchAdd(1, .Release);
+        apic.sendEoi();
+    }
 
     /// Execute function on all CPUs
     pub fn executeOnAllCpus(self: *SmpContext, func: *const fn (cpu_id: u32) void) void {
+        ipi_lock.acquire();
+        defer ipi_lock.release();
+
         // Execute on current CPU first
         const current_cpu = apic.getCpuId();
         func(current_cpu);
 
-        // Store function pointer for IPI handler
+        const online = self.online_count.load(.Acquire);
+        if (online <= 1) return;
+
+        // Store function pointer and reset acknowledgment counter before sending IPI
+        pending_ipi_acks.store(1, .Release);
         pending_ipi_func = func;
 
         // Send IPI to all other CPUs using vector 0xFD (function call IPI)
         if (apic.getLocalApic()) |local_apic| {
-            local_apic.sendIpiAllExcludingSelf(0xFD);
+            local_apic.sendIpiBroadcast(0xFD);
         }
 
-        // Wait for all CPUs to acknowledge
-        const online = self.online_count.load(.Acquire);
-        var acknowledged: usize = 1; // Count ourselves
+        // Wait for all remote CPUs to acknowledge via pending_ipi_acks
         const timer = @import("timer.zig");
         const deadline = timer.getTicks() + 100; // 100ms timeout
 
-        while (acknowledged < online and timer.getTicks() < deadline) {
+        while (pending_ipi_acks.load(.Acquire) < online and timer.getTicks() < deadline) {
             assembly.pause();
-            // In real implementation, each CPU would increment a counter
-            acknowledged = online; // Assume all complete for now
         }
 
         pending_ipi_func = null;
@@ -324,19 +351,25 @@ pub const SmpContext = struct {
         const cpu_data = self.getPerCpuData(cpu_id) orelse return error.InvalidCpuId;
         if (!cpu_data.isOnline()) return error.CpuOffline;
 
-        // Store function and send IPI
+        ipi_lock.acquire();
+        defer ipi_lock.release();
+
+        // Store function, reset ack counter, and send targeted IPI to hardware APIC ID
+        pending_ipi_acks.store(0, .Release);
         pending_ipi_func = func;
 
         if (apic.getLocalApic()) |local_apic| {
-            local_apic.sendIpi(cpu_id, 0xFD);
+            local_apic.sendIpiToCpu(cpu_data.apic_id, 0xFD);
         }
 
-        // Wait for acknowledgment
+        // Wait for target CPU acknowledgment
         const timer = @import("timer.zig");
         const deadline = timer.getTicks() + 100;
-        while (pending_ipi_func != null and timer.getTicks() < deadline) {
+        while (pending_ipi_acks.load(.Acquire) == 0 and timer.getTicks() < deadline) {
             assembly.pause();
         }
+
+        pending_ipi_func = null;
     }
 };
 
@@ -415,7 +448,7 @@ pub fn getOnlineCpuCount() usize {
 // ============================================================================
 
 /// Called by AP after startup
-pub export fn apEntry() callconv(.C) void {
+pub export fn apEntry() callconv(.c) void {
     // Get current CPU ID from APIC
     const cpu_id = apic.getCpuId();
 
@@ -433,16 +466,15 @@ pub export fn apEntry() callconv(.C) void {
             const sched = @import("sched.zig");
             sched.initCpuScheduler(@intCast(cpu_id)) catch {};
 
-            // Load per-CPU GDT (already loaded by trampoline, but can update TSS)
-            // The GDT was set up during boot and is shared
-            // Per-CPU TSS entries are needed for different kernel stacks
+            // Load per-CPU GDT
             if (cpu_data.gdt_ptr) |gdt_ptr| {
                 gdt.loadGdt(gdt_ptr);
             }
 
-            // Setup per-CPU IDT (shared IDT, just reload IDTR)
+            // Setup per-CPU IDT (shared IDT, reload IDTR)
             const interrupts = @import("interrupts.zig");
-            interrupts.loadIdt();
+            const current_idt = interrupts.storeIdt();
+            interrupts.loadIdt(&current_idt);
 
             // Enter idle loop - CPU will be scheduled work by IPIs
             while (true) {
@@ -479,7 +511,7 @@ pub fn takeCpuOffline(cpu_id: u32) !void {
 
             // Send IPI to stop the CPU (use vector 0xFC for CPU halt)
             if (apic.getLocalApic()) |local_apic| {
-                local_apic.sendIpi(cpu_id, 0xFC);
+                local_apic.sendIpiToCpu(cpu_data.apic_id, 0xFC);
             }
 
             // Wait for CPU to acknowledge halt

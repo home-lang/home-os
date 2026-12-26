@@ -57,7 +57,7 @@ pub const RedirectionEntry = packed struct(u64) {
             .remote_irr = 0,
             .trigger_mode = 0, // Edge-triggered
             .masked = 1, // Start masked
-            ._ reserved = 0,
+            ._reserved = 0,
             .destination = destination,
         };
     }
@@ -140,16 +140,13 @@ pub const IoApic = struct {
         win_ptr.* = value;
     }
 
-    /// Read redirection table entry
-    pub fn readRedirectionEntry(self: *IoApic, irq: u8) !RedirectionEntry {
-        if (irq > self.max_redirection_entry) {
+    /// Read redirection table entry (caller must hold self.lock)
+    fn readRedirectionEntryLocked(self: *const IoApic, irq: u8) !RedirectionEntry {
+        if (irq > self.max_redirection_entry or irq > 119) {
             return error.InvalidIrq;
         }
 
-        self.lock.acquire();
-        defer self.lock.release();
-
-        const reg = IoapicReg.REDTBL_BASE + (irq * 2);
+        const reg: u8 = IoapicReg.REDTBL_BASE + (irq * 2);
         const low = self.read(reg);
         const high = self.read(reg + 1);
 
@@ -157,34 +154,54 @@ pub const IoApic = struct {
         return RedirectionEntry.fromU64(value);
     }
 
-    /// Write redirection table entry
-    pub fn writeRedirectionEntry(self: *IoApic, irq: u8, entry: RedirectionEntry) !void {
-        if (irq > self.max_redirection_entry) {
+    /// Write redirection table entry (caller must hold self.lock)
+    fn writeRedirectionEntryLocked(self: *const IoApic, irq: u8, entry: RedirectionEntry) !void {
+        if (irq > self.max_redirection_entry or irq > 119) {
             return error.InvalidIrq;
         }
 
-        self.lock.acquire();
-        defer self.lock.release();
-
-        const reg = IoapicReg.REDTBL_BASE + (irq * 2);
+        const reg: u8 = IoapicReg.REDTBL_BASE + (irq * 2);
         const value = entry.toU64();
 
         self.write(reg, @truncate(value & 0xFFFFFFFF));
         self.write(reg + 1, @truncate(value >> 32));
     }
 
+    /// Mask an IRQ (caller must hold self.lock)
+    fn maskIrqLocked(self: *const IoApic, irq: u8) !void {
+        var entry = try self.readRedirectionEntryLocked(irq);
+        entry.masked = 1;
+        try self.writeRedirectionEntryLocked(irq, entry);
+    }
+
+    /// Read redirection table entry
+    pub fn readRedirectionEntry(self: *IoApic, irq: u8) !RedirectionEntry {
+        self.lock.acquire();
+        defer self.lock.release();
+        return self.readRedirectionEntryLocked(irq);
+    }
+
+    /// Write redirection table entry
+    pub fn writeRedirectionEntry(self: *IoApic, irq: u8, entry: RedirectionEntry) !void {
+        self.lock.acquire();
+        defer self.lock.release();
+        return self.writeRedirectionEntryLocked(irq, entry);
+    }
+
     /// Mask an IRQ
     pub fn maskIrq(self: *IoApic, irq: u8) !void {
-        var entry = try self.readRedirectionEntry(irq);
-        entry.masked = 1;
-        try self.writeRedirectionEntry(irq, entry);
+        self.lock.acquire();
+        defer self.lock.release();
+        try self.maskIrqLocked(irq);
     }
 
     /// Unmask an IRQ
     pub fn unmaskIrq(self: *IoApic, irq: u8) !void {
-        var entry = try self.readRedirectionEntry(irq);
+        self.lock.acquire();
+        defer self.lock.release();
+        var entry = try self.readRedirectionEntryLocked(irq);
         entry.masked = 0;
-        try self.writeRedirectionEntry(irq, entry);
+        try self.writeRedirectionEntryLocked(irq, entry);
     }
 
     /// Setup IRQ routing
@@ -223,20 +240,22 @@ pub const IoApic = struct {
         try self.writeRedirectionEntry(irq, entry);
     }
 
-    /// Mask all IRQs
+    /// Mask all IRQs (uses locked helper to avoid spinlock self-deadlock and widens count)
     pub fn maskAll(self: *IoApic) void {
         self.lock.acquire();
         defer self.lock.release();
 
-        for (0..self.max_redirection_entry + 1) |i| {
+        const limit: u16 = @min(@as(u16, self.max_redirection_entry), 119);
+        var i: u16 = 0;
+        while (i <= limit) : (i += 1) {
             const irq: u8 = @intCast(i);
-            self.maskIrq(irq) catch {};
+            self.maskIrqLocked(irq) catch {};
         }
     }
 
     /// Get number of supported IRQs
-    pub fn getIrqCount(self: *const IoApic) u8 {
-        return self.max_redirection_entry + 1;
+    pub fn getIrqCount(self: *const IoApic) u16 {
+        return @as(u16, self.max_redirection_entry) + 1;
     }
 
     /// Get Global System Interrupt number for IRQ
@@ -410,25 +429,18 @@ pub fn setIrqOverride(isa_irq: u8, gsi: u32, flags: u16) void {
     if (isa_irq < 16) {
         isa_irq_to_gsi[isa_irq] = gsi;
 
-        // Configure the redirection entry with polarity and trigger mode
-        if (getIoApic()) |ioapic| {
-            var entry = ioapic.readRedirection(gsi);
+        // Configure the redirection entry on the owning IOAPIC with local IRQ index (gsi - gsi_base)
+        if (findIoApicForGsi(gsi)) |ioapic| {
+            const local_irq: u8 = @intCast(gsi - ioapic.gsi_base);
+            var entry = ioapic.readRedirectionEntry(local_irq) catch return;
 
-            // Set polarity (bit 13): 0=active high, 1=active low
-            if (polarity == 3) { // Active low
-                entry |= (1 << 13);
-            } else { // Active high (default)
-                entry &= ~@as(u64, 1 << 13);
-            }
+            // Set polarity: 0=active high, 1=active low
+            entry.polarity = if (polarity == 3) 1 else 0;
 
-            // Set trigger mode (bit 15): 0=edge, 1=level
-            if (trigger == 3) { // Level triggered
-                entry |= (1 << 15);
-            } else { // Edge triggered (default)
-                entry &= ~@as(u64, 1 << 15);
-            }
+            // Set trigger mode: 0=edge, 1=level
+            entry.trigger_mode = if (trigger == 3) 1 else 0;
 
-            ioapic.writeRedirection(gsi, entry);
+            ioapic.writeRedirectionEntry(local_irq, entry) catch {};
         }
     }
 }

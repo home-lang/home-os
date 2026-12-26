@@ -97,9 +97,9 @@ pub const Multiboot2Header = extern struct {
     /// Checksum: -(magic + architecture + header_length)
     checksum: u32,
 
-    /// Calculate checksum for header
+    /// Calculate checksum for header (uses wrapping addition per Multiboot2 spec)
     pub fn calculateChecksum(arch: u32, length: u32) u32 {
-        return @as(u32, @bitCast(-%@as(i32, @bitCast(MULTIBOOT2_HEADER_MAGIC + arch + length))));
+        return 0 -% (MULTIBOOT2_HEADER_MAGIC +% arch +% length);
     }
 };
 
@@ -159,8 +159,10 @@ pub const Multiboot2TagString = extern struct {
     // Followed by null-terminated string
 
     pub fn getString(self: *const Multiboot2TagString) []const u8 {
+        if (self.size <= @sizeOf(Multiboot2TagString)) return "";
         const ptr: [*]const u8 = @ptrCast(@as([*]const u8, @ptrCast(self)) + @sizeOf(Multiboot2TagString));
-        const len = self.size - @sizeOf(Multiboot2TagString) - 1; // -1 for null terminator
+        const raw_len: usize = self.size - @sizeOf(Multiboot2TagString);
+        const len = if (raw_len > 0 and ptr[raw_len - 1] == 0) raw_len - 1 else raw_len;
         return ptr[0..len];
     }
 };
@@ -199,6 +201,13 @@ pub const Multiboot2TagMmap = extern struct {
     // Followed by array of Multiboot2MmapEntry
 
     pub fn entries(self: *const Multiboot2TagMmap) []const Multiboot2MmapEntry {
+        if (self.size < @sizeOf(Multiboot2TagMmap) or self.entry_size < @sizeOf(Multiboot2MmapEntry)) {
+            return &.{};
+        }
+        // Only slice directly when entry_size matches struct stride
+        if (self.entry_size != @sizeOf(Multiboot2MmapEntry)) {
+            return &.{};
+        }
         const count = (self.size - @sizeOf(Multiboot2TagMmap)) / self.entry_size;
         const ptr: [*]const Multiboot2MmapEntry = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(self)) + @sizeOf(Multiboot2TagMmap)));
         return ptr[0..count];
@@ -283,22 +292,30 @@ pub const Multiboot2Info = struct {
         };
     }
 
-    /// Find a specific tag by type
+    /// Find a specific tag by type (validates total_size, tag.size >= 8, and overflow-safe alignment)
     pub fn findTag(self: *const Multiboot2Info, tag_type: u32) ?*const Multiboot2Tag {
-        var tag = self.first_tag;
-        const end_addr = @intFromPtr(self.first_tag) + self.total_size - 8;
+        if (self.total_size < 8) return null;
+        const start_addr = @intFromPtr(self.first_tag);
+        const end_addr = std.math.add(usize, start_addr, self.total_size - 8) catch return null;
+        var cur_addr = start_addr;
 
-        while (@intFromPtr(tag) < end_addr) {
+        while (cur_addr + @sizeOf(Multiboot2Tag) <= end_addr) {
+            const tag: *const Multiboot2Tag = @ptrFromInt(cur_addr);
             if (tag.type == MULTIBOOT_TAG_TYPE_END) {
+                return null;
+            }
+            if (tag.size < @sizeOf(Multiboot2Tag) or cur_addr + tag.size > end_addr) {
                 return null;
             }
             if (tag.type == tag_type) {
                 return tag;
             }
 
-            // Move to next tag (8-byte aligned)
-            const next_addr = @intFromPtr(tag) + ((tag.size + 7) & ~@as(usize, 7));
-            tag = @ptrFromInt(next_addr);
+            // Move to next tag (8-byte aligned, overflow-safe)
+            const bumped = std.math.add(usize, tag.size, 7) catch return null;
+            const stride = bumped & ~@as(usize, 7);
+            if (stride == 0) return null;
+            cur_addr = std.math.add(usize, cur_addr, stride) catch return null;
         }
 
         return null;
@@ -307,6 +324,7 @@ pub const Multiboot2Info = struct {
     /// Get command line string
     pub fn getCommandLine(self: *const Multiboot2Info) ?[]const u8 {
         if (self.findTag(MULTIBOOT_TAG_TYPE_CMDLINE)) |tag| {
+            if (tag.size < @sizeOf(Multiboot2TagString)) return null;
             const cmdline: *const Multiboot2TagString = @ptrCast(tag);
             return cmdline.getString();
         }
@@ -316,6 +334,7 @@ pub const Multiboot2Info = struct {
     /// Get bootloader name
     pub fn getBootloaderName(self: *const Multiboot2Info) ?[]const u8 {
         if (self.findTag(MULTIBOOT_TAG_TYPE_BOOT_LOADER_NAME)) |tag| {
+            if (tag.size < @sizeOf(Multiboot2TagString)) return null;
             const bootloader: *const Multiboot2TagString = @ptrCast(tag);
             return bootloader.getString();
         }
@@ -325,6 +344,7 @@ pub const Multiboot2Info = struct {
     /// Get memory map
     pub fn getMemoryMap(self: *const Multiboot2Info) ?*const Multiboot2TagMmap {
         if (self.findTag(MULTIBOOT_TAG_TYPE_MMAP)) |tag| {
+            if (tag.size < @sizeOf(Multiboot2TagMmap)) return null;
             return @ptrCast(@alignCast(tag));
         }
         return null;
@@ -333,6 +353,7 @@ pub const Multiboot2Info = struct {
     /// Get basic memory info
     pub fn getBasicMeminfo(self: *const Multiboot2Info) ?*const Multiboot2TagBasicMeminfo {
         if (self.findTag(MULTIBOOT_TAG_TYPE_BASIC_MEMINFO)) |tag| {
+            if (tag.size < @sizeOf(Multiboot2TagBasicMeminfo)) return null;
             return @ptrCast(@alignCast(tag));
         }
         return null;
@@ -341,6 +362,7 @@ pub const Multiboot2Info = struct {
     /// Get framebuffer info
     pub fn getFramebuffer(self: *const Multiboot2Info) ?*const Multiboot2TagFramebufferCommon {
         if (self.findTag(MULTIBOOT_TAG_TYPE_FRAMEBUFFER)) |tag| {
+            if (tag.size < @sizeOf(Multiboot2TagFramebufferCommon)) return null;
             return @ptrCast(@alignCast(tag));
         }
         return null;
@@ -348,9 +370,14 @@ pub const Multiboot2Info = struct {
 
     /// Iterate through all tags
     pub fn iterateTags(self: *const Multiboot2Info) TagIterator {
+        const start_addr = @intFromPtr(self.first_tag);
+        const end_addr = if (self.total_size >= 8)
+            (std.math.add(usize, start_addr, self.total_size - 8) catch start_addr)
+        else
+            start_addr;
         return TagIterator{
             .current = self.first_tag,
-            .end_addr = @intFromPtr(self.first_tag) + self.total_size - 8,
+            .end_addr = end_addr,
         };
     }
 };
@@ -360,18 +387,31 @@ pub const TagIterator = struct {
     end_addr: usize,
 
     pub fn next(self: *TagIterator) ?*const Multiboot2Tag {
-        if (@intFromPtr(self.current) >= self.end_addr) {
+        const cur_addr = @intFromPtr(self.current);
+        if (cur_addr + @sizeOf(Multiboot2Tag) > self.end_addr) {
             return null;
         }
 
         if (self.current.type == MULTIBOOT_TAG_TYPE_END) {
             return null;
         }
+        if (self.current.size < @sizeOf(Multiboot2Tag) or cur_addr + self.current.size > self.end_addr) {
+            self.end_addr = cur_addr;
+            return null;
+        }
 
         const tag = self.current;
 
-        // Move to next tag (8-byte aligned)
-        const next_addr = @intFromPtr(self.current) + ((self.current.size + 7) & ~@as(usize, 7));
+        // Move to next tag (8-byte aligned, overflow-safe)
+        const bumped = std.math.add(usize, self.current.size, 7) catch {
+            self.end_addr = cur_addr;
+            return tag;
+        };
+        const stride = bumped & ~@as(usize, 7);
+        const next_addr = std.math.add(usize, cur_addr, stride) catch {
+            self.end_addr = cur_addr;
+            return tag;
+        };
         self.current = @ptrFromInt(next_addr);
 
         return tag;

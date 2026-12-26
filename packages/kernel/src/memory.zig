@@ -187,9 +187,16 @@ pub fn alignDown(addr: usize) usize {
     return addr & ~(PAGE_SIZE - 1);
 }
 
-/// Align address up to page boundary
+/// Align address up to page boundary (saturates on overflow)
 pub fn alignUp(addr: usize) usize {
-    return (addr + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    const sum = std.math.add(usize, addr, PAGE_SIZE - 1) catch return std.math.maxInt(usize) & ~(PAGE_SIZE - 1);
+    return sum & ~(PAGE_SIZE - 1);
+}
+
+/// Checked alignUp returning error.Overflow on wrap
+pub fn alignUpChecked(addr: usize) !usize {
+    const sum = std.math.add(usize, addr, PAGE_SIZE - 1) catch return error.Overflow;
+    return sum & ~(PAGE_SIZE - 1);
 }
 
 /// Check if address is page-aligned
@@ -197,9 +204,11 @@ pub fn isAligned(addr: usize) bool {
     return (addr & (PAGE_SIZE - 1)) == 0;
 }
 
-/// Get number of pages needed for size
+/// Get number of pages needed for size (overflow-safe)
 pub fn pageCount(size: usize) usize {
-    return (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (size == 0) return 0;
+    const sum = std.math.add(usize, size, PAGE_SIZE - 1) catch return (std.math.maxInt(usize) / PAGE_SIZE) + 1;
+    return sum / PAGE_SIZE;
 }
 
 // ============================================================================
@@ -214,19 +223,25 @@ pub const BumpAllocator = struct {
     pub fn init(start: usize, size: usize) @This() {
         return .{
             .current = start,
-            .limit = start + size,
+            .limit = std.math.add(usize, start, size) catch std.math.maxInt(usize),
             .lock = sync.Spinlock.init(),
         };
     }
 
     pub fn alloc(self: *@This(), size: usize, alignment: usize) ![]u8 {
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) {
+            return error.InvalidAlignment;
+        }
+
         self.lock.acquire();
         defer self.lock.release();
 
-        // Align current pointer
-        const aligned = std.mem.alignForward(usize, self.current, alignment);
+        // Overflow-safe alignForward
+        const mask = alignment - 1;
+        const bumped = std.math.add(usize, self.current, mask) catch return error.OutOfMemory;
+        const aligned = bumped & ~mask;
 
-        const new_current = aligned + size;
+        const new_current = std.math.add(usize, aligned, size) catch return error.OutOfMemory;
         if (new_current > self.limit) {
             return error.OutOfMemory;
         }
@@ -242,19 +257,13 @@ pub const BumpAllocator = struct {
     }
 
     pub fn allocPages(self: *@This(), count: usize) ![]PhysicalAddress {
-        // Allocate all pages as one contiguous page-aligned block first.
-        // This avoids the alignment gap that occurred when the small
-        // metadata array was allocated before the page-aligned pages,
-        // which wasted nearly a full page of padding and could cause
-        // the subsequent individual allocPage() calls to produce
-        // addresses outside the valid bump region.
-        const mem = try self.alloc(count * PAGE_SIZE, PAGE_ALIGN);
+        const total_bytes = std.math.mul(usize, count, PAGE_SIZE) catch return error.OutOfMemory;
+        const array_bytes = std.math.mul(usize, count, @sizeOf(PhysicalAddress)) catch return error.OutOfMemory;
+
+        const mem = try self.alloc(total_bytes, PAGE_ALIGN);
         const base = @intFromPtr(mem.ptr);
 
-        // Allocate storage for the page address array from bump memory.
-        // Placed after the contiguous page block so there is no alignment
-        // gap between the array and the pages.
-        const array_mem = try self.alloc(count * @sizeOf(PhysicalAddress), @alignOf(PhysicalAddress));
+        const array_mem = try self.alloc(array_bytes, @alignOf(PhysicalAddress));
         const pages: [*]PhysicalAddress = @ptrCast(@alignCast(array_mem.ptr));
 
         for (0..count) |i| {
@@ -264,6 +273,8 @@ pub const BumpAllocator = struct {
     }
 
     pub fn reset(self: *@This(), start: usize) void {
+        self.lock.acquire();
+        defer self.lock.release();
         self.current = start;
     }
 };
@@ -321,13 +332,19 @@ pub fn SlabAllocator(comptime T: type) type {
             self.lock.acquire();
             defer self.lock.release();
 
-            const object_size = @sizeOf(T);
-            const count = memory.len / object_size;
+            const req_align = @max(@alignOf(T), @alignOf(Slab));
+            const stride = std.mem.alignForward(usize, @sizeOf(T), req_align);
+            const raw_start = @intFromPtr(memory.ptr);
+            const aligned_start = std.mem.alignForward(usize, raw_start, req_align);
+            const end_addr = std.math.add(usize, raw_start, memory.len) catch return;
+            if (aligned_start >= end_addr) return;
+
+            const usable_len = end_addr - aligned_start;
+            const count = usable_len / stride;
 
             for (0..count) |i| {
-                const offset = i * object_size;
-                const slab: *Slab = @ptrCast(@alignCast(memory[offset..].ptr));
-                // Add to free list without locking (we already hold the lock)
+                const slot_addr = aligned_start + (i * stride);
+                const slab: *Slab = @ptrFromInt(slot_addr);
                 slab.next = self.free_list;
                 self.free_list = slab;
             }
@@ -359,11 +376,16 @@ pub const BuddyAllocator = struct {
         };
     }
 
+    pub fn contains(self: *const @This(), addr: usize) bool {
+        const end = std.math.add(usize, self.base_address, self.total_size) catch std.math.maxInt(usize);
+        return addr >= self.base_address and addr < end;
+    }
+
     pub fn alloc(self: *@This(), size: usize) ![]u8 {
         self.lock.acquire();
         defer self.lock.release();
 
-        const order = sizeToOrder(size);
+        const order = try sizeToOrderChecked(size);
 
         // Find smallest available block
         for (order..MAX_ORDER) |current_order| {
@@ -389,26 +411,37 @@ pub const BuddyAllocator = struct {
     }
 
     pub fn free(self: *@This(), memory: []u8) void {
+        if (memory.len == 0) return;
+
         self.lock.acquire();
         defer self.lock.release();
 
-        var addr = @intFromPtr(memory.ptr);
-        var order = sizeToOrder(memory.len);
+        const raw_addr = @intFromPtr(memory.ptr);
+        if (raw_addr < self.base_address) return;
+        var rel = raw_addr - self.base_address;
+        if (rel >= self.total_size) return;
 
-        // Coalesce with buddy blocks
+        var order = sizeToOrderChecked(memory.len) catch return;
+
+        // Coalesce with buddy blocks using base-relative offsets
         while (order < MAX_ORDER - 1) {
-            const buddy_addr = addr ^ orderToSize(order);
+            const blk_size = orderToSize(order);
+            const buddy_rel = rel ^ blk_size;
+            if (buddy_rel >= self.total_size or buddy_rel + blk_size > self.total_size) {
+                break;
+            }
+            const buddy_addr = self.base_address + buddy_rel;
             if (!self.removeBuddy(buddy_addr, order)) {
                 break;
             }
 
             // Merge with buddy
-            addr = @min(addr, buddy_addr);
+            rel = @min(rel, buddy_rel);
             order += 1;
         }
 
         // Add to free list
-        const block: *Block = @ptrFromInt(addr);
+        const block: *Block = @ptrFromInt(self.base_address + rel);
         block.next = self.free_lists[order];
         self.free_lists[order] = block;
     }
@@ -429,7 +462,10 @@ pub const BuddyAllocator = struct {
         return PAGE_SIZE << @intCast(order);
     }
 
-    fn sizeToOrder(size: usize) usize {
+    fn sizeToOrderChecked(size: usize) !usize {
+        const max_block_size = orderToSize(MAX_ORDER - 1);
+        if (size > max_block_size) return error.AllocationTooLarge;
+
         var order: usize = 0;
         var block_size = PAGE_SIZE;
         while (block_size < size and order < MAX_ORDER - 1) {
@@ -479,14 +515,14 @@ pub const PageAllocator = struct {
         return switch (self.allocator_type) {
             .Bump => self.bump.?.allocPages(count),
             .Buddy => {
-                const mem = try self.buddy.?.alloc(count * PAGE_SIZE);
+                const total_bytes = std.math.mul(usize, count, PAGE_SIZE) catch return error.OutOfMemory;
+                const array_bytes = std.math.mul(usize, count, @sizeOf(PhysicalAddress)) catch return error.OutOfMemory;
+
+                const mem = try self.buddy.?.alloc(total_bytes);
+                errdefer self.buddy.?.free(mem);
                 const base = @intFromPtr(mem.ptr);
 
-                // Allocate a separate block to hold the page address array.
-                // The previous code used `var pages: []PhysicalAddress = undefined`
-                // which left the slice pointer undefined, causing a General
-                // Protection Fault when writing page addresses through it.
-                const array_mem = try self.buddy.?.alloc(count * @sizeOf(PhysicalAddress));
+                const array_mem = try self.buddy.?.alloc(array_bytes);
                 const pages: [*]PhysicalAddress = @ptrCast(@alignCast(array_mem.ptr));
 
                 for (0..count) |i| {
@@ -505,6 +541,32 @@ pub const PageAllocator = struct {
         // Bump allocator doesn't support freeing
     }
 };
+
+// ============================================================================
+// Global Physical Memory Allocator
+// ============================================================================
+
+var global_pmm: ?PageAllocator = null;
+var global_pmm_lock = sync.Spinlock.init();
+
+/// Initialize global physical memory allocator for [start_addr, end_addr)
+pub fn initPhysicalAllocator(start_addr: usize, end_addr: usize) !void {
+    if (end_addr <= start_addr) return error.InvalidMemoryRange;
+    const aligned_start = try alignUpChecked(start_addr);
+    if (end_addr <= aligned_start) return error.InvalidMemoryRange;
+    const size = end_addr - aligned_start;
+    if (size < PAGE_SIZE) return error.InvalidMemoryRange;
+
+    global_pmm_lock.acquire();
+    defer global_pmm_lock.release();
+
+    global_pmm = PageAllocator.initBump(aligned_start, size);
+}
+
+pub fn getPhysicalAllocator() ?*PageAllocator {
+    if (global_pmm) |*pmm| return pmm;
+    return null;
+}
 
 // Tests
 test "MMIO operations" {

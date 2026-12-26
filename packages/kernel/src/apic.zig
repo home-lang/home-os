@@ -164,9 +164,9 @@ pub const LocalApic = struct {
             .lock = sync.Spinlock.init(),
         };
 
-        // Read APIC base MSR
+        // Read APIC base MSR (preserve full 52-bit physical address bits 12..51)
         const apic_base_msr = assembly.rdmsr(ApicMsr.BASE);
-        apic.base_addr = apic_base_msr & 0xFFFF_F000;
+        apic.base_addr = apic_base_msr & 0x000F_FFFF_FFFF_F000;
 
         // Check if x2APIC is supported
         const cpuid_result = assembly.cpuid(1, 0);
@@ -374,6 +374,11 @@ pub const LocalApic = struct {
         );
     }
 
+    /// Alias for sending IPI to all CPUs except self
+    pub fn sendIpiAllExcludingSelf(self: *LocalApic, vector: u8) void {
+        self.sendIpiBroadcast(vector);
+    }
+
     /// Send INIT IPI to CPU (for SMP startup)
     pub fn sendInitIpi(self: *LocalApic, cpu_id: u32) void {
         self.sendIpi(
@@ -507,6 +512,8 @@ pub const TlbShootdownRequest = struct {
     generation: u64,
     /// Completion counter (atomic)
     completed: atomic.AtomicU32,
+    /// Active reference count (1 initiator + 1 per unconsumed CPU slot) to prevent UAF on timeout
+    refcount: atomic.AtomicU32,
 };
 
 /// TLB shootdown manager
@@ -515,14 +522,17 @@ pub const TlbShootdownManager = struct {
     generation: atomic.AtomicU64,
     /// Pending shootdown requests (per-CPU)
     pending_requests: [256]?*TlbShootdownRequest,
-    /// Lock for request management
+    /// Lock for request table management
     lock: sync.Spinlock,
+    /// Serialize concurrent shootdowns so pending slots are never overwritten
+    shootdown_lock: sync.Spinlock,
 
     /// Global shootdown manager
     var global: TlbShootdownManager = .{
         .generation = atomic.AtomicU64.init(0),
         .pending_requests = @as([256]?*TlbShootdownRequest, @splat(null)),
         .lock = sync.Spinlock.init(),
+        .shootdown_lock = sync.Spinlock.init(),
     };
 
     /// Shootdown IPI vector (must be configured in IDT)
@@ -531,14 +541,14 @@ pub const TlbShootdownManager = struct {
     /// Initialize TLB shootdown support
     pub fn init() void {
         // Just ensure static initialization is done
-        _ = global.generation.load(.Monotonic);
+        _ = global.generation.load(.Relaxed);
     }
 
     /// Send TLB shootdown IPI to specific CPUs
     pub fn shootdown(address: u64, page_count: u64, cpu_mask: u64, allocator: Basics.Allocator) !void {
-        // Don't send IPI to ourselves
+        // Don't send IPI to ourselves (bounds-check x2APIC IDs >= 64)
         const current_cpu = getCpuId();
-        const current_mask = @as(u64, 1) << @truncate(current_cpu);
+        const current_mask: u64 = if (current_cpu < 64) (@as(u64, 1) << @as(u6, @intCast(current_cpu))) else 0;
         const target_mask = cpu_mask & ~current_mask;
 
         if (target_mask == 0) {
@@ -547,24 +557,30 @@ pub const TlbShootdownManager = struct {
             return;
         }
 
+        // Serialize shootdowns so a second initiator cannot clobber pending_requests[cpu]
+        global.shootdown_lock.acquire();
+        defer global.shootdown_lock.release();
+
         // Create shootdown request
         const request = try allocator.create(TlbShootdownRequest);
         errdefer allocator.destroy(request);
 
-        const num_cpus = @popCount(target_mask);
+        const num_cpus: u32 = @popCount(target_mask);
         request.* = .{
             .address = address,
             .page_count = page_count,
             .cpu_mask = target_mask,
-            .generation = global.generation.fetchAdd(1, .Monotonic),
+            .generation = global.generation.fetchAdd(1, .Relaxed),
             .completed = atomic.AtomicU32.init(0),
+            .refcount = atomic.AtomicU32.init(1 + num_cpus),
         };
 
-        // Store request for each target CPU
+        // Store request for each target CPU using usize counter (avoids u6 overflow at 63)
         global.lock.acquire();
-        var cpu: u6 = 0;
+        var cpu: usize = 0;
         while (cpu < 64) : (cpu += 1) {
-            if ((target_mask & (@as(u64, 1) << cpu)) != 0) {
+            const bit: u6 = @intCast(cpu);
+            if ((target_mask & (@as(u64, 1) << bit)) != 0) {
                 global.pending_requests[cpu] = request;
             }
         }
@@ -572,12 +588,12 @@ pub const TlbShootdownManager = struct {
 
         // Send IPI to all target CPUs
         if (getLocalApic()) |apic| {
-            // Send to each CPU individually
             cpu = 0;
             while (cpu < 64) : (cpu += 1) {
-                if ((target_mask & (@as(u64, 1) << cpu)) != 0) {
+                const bit: u6 = @intCast(cpu);
+                if ((target_mask & (@as(u64, 1) << bit)) != 0) {
                     apic.sendIpi(
-                        cpu,
+                        @intCast(cpu),
                         TLB_SHOOTDOWN_VECTOR,
                         .Fixed,
                         .Physical,
@@ -606,8 +622,34 @@ pub const TlbShootdownManager = struct {
             }
         }
 
-        // Clean up request
-        allocator.destroy(request);
+        // Detach any unconsumed slots under lock and release their refs before destroying
+        var reclaimed_refs: u32 = 1; // initiator's own ref
+        global.lock.acquire();
+        cpu = 0;
+        while (cpu < 64) : (cpu += 1) {
+            if (global.pending_requests[cpu] == request) {
+                global.pending_requests[cpu] = null;
+                reclaimed_refs += 1;
+            }
+        }
+        global.lock.release();
+
+        const prev_refs = request.refcount.fetchSub(reclaimed_refs, .AcqRel);
+        if (prev_refs == reclaimed_refs) {
+            // No IPI handler is currently using request — safe to destroy
+            allocator.destroy(request);
+        }
+        // If an IPI handler had already popped `request` and timed out before finishing,
+        // wait briefly for its refcount to drop to 0 rather than freeing underneath it.
+        else {
+            var drain: u32 = 0;
+            while (request.refcount.load(.Acquire) > 0 and drain < 1_000_000) : (drain += 1) {
+                assembly.pause();
+            }
+            if (request.refcount.load(.Acquire) == 0) {
+                allocator.destroy(request);
+            }
+        }
     }
 
     /// Broadcast TLB shootdown to all other CPUs
@@ -620,18 +662,22 @@ pub const TlbShootdownManager = struct {
     /// Handle TLB shootdown IPI (called from interrupt handler)
     pub fn handleShootdownIpi() void {
         const current_cpu = getCpuId();
+        var request: ?*TlbShootdownRequest = null;
 
-        global.lock.acquire();
-        const request = global.pending_requests[current_cpu];
-        global.pending_requests[current_cpu] = null;
-        global.lock.release();
+        if (current_cpu < global.pending_requests.len) {
+            global.lock.acquire();
+            request = global.pending_requests[current_cpu];
+            global.pending_requests[current_cpu] = null;
+            global.lock.release();
+        }
 
         if (request) |req| {
             // Perform TLB flush
             flushLocal(req.address, req.page_count);
 
-            // Mark as completed
+            // Mark as completed and drop our reference
             _ = req.completed.fetchAdd(1, .Release);
+            _ = req.refcount.fetchSub(1, .Release);
         }
 
         // Send EOI

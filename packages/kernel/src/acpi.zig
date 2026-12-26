@@ -14,16 +14,16 @@ pub const Rsdp = extern struct {
     checksum: u8,
     oem_id: [6]u8,
     revision: u8,
-    rsdt_address: u32,
+    rsdt_address: u32 align(1),
 
-    // ACPI 2.0+ fields
-    length: u32,
-    xsdt_address: u64,
+    // ACPI 2.0+ fields (offset 20..35; align(1) avoids 4-byte padding before xsdt_address)
+    length: u32 align(1),
+    xsdt_address: u64 align(1),
     extended_checksum: u8,
     reserved: [3]u8,
 
     /// Validate RSDP checksum
-    pub fn validateChecksum(self: *const Rsdp) bool {
+    pub fn validateChecksum(self: *align(1) const Rsdp) bool {
         const bytes: [*]const u8 = @ptrCast(self);
         var sum: u8 = 0;
 
@@ -34,8 +34,9 @@ pub const Rsdp = extern struct {
 
         if (sum != 0) return false;
 
-        // Extended checksum for ACPI 2.0+
+        // Extended checksum for ACPI 2.0+ (must be at least 36 bytes and bounded)
         if (self.revision >= 2) {
+            if (self.length < 36 or self.length > 4096) return false;
             sum = 0;
             for (0..self.length) |i| {
                 sum +%= bytes[i];
@@ -47,7 +48,7 @@ pub const Rsdp = extern struct {
     }
 
     /// Check if this is a valid RSDP
-    pub fn isValid(self: *const Rsdp) bool {
+    pub fn isValid(self: *align(1) const Rsdp) bool {
         const sig = "RSD PTR ";
         if (!Basics.mem.eql(u8, &self.signature, sig)) {
             return false;
@@ -71,8 +72,11 @@ pub const SdtHeader = extern struct {
     creator_id: u32,
     creator_revision: u32,
 
-    /// Validate table checksum
+    /// Validate table checksum (guard minimum header size and reasonable cap)
     pub fn validateChecksum(self: *const SdtHeader) bool {
+        if (self.length < @sizeOf(SdtHeader) or self.length > 16 * 1024 * 1024) {
+            return false;
+        }
         const bytes: [*]const u8 = @ptrCast(self);
         var sum: u8 = 0;
 
@@ -104,6 +108,7 @@ pub const Rsdt = extern struct {
 
     /// Get number of table pointers
     pub fn getTableCount(self: *const Rsdt) u32 {
+        if (self.header.length < @sizeOf(SdtHeader)) return 0;
         return (self.header.length - @sizeOf(SdtHeader)) / 4;
     }
 
@@ -111,7 +116,7 @@ pub const Rsdt = extern struct {
     pub fn getTablePointer(self: *const Rsdt, index: u32) ?u32 {
         if (index >= self.getTableCount()) return null;
 
-        const ptr_array: [*]const u32 = @ptrCast(@as([*]const u8, @ptrCast(&self.header)) + @sizeOf(SdtHeader));
+        const ptr_array: [*]align(1) const u32 = @ptrCast(@as([*]const u8, @ptrCast(&self.header)) + @sizeOf(SdtHeader));
         return ptr_array[index];
     }
 };
@@ -126,6 +131,7 @@ pub const Xsdt = extern struct {
 
     /// Get number of table pointers
     pub fn getTableCount(self: *const Xsdt) u32 {
+        if (self.header.length < @sizeOf(SdtHeader)) return 0;
         return (self.header.length - @sizeOf(SdtHeader)) / 8;
     }
 
@@ -133,7 +139,7 @@ pub const Xsdt = extern struct {
     pub fn getTablePointer(self: *const Xsdt, index: u32) ?u64 {
         if (index >= self.getTableCount()) return null;
 
-        const ptr_array: [*]const u64 = @ptrCast(@as([*]const u8, @ptrCast(&self.header)) + @sizeOf(SdtHeader));
+        const ptr_array: [*]align(1) const u64 = @ptrCast(@as([*]const u8, @ptrCast(&self.header)) + @sizeOf(SdtHeader));
         return ptr_array[index];
     }
 };
@@ -155,6 +161,7 @@ pub const Madt = extern struct {
 
     /// Get total size of interrupt controller structures
     pub fn getEntriesSize(self: *const Madt) u32 {
+        if (self.header.length < @sizeOf(Madt)) return 0;
         return self.header.length - @sizeOf(Madt);
     }
 };
@@ -202,29 +209,44 @@ pub const MadtIoApic = extern struct {
     global_system_interrupt_base: u32,
 };
 
-/// Interrupt Source Override
+/// Interrupt Source Override (exact packed ACPI layout)
 pub const MadtInterruptSourceOverride = extern struct {
     header: MadtEntryHeader,
     bus_source: u8, // Always 0 (ISA)
     irq_source: u8, // ISA IRQ
-    global_system_interrupt: u32,
-    flags: u16,
+    global_system_interrupt: u32 align(1),
+    flags: u16 align(1),
 
-    pub fn isActiveLow(self: *const MadtInterruptSourceOverride) bool {
-        return (self.flags & 0x3) == 0x3 or (self.flags & 0x3) == 0x1;
+    /// ACPI polarity bits [1:0]: 0b00=bus default, 0b01=active high, 0b11=active low
+    pub fn isActiveLow(self: *align(1) const MadtInterruptSourceOverride) bool {
+        return (self.flags & 0x3) == 0x3;
     }
 
-    pub fn isLevelTriggered(self: *const MadtInterruptSourceOverride) bool {
-        return ((self.flags >> 2) & 0x3) == 0x3 or ((self.flags >> 2) & 0x3) == 0x1;
+    /// ACPI trigger bits [3:2]: 0b00=bus default, 0b01=edge, 0b11=level
+    pub fn isLevelTriggered(self: *align(1) const MadtInterruptSourceOverride) bool {
+        return ((self.flags >> 2) & 0x3) == 0x3;
     }
 };
 
-/// Local APIC NMI Structure
+/// Local APIC NMI Structure (align(1) avoids padding before flags)
 pub const MadtLocalApicNmi = extern struct {
     header: MadtEntryHeader,
     processor_id: u8,
-    flags: u16,
+    flags: u16 align(1),
     lint: u8, // Local APIC LINT# (0 or 1)
+};
+
+/// Processor Local x2APIC Structure (MADT Type 9)
+pub const MadtLocalX2Apic = extern struct {
+    header: MadtEntryHeader,
+    reserved: u16 align(1),
+    x2apic_id: u32 align(1),
+    flags: u32 align(1),
+    processor_id: u32 align(1),
+
+    pub fn isEnabled(self: *align(1) const MadtLocalX2Apic) bool {
+        return (self.flags & 1) != 0;
+    }
 };
 
 // ============================================================================
@@ -278,33 +300,29 @@ pub const Fadt = extern struct {
 // HPET (High Precision Event Timer)
 // ============================================================================
 
+/// HPET (High Precision Event Timer) — exact 56-byte ACPI IA-PC HPET layout
 pub const Hpet = extern struct {
     header: SdtHeader,
-    hardware_rev_id: u8,
-    comparator_count: u8, // bits 0-4
-    counter_size: u8, // bit 5
-    reserved: u8,
-    legacy_replacement: u8,
-    pci_vendor_id: u16,
+    event_timer_block_id: u32 align(1),
     address_space_id: u8,
     register_bit_width: u8,
     register_bit_offset: u8,
     reserved2: u8,
-    address: u64,
+    address: u64 align(1),
     hpet_number: u8,
-    minimum_tick: u16,
+    minimum_tick: u16 align(1),
     page_protection: u8,
 
     pub fn getComparatorCount(self: *const Hpet) u8 {
-        return (self.comparator_count & 0x1F) + 1;
+        return @truncate(((self.event_timer_block_id >> 8) & 0x1F) + 1);
     }
 
     pub fn is64Bit(self: *const Hpet) bool {
-        return (self.counter_size & 0x20) != 0;
+        return ((self.event_timer_block_id >> 13) & 1) != 0;
     }
 
     pub fn supportsLegacyReplacement(self: *const Hpet) bool {
-        return self.legacy_replacement != 0;
+        return ((self.event_timer_block_id >> 15) & 1) != 0;
     }
 };
 
@@ -338,9 +356,10 @@ pub const AcpiContext = struct {
         self.lock.acquire();
         defer self.lock.release();
 
-        // Search EBDA (Extended BIOS Data Area)
-        const ebda_base: u32 = @as(*const u16, @ptrFromInt(0x40E)).* << 4;
-        if (ebda_base != 0) {
+        // Search EBDA (Extended BIOS Data Area): widen u16 segment to u32 BEFORE shifting
+        const ebda_seg: u32 = @as(*const u16, @ptrFromInt(0x40E)).*;
+        const ebda_base: u32 = ebda_seg << 4;
+        if (ebda_base >= 0x80000 and ebda_base < 0xA0000) {
             if (self.searchRsdpInRange(ebda_base, ebda_base + 1024)) |rsdp| {
                 self.rsdp = rsdp;
                 return;
@@ -435,19 +454,48 @@ pub const AcpiContext = struct {
         }
     }
 
-    /// Enumerate MADT entries
+    /// Enumerate MADT entries (validates header length >= 2 and bounds to prevent infinite loop)
     pub fn enumerateMadt(self: *AcpiContext, callback: *const fn (*const MadtEntryHeader) void) void {
         const madt = self.madt orelse return;
 
-        var offset: u32 = 0;
+        var offset: usize = 0;
         const entries = madt.getEntries();
-        const total_size = madt.getEntriesSize();
+        const total_size: usize = madt.getEntriesSize();
+        const hdr_size = @sizeOf(MadtEntryHeader);
 
-        while (offset < total_size) {
+        while (offset + hdr_size <= total_size) {
             const entry: *const MadtEntryHeader = @ptrCast(entries + offset);
+            if (entry.length < hdr_size or offset + entry.length > total_size) {
+                break;
+            }
             callback(entry);
             offset += entry.length;
         }
+    }
+
+    /// Find any ACPI table by 4-byte signature
+    pub fn findTableBySignature(self: *const AcpiContext, sig: []const u8) ?*const SdtHeader {
+        if (sig.len != 4) return null;
+        if (self.xsdt) |xsdt| {
+            const count = xsdt.getTableCount();
+            for (0..count) |i| {
+                if (xsdt.getTablePointer(@intCast(i))) |ptr| {
+                    if (ptr == 0) continue;
+                    const hdr: *const SdtHeader = @ptrFromInt(ptr);
+                    if (hdr.hasSignature(sig) and hdr.validateChecksum()) return hdr;
+                }
+            }
+        } else if (self.rsdt) |rsdt| {
+            const count = rsdt.getTableCount();
+            for (0..count) |i| {
+                if (rsdt.getTablePointer(@intCast(i))) |ptr| {
+                    if (ptr == 0) continue;
+                    const hdr: *const SdtHeader = @ptrFromInt(ptr);
+                    if (hdr.hasSignature(sig) and hdr.validateChecksum()) return hdr;
+                }
+            }
+        }
+        return null;
     }
 };
 
@@ -494,6 +542,14 @@ pub fn getMadt() ?*const Madt {
 pub fn getFadt() ?*const Fadt {
     if (getContext()) |ctx| {
         return ctx.fadt;
+    }
+    return null;
+}
+
+/// Find ACPI table by 4-byte signature (e.g. "DMAR", "IVRS")
+pub fn findTable(sig: []const u8) ?*const SdtHeader {
+    if (getContext()) |ctx| {
+        return ctx.findTableBySignature(sig);
     }
     return null;
 }

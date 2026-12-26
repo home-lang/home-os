@@ -33,7 +33,7 @@ var serial_port: serial.SerialPort = undefined;
 /// Arguments passed via registers:
 ///   - magic: Multiboot2 magic number (should be 0x36d76289)
 ///   - info_addr: Physical address of Multiboot2 info structure
-export fn kernel_main(magic: u32, info_addr: u32) callconv(.C) noreturn {
+export fn kernel_main(magic: u32, info_addr: u32) callconv(.c) noreturn {
     // Initialize early boot console (VGA text mode and serial)
     vga_buffer = vga.VgaBuffer.init();
     vga_buffer.clear();
@@ -141,7 +141,7 @@ fn printMemoryMap(mb_info: *const multiboot2.Multiboot2Info) void {
             print("  0x");
             printHex64(entry.base_addr);
             print(" - 0x");
-            printHex64(entry.base_addr + entry.length);
+            printHex64(entry.base_addr +| entry.length);
             print(" (");
             printU64(entry.length / 1024 / 1024);
             print(" MB) - ");
@@ -182,31 +182,28 @@ fn initMemoryManagement(mb_info: *const multiboot2.Multiboot2Info) void {
     println(" MB");
 
     // Initialize physical memory allocator using memory map
-    // Find the first large usable region and initialize the frame allocator
+    var pmm_initialized = false;
     const frame_entries = mmap.entries();
     for (frame_entries) |entry| {
         if (entry.type == multiboot2.MULTIBOOT_MEMORY_AVAILABLE and entry.length >= 64 * 1024 * 1024) {
-            // Found a large enough region (at least 64MB)
-            // Initialize physical memory allocator starting from this region
-            // Skip first 16MB to avoid BIOS/kernel memory
-            const start_addr = if (entry.base_addr < 16 * 1024 * 1024)
-                @max(entry.base_addr, 16 * 1024 * 1024)
-            else
-                entry.base_addr;
-            const end_addr = entry.base_addr + entry.length;
-            memory.initPhysicalAllocator(start_addr, end_addr) catch {
+            const end_addr = entry.base_addr +| entry.length;
+            const start_addr = @max(entry.base_addr, @as(u64, 16 * 1024 * 1024));
+            if (end_addr <= start_addr) continue;
+
+            memory.initPhysicalAllocator(@intCast(start_addr), @intCast(end_addr)) catch {
                 panic("Failed to initialize physical memory allocator");
             };
+            pmm_initialized = true;
             break;
         }
+    }
+    if (!pmm_initialized) {
+        panic("No usable RAM region >= 64 MiB found for physical memory allocator");
     }
     println("✓ Physical memory allocator initialized");
 
     // Initialize kernel heap allocator
-    // The kernel heap uses the physical allocator for backing pages
-    kheap.init() catch {
-        panic("Failed to initialize kernel heap");
-    };
+    kheap.init();
     println("✓ Kernel heap initialized");
 }
 

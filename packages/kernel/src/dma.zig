@@ -23,20 +23,18 @@ pub const DmaBuffer = struct {
     /// Whether buffer is currently mapped
     mapped: bool,
 
-    /// Allocate a DMA buffer
+    /// Allocate a page-aligned DMA buffer
     pub fn allocate(allocator: Basics.Allocator, size: usize) !DmaBuffer {
-        // Ensure size is page-aligned
-        const aligned_size = memory.alignUp(size);
-        const page_count = memory.pageCount(aligned_size);
+        if (size == 0) return error.InvalidSize;
+        // Ensure size is page-aligned (overflow-safe)
+        const aligned_size = try memory.alignUpChecked(size);
 
-        // Allocate physically contiguous pages
-        const pages = try allocator.alloc(u8, aligned_size);
+        // Allocate page-aligned contiguous memory
+        const pages = try allocator.alignedAlloc(u8, .fromByteUnits(memory.PAGE_SIZE), aligned_size);
         errdefer allocator.free(pages);
 
-        // Get physical address
-        // In a real implementation, this would use a proper physical memory allocator
-        const phys_addr = @intFromPtr(pages.ptr);
         const virt_addr = @intFromPtr(pages.ptr);
+        const phys_addr = memory.virtToPhys(virt_addr);
 
         return DmaBuffer{
             .physical = phys_addr,
@@ -50,8 +48,8 @@ pub const DmaBuffer = struct {
     /// Free the DMA buffer
     pub fn free(self: *DmaBuffer) void {
         if (self.mapped) {
-            const slice: []u8 = @as([*]u8, @ptrFromInt(self.virtual))[0..self.size];
-            self.allocator.free(slice);
+            const aligned_ptr: [*]align(memory.PAGE_SIZE) u8 = @ptrFromInt(self.virtual);
+            self.allocator.free(aligned_ptr[0..self.size]);
             self.mapped = false;
         }
     }
@@ -71,22 +69,23 @@ pub const DmaBuffer = struct {
     pub fn flush(self: DmaBuffer) void {
         // Flush cache lines for this buffer
         var addr = self.virtual;
-        const end = self.virtual + self.size;
+        const end = self.virtual +| self.size;
         while (addr < end) : (addr += 64) { // 64-byte cache line
             asm volatile ("clflush (%[addr])"
                 :
                 : [addr] "r" (addr),
-                : "memory"
+                : .{ .memory = true }
             );
         }
         // Memory barrier to ensure flush completes
-        asm volatile ("mfence" ::: "memory");
+        asm volatile ("mfence" ::: .{ .memory = true });
     }
 
     /// Invalidate CPU cache (before reading device data)
     pub fn invalidate(self: DmaBuffer) void {
+        _ = self;
         // On x86, cache is coherent with DMA, but we still need a memory barrier
-        asm volatile ("mfence" ::: "memory");
+        asm volatile ("mfence" ::: .{ .memory = true });
     }
 
     /// Copy data to DMA buffer
@@ -312,6 +311,7 @@ pub const DmaConstraints = struct {
 
     /// Check if address meets constraints
     pub fn validAddress(self: DmaConstraints, addr: u64) bool {
+        if (self.alignment == 0) return false;
         return addr >= self.min_address and
             addr <= self.max_address and
             (addr % self.alignment) == 0;
@@ -605,23 +605,28 @@ fn detectAmdVi() bool {
 }
 
 // ============================================================================
-// IOMMU Page Tables (simplified)
+// IOMMU Page Tables (4-level IOVA translation matching Intel VT-d SLPT bits)
 // ============================================================================
 
-/// IOMMU page table entry
-pub const IommuPageEntry = packed struct {
-    present: bool,
-    writable: bool,
+/// Intel VT-d second-level page table entry (bit 0=Read, bit 1=Write, bit 2=Execute)
+pub const IommuPageEntry = packed struct(u64) {
     readable: bool,
+    writable: bool,
+    executable: bool,
     reserved: u9 = 0,
     physical_address: u52, // 4KB aligned physical address
 
-    /// Create entry mapping device address to physical address
+    pub fn isPresent(self: IommuPageEntry) bool {
+        return self.readable or self.writable;
+    }
+
+    /// Create leaf entry mapping device address to physical address
     pub fn map(device_addr: u64, phys_addr: u64, writable: bool) IommuPageEntry {
+        _ = device_addr;
         return .{
-            .present = true,
-            .writable = writable,
             .readable = true,
+            .writable = writable,
+            .executable = false,
             .physical_address = @truncate(phys_addr >> 12),
         };
     }
@@ -632,49 +637,115 @@ pub const IommuPageEntry = packed struct {
     }
 };
 
-/// IOMMU page table (single level, simplified)
+/// 4-level IOMMU page table (48-bit IOVA: PML4[47:39] -> PDPT[38:30] -> PD[29:21] -> PT[20:12])
 pub const IommuPageTable = struct {
-    /// Page table entries (512 entries for 2MB mapping)
-    entries: [512]IommuPageEntry,
-    /// Allocator
+    const LevelTable = struct {
+        entries: [512]IommuPageEntry = @splat(.{
+            .readable = false,
+            .writable = false,
+            .executable = false,
+            .physical_address = 0,
+        }),
+        children: [512]?*LevelTable = @as([512]?*LevelTable, @splat(null)),
+    };
+
+    root: *LevelTable,
     allocator: Basics.Allocator,
 
-    /// Create empty page table
+    /// Create empty 4-level IOVA page table
     pub fn init(allocator: Basics.Allocator) !IommuPageTable {
+        const root = try allocator.create(LevelTable);
+        root.* = .{};
         return IommuPageTable{
-            .entries = [_]IommuPageEntry{.{
-                .present = false,
-                .writable = false,
-                .readable = false,
-                .physical_address = 0,
-            }} ** 512,
+            .root = root,
             .allocator = allocator,
         };
     }
 
-    /// Map a device-visible address to physical address
-    pub fn mapPage(self: *IommuPageTable, device_addr: u64, phys_addr: u64, writable: bool) !void {
-        const index = (device_addr >> 12) & 0x1FF; // 9-bit index
-        if (index >= 512) return error.InvalidAddress;
+    fn freeLevel(allocator: Basics.Allocator, table: *LevelTable, level: u8) void {
+        if (level > 1) {
+            for (&table.children) |*child_opt| {
+                if (child_opt.*) |child| {
+                    freeLevel(allocator, child, level - 1);
+                    child_opt.* = null;
+                }
+            }
+        }
+        allocator.destroy(table);
+    }
 
-        self.entries[index] = IommuPageEntry.map(device_addr, phys_addr, writable);
+    pub fn deinit(self: *IommuPageTable) void {
+        freeLevel(self.allocator, self.root, 4);
+    }
+
+    fn getOrCreateChild(self: *IommuPageTable, parent: *LevelTable, idx: usize) !*LevelTable {
+        if (parent.children[idx]) |child| {
+            return child;
+        }
+        const child = try self.allocator.create(LevelTable);
+        child.* = .{};
+        parent.children[idx] = child;
+        parent.entries[idx] = .{
+            .readable = true,
+            .writable = true,
+            .executable = false,
+            .physical_address = @truncate(memory.virtToPhys(@intFromPtr(child)) >> 12),
+        };
+        return child;
+    }
+
+    /// Map a 48-bit device-visible IOVA to physical address without 2 MiB aliasing
+    pub fn mapPage(self: *IommuPageTable, device_addr: u64, phys_addr: u64, writable: bool) !void {
+        if ((device_addr >> 48) != 0) return error.InvalidAddress;
+
+        const pml4_idx: usize = @intCast((device_addr >> 39) & 0x1FF);
+        const pdpt_idx: usize = @intCast((device_addr >> 30) & 0x1FF);
+        const pd_idx: usize = @intCast((device_addr >> 21) & 0x1FF);
+        const pt_idx: usize = @intCast((device_addr >> 12) & 0x1FF);
+
+        const pdpt = try self.getOrCreateChild(self.root, pml4_idx);
+        const pd = try self.getOrCreateChild(pdpt, pdpt_idx);
+        const pt = try self.getOrCreateChild(pd, pd_idx);
+
+        pt.entries[pt_idx] = IommuPageEntry.map(device_addr, phys_addr, writable);
     }
 
     /// Unmap a device address
     pub fn unmapPage(self: *IommuPageTable, device_addr: u64) !void {
-        const index = (device_addr >> 12) & 0x1FF;
-        if (index >= 512) return error.InvalidAddress;
+        if ((device_addr >> 48) != 0) return error.InvalidAddress;
 
-        self.entries[index].present = false;
+        const pml4_idx: usize = @intCast((device_addr >> 39) & 0x1FF);
+        const pdpt_idx: usize = @intCast((device_addr >> 30) & 0x1FF);
+        const pd_idx: usize = @intCast((device_addr >> 21) & 0x1FF);
+        const pt_idx: usize = @intCast((device_addr >> 12) & 0x1FF);
+
+        const pdpt = self.root.children[pml4_idx] orelse return;
+        const pd = pdpt.children[pdpt_idx] orelse return;
+        const pt = pd.children[pd_idx] orelse return;
+
+        pt.entries[pt_idx] = .{
+            .readable = false,
+            .writable = false,
+            .executable = false,
+            .physical_address = 0,
+        };
     }
 
-    /// Lookup physical address for device address
+    /// Lookup physical address for 48-bit device address
     pub fn lookup(self: IommuPageTable, device_addr: u64) ?u64 {
-        const index = (device_addr >> 12) & 0x1FF;
-        if (index >= 512) return null;
+        if ((device_addr >> 48) != 0) return null;
 
-        const entry = self.entries[index];
-        if (!entry.present) return null;
+        const pml4_idx: usize = @intCast((device_addr >> 39) & 0x1FF);
+        const pdpt_idx: usize = @intCast((device_addr >> 30) & 0x1FF);
+        const pd_idx: usize = @intCast((device_addr >> 21) & 0x1FF);
+        const pt_idx: usize = @intCast((device_addr >> 12) & 0x1FF);
+
+        const pdpt = self.root.children[pml4_idx] orelse return null;
+        const pd = pdpt.children[pdpt_idx] orelse return null;
+        const pt = pd.children[pd_idx] orelse return null;
+
+        const entry = pt.entries[pt_idx];
+        if (!entry.isPresent()) return null;
 
         return entry.getPhysical() | (device_addr & 0xFFF);
     }
@@ -765,9 +836,9 @@ test "DMA pool" {
 
     // Acquire all buffers
     const buf1 = pool.acquire().?;
-    const buf2 = pool.acquire().?;
-    const buf3 = pool.acquire().?;
-    const buf4 = pool.acquire().?;
+    _ = pool.acquire().?;
+    _ = pool.acquire().?;
+    _ = pool.acquire().?;
 
     // Pool should be exhausted
     try Basics.testing.expect(pool.acquire() == null);

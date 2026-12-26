@@ -4,6 +4,10 @@
 const Basics = @import("basics");
 const assembly = @import("asm.zig");
 const memory = @import("memory.zig");
+const sync = @import("sync.zig");
+
+/// Serialize PCI 0xCF8/0xCFC configuration space accesses across CPUs/threads
+var pci_config_lock = sync.Spinlock.init();
 
 // ============================================================================
 // PCI Configuration Space Access
@@ -43,58 +47,76 @@ pub const PciAddress = struct {
     }
 };
 
-/// Read 32-bit value from PCI configuration space
+/// Read 32-bit value from PCI configuration space (synchronized)
 pub fn readConfig32(addr: PciAddress, offset: u8) u32 {
+    pci_config_lock.acquire();
+    defer pci_config_lock.release();
+
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
     return assembly.inl(CONFIG_DATA);
 }
 
-/// Write 32-bit value to PCI configuration space
+/// Write 32-bit value to PCI configuration space (synchronized)
 pub fn writeConfig32(addr: PciAddress, offset: u8, value: u32) void {
+    pci_config_lock.acquire();
+    defer pci_config_lock.release();
+
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
     assembly.outl(CONFIG_DATA, value);
 }
 
-/// Read 16-bit value from PCI configuration space
+/// Read 16-bit value from PCI configuration space (synchronized)
 pub fn readConfig16(addr: PciAddress, offset: u8) u16 {
+    pci_config_lock.acquire();
+    defer pci_config_lock.release();
+
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
     const shift: u5 = @intCast((offset & 2) * 8);
     return @truncate(assembly.inl(CONFIG_DATA) >> shift);
 }
 
-/// Write 16-bit value to PCI configuration space
+/// Write 16-bit value to PCI configuration space (synchronized RMW)
 pub fn writeConfig16(addr: PciAddress, offset: u8, value: u16) void {
+    pci_config_lock.acquire();
+    defer pci_config_lock.release();
+
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
 
     const shift: u5 = @intCast((offset & 2) * 8);
     const old = assembly.inl(CONFIG_DATA);
-    const mask: u32 = 0xFFFF << shift;
+    const mask: u32 = @as(u32, 0xFFFF) << shift;
     const new = (old & ~mask) | (@as(u32, value) << shift);
 
     assembly.outl(CONFIG_ADDRESS, config_addr);
     assembly.outl(CONFIG_DATA, new);
 }
 
-/// Read 8-bit value from PCI configuration space
+/// Read 8-bit value from PCI configuration space (synchronized)
 pub fn readConfig8(addr: PciAddress, offset: u8) u8 {
+    pci_config_lock.acquire();
+    defer pci_config_lock.release();
+
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
     const shift: u5 = @intCast((offset & 3) * 8);
     return @truncate(assembly.inl(CONFIG_DATA) >> shift);
 }
 
-/// Write 8-bit value to PCI configuration space
+/// Write 8-bit value to PCI configuration space (synchronized RMW)
 pub fn writeConfig8(addr: PciAddress, offset: u8, value: u8) void {
+    pci_config_lock.acquire();
+    defer pci_config_lock.release();
+
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
 
     const shift: u5 = @intCast((offset & 3) * 8);
     const old = assembly.inl(CONFIG_DATA);
-    const mask: u32 = 0xFF << shift;
+    const mask: u32 = @as(u32, 0xFF) << shift;
     const new = (old & ~mask) | (@as(u32, value) << shift);
 
     assembly.outl(CONFIG_ADDRESS, config_addr);
@@ -226,37 +248,61 @@ pub const PciDevice = struct {
             .header_type = readConfig8(addr, ConfigOffset.HEADER_TYPE) & 0x7F,
             .interrupt_line = readConfig8(addr, ConfigOffset.INTERRUPT_LINE),
             .interrupt_pin = readConfig8(addr, ConfigOffset.INTERRUPT_PIN),
-            .bars = undefined,
+            .bars = @as([6]Bar, @splat(.None)),
         };
 
-        // Read BARs
-        for (0..6) |i| {
-            device.bars[i] = device.readBar(@intCast(i));
+        // Type 0 devices have 6 BARs, Type 1 PCI-to-PCI bridges have 2 BARs, others have 0
+        const max_bars: u8 = switch (device.header_type) {
+            0x00 => 6,
+            0x01 => 2,
+            else => 0,
+        };
+
+        // Read BARs, advancing past the upper dword of 64-bit BARs
+        var bar_idx: u8 = 0;
+        while (bar_idx < max_bars) {
+            const bar = device.readBar(bar_idx, max_bars);
+            device.bars[bar_idx] = bar;
+            switch (bar) {
+                .Memory => |m| {
+                    if (m.type_64bit) {
+                        bar_idx += 2;
+                        continue;
+                    }
+                },
+                else => {},
+            }
+            bar_idx += 1;
         }
 
         return device;
     }
 
-    /// Read a specific BAR
-    fn readBar(self: PciDevice, bar_index: u8) Bar {
-        if (bar_index >= 6) return .None;
+    /// Read and size a specific BAR with I/O and memory decode temporarily disabled
+    fn readBar(self: PciDevice, bar_index: u8, max_bars: u8) Bar {
+        if (bar_index >= max_bars) return .None;
 
         const bar_offset = ConfigOffset.BAR0 + (bar_index * 4);
         const bar_value = readConfig32(self.address, bar_offset);
 
         if (bar_value == 0) return .None;
 
+        // Disable I/O and Memory decoding while probing BAR size mask
+        const saved_cmd = readConfig16(self.address, ConfigOffset.COMMAND);
+        writeConfig16(self.address, ConfigOffset.COMMAND, saved_cmd & ~(CommandBits.IO_SPACE | CommandBits.MEMORY_SPACE));
+        defer writeConfig16(self.address, ConfigOffset.COMMAND, saved_cmd);
+
         // Check if I/O or Memory
         if ((bar_value & 1) == 1) {
             // I/O BAR
             const base_address = bar_value & 0xFFFFFFFC;
 
-            // Get size by writing all 1s and reading back
             writeConfig32(self.address, bar_offset, 0xFFFFFFFF);
             const size_mask = readConfig32(self.address, bar_offset) & 0xFFFFFFFC;
-            writeConfig32(self.address, bar_offset, bar_value); // Restore
+            writeConfig32(self.address, bar_offset, bar_value);
 
-            const size = (~size_mask) + 1;
+            if (size_mask == 0) return .None;
+            const size = (~size_mask) +% 1;
 
             return .{ .Io = .{
                 .address = base_address,
@@ -271,12 +317,12 @@ pub const PciDevice = struct {
                 // 32-bit address
                 const base_address = bar_value & 0xFFFFFFF0;
 
-                // Get size
                 writeConfig32(self.address, bar_offset, 0xFFFFFFFF);
                 const size_mask = readConfig32(self.address, bar_offset) & 0xFFFFFFF0;
                 writeConfig32(self.address, bar_offset, bar_value);
 
-                const size = (~size_mask) + 1;
+                if (size_mask == 0) return .None;
+                const size = (~size_mask) +% 1;
 
                 return .{ .Memory = .{
                     .address = base_address,
@@ -285,12 +331,13 @@ pub const PciDevice = struct {
                     .type_64bit = false,
                 } };
             } else if (bar_type == 2) {
-                // 64-bit address
+                // 64-bit BAR requires bar_index + 1 < max_bars (never clobber CardBus CIS at 0x28!)
+                if (bar_index + 1 >= max_bars) return .None;
+
                 const low = bar_value & 0xFFFFFFF0;
                 const high = readConfig32(self.address, bar_offset + 4);
                 const base_address = (@as(u64, high) << 32) | low;
 
-                // Get size (write to both low and high)
                 writeConfig32(self.address, bar_offset, 0xFFFFFFFF);
                 writeConfig32(self.address, bar_offset + 4, 0xFFFFFFFF);
                 const size_low = readConfig32(self.address, bar_offset) & 0xFFFFFFF0;
@@ -299,7 +346,8 @@ pub const PciDevice = struct {
                 writeConfig32(self.address, bar_offset + 4, high);
 
                 const size_mask = (@as(u64, size_high) << 32) | size_low;
-                const size = (~size_mask) + 1;
+                if (size_mask == 0) return .None;
+                const size = (~size_mask) +% 1;
 
                 return .{ .Memory = .{
                     .address = base_address,
@@ -557,34 +605,35 @@ pub const MsiCapability = struct {
     vector: u8,
 };
 
-/// Find MSI capability in device
-pub fn findMsiCapability(device: PciDevice) ?u8 {
-    var cap_ptr = readConfig8(device.address, ConfigOffset.CAPABILITIES) & 0xFC;
+/// Find PCI capability by ID (checks STATUS bit 4 and caps traversal at 48 to avoid loops)
+fn findCapability(device: PciDevice, target_id: u8) ?u8 {
+    const status = readConfig16(device.address, ConfigOffset.STATUS);
+    if ((status & 0x0010) == 0) return null; // Capabilities list not supported
 
-    while (cap_ptr != 0) {
+    var cap_ptr = readConfig8(device.address, ConfigOffset.CAPABILITIES) & 0xFC;
+    var steps: u8 = 0;
+
+    while (cap_ptr >= 0x40 and steps < 48) : (steps += 1) {
         const cap_id = readConfig8(device.address, cap_ptr);
-        if (cap_id == 0x05) { // MSI capability
+        if (cap_id == target_id) {
             return cap_ptr;
         }
-        cap_ptr = readConfig8(device.address, cap_ptr + 1) & 0xFC;
+        const next_ptr = readConfig8(device.address, cap_ptr + 1) & 0xFC;
+        if (next_ptr == cap_ptr) break;
+        cap_ptr = next_ptr;
     }
 
     return null;
 }
 
+/// Find MSI capability in device
+pub fn findMsiCapability(device: PciDevice) ?u8 {
+    return findCapability(device, 0x05);
+}
+
 /// Find MSI-X capability in device
 pub fn findMsiXCapability(device: PciDevice) ?u8 {
-    var cap_ptr = readConfig8(device.address, ConfigOffset.CAPABILITIES) & 0xFC;
-
-    while (cap_ptr != 0) {
-        const cap_id = readConfig8(device.address, cap_ptr);
-        if (cap_id == 0x11) { // MSI-X capability
-            return cap_ptr;
-        }
-        cap_ptr = readConfig8(device.address, cap_ptr + 1) & 0xFC;
-    }
-
-    return null;
+    return findCapability(device, 0x11);
 }
 
 // ============================================================================

@@ -129,7 +129,9 @@ pub const Tss = packed struct {
     iomap_base: u16,
 
     pub fn init() Tss {
-        return Basics.mem.zeroes(Tss);
+        var tss = Basics.mem.zeroes(Tss);
+        tss.iomap_base = @sizeOf(Tss);
+        return tss;
     }
 
     pub fn setKernelStack(self: *Tss, stack: u64) void {
@@ -165,13 +167,34 @@ pub const GdtPointer = packed struct {
     base: u64,
 
     pub fn init(gdt: anytype) GdtPointer {
+        const T = @TypeOf(gdt);
+        if (@typeInfo(T) == .pointer and @typeInfo(T).pointer.size == .slice) {
+            return fromSlice(gdt);
+        }
         const size = @sizeOf(@TypeOf(gdt.*));
         return .{
             .limit = @as(u16, @intCast(size - 1)),
             .base = @intFromPtr(gdt),
         };
     }
+
+    pub fn fromSlice(entries: []const u64) GdtPointer {
+        return .{
+            .limit = @as(u16, @intCast(entries.len * @sizeOf(u64) - 1)),
+            .base = @intFromPtr(entries.ptr),
+        };
+    }
 };
+
+pub const GdtDescriptor = GdtPointer;
+
+pub fn loadGdt(pointer: *const GdtPointer) void {
+    asm volatile ("lgdt (%[ptr])"
+        :
+        : [ptr] "r" (pointer),
+        : .{ .memory = true }
+    );
+}
 
 // ============================================================================
 // Segment Selectors
@@ -243,12 +266,13 @@ pub const Gdt = struct {
         gdt_entries[3] = GdtEntry.code64(3); // User code
         gdt_entries[4] = GdtEntry.data64(3); // User data
 
-        // Setup TSS descriptor (takes 2 entries)
+        // Setup TSS descriptor (takes 2 64-bit entries; write as two u64 words to avoid unaligned u128 cast)
         const tss_desc = TssDescriptor.init(tss);
-        const tss_ptr: *TssDescriptor = @ptrCast(&entries[5]);
-        tss_ptr.* = tss_desc;
+        const tss_words: [2]u64 = @bitCast(tss_desc);
+        entries[5] = tss_words[0];
+        entries[6] = tss_words[1];
 
-        gdt.pointer = GdtPointer.init(&gdt.entries);
+        gdt.pointer = GdtPointer.fromSlice(gdt.entries);
 
         return gdt;
     }
@@ -261,13 +285,9 @@ pub const Gdt = struct {
     /// Load GDT and reload segment registers
     pub fn load(self: *Gdt) void {
         // Load GDT
-        asm volatile ("lgdt (%[ptr])"
-            :
-            : [ptr] "r" (&self.pointer),
-            : .{ .memory = true }
-        );
+        loadGdt(&self.pointer);
 
-        // Reload CS (code segment)
+        // Reload CS (code segment) using register operand (avoids unprefixed immediate memory deref)
         asm volatile (
             \\pushq %[sel]
             \\leaq 1f(%%rip), %%rax
@@ -275,19 +295,18 @@ pub const Gdt = struct {
             \\lretq
             \\1:
             :
-            : [sel] "i" (KERNEL_CODE_SELECTOR),
+            : [sel] "r" (@as(u64, KERNEL_CODE_SELECTOR)),
             : .{ .rax = true, .memory = true }
         );
 
-        // Reload data segments
+        // Reload data segments via register operand
         asm volatile (
-            \\mov %[sel], %%ax
-            \\mov %%ax, %%ds
-            \\mov %%ax, %%es
-            \\mov %%ax, %%ss
+            \\movw %[sel], %%ds
+            \\movw %[sel], %%es
+            \\movw %[sel], %%ss
             :
-            : [sel] "i" (KERNEL_DATA_SELECTOR),
-            : .{ .rax = true }
+            : [sel] "r" (@as(u16, KERNEL_DATA_SELECTOR)),
+            : .{ .memory = true }
         );
 
         // Clear FS and GS (for per-CPU data)
@@ -297,7 +316,7 @@ pub const Gdt = struct {
             \\mov %%ax, %%gs
             :
             :
-            : .{ .rax = true }
+            : .{ .rax = true, .memory = true }
         );
     }
 
@@ -307,6 +326,7 @@ pub const Gdt = struct {
         asm volatile ("ltr %[sel]"
             :
             : [sel] "r" (@as(u16, TSS_SELECTOR)),
+            : .{ .memory = true }
         );
     }
 

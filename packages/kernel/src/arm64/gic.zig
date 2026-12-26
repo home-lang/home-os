@@ -2,28 +2,30 @@
 // GICv2 implementation for Raspberry Pi and other ARM64 systems
 
 const Basics = @import("basics");
+const sync = @import("../sync.zig");
 
 // ============================================================================
 // GIC Distributor Registers (GICD)
+// Note: volatile qualification lives on the *volatile GicdRegs MMIO pointer.
 // ============================================================================
 
 pub const GicdRegs = extern struct {
-    ctlr: volatile u32, // Distributor Control Register
-    typer: volatile u32, // Interrupt Controller Type Register
-    iidr: volatile u32, // Distributor Implementer Identification Register
+    ctlr: u32, // Distributor Control Register
+    typer: u32, // Interrupt Controller Type Register
+    iidr: u32, // Distributor Implementer Identification Register
     reserved1: [29]u32,
-    igroupr: [32]volatile u32, // Interrupt Group Registers
-    isenabler: [32]volatile u32, // Interrupt Set-Enable Registers
-    icenabler: [32]volatile u32, // Interrupt Clear-Enable Registers
-    ispendr: [32]volatile u32, // Interrupt Set-Pending Registers
-    icpendr: [32]volatile u32, // Interrupt Clear-Pending Registers
-    isactiver: [32]volatile u32, // Interrupt Set-Active Registers
-    icactiver: [32]volatile u32, // Interrupt Clear-Active Registers
-    ipriorityr: [255]volatile u32, // Interrupt Priority Registers
+    igroupr: [32]u32, // Interrupt Group Registers
+    isenabler: [32]u32, // Interrupt Set-Enable Registers
+    icenabler: [32]u32, // Interrupt Clear-Enable Registers
+    ispendr: [32]u32, // Interrupt Set-Pending Registers
+    icpendr: [32]u32, // Interrupt Clear-Pending Registers
+    isactiver: [32]u32, // Interrupt Set-Active Registers
+    icactiver: [32]u32, // Interrupt Clear-Active Registers
+    ipriorityr: [255]u32, // Interrupt Priority Registers (up to 1020 IRQs)
     reserved2: u32,
-    itargetsr: [255]volatile u32, // Interrupt Processor Targets Registers
+    itargetsr: [255]u32, // Interrupt Processor Targets Registers
     reserved3: u32,
-    icfgr: [64]volatile u32, // Interrupt Configuration Registers
+    icfgr: [64]u32, // Interrupt Configuration Registers
 };
 
 // ============================================================================
@@ -31,24 +33,24 @@ pub const GicdRegs = extern struct {
 // ============================================================================
 
 pub const GiccRegs = extern struct {
-    ctlr: volatile u32, // CPU Interface Control Register
-    pmr: volatile u32, // Interrupt Priority Mask Register
-    bpr: volatile u32, // Binary Point Register
-    iar: volatile u32, // Interrupt Acknowledge Register
-    eoir: volatile u32, // End of Interrupt Register
-    rpr: volatile u32, // Running Priority Register
-    hppir: volatile u32, // Highest Priority Pending Interrupt Register
-    abpr: volatile u32, // Aliased Binary Point Register
-    aiar: volatile u32, // Aliased Interrupt Acknowledge Register
-    aeoir: volatile u32, // Aliased End of Interrupt Register
-    ahppir: volatile u32, // Aliased Highest Priority Pending Interrupt Register
+    ctlr: u32, // CPU Interface Control Register
+    pmr: u32, // Interrupt Priority Mask Register
+    bpr: u32, // Binary Point Register
+    iar: u32, // Interrupt Acknowledge Register
+    eoir: u32, // End of Interrupt Register
+    rpr: u32, // Running Priority Register
+    hppir: u32, // Highest Priority Pending Interrupt Register
+    abpr: u32, // Aliased Binary Point Register
+    aiar: u32, // Aliased Interrupt Acknowledge Register
+    aeoir: u32, // Aliased End of Interrupt Register
+    ahppir: u32, // Aliased Highest Priority Pending Interrupt Register
     reserved1: [41]u32,
-    apr: [4]volatile u32, // Active Priorities Registers
-    nsapr: [4]volatile u32, // Non-secure Active Priorities Registers
+    apr: [4]u32, // Active Priorities Registers
+    nsapr: [4]u32, // Non-secure Active Priorities Registers
     reserved2: [3]u32,
-    iidr: volatile u32, // CPU Interface Identification Register
+    iidr: u32, // CPU Interface Identification Register
     reserved3: [960]u32,
-    dir: volatile u32, // Deactivate Interrupt Register
+    dir: u32, // Deactivate Interrupt Register
 };
 
 // GIC base addresses for Raspberry Pi 3/4
@@ -86,6 +88,7 @@ pub const GicDriver = struct {
     dist: *volatile GicdRegs,
     cpu: *volatile GiccRegs,
     num_interrupts: u32,
+    lock: sync.Spinlock,
 
     pub fn init(dist_base: u64, cpu_base: u64) !*GicDriver {
         const allocator = Basics.heap.page_allocator;
@@ -93,41 +96,54 @@ pub const GicDriver = struct {
 
         gic.dist = @ptrFromInt(dist_base);
         gic.cpu = @ptrFromInt(cpu_base);
+        gic.lock = sync.Spinlock.init();
 
-        // Read number of supported interrupts
+        // Read number of supported interrupts, clamped to GICv2 architectural max (1020)
+        // so ipriorityr/itargetsr [255]u32 accesses can never go out of bounds.
         const typer = gic.dist.typer;
-        gic.num_interrupts = ((typer & 0x1F) + 1) * 32;
+        const raw_count = ((typer & 0x1F) + 1) * 32;
+        gic.num_interrupts = @min(raw_count, 1020);
 
         return gic;
     }
 
+    pub fn deinit(self: *GicDriver) void {
+        Basics.heap.page_allocator.destroy(self);
+    }
+
     pub fn initDistributor(self: *GicDriver) void {
+        self.lock.acquire();
+        defer self.lock.release();
+
         // Disable distributor
         self.dist.ctlr = 0;
 
         // Disable all interrupts
         var i: u32 = 0;
-        while (i < self.num_interrupts / 32) : (i += 1) {
+        const word_count = (self.num_interrupts + 31) / 32;
+        while (i < word_count and i < 32) : (i += 1) {
             self.dist.icenabler[i] = 0xFFFFFFFF;
             self.dist.icpendr[i] = 0xFFFFFFFF;
             self.dist.icactiver[i] = 0xFFFFFFFF;
         }
 
         // Set all interrupts to lowest priority
+        const prio_words = self.num_interrupts / 4;
         i = 0;
-        while (i < self.num_interrupts / 4) : (i += 1) {
+        while (i < prio_words and i < 255) : (i += 1) {
             self.dist.ipriorityr[i] = 0xA0A0A0A0;
         }
 
         // Set all SPIs to target CPU 0
         i = 8; // Start at SPI offset / 4
-        while (i < self.num_interrupts / 4) : (i += 1) {
+        while (i < prio_words and i < 255) : (i += 1) {
             self.dist.itargetsr[i] = 0x01010101;
         }
 
         // Configure all interrupts as level-sensitive
+        const cfg_words = (self.num_interrupts + 15) / 16;
         i = 0;
-        while (i < self.num_interrupts / 16) : (i += 1) {
+        while (i < cfg_words and i < 64) : (i += 1) {
             self.dist.icfgr[i] = 0;
         }
 
@@ -168,7 +184,11 @@ pub const GicDriver = struct {
         if (irq >= self.num_interrupts) return;
 
         const reg_index = irq / 4;
+        if (reg_index >= 255) return;
         const byte_offset: u5 = @intCast((irq % 4) * 8);
+
+        self.lock.acquire();
+        defer self.lock.release();
 
         var val = self.dist.ipriorityr[reg_index];
         val &= ~(@as(u32, 0xFF) << byte_offset);
@@ -180,7 +200,11 @@ pub const GicDriver = struct {
         if (irq < SPI_OFFSET or irq >= self.num_interrupts) return;
 
         const reg_index = irq / 4;
+        if (reg_index >= 255) return;
         const byte_offset: u5 = @intCast((irq % 4) * 8);
+
+        self.lock.acquire();
+        defer self.lock.release();
 
         var val = self.dist.itargetsr[reg_index];
         val &= ~(@as(u32, 0xFF) << byte_offset);
@@ -218,7 +242,11 @@ pub const GicDriver = struct {
         if (irq >= self.num_interrupts) return;
 
         const reg_index = irq / 16;
+        if (reg_index >= 64) return;
         const bit_offset: u5 = @intCast((irq % 16) * 2 + 1);
+
+        self.lock.acquire();
+        defer self.lock.release();
 
         self.dist.icfgr[reg_index] |= @as(u32, 1) << bit_offset;
     }
@@ -227,7 +255,11 @@ pub const GicDriver = struct {
         if (irq >= self.num_interrupts) return;
 
         const reg_index = irq / 16;
+        if (reg_index >= 64) return;
         const bit_offset: u5 = @intCast((irq % 16) * 2 + 1);
+
+        self.lock.acquire();
+        defer self.lock.release();
 
         self.dist.icfgr[reg_index] &= ~(@as(u32, 1) << bit_offset);
     }

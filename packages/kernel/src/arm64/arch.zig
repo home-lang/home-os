@@ -45,6 +45,7 @@ pub const SCTLR_EL1 = struct {
         asm volatile ("msr sctlr_el1, %[val]"
             :
             : [val] "r" (value),
+            : .{ .memory = true }
         );
     }
 };
@@ -63,6 +64,7 @@ pub const TCR_EL1 = struct {
         asm volatile ("msr tcr_el1, %[val]"
             :
             : [val] "r" (value),
+            : .{ .memory = true }
         );
     }
 };
@@ -81,6 +83,7 @@ pub const MAIR_EL1 = struct {
         asm volatile ("msr mair_el1, %[val]"
             :
             : [val] "r" (value),
+            : .{ .memory = true }
         );
     }
 };
@@ -99,8 +102,9 @@ pub const TTBR0_EL1 = struct {
         asm volatile ("msr ttbr0_el1, %[val]"
             :
             : [val] "r" (value),
+            : .{ .memory = true }
         );
-        asm volatile ("isb");
+        asm volatile ("isb" ::: .{ .memory = true });
     }
 };
 
@@ -118,8 +122,9 @@ pub const TTBR1_EL1 = struct {
         asm volatile ("msr ttbr1_el1, %[val]"
             :
             : [val] "r" (value),
+            : .{ .memory = true }
         );
-        asm volatile ("isb");
+        asm volatile ("isb" ::: .{ .memory = true });
     }
 };
 
@@ -129,17 +134,17 @@ pub const TTBR1_EL1 = struct {
 
 /// Data Memory Barrier
 pub inline fn dmb() void {
-    asm volatile ("dmb sy");
+    asm volatile ("dmb sy" ::: .{ .memory = true });
 }
 
 /// Data Synchronization Barrier
 pub inline fn dsb() void {
-    asm volatile ("dsb sy");
+    asm volatile ("dsb sy" ::: .{ .memory = true });
 }
 
 /// Instruction Synchronization Barrier
 pub inline fn isb() void {
-    asm volatile ("isb");
+    asm volatile ("isb" ::: .{ .memory = true });
 }
 
 // ============================================================================
@@ -152,6 +157,7 @@ pub const Cache = struct {
         asm volatile ("dc cvac, %[addr]"
             :
             : [addr] "r" (addr),
+            : .{ .memory = true }
         );
     }
 
@@ -160,6 +166,7 @@ pub const Cache = struct {
         asm volatile ("dc ivac, %[addr]"
             :
             : [addr] "r" (addr),
+            : .{ .memory = true }
         );
     }
 
@@ -168,19 +175,20 @@ pub const Cache = struct {
         asm volatile ("dc civac, %[addr]"
             :
             : [addr] "r" (addr),
+            : .{ .memory = true }
         );
     }
 
     /// Invalidate instruction cache
     pub fn invalidateICache() void {
-        asm volatile ("ic iallu");
+        asm volatile ("ic iallu" ::: .{ .memory = true });
         isb();
     }
 
     /// Clean entire data cache
     pub fn cleanDCache() void {
         // Simplified - should iterate through cache levels
-        asm volatile ("dc csw, xzr");
+        asm volatile ("dc csw, xzr" ::: .{ .memory = true });
         dsb();
     }
 };
@@ -275,45 +283,45 @@ pub const SPSR_EL1 = struct {
 
 /// Disable interrupts (IRQ and FIQ)
 pub inline fn disableInterrupts() void {
-    asm volatile ("msr daifset, #0xF");
+    asm volatile ("msr daifset, #0xF" ::: .{ .memory = true });
 }
 
 /// Enable interrupts (IRQ and FIQ)
 pub inline fn enableInterrupts() void {
-    asm volatile ("msr daifclr, #0xF");
+    asm volatile ("msr daifclr, #0xF" ::: .{ .memory = true });
 }
 
 /// Disable IRQ only
 pub inline fn disableIRQ() void {
-    asm volatile ("msr daifset, #0x2");
+    asm volatile ("msr daifset, #0x2" ::: .{ .memory = true });
 }
 
 /// Enable IRQ only
 pub inline fn enableIRQ() void {
-    asm volatile ("msr daifclr, #0x2");
+    asm volatile ("msr daifclr, #0x2" ::: .{ .memory = true });
 }
 
 // ============================================================================
 // ARM64 MMU Configuration
 // ============================================================================
 
+/// ARMv8-A 4KB-granule 64-bit Page/Block Descriptor (exact 64-bit hardware layout)
 pub const PageTableEntry = packed struct(u64) {
-    valid: bool,
-    table_or_page: bool, // 1 = page, 0 = table (for L0-L2)
-    attr_index: u3,
-    ns: bool, // Non-secure
-    ap: u2, // Access permissions
-    sh: u2, // Shareability
-    af: bool, // Access flag
-    ng: bool, // Not global
-    _reserved1: u4,
-    _reserved2: u4,
-    addr: u36, // Physical address [47:12]
-    _reserved3: u4,
-    _reserved4: u7,
-    pxn: bool, // Privileged execute-never
-    uxn: bool, // User execute-never
-    _ignored: u4,
+    valid: bool,            // Bit 0: valid
+    table_or_page: bool,    // Bit 1: 1 = page (L3) or table (L0-L2), 0 = block (L1-L2)
+    attr_index: u3,         // Bits 2..4: MAIR_EL1 attribute index
+    ns: bool,               // Bit 5: Non-secure
+    ap: u2,                 // Bits 6..7: Access permissions
+    sh: u2,                 // Bits 8..9: Shareability
+    af: bool,               // Bit 10: Access flag
+    ng: bool,               // Bit 11: Not global
+    addr: u36,              // Bits 12..47: Output physical address [47:12]
+    _reserved: u4,          // Bits 48..51: RES0
+    contiguous: bool,       // Bit 52: Contiguous hint
+    pxn: bool,              // Bit 53: Privileged execute-never
+    uxn: bool,              // Bit 54: Unprivileged execute-never
+    software: u4,           // Bits 55..58: Reserved for software use
+    _ignored: u5,           // Bits 59..63: Ignored / PBHA / RES0
 
     pub fn init(phys_addr: u64, is_page: bool) PageTableEntry {
         return .{
@@ -325,17 +333,22 @@ pub const PageTableEntry = packed struct(u64) {
             .sh = 0,
             .af = true,
             .ng = false,
-            ._reserved1 = 0,
-            ._reserved2 = 0,
             .addr = @truncate((phys_addr >> 12) & 0xFFFFFFFFF),
-            ._reserved3 = 0,
-            ._reserved4 = 0,
+            ._reserved = 0,
+            .contiguous = false,
             .pxn = false,
             .uxn = false,
+            .software = 0,
             ._ignored = 0,
         };
     }
 };
+
+comptime {
+    if (@bitSizeOf(PageTableEntry) != 64) {
+        @compileError("ARM64 PageTableEntry must be exactly 64 bits");
+    }
+}
 
 pub const MMU = struct {
     /// Enable MMU
@@ -356,7 +369,7 @@ pub const MMU = struct {
 
     /// Invalidate TLB
     pub fn invalidateTLB() void {
-        asm volatile ("tlbi vmalle1");
+        asm volatile ("tlbi vmalle1" ::: .{ .memory = true });
         dsb();
         isb();
     }
