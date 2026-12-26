@@ -232,6 +232,7 @@ fn calculate_udp_checksum(src_ip: u32, dst_ip: u32, udp_data: *u8, udp_length: u
 // ============================================================================
 
 export fn udp_socket(): i32 {
+    let irq_flags: u64 = udp_lock_acquire()
     var i: u32 = 0
     while i < MAX_UDP_SOCKETS {
         if udp_state.sockets[i].active == 0 {
@@ -249,12 +250,30 @@ export fn udp_socket(): i32 {
             sock.recv_buffer_size = UDP_RECV_BUFFER_SIZE
             sock.active = 1
 
+            udp_lock_release(irq_flags)
             return i as i32
         }
         i = i + 1
     }
 
+    udp_lock_release(irq_flags)
     return -1  // No socket available
+}
+
+// IRQ-safe spinlock protecting UDP socket table and receive rings against IRQ/thread races
+var udp_lock_state: u32 = 0
+
+fn udp_lock_acquire(): u64 {
+    let flags: u64 = foundation.irq_save()
+    while foundation.atomic_cas_u32(@intFromPtr(&udp_lock_state), 0, 1) == 0 {}
+    foundation.memory_barrier_acquire()
+    return flags
+}
+
+fn udp_lock_release(flags: u64) {
+    foundation.memory_barrier_release()
+    foundation.atomic_store_u32(@intFromPtr(&udp_lock_state), 0)
+    foundation.irq_restore(flags)
 }
 
 export fn udp_close(sockfd: i32) {
@@ -262,8 +281,10 @@ export fn udp_close(sockfd: i32) {
         return
     }
 
+    let irq_flags: u64 = udp_lock_acquire()
     let sock: *UDPSocket = &udp_state.sockets[sockfd as u32]
     if sock.active == 0 {
+        udp_lock_release(irq_flags)
         return
     }
 
@@ -282,6 +303,7 @@ export fn udp_close(sockfd: i32) {
 
     sock.active = 0
     sock.state = UDP_SOCKET_UNUSED
+    udp_lock_release(irq_flags)
 }
 
 export fn udp_bind(sockfd: i32, ip: u32, port: u16): i32 {
@@ -289,8 +311,10 @@ export fn udp_bind(sockfd: i32, ip: u32, port: u16): i32 {
         return -1
     }
 
+    let irq_flags: u64 = udp_lock_acquire()
     let sock: *UDPSocket = &udp_state.sockets[sockfd as u32]
     if sock.active == 0 {
+        udp_lock_release(irq_flags)
         return -1
     }
 
@@ -303,6 +327,7 @@ export fn udp_bind(sockfd: i32, ip: u32, port: u16): i32 {
                     if udp_state.sockets[i].local_ip == ip or
                        udp_state.sockets[i].local_ip == INADDR_ANY or
                        ip == INADDR_ANY {
+                        udp_lock_release(irq_flags)
                         return -1  // Address already in use
                     }
                 }
@@ -311,15 +336,21 @@ export fn udp_bind(sockfd: i32, ip: u32, port: u16): i32 {
         }
     }
 
-    // Assign ephemeral port if not specified
+    // Assign ephemeral port if not specified; fail if port space is exhausted
     if port == 0 {
-        sock.local_port = allocate_ephemeral_port()
+        let ephem: u16 = allocate_ephemeral_port()
+        if ephem == 0 {
+            udp_lock_release(irq_flags)
+            return -1
+        }
+        sock.local_port = ephem
     } else {
         sock.local_port = port
     }
 
     sock.local_ip = ip
     sock.state = UDP_SOCKET_BOUND
+    udp_lock_release(irq_flags)
 
     return 0
 }
@@ -628,8 +659,10 @@ export fn udp_sendto(sockfd: i32, data: *u8, len: u32, dst_ip: u32, dst_port: u1
         }
     }
 
-    // Check broadcast permission
-    if dst_ip == INADDR_BROADCAST and (sock.options & UDP_OPT_BROADCAST) == 0 {
+    // Check broadcast permission for both limited (255.255.255.255) and subnet broadcasts
+    let is_bcast: bool = (dst_ip == INADDR_BROADCAST) or ((dst_ip & 0xFF) == 0xFF) or
+                         (udp_state.netmask != 0 and (dst_ip | ~udp_state.netmask) == dst_ip)
+    if is_bcast and (sock.options & UDP_OPT_BROADCAST) == 0 {
         sock.send_errors = sock.send_errors + 1
         return -1  // Broadcast not permitted
     }
@@ -774,19 +807,20 @@ export fn udp_recvfrom(sockfd: i32, buffer: *u8, max_len: u32, src_ip: *u32, src
     if sockfd < 0 or sockfd >= MAX_UDP_SOCKETS as i32 {
         return -1
     }
-    // Validate out-parameter pointers. We unconditionally dereference
-    // src_ip and src_port below, so passing null would fault the
-    // caller instead of returning an error cleanly.
     if buffer == 0 or src_ip == 0 or src_port == 0 { return -1 }
 
+    let irq_flags: u64 = udp_lock_acquire()
     let sock: *UDPSocket = &udp_state.sockets[sockfd as u32]
     if sock.active == 0 {
+        udp_lock_release(irq_flags)
         return -1
     }
 
     // Check receive queue
     if sock.recv_count == 0 {
-        if (sock.options & UDP_OPT_NONBLOCKING) != 0 {
+        let nonblock: u32 = sock.options & UDP_OPT_NONBLOCKING
+        udp_lock_release(irq_flags)
+        if nonblock != 0 {
             return -1  // Would block
         }
         return 0  // No data available
@@ -819,6 +853,7 @@ export fn udp_recvfrom(sockfd: i32, buffer: *u8, max_len: u32, src_ip: *u32, src
     sock.packets_recv = sock.packets_recv + 1
     sock.bytes_recv = sock.bytes_recv + copy_len as u64
 
+    udp_lock_release(irq_flags)
     return copy_len as i32
 }
 
@@ -829,8 +864,10 @@ export fn udp_peek(sockfd: i32, buffer: *u8, max_len: u32): i32 {
     let buf_base: u64 = @intFromPtr(buffer)
     if buf_base == 0 { return -1 }
 
+    let irq_flags: u64 = udp_lock_acquire()
     let sock: *UDPSocket = &udp_state.sockets[sockfd as u32]
     if sock.active == 0 or sock.recv_count == 0 {
+        udp_lock_release(irq_flags)
         return -1
     }
 
@@ -845,6 +882,7 @@ export fn udp_peek(sockfd: i32, buffer: *u8, max_len: u32): i32 {
         i = i + 1
     }
 
+    udp_lock_release(irq_flags)
     return copy_len as i32
 }
 
@@ -855,7 +893,9 @@ export fn udp_peek(sockfd: i32, buffer: *u8, max_len: u32): i32 {
 export fn udp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
     let data_base: u64 = @intFromPtr(data)
     if data_base == 0 or len < UDP_HEADER_SIZE {
+        let irq_flags: u64 = udp_lock_acquire()
         udp_state.stats.receive_errors = udp_state.stats.receive_errors + 1
+        udp_lock_release(irq_flags)
         return
     }
 
@@ -875,7 +915,9 @@ export fn udp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
 
     // Validate length
     if udp_len as u32 > len or udp_len < UDP_HEADER_SIZE as u16 {
+        let irq_flags: u64 = udp_lock_acquire()
         udp_state.stats.receive_errors = udp_state.stats.receive_errors + 1
+        udp_lock_release(irq_flags)
         return
     }
 
@@ -883,7 +925,9 @@ export fn udp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
     if checksum != 0 {
         let calc_checksum: u16 = calculate_udp_checksum(src_ip, dst_ip, data, udp_len as u32)
         if calc_checksum != 0 and calc_checksum != 0xFFFF {
+            let irq_flags: u64 = udp_lock_acquire()
             udp_state.stats.checksum_errors = udp_state.stats.checksum_errors + 1
+            udp_lock_release(irq_flags)
             return
         }
     }
@@ -891,6 +935,7 @@ export fn udp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
     let payload_len: u32 = udp_len as u32 - UDP_HEADER_SIZE
     let payload_base: u64 = data_base + 8
 
+    let irq_flags: u64 = udp_lock_acquire()
     udp_state.stats.datagrams_received = udp_state.stats.datagrams_received + 1
 
     // Find matching socket
@@ -961,6 +1006,7 @@ export fn udp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
     if best_match < 0 {
         // No matching socket - send ICMP port unreachable
         udp_state.stats.no_port_errors = udp_state.stats.no_port_errors + 1
+        udp_lock_release(irq_flags)
         return
     }
 
@@ -971,6 +1017,7 @@ export fn udp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
         // Queue full
         sock.recv_errors = sock.recv_errors + 1
         udp_state.stats.buffer_overflows = udp_state.stats.buffer_overflows + 1
+        udp_lock_release(irq_flags)
         return
     }
 
@@ -991,6 +1038,7 @@ export fn udp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
 
     sock.recv_tail = (tail_idx + 1) & 63
     sock.recv_count = sock.recv_count + 1
+    udp_lock_release(irq_flags)
 }
 
 // ============================================================================
@@ -1002,12 +1050,11 @@ export fn udp_available(sockfd: i32): u32 {
         return 0
     }
 
+    let irq_flags: u64 = udp_lock_acquire()
     let sock: *UDPSocket = &udp_state.sockets[sockfd as u32]
-    if sock.active == 0 {
-        return 0
-    }
-
-    return sock.recv_count
+    let count: u32 = if sock.active == 0 { 0 } else { sock.recv_count }
+    udp_lock_release(irq_flags)
+    return count
 }
 
 export fn udp_get_local_port(sockfd: i32): u16 {

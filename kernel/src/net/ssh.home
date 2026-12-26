@@ -625,6 +625,18 @@ export fn ssh_channel_recv(conn_id: u32, channel_id: u32, buffer: u64, max_len: 
           return 0
         }
 
+        // Verify recipient_channel matches this channel's local_id
+        var recip_chan: u32 = (@as(u32, unsafe { @as(*u8, @ptrFromInt(packet_buf + 1)).* }) << 24) |
+                              (@as(u32, unsafe { @as(*u8, @ptrFromInt(packet_buf + 2)).* }) << 16) |
+                              (@as(u32, unsafe { @as(*u8, @ptrFromInt(packet_buf + 3)).* }) << 8) |
+                              @as(u32, unsafe { @as(*u8, @ptrFromInt(packet_buf + 4)).* })
+        if channel_id < ssh_connections[conn_id].channels.len {
+          if recip_chan != ssh_connections[conn_id].channels[channel_id].local_id {
+            memory.kfree(packet_buf)
+            return 0
+          }
+        }
+
         var data_len: u32 = (@as(u32, unsafe { @as(*u8, @ptrFromInt(packet_buf + 5)).* }) << 24) |
                             (@as(u32, unsafe { @as(*u8, @ptrFromInt(packet_buf + 6)).* }) << 16) |
                             (@as(u32, unsafe { @as(*u8, @ptrFromInt(packet_buf + 7)).* }) << 8) |
@@ -758,6 +770,12 @@ fn ssh_send_packet(conn_id: u32, payload: u64, payload_len: u32) {
       // CSPRNG padding
       random.random_get_bytes(packet_buf + 5 + @as(u64, payload_len), padding_len)
 
+      // Select directional keys and sequence number based on client vs server role
+      let is_srv: u32 = ssh_connections[conn_id].is_server
+      let tx_enc_key: u64 = if is_srv != 0 { @intFromPtr(&ssh_connections[conn_id].encryption_key_s2c) } else { @intFromPtr(&ssh_connections[conn_id].encryption_key_c2s) }
+      let tx_mac_key: u64 = if is_srv != 0 { @intFromPtr(&ssh_connections[conn_id].mac_key_s2c) } else { @intFromPtr(&ssh_connections[conn_id].mac_key_c2s) }
+      let seq: u32 = if is_srv != 0 { ssh_connections[conn_id].seq_num_s2c } else { ssh_connections[conn_id].seq_num_c2s }
+
       // Encrypt-then-MAC (consistent with ssh_recv_packet): AES-256-CTR + HMAC-SHA256
       if ssh_connections[conn_id].state >= SSH_STATE_ESTABLISHED {
         let enc_buf: u64 = memory.kmalloc(@as(u64, total_wire + 32))
@@ -766,11 +784,10 @@ fn ssh_send_packet(conn_id: u32, payload: u64, payload_len: u32) {
           return
         }
         var aes_ctx: aes.AesContext = undefined
-        aes.aes_set_key(&aes_ctx, @ptrFromInt(@intFromPtr(&ssh_connections[conn_id].encryption_key_c2s)), 32)
+        aes.aes_set_key(&aes_ctx, @ptrFromInt(tx_enc_key), 32)
 
         var nonce: [u8; 12] = [0; 12]
         let nonce_base: u64 = @intFromPtr(&nonce)
-        var seq: u32 = ssh_connections[conn_id].seq_num_c2s
         ssh_wr_u8(nonce_base, 8, @truncate((seq >> 24) & 0xFF, u8))
         ssh_wr_u8(nonce_base, 9, @truncate((seq >> 16) & 0xFF, u8))
         ssh_wr_u8(nonce_base, 10, @truncate((seq >> 8) & 0xFF, u8))
@@ -785,9 +802,9 @@ fn ssh_send_packet(conn_id: u32, payload: u64, payload_len: u32) {
         aes.aes_ctr_encrypt(&aes_ctx, @ptrFromInt(packet_buf + 4), @ptrFromInt(enc_buf + 4), packet_len, @ptrFromInt(nonce_base))
         aes.aes_clear_context(&aes_ctx)
 
-        // Encrypt-then-MAC: HMAC-SHA256(mac_key_c2s, seq || packet_len_hdr || ciphertext)
+        // Encrypt-then-MAC: HMAC-SHA256(tx_mac_key, seq || packet_len_hdr || ciphertext)
         ssh_hmac_sha256(
-          @intFromPtr(&ssh_connections[conn_id].mac_key_c2s),
+          tx_mac_key,
           seq,
           enc_buf,
           enc_buf + 4,
@@ -801,7 +818,11 @@ fn ssh_send_packet(conn_id: u32, payload: u64, payload_len: u32) {
         tcp.tcp_socket_send(ssh_connections[conn_id].socket_fd, packet_buf, total_wire)
       }
       memory.kfree(packet_buf)
-      ssh_connections[conn_id].seq_num_c2s = ssh_connections[conn_id].seq_num_c2s + 1
+      if is_srv != 0 {
+        ssh_connections[conn_id].seq_num_s2c = ssh_connections[conn_id].seq_num_s2c + 1
+      } else {
+        ssh_connections[conn_id].seq_num_c2s = ssh_connections[conn_id].seq_num_c2s + 1
+      }
     }
   }
 }
@@ -819,36 +840,42 @@ fn ssh_recv_packet(conn_id: u32, buffer: u64, max_len: u32): u32 {
                             (@as(u32, ssh_rd_u8(hdr_base, 1)) << 16) |
                             (@as(u32, ssh_rd_u8(hdr_base, 2)) << 8) |
                             @as(u32, ssh_rd_u8(hdr_base, 3))
-      if packet_len == 0 or packet_len > max_len { return 0 }
+      if packet_len < 5 or packet_len > max_len or packet_len > 65532 { return 0 }
 
       received = tcp.tcp_socket_recv(ssh_connections[conn_id].socket_fd, buffer, packet_len)
       if received < packet_len { return 0 }
 
+      let is_srv: u32 = ssh_connections[conn_id].is_server
+      let rx_enc_key: u64 = if is_srv != 0 { @intFromPtr(&ssh_connections[conn_id].encryption_key_c2s) } else { @intFromPtr(&ssh_connections[conn_id].encryption_key_s2c) }
+      let rx_mac_key: u64 = if is_srv != 0 { @intFromPtr(&ssh_connections[conn_id].mac_key_c2s) } else { @intFromPtr(&ssh_connections[conn_id].mac_key_s2c) }
+      let seq: u32 = if is_srv != 0 { ssh_connections[conn_id].seq_num_c2s } else { ssh_connections[conn_id].seq_num_s2c }
+
       if ssh_connections[conn_id].state >= SSH_STATE_ESTABLISHED {
-        if received < 33 {
-          foundation.serial_write_string("[SSH] Encrypted packet too short for MAC\n")
+        // Read the separate 32-byte trailing HMAC-SHA256 appended after packet_len ciphertext
+        var rx_mac: [u8; 32] = [0; 32]
+        let rx_mac_base: u64 = @intFromPtr(&rx_mac)
+        let mac_got: u32 = tcp.tcp_socket_recv(ssh_connections[conn_id].socket_fd, rx_mac_base, 32)
+        if mac_got < 32 {
+          foundation.serial_write_string("[SSH] Encrypted packet truncated MAC\n")
           return 0
         }
-        var seq: u32 = ssh_connections[conn_id].seq_num_s2c
-        var data_len: u32 = received - 32
-        if data_len > 65532 { return 0 }
 
         var expected_mac: [u8; 32] = [0; 32]
         let mac_base: u64 = @intFromPtr(&expected_mac)
         ssh_hmac_sha256(
-          @intFromPtr(&ssh_connections[conn_id].mac_key_s2c),
+          rx_mac_key,
           seq,
           hdr_base,
           buffer,
-          data_len,
+          packet_len,
           mac_base
         )
 
-        // Constant-time MAC verification
+        // Constant-time MAC verification over received 32-byte tag
         var mac_diff: u32 = 0
         var mi: u32 = 0
         while mi < 32 {
-          let rx_b: u8 = ssh_rd_u8(buffer, data_len + mi)
+          let rx_b: u8 = ssh_rd_u8(rx_mac_base, mi)
           let exp_b: u8 = ssh_rd_u8(mac_base, mi)
           mac_diff = mac_diff | (@as(u32, rx_b) ^ @as(u32, exp_b))
           mi = mi + 1
@@ -858,11 +885,11 @@ fn ssh_recv_packet(conn_id: u32, buffer: u64, max_len: u32): u32 {
           return 0
         }
 
-        let dec_buf: u64 = memory.kmalloc(@as(u64, data_len))
+        let dec_buf: u64 = memory.kmalloc(@as(u64, packet_len))
         if dec_buf == 0 { return 0 }
 
         var aes_ctx: aes.AesContext = undefined
-        aes.aes_set_key(&aes_ctx, @ptrFromInt(@intFromPtr(&ssh_connections[conn_id].encryption_key_s2c)), 32)
+        aes.aes_set_key(&aes_ctx, @ptrFromInt(rx_enc_key), 32)
         var nonce: [u8; 12] = [0; 12]
         let nonce_base: u64 = @intFromPtr(&nonce)
         ssh_wr_u8(nonce_base, 8, @truncate((seq >> 24) & 0xFF, u8))
@@ -870,24 +897,37 @@ fn ssh_recv_packet(conn_id: u32, buffer: u64, max_len: u32): u32 {
         ssh_wr_u8(nonce_base, 10, @truncate((seq >> 8) & 0xFF, u8))
         ssh_wr_u8(nonce_base, 11, @truncate(seq & 0xFF, u8))
 
-        aes.aes_ctr_decrypt(&aes_ctx, @ptrFromInt(buffer), @ptrFromInt(dec_buf), data_len, @ptrFromInt(nonce_base))
+        aes.aes_ctr_decrypt(&aes_ctx, @ptrFromInt(buffer), @ptrFromInt(dec_buf), packet_len, @ptrFromInt(nonce_base))
         aes.aes_clear_context(&aes_ctx)
 
         mi = 0
-        while mi < data_len {
+        while mi < packet_len {
           unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, mi))).* = @as(*u8, @ptrFromInt(dec_buf + @as(u64, mi))).* }
           mi = mi + 1
         }
         memory.kfree(dec_buf)
-        received = data_len
+        received = packet_len
       }
 
-      ssh_connections[conn_id].seq_num_s2c = ssh_connections[conn_id].seq_num_s2c + 1
+      if is_srv != 0 {
+        ssh_connections[conn_id].seq_num_c2s = ssh_connections[conn_id].seq_num_c2s + 1
+      } else {
+        ssh_connections[conn_id].seq_num_s2c = ssh_connections[conn_id].seq_num_s2c + 1
+      }
 
-      if received == 0 { return 0 }
+      // Validate RFC 4253 padding_len >= 4 and strip leading padding_len byte
+      if received < 5 { return 0 }
       var padding_len: u32 = unsafe { @as(*u8, @ptrFromInt(buffer)).* }
-      if padding_len + 1 > received { return 0 }
-      return received - 1 - padding_len
+      if padding_len < 4 or padding_len + 1 > received { return 0 }
+      let payload_len: u32 = received - 1 - padding_len
+
+      // Shift payload left by 1 byte so buffer[0] is the SSH message type (not padding_len)
+      var pi: u32 = 0
+      while pi < payload_len {
+        unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pi))).* = @as(*u8, @ptrFromInt(buffer + 1 + @as(u64, pi))).* }
+        pi = pi + 1
+      }
+      return payload_len
     }
   }
   return 0

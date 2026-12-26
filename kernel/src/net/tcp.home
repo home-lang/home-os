@@ -1218,13 +1218,10 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
   // Find connection
   var conn_idx: u32 = find_connection(dst_port, src_ip, src_port)
 
-  // Handle SYN to listening socket. Apply a SYN-flood backstop by
-  // counting half-open (SYN_RECEIVED) connections and refusing new
-  // SYNs once they exceed TCP_SYN_HALFOPEN_MAX. Without this a single
-  // attacker can exhaust the connection table with unacknowledged
-  // SYNs. A full syn-cookie implementation would avoid allocating
-  // state at all; this is a minimal mitigation until that lands.
-  if conn_idx == 0xFFFFFFFF and (flags & TCP_SYN) != 0 {
+  // Handle SYN to listening socket. Require strictly SYN without ACK or RST
+  // so a forged SYN|ACK cannot establish a connection in one packet or bypass
+  // the half-open SYN-flood cap.
+  if conn_idx == 0xFFFFFFFF and (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN {
     var listen_idx: u32 = find_listening_connection(dst_port)
     if listen_idx != 0xFFFFFFFF {
       var halfopen: u32 = 0
@@ -1239,46 +1236,44 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
         hi = hi + 1
       }
       if halfopen >= TCP_SYN_HALFOPEN_MAX {
-        // Drop the SYN silently — RFC 4987 §3.5 recommends against
-        // replying with RST because that still consumes resources
-        // and leaks listener presence to scanners.
         return
       }
 
       // Create new connection for incoming SYN
       let new_idx: u32 = allocate_connection()
       if new_idx < MAX_TCP_CONNECTIONS and new_idx < tcp_connections.len {
-        conn_idx = new_idx
         init_connection(new_idx)
         tcp_connections[new_idx].local_ip = local_ip
         tcp_connections[new_idx].local_port = dst_port
         tcp_connections[new_idx].remote_ip = src_ip
         tcp_connections[new_idx].remote_port = src_port
 
-        // The sequence state this half of the connection starts from. The
-        // peer's initial sequence number is what everything it sends will be
-        // numbered against, and ours is what it will acknowledge.
         tcp_connections[new_idx].irs = seq_num
         tcp_connections[new_idx].rcv_nxt = seq_num + 1
         tcp_connections[new_idx].iss = generate_isn()
         tcp_connections[new_idx].snd_nxt = tcp_connections[new_idx].iss
         tcp_connections[new_idx].snd_una = tcp_connections[new_idx].iss
         tcp_connections[new_idx].state = TCP_STATE_SYN_RECEIVED
+        tcp_connections[new_idx].segments_received = 1
+
+        if data_offset > 20 {
+          parse_tcp_options(new_idx, tcp_data + 20, data_offset - 20)
+        }
+        var syn_scale: u8 = tcp_connections[new_idx].snd_scale
+        if syn_scale > 14 { syn_scale = 14 }
+        tcp_connections[new_idx].snd_wnd = @as(u32, window) << @as(u32, syn_scale)
 
         // Publish the fresh 5-tuple so subsequent segments hit O(1).
         tcp_hash_insert(dst_port, src_ip, src_port, new_idx)
         tcp_stats.passive_opens = tcp_stats.passive_opens + 1
 
-        // Answer it. The state-machine branch below that sends a SYN-ACK is
-        // the one for a socket still in LISTEN — and this connection is
-        // already past that, so it never ran. Nothing replied to an inbound
-        // SYN: the peer retransmitted, got nothing each time, and gave up,
-        // which from inside looks exactly like a SYN that never arrived.
         send_tcp_segment(new_idx, TCP_SYN | TCP_ACK, 0, 0)
         add_to_retx_queue(new_idx, tcp_connections[new_idx].iss, 0, 0,
                           TCP_SYN | TCP_ACK)
       }
     }
+    // Always return after handling passive SYN so it never falls through into SYN_RECEIVED
+    return
   }
 
   let ci: u32 = conn_idx
@@ -1289,25 +1284,13 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
 
   tcp_connections[ci].segments_received = tcp_connections[ci].segments_received + 1
 
-  // Parse MSS / window-scale options ONLY on SYN segments (RFC 793 / RFC 7323)
-  // so an attacker cannot rewrite snd_mss/snd_scale on established connections.
-  if data_offset > 20 and (flags & TCP_SYN) != 0 {
-    parse_tcp_options(ci, tcp_data + 20, data_offset - 20)
-  }
-
-  // Update window (cap scale to 14 per RFC 7323)
-  var scale: u8 = tcp_connections[ci].snd_scale
-  if scale > 14 { scale = 14 }
-  tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
-
-  // State machine
+  // State machine (validate seq/ACK BEFORE updating snd_wnd or options)
   var state: u32 = tcp_connections[ci].state
 
   // RFC 5961 §3.2 RST validation: never blindly tear down a connection on an
   // arbitrary RST.
   if (flags & TCP_RST) != 0 {
     if state == TCP_STATE_SYN_SENT {
-      // In SYN-SENT, RST is acceptable only if ACK matches our SND.NXT.
       if (flags & TCP_ACK) == 0 or ack_num != tcp_connections[ci].snd_nxt {
         return
       }
@@ -1316,7 +1299,6 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       tcp_stats.resets_received = tcp_stats.resets_received + 1
       return
     }
-    // Synchronized states: exact RCV.NXT resets immediately; in-window sends challenge ACK; out-of-window drops.
     if seq_num == tcp_connections[ci].rcv_nxt {
       tcp_connections[ci].state = TCP_STATE_CLOSED
       free_connection(ci)
@@ -1339,28 +1321,34 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
     return
   }
 
-  // A listening socket is never the connection a segment resolves to: an
-  // inbound SYN gets a connection of its own above, and every later segment
-  // matches that one by its five-tuple. The handshake for a passive open is
-  // answered where the connection is created, not here.
   if state == TCP_STATE_SYN_SENT {
     if (flags & TCP_SYN) != 0 and (flags & TCP_ACK) != 0 {
-      // Received SYN-ACK
+      // RFC 793: SYN-ACK must acknowledge our SYN (ack_num == snd_nxt)
+      if ack_num != tcp_connections[ci].snd_nxt {
+        return
+      }
+      if data_offset > 20 {
+        parse_tcp_options(ci, tcp_data + 20, data_offset - 20)
+      }
+      var scale: u8 = tcp_connections[ci].snd_scale
+      if scale > 14 { scale = 14 }
+      tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
+
       tcp_connections[ci].irs = seq_num
       tcp_connections[ci].rcv_nxt = seq_num + 1
 
-      // Process ACK
       process_ack(ci, ack_num)
-
-      // Send ACK
       send_tcp_segment(ci, TCP_ACK, 0, 0)
 
       tcp_connections[ci].state = TCP_STATE_ESTABLISHED
       tcp_stats.active_connections = tcp_stats.active_connections + 1
 
       foundation.serial_write_string("[TCP] Connection established\n")
-    } else if (flags & TCP_SYN) != 0 {
+    } else if (flags & TCP_SYN) != 0 and (flags & TCP_ACK) == 0 {
       // Simultaneous open
+      if data_offset > 20 {
+        parse_tcp_options(ci, tcp_data + 20, data_offset - 20)
+      }
       tcp_connections[ci].irs = seq_num
       tcp_connections[ci].rcv_nxt = seq_num + 1
 
@@ -1368,20 +1356,30 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       tcp_connections[ci].state = TCP_STATE_SYN_RECEIVED
     }
   } else if state == TCP_STATE_SYN_RECEIVED {
-    if (flags & TCP_ACK) != 0 {
+    // Require exact ACK of our SYN-ACK and valid sequence number before establishing
+    if (flags & TCP_ACK) != 0 and (flags & TCP_SYN) == 0 and
+       ack_num == tcp_connections[ci].snd_nxt and seq_num == tcp_connections[ci].rcv_nxt {
+      var scale: u8 = tcp_connections[ci].snd_scale
+      if scale > 14 { scale = 14 }
+      tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
       process_ack(ci, ack_num)
       tcp_connections[ci].state = TCP_STATE_ESTABLISHED
       tcp_stats.active_connections = tcp_stats.active_connections + 1
       foundation.serial_write_string("[TCP] Connection established (server)\n")
     }
   } else if state == TCP_STATE_ESTABLISHED {
-    // Process ACK
+    // Process ACK and update send window ONLY after ACK validation
     if (flags & TCP_ACK) != 0 {
-      if seq_before(tcp_connections[ci].snd_una, ack_num) != 0 and
+      if seq_before_eq(tcp_connections[ci].snd_una, ack_num) != 0 and
          seq_before_eq(ack_num, tcp_connections[ci].snd_nxt) != 0 {
-        var bytes_acked: u32 = ack_num - tcp_connections[ci].snd_una
-        update_cwnd(ci, bytes_acked)
-        process_ack(ci, ack_num)
+        var scale: u8 = tcp_connections[ci].snd_scale
+        if scale > 14 { scale = 14 }
+        tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
+        if seq_before(tcp_connections[ci].snd_una, ack_num) != 0 {
+          var bytes_acked: u32 = ack_num - tcp_connections[ci].snd_una
+          update_cwnd(ci, bytes_acked)
+          process_ack(ci, ack_num)
+        }
       }
     }
 
@@ -1392,7 +1390,6 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
     if data_len > 0 and seq_num == tcp_connections[ci].rcv_nxt and
        tcp_connections[ci].recv_buffer != 0 and
        tcp_connections[ci].recv_buffer_used <= tcp_connections[ci].recv_buffer_size {
-      // Copy data to receive buffer
       var space: u32 = tcp_connections[ci].recv_buffer_size -
                        tcp_connections[ci].recv_buffer_used
       if data_len > space { data_len = space }
@@ -1410,12 +1407,9 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       tcp_connections[ci].rcv_nxt = tcp_connections[ci].rcv_nxt + data_len
       tcp_connections[ci].bytes_received = tcp_connections[ci].bytes_received + @as(u64, data_len)
 
-      // Update receive window
       tcp_connections[ci].rcv_wnd = tcp_connections[ci].recv_buffer_size -
                                     tcp_connections[ci].recv_buffer_used
 
-      // Coalesce ACKs per RFC 1122 — send one every 2nd segment or
-      // within TCP_DELAYED_ACK_TIMEOUT, whichever comes first.
       schedule_delayed_ack(ci)
     }
 
@@ -1428,7 +1422,7 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       tcp_connections[ci].state = TCP_STATE_CLOSE_WAIT
     }
   } else if state == TCP_STATE_FIN_WAIT_1 {
-    if (flags & TCP_ACK) != 0 {
+    if (flags & TCP_ACK) != 0 and ack_num == tcp_connections[ci].snd_nxt {
       process_ack(ci, ack_num)
       tcp_connections[ci].state = TCP_STATE_FIN_WAIT_2
     }
@@ -1450,13 +1444,13 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       tcp_connections[ci].time_wait_timer = get_timestamp() + TCP_TIME_WAIT_TIMEOUT
     }
   } else if state == TCP_STATE_CLOSING {
-    if (flags & TCP_ACK) != 0 {
+    if (flags & TCP_ACK) != 0 and ack_num == tcp_connections[ci].snd_nxt {
       process_ack(ci, ack_num)
       tcp_connections[ci].state = TCP_STATE_TIME_WAIT
       tcp_connections[ci].time_wait_timer = get_timestamp() + TCP_TIME_WAIT_TIMEOUT
     }
   } else if state == TCP_STATE_LAST_ACK {
-    if (flags & TCP_ACK) != 0 {
+    if (flags & TCP_ACK) != 0 and ack_num == tcp_connections[ci].snd_nxt {
       tcp_connections[ci].state = TCP_STATE_CLOSED
       free_connection(ci)
       if tcp_stats.active_connections > 0 {
