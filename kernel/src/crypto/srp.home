@@ -49,14 +49,15 @@ struct SrpState {
 }
 
 var srp: SrpState = undefined
-var srp_lock: spinlock.Spinlock = undefined
-var srp_lock_init_done: u32 = 0
+var srp_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 fn srp_lock_acquire() {
-  if srp_lock_init_done == 0 {
-    spinlock.spinlock_init(&srp_lock)
-    srp_lock_init_done = 1
-  }
   spinlock.spinlock_acquire(&srp_lock)
 }
 
@@ -103,6 +104,7 @@ fn srp_hash_pair(a: u64, a_len: u32, b: u64, b_len: u32, out: u64) {
   if a_len > 0 { sha512.sha512_update(&ctx, @ptrFromInt(a), a_len) }
   if b_len > 0 { sha512.sha512_update(&ctx, @ptrFromInt(b), b_len) }
   sha512.sha512_final(&ctx, @ptrFromInt(out))
+  sha512.sha512_wipe_ctx(&ctx)
 }
 
 // ============================================================================
@@ -180,9 +182,20 @@ export fn srp_set_credentials(user: u64, user_len: u32, pass: u64, pass_len: u32
   srp_lock_release()
 }
 
+fn srp_is_all_zero(buf: u64, len: u32): u32 {
+  var acc: u8 = 0
+  var i: u32 = 0
+  while i < len {
+    acc = acc | unsafe { @as(*u8, @ptrFromInt(buf + @as(u64, i))).* }
+    i = i + 1
+  }
+  return if acc == 0 { 1 } else { 0 }
+}
+
 // B = (k*v + g^b) mod N for a caller-supplied private exponent.
 export fn srp_generate_public_with(b_bytes: u64, out: u64) {
   if b_bytes == 0 or out == 0 { return }
+  if srp_is_all_zero(b_bytes, SRP_PRIVATE_BYTES) != 0 { return }
   srp_lock_acquire()
   srp.client_verified = 0
   srp_wipe(@intFromPtr(&srp.m1), SRP_HASH_BYTES)
@@ -191,23 +204,31 @@ export fn srp_generate_public_with(b_bytes: u64, out: u64) {
     srp.b_private[i] = unsafe { @as(*u8, @ptrFromInt(b_bytes + i)).* }
     i = i + 1
   }
-  srp_public_from_private(out)
+  _ = srp_public_from_private(out)
   srp_lock_release()
 }
 
 // B = (k*v + g^b) mod N, with b fresh per session. Writes B big-endian.
+// Retries if b == 0 or B mod N == 0 per RFC 5054.
 export fn srp_generate_public(out: u64) {
   if out == 0 { return }
   srp_lock_acquire()
   srp.client_verified = 0
   srp_wipe(@intFromPtr(&srp.m1), SRP_HASH_BYTES)
-  random.random_get_bytes(@intFromPtr(&srp.b_private), SRP_PRIVATE_BYTES)
-  srp_public_from_private(out)
+  var attempts: u32 = 0
+  while attempts < 16 {
+    random.random_get_bytes(@intFromPtr(&srp.b_private), SRP_PRIVATE_BYTES)
+    if srp_is_all_zero(@intFromPtr(&srp.b_private), SRP_PRIVATE_BYTES) == 0 {
+      if srp_public_from_private(out) != 0 {
+        break
+      }
+    }
+    attempts = attempts + 1
+  }
   srp_lock_release()
 }
 
-fn srp_public_from_private(out: u64) {
-
+fn srp_public_from_private(out: u64): u32 {
   var gb: bn.BigNum
   bn.bn_mod_exp(&gb, &srp.g, @intFromPtr(&srp.b_private), SRP_PRIVATE_BYTES, &srp.n)
 
@@ -217,16 +238,26 @@ fn srp_public_from_private(out: u64) {
   bn.bn_add_mod(&kv, &gb, &srp.n)
   bn.bn_copy(&srp.big_b, &kv)
 
-  bn.bn_to_bytes(&srp.big_b, out, SRP_MODULUS_BYTES)
+  let ok: u32 = if bn.bn_is_zero(&srp.big_b) == 0 and bn.bn_cmp(&srp.big_b, &srp.n) < 0 { 1 } else { 0 }
+  if ok != 0 {
+    bn.bn_to_bytes(&srp.big_b, out, SRP_MODULUS_BYTES)
+  } else {
+    srp_wipe(out, SRP_MODULUS_BYTES)
+  }
+  srp_wipe(@intFromPtr(&gb), bn.BN_BYTES)
+  srp_wipe(@intFromPtr(&kv), bn.BN_BYTES)
+  return ok
 }
 
 export fn srp_salt(out: u64) {
   if out == 0 { return }
+  srp_lock_acquire()
   var i: u32 = 0
   while i < 16 {
     unsafe { @as(*u8, @ptrFromInt(out + @as(u64, i))).* = srp.salt[i] }
     i = i + 1
   }
+  srp_lock_release()
 }
 
 // Take the client's A, derive u, S and the session key K.
@@ -367,6 +398,11 @@ fn srp_compute_m1(user: u64, user_len: u32, out: u64) {
   sha512.sha512_update(&ctx, @intFromPtr(&b_padded), SRP_MODULUS_BYTES)
   sha512.sha512_update(&ctx, @intFromPtr(&srp.session_key), SRP_HASH_BYTES)
   sha512.sha512_final(&ctx, @ptrFromInt(out))
+  sha512.sha512_wipe_ctx(&ctx)
+  srp_wipe(@intFromPtr(&hn), 64)
+  srp_wipe(@intFromPtr(&hg), 64)
+  srp_wipe(@intFromPtr(&mixed), 64)
+  srp_wipe(@intFromPtr(&huser), 64)
 }
 
 // Check the client's proof. Compared over the whole digest with no early exit,
@@ -430,6 +466,7 @@ export fn srp_compute_server_proof(out: u64) {
   sha512.sha512_update(&ctx, @intFromPtr(&srp.m1), SRP_HASH_BYTES)
   sha512.sha512_update(&ctx, @intFromPtr(&srp.session_key), SRP_HASH_BYTES)
   sha512.sha512_final(&ctx, @ptrFromInt(out))
+  sha512.sha512_wipe_ctx(&ctx)
   srp_lock_release()
 }
 
@@ -452,13 +489,22 @@ export fn srp_session_key(out: u64) {
 
 // The verifier, for tests that check x and v independently of any session.
 export fn srp_verifier(out: *bn.BigNum) {
+  if @intFromPtr(out) == 0 { return }
+  srp_lock_acquire()
   bn.bn_copy(out, &srp.v)
+  srp_lock_release()
 }
 
 export fn srp_modulus(out: *bn.BigNum) {
+  if @intFromPtr(out) == 0 { return }
+  srp_lock_acquire()
   bn.bn_copy(out, &srp.n)
+  srp_lock_release()
 }
 
 export fn srp_generator(out: *bn.BigNum) {
+  if @intFromPtr(out) == 0 { return }
+  srp_lock_acquire()
   bn.bn_copy(out, &srp.g)
+  srp_lock_release()
 }

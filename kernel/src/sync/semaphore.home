@@ -303,20 +303,33 @@ export fn semaphore_wait(sem: *Semaphore) {
         entry.woken = 0
 
         semqueue_add(&sem.waiters, entry)
+        foundation.memory_barrier_seq_cst()
 
-        // Double-check count after adding to queue
+        // Double-check count after adding to queue, checking entry.woken under
+        // waiters.lock so an already-woken waiter never leaks its handed permit.
         if sem.count > 0 {
-            semqueue_remove(&sem.waiters, entry)
+            spinlock.spinlock_acquire(&sem.waiters.lock)
+            if foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+                if entry.prev != null { entry.prev.next = entry.next } else if sem.waiters.head == entry { sem.waiters.head = entry.next }
+                if entry.next != null { entry.next.prev = entry.prev } else if sem.waiters.tail == entry { sem.waiters.tail = entry.prev }
+                entry.next = null
+                entry.prev = null
+                if sem.waiters.count > 0 { sem.waiters.count = sem.waiters.count - 1 }
+                spinlock.spinlock_release(&sem.waiters.lock)
+                free_sem_entry(entry)
+                continue
+            }
+            // Already woken by semaphore_post: permit is ours, do not loop for a second permit
+            spinlock.spinlock_release(&sem.waiters.lock)
             free_sem_entry(entry)
-            continue
+            return
         }
 
         // Block until woken, then free our own wait entry
-        while entry.woken == 0 {
+        while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
             scheduler.block_current()
         }
 
-        semqueue_remove(&sem.waiters, entry)
         free_sem_entry(entry)
         return
     }
@@ -407,27 +420,36 @@ export fn semaphore_post(sem: *Semaphore) {
     }
 }
 
-// Post multiple permits
+// Post multiple permits (CAS loop enforcing max_count atomically + full barrier)
 export fn semaphore_post_n(sem: *Semaphore, n: u32) {
     if n == 0 { return }
-    var to_add: u32 = n
-    if to_add > 0x7FFFFFFF { to_add = 0x7FFFFFFF }
-    // Check max count safely without u32 wraparound
-    if sem.max_count > 0 {
+    var req: u32 = n
+    if req > 0x7FFFFFFF { req = 0x7FFFFFFF }
+
+    loop {
         var current: i32 = sem.count
-        var cur_u: u32 = if current > 0 { @intCast(current, u32) } else { 0 }
-        if cur_u >= sem.max_count { return }
-        var room: u32 = sem.max_count - cur_u
-        if to_add > room { to_add = room }
+        var to_add: u32 = req
+        if sem.max_count > 0 {
+            var cur_u: u32 = if current > 0 { @intCast(current, u32) } else { 0 }
+            if cur_u >= sem.max_count { return }
+            var room: u32 = sem.max_count - cur_u
+            if to_add > room { to_add = room }
+        }
+        // Prevent signed i32 overflow
+        var max_room_i32: u32 = if current >= 0 { 0x7FFFFFFF - @intCast(current, u32) } else { 0x7FFFFFFF }
+        if to_add > max_room_i32 { to_add = max_room_i32 }
+        if to_add == 0 { return }
+
+        var new_val: i32 = current + @intCast(to_add, i32)
+        if spinlock.atomic_cmpxchg_i32(&sem.count, current, new_val) == current {
+            break
+        }
     }
-    if to_add == 0 { return }
 
-    // Increment count
-    _ = spinlock.atomic_fetch_add_i32(&sem.count, @intCast(to_add, i32))
-
+    foundation.memory_barrier_seq_cst()
     // Wake eligible waiters
     if sem.waiters.count > 0 {
-        semqueue_wake_eligible(&sem.waiters, sem)
+        _ = semqueue_wake_eligible(&sem.waiters, sem)
     }
 }
 
@@ -564,7 +586,9 @@ export fn binary_semaphore_wait(sem: *BinarySemaphore) {
 
 // Post binary semaphore
 export fn binary_semaphore_post(sem: *BinarySemaphore) {
+    foundation.memory_barrier_release()
     spinlock.atomic_store_u32(&sem.locked, 0)
+    foundation.memory_barrier_seq_cst()
 
     // Wake one waiter (waiter frees its own entry after waking)
     if sem.waiters.count > 0 {
@@ -660,6 +684,7 @@ export fn rwsemaphore_read_lock(sem: *RWSemaphore) {
 export fn rwsemaphore_read_unlock(sem: *RWSemaphore) {
     _ = spinlock.atomic_fetch_sub_u32(&sem.active_readers, 1)
     var old_count: i32 = spinlock.atomic_fetch_sub_i32(&sem.count, 1)
+    foundation.memory_barrier_seq_cst()
 
     // If we were last reader and writers waiting (waiter frees its own entry)
     if old_count == 1 and sem.writer_queue.count > 0 {
@@ -737,7 +762,9 @@ export fn rwsemaphore_write_lock(sem: *RWSemaphore) {
 // Release write (up_write)
 export fn rwsemaphore_write_unlock(sem: *RWSemaphore) {
     sem.writer_pid = 0
+    foundation.memory_barrier_release()
     spinlock.atomic_store_i32(&sem.count, 0)
+    foundation.memory_barrier_seq_cst()
 
     // Wake waiting readers first, then writers (waiters free their own entries)
     if sem.reader_queue.count > 0 {
@@ -796,8 +823,10 @@ export fn rwsemaphore_try_write_lock(sem: *RWSemaphore): u32 {
 // Downgrade write to read
 export fn rwsemaphore_downgrade(sem: *RWSemaphore) {
     sem.writer_pid = 0
+    foundation.memory_barrier_release()
     spinlock.atomic_store_i32(&sem.count, 1)
     _ = spinlock.atomic_fetch_add_u32(&sem.active_readers, 1)
+    foundation.memory_barrier_seq_cst()
 
     // Wake waiting readers (waiters free their own entries)
     if sem.reader_queue.count > 0 {
