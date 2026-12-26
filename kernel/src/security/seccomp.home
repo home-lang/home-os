@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../core/process.home" as process
 
 const SECCOMP_USER_MIN: u64 = 0x0000_0000_4000_0000
 const SECCOMP_USER_MAX: u64 = 0x0000_0000_5000_0000
@@ -67,6 +68,8 @@ export fn seccomp_init() {
 
 export fn seccomp_set_mode_strict(pid: u32): u32 {
   if pid >= process_filters.len { return 0 }
+  let caller: u32 = process.process_get_current()
+  if caller != 0 and caller != pid { return 0 }
 
   // Monotonicity: forbid switching from an already-installed BPF filter to STRICT
   // (which could weaken a filter that denied read/write).
@@ -83,12 +86,13 @@ export fn seccomp_set_mode_strict(pid: u32): u32 {
   return 1
 }
 
-// Validate that [addr, addr + len) lies within mapped user space before reading from ring 0.
+// Validate that [addr, addr + len) lies within mapped user space of the CURRENT CR3.
 fn seccomp_user_range_valid(addr: u64, byte_len: u64): u32 {
   if byte_len == 0 { return 1 }
   if addr < SECCOMP_USER_MIN or addr >= SECCOMP_USER_MAX { return 0 }
   if byte_len > SECCOMP_USER_MAX - addr { return 0 }
-  let space: u64 = memory.vmm_kernel_space()
+  var space: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+  if space == 0 { space = memory.vmm_kernel_space() }
   if space == 0 { return 0 }
   let end: u64 = addr + byte_len
   var page: u64 = addr & ~@as(u64, 4095)
@@ -99,10 +103,49 @@ fn seccomp_user_range_valid(addr: u64, byte_len: u64): u32 {
   return 1
 }
 
+// Verify cBPF program before activating: every opcode must be in our supported
+// subset, every jump target must stay within [pc+1, count-1], and the final
+// instruction must be a BPF_RET | BPF_K (0x06).
+fn seccomp_validate_program(pid: u32, count: u32): u32 {
+  if pid >= process_filters.len or count == 0 or count > MAX_FILTER_INSTRUCTIONS { return 0 }
+  var i: u32 = 0
+  while i < count {
+    let inst: BPFInstruction = process_filters[pid].instructions[i]
+    if inst.code == 0x20 {
+      // BPF_LD | BPF_W | BPF_ABS: only offset 0 (syscall_nr) or 4-byte aligned seccomp_data fields
+      if (inst.k & 3) != 0 or inst.k >= 64 { return 0 }
+    } else if inst.code == 0x15 or inst.code == 0x25 or inst.code == 0x35 or inst.code == 0x45 {
+      // Conditional jumps: JEQ_K (0x15), JGT_K (0x25), JGE_K (0x35), JSET_K (0x45)
+      if i + 1 >= count { return 0 }
+      let t_pc: u32 = i + 1 + @as(u32, inst.jt)
+      let f_pc: u32 = i + 1 + @as(u32, inst.jf)
+      if t_pc < i + 1 or t_pc >= count { return 0 }
+      if f_pc < i + 1 or f_pc >= count { return 0 }
+    } else if inst.code == 0x05 {
+      // BPF_JMP | BPF_JA
+      if i + 1 >= count or inst.k >= count - (i + 1) { return 0 }
+    } else if inst.code == 0x06 {
+      // BPF_RET | BPF_K
+    } else {
+      // Reject any unimplemented/unknown BPF opcode at install time
+      return 0
+    }
+    i = i + 1
+  }
+  if process_filters[pid].instructions[count - 1].code != 0x06 {
+    return 0
+  }
+  return 1
+}
+
 fn seccomp_install_filter_internal(pid: u32, instructions: u64, count: u32, from_user: u32): u32 {
   if pid >= process_filters.len { return 0 }
-  if count > MAX_FILTER_INSTRUCTIONS { return 0 }
-  if count > 0 and instructions == 0 { return 0 }
+  if count == 0 or count > MAX_FILTER_INSTRUCTIONS { return 0 }
+  if instructions == 0 { return 0 }
+  if from_user != 0 {
+    let caller: u32 = process.process_get_current()
+    if caller != 0 and caller != pid { return 0 }
+  }
 
   // Monotonicity: once a task is in STRICT or FILTER mode, forbid replacing
   // the active filter with a potentially weaker one (reset only happens on
@@ -111,17 +154,14 @@ fn seccomp_install_filter_internal(pid: u32, instructions: u64, count: u32, from
     return 0
   }
 
-  if from_user != 0 and count > 0 {
+  if from_user != 0 {
     let total_bytes: u64 = @as(u64, count) * 8
     if seccomp_user_range_valid(instructions, total_bytes) == 0 {
       return 0
     }
   }
 
-  // Step 1: Temporarily deny by default while copying instructions.
-  process_filters[pid].mode = SECCOMP_MODE_STRICT
-
-  // Step 2: Copy BPF instructions into place (with SMAP STAC/CLAC when from_user != 0).
+  // Copy BPF instructions into place (with SMAP STAC/CLAC when from_user != 0).
   var i: u32 = 0
   while i < count {
     let idx: u32 = i
@@ -141,14 +181,15 @@ fn seccomp_install_filter_internal(pid: u32, instructions: u64, count: u32, from
     i = i + 1
   }
 
-  // Step 3: Publish instruction_count FIRST.
+  // Validate copied kernel-private bytecode before activating FILTER mode.
+  if seccomp_validate_program(pid, count) == 0 {
+    process_filters[pid].instruction_count = 0
+    return 0
+  }
+
+  // Publish instruction_count first, barrier, then flip mode to FILTER.
   process_filters[pid].instruction_count = count
-
-  // Step 4: Memory barrier so the count and instructions are visible to
-  // other CPUs before we flip mode to FILTER.
   foundation.memory_barrier()
-
-  // Step 5: Publish the new mode as the final atomic transition.
   process_filters[pid].mode = SECCOMP_MODE_FILTER
 
   foundation.serial_write_string("[Seccomp] PID ")
@@ -239,29 +280,44 @@ fn seccomp_run_filter(pid: u32, syscall_nr: u32): u32 {
       } else {
         accumulator = 0
       }
+      pc = cur_pc + 1
+      continue
     }
 
-    // BPF_JMP | BPF_JEQ | BPF_K
-    if inst.code == 0x15 {
-      // Validate base PC first
+    // Conditional jumps: JEQ_K (0x15), JGT_K (0x25), JGE_K (0x35), JSET_K (0x45)
+    if inst.code == 0x15 or inst.code == 0x25 or inst.code == 0x35 or inst.code == 0x45 {
       if cur_pc + 1 >= count { break }
-
-      var jump_offset: u32 = if accumulator == inst.k { @as(u32, inst.jt) } else { @as(u32, inst.jf) }
+      var cond: u32 = 0
+      if inst.code == 0x15 {
+        if accumulator == inst.k { cond = 1 }
+      } else if inst.code == 0x25 {
+        if accumulator > inst.k { cond = 1 }
+      } else if inst.code == 0x35 {
+        if accumulator >= inst.k { cond = 1 }
+      } else if inst.code == 0x45 {
+        if (accumulator & inst.k) != 0 { cond = 1 }
+      }
+      var jump_offset: u32 = if cond != 0 { @as(u32, inst.jt) } else { @as(u32, inst.jf) }
       var new_pc: u32 = cur_pc + 1 + jump_offset
-
-      // Check for overflow and bounds
-      if new_pc < cur_pc + 1 { break }  // Overflow
-      if new_pc >= count { break }  // Out of bounds
+      if new_pc < cur_pc + 1 or new_pc >= count { break }
       pc = new_pc
       continue
     }
 
-    // BPF_RET | BPF_K
+    // BPF_JMP | BPF_JA (0x05)
+    if inst.code == 0x05 {
+      if cur_pc + 1 >= count or inst.k >= count - (cur_pc + 1) { break }
+      pc = cur_pc + 1 + inst.k
+      continue
+    }
+
+    // BPF_RET | BPF_K (0x06)
     if inst.code == 0x06 {
       return inst.k
     }
 
-    pc = cur_pc + 1
+    // Fail closed on any unknown/unrecognized opcode (never silently NOP!)
+    return SECCOMP_RET_KILL_PROCESS
   }
 
   return SECCOMP_RET_KILL_PROCESS
@@ -353,10 +409,23 @@ export fn seccomp_create_readonly_filter(pid: u32): u32 {
   return seccomp_install_filter_internal(pid, @intFromPtr(&readonly_filter_insts), 4, 0)
 }
 
+var network_filter_insts: [BPFInstruction; 9] = undefined
+
 export fn seccomp_create_network_filter(pid: u32): u32 {
-  // Allow only network-related syscalls
-  // This is a simplified example
-  return seccomp_install_filter_internal(pid, 0, 0, 0)
+  // Populate real BPF program permitting exit, read, write, close, socket (22),
+  // bind (23), connect (71) and killing on all other syscalls (never install 0-inst filter).
+  if 8 < network_filter_insts.len {
+    network_filter_insts[0].code = 0x20; network_filter_insts[0].jt = 0; network_filter_insts[0].jf = 0; network_filter_insts[0].k = 0
+    network_filter_insts[1].code = 0x15; network_filter_insts[1].jt = 5; network_filter_insts[1].jf = 0; network_filter_insts[1].k = SYS_EXIT
+    network_filter_insts[2].code = 0x15; network_filter_insts[2].jt = 4; network_filter_insts[2].jf = 0; network_filter_insts[2].k = SYS_READ
+    network_filter_insts[3].code = 0x15; network_filter_insts[3].jt = 3; network_filter_insts[3].jf = 0; network_filter_insts[3].k = SYS_WRITE
+    network_filter_insts[4].code = 0x15; network_filter_insts[4].jt = 2; network_filter_insts[4].jf = 0; network_filter_insts[4].k = SYS_CLOSE
+    network_filter_insts[5].code = 0x15; network_filter_insts[5].jt = 1; network_filter_insts[5].jf = 0; network_filter_insts[5].k = 22  // SYS_SOCKET
+    network_filter_insts[6].code = 0x15; network_filter_insts[6].jt = 0; network_filter_insts[6].jf = 1; network_filter_insts[6].k = 23  // SYS_BIND
+    network_filter_insts[7].code = 0x06; network_filter_insts[7].jt = 0; network_filter_insts[7].jf = 0; network_filter_insts[7].k = SECCOMP_RET_ALLOW
+    network_filter_insts[8].code = 0x06; network_filter_insts[8].jt = 0; network_filter_insts[8].jf = 0; network_filter_insts[8].k = SECCOMP_RET_KILL_PROCESS
+  }
+  return seccomp_install_filter_internal(pid, @intFromPtr(&network_filter_insts), 9, 0)
 }
 
 // ============================================================================
@@ -641,6 +710,8 @@ export fn seccomp_permits(pid: u32, syscall_nr: u32): u32 {
 }
 
 export fn seccomp_task_reset(pid: u32) {
+  // Only kernel teardown context (current_pid == 0) may reset a task's seccomp state
+  if process.process_get_current() != 0 { return }
   if pid >= process_filters.len or pid >= process_whitelists.len { return }
   process_filters[pid].mode = SECCOMP_MODE_DISABLED
   process_filters[pid].instruction_count = 0

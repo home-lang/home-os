@@ -8,6 +8,7 @@ import "../arch/arm64/mmu.home" as mmu
 
 // Address space layout
 const KERNEL_SPACE_START: u64 = 0xFFFF000000000000  // Upper half
+const KERNEL_PHYS_BASE: u64   = 0x0000000000100000  // Real physical load address of kernel (1 MiB)
 const USER_SPACE_END: u64     = 0x0000FFFFFFFFFFFF  // Lower half
 
 // KPTI configuration
@@ -26,7 +27,8 @@ const DOMAIN_USER: u32 = 1
 // Address space separation state
 struct AddressSpaceSeparation {
   kpti_enabled: u32
-  kernel_pgd: u64          // Kernel page global directory
+  kernel_pgd: u64          // Kernel page global directory (TTBR1)
+  kernel_zero_pgd: u64     // Empty zeroed PGD loaded into TTBR0 while in kernel mode
   user_pgd_template: u64   // Template for user page tables
   current_asid: u32
   asid_generation: u64
@@ -100,27 +102,26 @@ export fn kpti_init(): u32 {
 fn kpti_create_kernel_pagetables(): u32 {
   foundation.serial_write_string("[KPTI] Creating kernel page tables...\n")
 
-  // Allocate kernel PGD
+  // Allocate kernel PGD and empty zero PGD for TTBR0 in kernel mode
   addr_sep.kernel_pgd = allocate_page_table()
   if addr_sep.kernel_pgd == 0 {
     foundation.serial_write_string("[KPTI] Failed to allocate kernel PGD\n")
     return 1
   }
+  addr_sep.kernel_zero_pgd = allocate_page_table()
+  if addr_sep.kernel_zero_pgd == 0 {
+    foundation.serial_write_string("[KPTI] Failed to allocate kernel zero PGD\n")
+    return 1
+  }
 
-  // Map entire kernel space
-  // - Kernel text (read-execute)
-  // - Kernel rodata (read-only)
-  // - Kernel data (read-write)
-  // - Device MMIO (uncached)
-
-  // Example: Map kernel code at upper half
+  // Map kernel virtual base (upper half) to real physical kernel load address
   let kernel_base: u64 = KERNEL_SPACE_START
   let kernel_size: u64 = 16 * 1024 * 1024  // 16MB kernel
 
   mmu.map_region(
     addr_sep.kernel_pgd,
     kernel_base,
-    kernel_base,  // Identity mapping in upper half
+    KERNEL_PHYS_BASE,
     kernel_size,
     mmu.PAGE_KERNEL_EXEC
   )
@@ -155,7 +156,7 @@ fn kpti_create_user_pagetable_template(): u32 {
     mmu.map_region(
       addr_sep.user_pgd_template,
       vectors_base,
-      vectors_base,
+      KERNEL_PHYS_BASE,
       vectors_size,
       mmu.PAGE_KERNEL_EXEC
     )
@@ -203,16 +204,21 @@ export fn validate_address_space(addr: u64, is_kernel: u32): u32 {
   return 0
 }
 
-// Switch to kernel page tables
+// Switch to kernel page tables: load full kernel PGD into TTBR1_EL1 and point
+// TTBR0_EL1 at the empty zero PGD with ASID_KERNEL (flushing ASID_KERNEL) so
+// no prior user process's translations can poison ASID 0.
 export fn switch_to_kernel_pagetables() {
   if KPTI_ENABLED == 0 { return }
 
-  // Set TTBR1_EL1 (kernel page table)
   set_ttbr1(addr_sep.kernel_pgd)
-
-  // Set ASID to kernel
-  set_asid(ASID_KERNEL)
-
+  if addr_sep.kernel_zero_pgd != 0 {
+    let ttbr0_kern: u64 = (@as(u64, ASID_KERNEL) << 48) | (addr_sep.kernel_zero_pgd & 0x0000_FFFF_FFFF_FFFF)
+    set_ttbr0(ttbr0_kern)
+  } else {
+    set_asid(ASID_KERNEL)
+  }
+  flush_tlb_asid(ASID_KERNEL)
+  addr_sep.tlb_flushes = addr_sep.tlb_flushes + 1
   addr_sep.context_switches = addr_sep.context_switches + 1
 }
 
@@ -392,7 +398,51 @@ export fn kpti_check_access(addr: u64, is_write: u32, is_kernel_mode: u32): u32 
   return 0  // Access allowed
 }
 
-// Copy data from user space (with overflow-safe validation)
+// Validate every page in [user_addr, user_addr + size) is mapped & user-accessible
+fn kpti_check_user_pages(user_addr: u64, size: u64, require_write: u32): u32 {
+  let end: u64 = user_addr + size
+  var page: u64 = user_addr & ~@as(u64, 4095)
+  if @targetIs("x86_64") {
+    let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+    if cr3 == 0 { return 0 }
+    while page < end {
+      if memory.vmm_space_check_page(cr3, page, require_write) == 0 { return 0 }
+      if page > 0xFFFFFFFFFFFFF000 { break }
+      page = page + 4096
+    }
+    return 1
+  } else {
+    // ARM64: probe EL0 read/write translation via AT S1E0R / AT S1E0W and PAR_EL1.F
+    while page < end {
+      var par: u64 = 1
+      if require_write != 0 {
+        asm volatile (
+          "at s1e0w, %[va]\n"
+          "isb\n"
+          "mrs %[par], par_el1\n"
+          : [par] "=r" (par)
+          : [va] "r" (page)
+          : "memory"
+        )
+      } else {
+        asm volatile (
+          "at s1e0r, %[va]\n"
+          "isb\n"
+          "mrs %[par], par_el1\n"
+          : [par] "=r" (par)
+          : [va] "r" (page)
+          : "memory"
+        )
+      }
+      if (par & 1) != 0 { return 0 }
+      if page > 0xFFFFFFFFFFFFF000 { break }
+      page = page + 4096
+    }
+    return 1
+  }
+}
+
+// Copy data from user space (with overflow-safe range check, PTE walk, and PAN/SMAP bracketing)
 export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
   if size == 0 { return 0 }
   if kernel_dest == null or user_src == 0 {
@@ -407,7 +457,13 @@ export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
     return 1
   }
 
-  // Safe to copy
+  if kpti_check_user_pages(user_src, size, 0) == 0 {
+    addr_sep.protection_faults = addr_sep.protection_faults + 1
+    return 1
+  }
+
+  // Bracket user memory reads with PAN/SMAP window
+  foundation.asm_stac()
   var offset: u64 = 0
   loop {
     if offset >= size { break }
@@ -417,11 +473,12 @@ export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
 
     offset = offset + 1
   }
+  foundation.asm_clac()
 
   return 0
 }
 
-// Copy data to user space (with overflow-safe validation)
+// Copy data to user space (with overflow-safe range check, PTE walk, and PAN/SMAP bracketing)
 export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
   if size == 0 { return 0 }
   if kernel_src == null or user_dest == 0 {
@@ -436,7 +493,13 @@ export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
     return 1
   }
 
-  // Safe to copy
+  if kpti_check_user_pages(user_dest, size, 1) == 0 {
+    addr_sep.protection_faults = addr_sep.protection_faults + 1
+    return 1
+  }
+
+  // Bracket user memory writes with PAN/SMAP window
+  foundation.asm_stac()
   var offset: u64 = 0
   loop {
     if offset >= size { break }
@@ -446,6 +509,7 @@ export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
 
     offset = offset + 1
   }
+  foundation.asm_clac()
 
   return 0
 }
