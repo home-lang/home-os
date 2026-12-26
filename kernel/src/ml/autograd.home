@@ -134,7 +134,7 @@ fn grad_fn_retain(node: *GradFn): void {
 
 // Decrement reference count and free if zero
 fn grad_fn_release(node: *GradFn): void {
-    if node == null {
+    if node == null or node.ref_count == 0 {
         return
     }
 
@@ -332,8 +332,14 @@ export fn autograd_sigmoid(a: *tensor.Tensor): *tensor.Tensor {
             grad_fn.input_count = 1
             grad_fn.output = result
 
-            // Save output for backward (sigmoid gradient uses output)
-            grad_fn_save_for_backward(grad_fn, result)
+            // Save detached clone of output for backward to avoid reference cycle (result -> grad_fn -> result)
+            let saved_out = tensor.tensor_clone(result)
+            if saved_out != null {
+                saved_out.requires_grad = false
+                saved_out.grad_fn = null
+                grad_fn_save_for_backward(grad_fn, saved_out)
+                tensor.tensor_release(saved_out)
+            }
 
             result.grad_fn = grad_fn as *tensor.GradFn
 
@@ -363,8 +369,14 @@ export fn autograd_tanh(a: *tensor.Tensor): *tensor.Tensor {
             grad_fn.input_count = 1
             grad_fn.output = result
 
-            // Save output for backward (tanh gradient uses output)
-            grad_fn_save_for_backward(grad_fn, result)
+            // Save detached clone of output for backward to avoid reference cycle (result -> grad_fn -> result)
+            let saved_out = tensor.tensor_clone(result)
+            if saved_out != null {
+                saved_out.requires_grad = false
+                saved_out.grad_fn = null
+                grad_fn_save_for_backward(grad_fn, saved_out)
+                tensor.tensor_release(saved_out)
+            }
 
             result.grad_fn = grad_fn as *tensor.GradFn
 
@@ -381,7 +393,39 @@ export fn autograd_tanh(a: *tensor.Tensor): *tensor.Tensor {
 // Backward Pass
 // ============================================
 
-// Backward pass from a loss tensor
+// Build topological ordering of reachable GradFn nodes (O(V+E), avoids exponential diamond DFS)
+fn topo_visit(
+    node: *GradFn,
+    topo: **GradFn,
+    topo_count: *u32,
+    max_nodes: u32,
+    depth: u32
+): void {
+    if node == null or depth >= 256 or *topo_count >= max_nodes {
+        return
+    }
+    // Check if already visited
+    let tbase: u64 = @intFromPtr(topo)
+    var i: u32 = 0
+    while i < *topo_count {
+        let existing = unsafe { @as(**GradFn, @ptrFromInt(tbase + @as(u64, i) * 8)).* }
+        if existing == node {
+            return
+        }
+        i = i + 1
+    }
+    var c: u32 = 0
+    while c < node.next_count and c < MAX_INPUTS_PER_NODE {
+        topo_visit(node.next_functions[c], topo, topo_count, max_nodes, depth + 1)
+        c = c + 1
+    }
+    if *topo_count < max_nodes {
+        unsafe { @as(**GradFn, @ptrFromInt(tbase + @as(u64, *topo_count) * 8)).* = node }
+        *topo_count = *topo_count + 1
+    }
+}
+
+// Backward pass from a loss tensor (reverse topological order, O(V+E))
 export fn autograd_backward(loss: *tensor.Tensor, retain_graph: bool): void {
     if loss == null or !loss.requires_grad {
         return
@@ -396,91 +440,156 @@ export fn autograd_backward(loss: *tensor.Tensor, retain_graph: bool): void {
         return
     }
 
-    // Start backward from loss
-    backward_node(loss.grad_fn as *GradFn, grad_output)
+    let root = loss.grad_fn as *GradFn
+    if root != null {
+        // Heap-allocate topological node list and accumulated gradient slots
+        let max_n: u32 = if current_graph.node_count > 0 { current_graph.node_count } else { 1 }
+        let topo_mem = basics.alloc(@as(u64, max_n) * 8) as **GradFn
+        let grad_mem = basics.alloc(@as(u64, max_n) * 8) as **tensor.Tensor
+        if topo_mem != null and grad_mem != null {
+            basics.memset(topo_mem, 0, @as(u64, max_n) * 8)
+            basics.memset(grad_mem, 0, @as(u64, max_n) * 8)
+
+            var topo_count: u32 = 0
+            topo_visit(root, topo_mem, &topo_count, max_n, 0)
+
+            let tbase: u64 = @intFromPtr(topo_mem)
+            let gbase: u64 = @intFromPtr(grad_mem)
+
+            // Seed root node gradient (root is always last in post-order topo)
+            if topo_count > 0 {
+                tensor.tensor_retain(grad_output)
+                unsafe { @as(**tensor.Tensor, @ptrFromInt(gbase + @as(u64, topo_count - 1) * 8)).* = grad_output }
+            }
+
+            // Traverse in reverse topological order: each node runs exactly once
+            var idx_rev: i64 = (topo_count as i64) - 1
+            while idx_rev >= 0 {
+                let ui: u32 = idx_rev as u32
+                let node = unsafe { @as(**GradFn, @ptrFromInt(tbase + @as(u64, ui) * 8)).* }
+                let g_out = unsafe { @as(**tensor.Tensor, @ptrFromInt(gbase + @as(u64, ui) * 8)).* }
+                if node != null and g_out != null {
+                    backward_node_step(node, g_out, topo_mem, grad_mem, topo_count)
+                }
+                if g_out != null {
+                    tensor.tensor_release(g_out)
+                    unsafe { @as(**tensor.Tensor, @ptrFromInt(gbase + @as(u64, ui) * 8)).* = null }
+                }
+                idx_rev = idx_rev - 1
+            }
+        }
+        if topo_mem != null { basics.free(topo_mem) }
+        if grad_mem != null { basics.free(grad_mem) }
+    }
 
     // Clean up
     tensor.tensor_release(grad_output)
 
-    // Clear graph if not retaining
+    // Clear graph if not retaining (detach loss.grad_fn explicitly; do not deref dead intermediate outputs)
     if !retain_graph {
+        loss.grad_fn = null
         clear_graph()
     }
 }
 
-// Recursive backward through a node
-fn backward_node(node: *GradFn, grad_output: *tensor.Tensor): void {
-    if node == null {
+// Compute single node's input gradients and accumulate into leaves + upstream topo slots
+fn backward_node_step(
+    node: *GradFn,
+    grad_output: *tensor.Tensor,
+    topo: **GradFn,
+    topo_grads: **tensor.Tensor,
+    topo_count: u32
+): void {
+    if node == null or grad_output == null {
         return
     }
 
-    // Compute gradients based on operation type (zero-init every slot so
-    // unused slots are null rather than uninitialized stack pointers).
     var input_grads: [*tensor.Tensor; 4] = [@ptrFromInt(0); 4]
 
     if node.op_type == OP_ADD {
-        // d/da (a + b) = 1, d/db (a + b) = 1
         input_grads[0] = tensor.tensor_clone(grad_output)
         input_grads[1] = tensor.tensor_clone(grad_output)
     }
     else if node.op_type == OP_MUL {
-        // d/da (a * b) = b, d/db (a * b) = a
         let a = node.saved_tensors[0]
         let b = node.saved_tensors[1]
-        input_grads[0] = tensor_ops.tensor_mul(grad_output, b)
-        input_grads[1] = tensor_ops.tensor_mul(grad_output, a)
+        if b != null { input_grads[0] = tensor_ops.tensor_mul(grad_output, b) }
+        if a != null { input_grads[1] = tensor_ops.tensor_mul(grad_output, a) }
     }
     else if node.op_type == OP_MATMUL {
-        // d/dA (A @ B) = grad @ B^T
-        // d/dB (A @ B) = A^T @ grad
         let a = node.saved_tensors[0]
         let b = node.saved_tensors[1]
 
-        // B transposed
-        let b_t = tensor.tensor_transpose(b, 0, 1)
-        input_grads[0] = tensor_ops.tensor_matmul(grad_output, b_t)
-        tensor.tensor_release(b_t)
+        if b != null {
+            let b_t = tensor.tensor_transpose(b, 0, 1)
+            if b_t != null {
+                input_grads[0] = tensor_ops.tensor_matmul(grad_output, b_t)
+                tensor.tensor_release(b_t)
+            }
+        }
 
-        // A transposed
-        let a_t = tensor.tensor_transpose(a, 0, 1)
-        input_grads[1] = tensor_ops.tensor_matmul(a_t, grad_output)
-        tensor.tensor_release(a_t)
+        if a != null {
+            let a_t = tensor.tensor_transpose(a, 0, 1)
+            if a_t != null {
+                input_grads[1] = tensor_ops.tensor_matmul(a_t, grad_output)
+                tensor.tensor_release(a_t)
+            }
+        }
     }
     else if node.op_type == OP_RELU {
-        // d/dx ReLU(x) = 1 if x > 0, else 0
         let x = node.saved_tensors[0]
-        input_grads[0] = backward_relu(grad_output, x)
+        if x != null { input_grads[0] = backward_relu(grad_output, x) }
     }
     else if node.op_type == OP_SIGMOID {
-        // d/dx sigmoid(x) = sigmoid(x) * (1 - sigmoid(x))
-        let y = node.saved_tensors[0]  // Saved output
-        input_grads[0] = backward_sigmoid(grad_output, y)
+        let y = node.saved_tensors[0]
+        if y != null { input_grads[0] = backward_sigmoid(grad_output, y) }
     }
     else if node.op_type == OP_TANH {
-        // d/dx tanh(x) = 1 - tanh(x)^2
-        let y = node.saved_tensors[0]  // Saved output
-        input_grads[0] = backward_tanh(grad_output, y)
+        let y = node.saved_tensors[0]
+        if y != null { input_grads[0] = backward_tanh(grad_output, y) }
     }
 
-    // Propagate gradients to inputs
+    let tbase: u64 = @intFromPtr(topo)
+    let gbase: u64 = @intFromPtr(topo_grads)
+
+    // Propagate non-null gradients to inputs
     var i: u32 = 0
     while i < node.input_count {
         let idx: u32 = i
         if idx < input_grads.len {
+            let ig = input_grads[idx]
             let input = node.inputs[idx]
-            if input != null and input.requires_grad {
-                // Accumulate gradient
-                tensor.tensor_accumulate_grad(input, input_grads[idx])
-
-                // Continue backward if not a leaf
-                if !input.is_leaf and input.grad_fn != null {
-                    backward_node(input.grad_fn as *GradFn, input_grads[idx])
+            if ig != null and input != null and input.requires_grad {
+                // Accumulate gradient on leaf tensors
+                if input.is_leaf {
+                    tensor.tensor_accumulate_grad(input, ig)
+                } else if input.grad_fn != null {
+                    // Accumulate into upstream node's slot in topo_grads
+                    let target_fn = input.grad_fn as *GradFn
+                    var ti: u32 = 0
+                    while ti < topo_count {
+                        let cand = unsafe { @as(**GradFn, @ptrFromInt(tbase + @as(u64, ti) * 8)).* }
+                        if cand == target_fn {
+                            let existing_g = unsafe { @as(**tensor.Tensor, @ptrFromInt(gbase + @as(u64, ti) * 8)).* }
+                            if existing_g == null {
+                                tensor.tensor_retain(ig)
+                                unsafe { @as(**tensor.Tensor, @ptrFromInt(gbase + @as(u64, ti) * 8)).* = ig }
+                            } else {
+                                let summed = tensor_ops.tensor_add(existing_g, ig)
+                                if summed != null {
+                                    tensor.tensor_release(existing_g)
+                                    unsafe { @as(**tensor.Tensor, @ptrFromInt(gbase + @as(u64, ti) * 8)).* = summed }
+                                }
+                            }
+                            break
+                        }
+                        ti = ti + 1
+                    }
                 }
             }
 
-            // Release computed gradient
-            if input_grads[idx] != null {
-                tensor.tensor_release(input_grads[idx])
+            if ig != null {
+                tensor.tensor_release(ig)
             }
         } else {
             break
@@ -582,16 +691,13 @@ export fn autograd_zero_grad(params: **tensor.Tensor, count: u32): void {
     }
 }
 
-// Clear computation graph
+// Clear computation graph (never dereference weak node.output pointers, which may already be freed)
 fn clear_graph(): void {
-    // Detach surviving output tensors from nodes before freeing to prevent dangling grad_fn UAF
     var i: u32 = 0
     while i < current_graph.node_count {
         let node = current_graph.nodes[i]
         if node != null {
-            if node.output != null and (node.output.grad_fn as *GradFn) == node {
-                node.output.grad_fn = null
-            }
+            node.output = null
             grad_fn_release(node)
             current_graph.nodes[i] = null
         }
@@ -626,6 +732,7 @@ export fn no_grad_enter(): NoGradGuard {
 }
 
 export fn no_grad_exit(guard: *NoGradGuard): void {
+    if guard == null { return }
     grad_enabled = guard.prev_enabled
 }
 
