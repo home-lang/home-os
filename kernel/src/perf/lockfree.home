@@ -118,6 +118,10 @@ export fn treiber_stack_push(stack: u64, node: u64): u32 {
 
 export fn treiber_stack_pop(stack: u64): u64 {
   if stack == 0 { return 0 }
+
+  // Disable IRQs/preemption across the per-CPU hazard pointer window so another task
+  // or IRQ handler on the same CPU cannot clobber our hazard slot mid-dereference.
+  let irq_flags: u64 = foundation.irq_save()
   let hslot: u32 = treiber_hazard_slot()
   let haddr: u64 = @intFromPtr(&treiber_hazards[hslot])
 
@@ -127,6 +131,7 @@ export fn treiber_stack_pop(stack: u64): u64 {
 
     if head == 0 {
       foundation.atomic_store_u64(haddr, 0)
+      foundation.irq_restore(irq_flags)
       return 0  // Stack empty
     }
 
@@ -144,6 +149,7 @@ export fn treiber_stack_pop(stack: u64): u64 {
     // Single atomic CAS updates both pointer AND ABA version tag simultaneously
     if foundation.atomic_cas_u64(stack, cur_tagged, new_tagged) == 1 {
       foundation.atomic_store_u64(haddr, 0)
+      foundation.irq_restore(irq_flags)
       foundation.atomic_add_u64(stack + 8, 1)
       foundation.atomic_sub_u64(stack + 16, 1)
       unsafe { @as(*u64, @ptrFromInt(head + 8)).* = 0 }
@@ -224,37 +230,69 @@ export fn msqueue_enqueue(queue: u64, node: u64, data: u64) {
   }
 }
 
-export fn msqueue_dequeue(queue: u64): u64 {
+// Dequeue an element, returning the detached old sentinel node via out_retired_node
+// (so callers can safely reclaim/reuse it once not hazardous) and protecting head/next
+// dereferences with IRQ-safe per-CPU hazard pointers.
+export fn msqueue_dequeue_ex(queue: u64, out_retired_node: u64): u64 {
+  if queue == 0 { return 0 }
+  if out_retired_node != 0 {
+    unsafe { @as(*u64, @ptrFromInt(out_retired_node)).* = 0 }
+  }
+  let irq_flags: u64 = foundation.irq_save()
+  let hslot: u32 = treiber_hazard_slot()
+  let haddr: u64 = @intFromPtr(&treiber_hazards[hslot])
+
   loop {
     var head: u64 = foundation.atomic_load_u64(queue)
+    foundation.atomic_store_u64(haddr, head)
+    foundation.memory_barrier()
+    if head != foundation.atomic_load_u64(queue) {
+      continue
+    }
     var tail: u64 = foundation.atomic_load_u64(queue + 64)
     var next: u64 = foundation.atomic_load_u64(head + 8)
 
-    // Check consistency
     if head == foundation.atomic_load_u64(queue) {
       if head == tail {
         if next == 0 {
+          foundation.atomic_store_u64(haddr, 0)
+          foundation.irq_restore(irq_flags)
           return 0  // Queue empty
         }
         // Tail lagging, advance it
         foundation.atomic_cas_u64(queue + 64, tail, next)
-      } else {
-        if next != 0 {
-          // Read data before CAS
-          var data: u64 = unsafe { @as(*u64, @ptrFromInt(next)).* }
+      } else if next != 0 {
+        // Read data before CAS
+        var data: u64 = unsafe { @as(*u64, @ptrFromInt(next)).* }
 
-          // Try to advance head
-          if foundation.atomic_cas_u64(queue, head, next) == 1 {
-            foundation.atomic_sub_u64(queue + 128, 1)
-            // Return the data, not the node
-            return data
+        // Try to advance head; old `head` sentinel is now detached
+        if foundation.atomic_cas_u64(queue, head, next) == 1 {
+          foundation.atomic_store_u64(haddr, 0)
+          foundation.irq_restore(irq_flags)
+          foundation.atomic_sub_u64(queue + 128, 1)
+          if out_retired_node != 0 {
+            unsafe { @as(*u64, @ptrFromInt(out_retired_node)).* = head }
+          } else {
+            // Wait until no concurrent reader holds a hazard on the detached sentinel, then recycle
+            let orig_sentinel: u64 = unsafe { @as(*u64, @ptrFromInt(queue + 136)).* }
+            if head != orig_sentinel {
+              while treiber_is_hazardous(head) != 0 {
+                foundation.cpu_pause()
+              }
+              memory.kfree(head)
+            }
           }
+          return data
         }
       }
     }
 
     foundation.cpu_pause()
   }
+}
+
+export fn msqueue_dequeue(queue: u64): u64 {
+  return msqueue_dequeue_ex(queue, 0)
 }
 
 export fn msqueue_is_empty(queue: u64): u32 {
@@ -353,129 +391,104 @@ export fn spsc_size(rb: u64): u64 {
 }
 
 // =============================================================================
-// MPMC Ring Buffer (Multi Producer Multi Consumer)
+// MPMC Ring Buffer (Vyukov Sequence-Numbered Bounded MPMC Queue)
 // =============================================================================
-// Thread-safe ring buffer for multiple producers and consumers
-
-const SLOT_EMPTY: u32 = 0
-const SLOT_WRITING: u32 = 1
-const SLOT_FULL: u32 = 2
-const SLOT_READING: u32 = 3
+// Lock-free multi-producer multi-consumer ring buffer with per-slot sequence
+// numbers (no escape hatch, no overwriting live slots, power-of-2 enforced).
 
 struct MPMCSlot {
   data: u64,
-  state: u32,
-  _pad: u32
+  seq: u64
 }
 
 struct MPMCRingBuffer {
-  buffer: u64,              // Pointer to slot array
+  buffer: u64,              // Pointer to slot array (16 bytes/slot)
   capacity: u32,
   mask: u32,
   _pad1: [u8; 48],
-  head: u64,                // Producer position
+  head: u64,                // Producer position (offset 64)
   _pad2: [u8; 56],
-  tail: u64                 // Consumer position
+  tail: u64                 // Consumer position (offset 128)
 }
 
-export fn mpmc_init(rb: u64, buffer: u64, capacity: u32) {
+export fn mpmc_init(rb: u64, buffer: u64, capacity: u32): u32 {
+  if rb == 0 or buffer == 0 or capacity < 2 { return 0 }
+  if (capacity & (capacity - 1)) != 0 { return 0 }  // Must be power of 2
+
   unsafe { @as(*u64, @ptrFromInt(rb)).* = buffer }
   unsafe { @as(*volatile u32, @ptrFromInt(rb + 8)).* = capacity }
   unsafe { @as(*volatile u32, @ptrFromInt(rb + 12)).* = capacity - 1 }
   foundation.atomic_store_u64(rb + 64, 0)
   foundation.atomic_store_u64(rb + 128, 0)
 
-  // Initialize all slots as empty
+  // Initialize each slot sequence number to its index [0..capacity-1]
   var i: u32 = 0
   while i < capacity {
     var slot: u64 = buffer + (@zext(i, u64) * 16)
-    unsafe { @as(*volatile u32, @ptrFromInt(slot + 8)).* = SLOT_EMPTY }
+    unsafe { @as(*u64, @ptrFromInt(slot)).* = 0 }
+    foundation.atomic_store_u64(slot + 8, @zext(i, u64))
     i = i + 1
   }
+  return 1
 }
 
 export fn mpmc_push(rb: u64, item: u64): u32 {
+  if rb == 0 { return 0 }
   var mask: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rb + 12)).* }
-  var capacity: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rb + 8)).* }
   var buffer: u64 = unsafe { @as(*u64, @ptrFromInt(rb)).* }
+  if buffer == 0 { return 0 }
 
+  var pos: u64 = foundation.atomic_load_u64(rb + 64)
   loop {
-    var head: u64 = foundation.atomic_load_u64(rb + 64)
-    var index: u64 = head & @zext(mask, u64)
-    var slot: u64 = buffer + (index * 16)
-    var state: u32 = foundation.atomic_load_u32(slot + 8)
+    var slot: u64 = buffer + ((pos & @zext(mask, u64)) * 16)
+    var seq: u64 = foundation.atomic_load_u64(slot + 8)
+    foundation.memory_barrier_acquire()
+    var diff: i64 = @bitCast(seq -% pos, i64)
 
-    if state == SLOT_EMPTY {
-      // Advance head FIRST (the ordering anchor), then
-      // claim the slot. This eliminates the old race where a
-      // consumer could transition the slot from SLOT_EMPTY → SLOT_READING
-      // between the producer's state-check and the state-reset on
-      // head-CAS-failure. Now, if head CAS fails, we never touched
-      // the slot state in the first place.
-      if foundation.atomic_cas_u64(rb + 64, head, head + 1) == 1 {
-        // We own index `head` — wait until slot is actually empty
-        // (previous consumer may still be finishing). Spin briefly.
-        var wait_iters: u32 = 0
-        while foundation.atomic_load_u32(slot + 8) != SLOT_EMPTY {
-          foundation.cpu_pause()
-          wait_iters = wait_iters + 1
-          if wait_iters > 10000 { break }  // Escape hatch
-        }
-        // Claim for writing; by design we're the unique producer for
-        // this slot so CAS cannot fail.
-        foundation.atomic_store_u32(slot + 8, SLOT_WRITING)
+    if diff == 0 {
+      if foundation.atomic_cas_u64(rb + 64, pos, pos + 1) == 1 {
         unsafe { @as(*u64, @ptrFromInt(slot)).* = item }
         foundation.memory_barrier_release()
-        foundation.atomic_store_u32(slot + 8, SLOT_FULL)
+        foundation.atomic_store_u64(slot + 8, pos + 1)
         return 1
       }
-      // Head-CAS failed: another producer got the slot. Retry.
-    } else if state == SLOT_FULL {
-      // Check if buffer is full
-      var tail: u64 = foundation.atomic_load_u64(rb + 128)
-      if head - tail >= @zext(capacity, u64) {
-        return 0  // Full
-      }
+      pos = foundation.atomic_load_u64(rb + 64)
+    } else if diff < 0 {
+      return 0  // Queue full
+    } else {
+      pos = foundation.atomic_load_u64(rb + 64)
+      foundation.cpu_pause()
     }
-
-    foundation.cpu_pause()
   }
 }
 
 export fn mpmc_pop(rb: u64): u64 {
+  if rb == 0 { return 0xFFFFFFFFFFFFFFFF }
   var mask: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rb + 12)).* }
   var buffer: u64 = unsafe { @as(*u64, @ptrFromInt(rb)).* }
+  if buffer == 0 { return 0xFFFFFFFFFFFFFFFF }
 
+  var pos: u64 = foundation.atomic_load_u64(rb + 128)
   loop {
-    var tail: u64 = foundation.atomic_load_u64(rb + 128)
-    var head: u64 = foundation.atomic_load_u64(rb + 64)
+    var slot: u64 = buffer + ((pos & @zext(mask, u64)) * 16)
+    var seq: u64 = foundation.atomic_load_u64(slot + 8)
+    foundation.memory_barrier_acquire()
+    var diff: i64 = @bitCast(seq -% (pos + 1), i64)
 
-    if tail >= head {
-      return 0xFFFFFFFFFFFFFFFF  // Empty
-    }
-
-    var index: u64 = tail & @zext(mask, u64)
-    var slot: u64 = buffer + (index * 16)
-    var state: u32 = foundation.atomic_load_u32(slot + 8)
-
-    if state == SLOT_FULL {
-      // Try to claim slot for reading
-      if foundation.atomic_cas_u32(slot + 8, SLOT_FULL, SLOT_READING) == 1 {
-        // Try to advance tail
-        if foundation.atomic_cas_u64(rb + 128, tail, tail + 1) == 1 {
-          // Read data and mark empty
-          foundation.memory_barrier_acquire()
-          var item: u64 = unsafe { @as(*u64, @ptrFromInt(slot)).* }
-          foundation.atomic_store_u32(slot + 8, SLOT_EMPTY)
-          return item
-        } else {
-          // Another consumer advanced, release slot
-          foundation.atomic_store_u32(slot + 8, SLOT_FULL)
-        }
+    if diff == 0 {
+      if foundation.atomic_cas_u64(rb + 128, pos, pos + 1) == 1 {
+        var item: u64 = unsafe { @as(*u64, @ptrFromInt(slot)).* }
+        foundation.memory_barrier_release()
+        foundation.atomic_store_u64(slot + 8, pos + @zext(mask, u64) + 1)
+        return item
       }
+      pos = foundation.atomic_load_u64(rb + 128)
+    } else if diff < 0 {
+      return 0xFFFFFFFFFFFFFFFF  // Queue empty
+    } else {
+      pos = foundation.atomic_load_u64(rb + 128)
+      foundation.cpu_pause()
     }
-
-    foundation.cpu_pause()
   }
 }
 

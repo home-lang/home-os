@@ -3,6 +3,9 @@
 
 import "../core/foundation.home" as foundation
 import "../core/filesystem.home" as filesystem
+import "../core/memory.home" as memory
+import "../security/ptr_safety.home" as ptr_safety
+import "../sync/spinlock.home" as spinlock
 
 // Operation types
 const IO_OP_READ: u32 = 0
@@ -13,6 +16,7 @@ const IO_OP_POLL: u32 = 3
 // Queue sizes
 const SQ_SIZE: u32 = 256  // Submission queue
 const CQ_SIZE: u32 = 512  // Completion queue
+const ASYNC_IO_MAX_XFER: u32 = 1048576  // 1 MiB bounce cap per op
 
 struct IORequest {
   op: u32,
@@ -42,146 +46,279 @@ struct IOUring {
 var io_rings: [IOUring; 64] = undefined
 var ring_count: u32 = 0
 var async_io_initialized: u32 = 0
+var async_io_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 export fn async_io_init() {
   if async_io_initialized == 1 { return }
-  
+
+  spinlock.spinlock_acquire(&async_io_lock)
+  var i: u32 = 0
+  while i < io_rings.len {
+    io_rings[i].active = 0
+    io_rings[i].sq_head = 0
+    io_rings[i].sq_tail = 0
+    io_rings[i].cq_head = 0
+    io_rings[i].cq_tail = 0
+    i = i + 1
+  }
   ring_count = 0
-  
   async_io_initialized = 1
+  spinlock.spinlock_release(&async_io_lock)
   foundation.serial_write_string("[AsyncIO] Initialized\n")
 }
 
 export fn async_io_create_ring(): u32 {
-  if ring_count >= io_rings.len { return 0xFFFFFFFF }
-  
-  let ring_id: u32 = ring_count
-  if ring_id >= io_rings.len { return 0xFFFFFFFF }
-  
-  io_rings[ring_id].sq_head = 0
-  io_rings[ring_id].sq_tail = 0
-  io_rings[ring_id].cq_head = 0
-  io_rings[ring_id].cq_tail = 0
-  io_rings[ring_id].active = 1
-  
-  ring_count = ring_id + 1
-  
+  spinlock.spinlock_acquire(&async_io_lock)
+  // Reuse destroyed ring slots before growing ring_count
+  var slot: u32 = 0xFFFFFFFF
+  var s: u32 = 0
+  while s < ring_count and s < io_rings.len {
+    if io_rings[s].active == 0 {
+      slot = s
+      break
+    }
+    s = s + 1
+  }
+  if slot == 0xFFFFFFFF {
+    if ring_count >= io_rings.len {
+      spinlock.spinlock_release(&async_io_lock)
+      return 0xFFFFFFFF
+    }
+    slot = ring_count
+    ring_count = ring_count + 1
+  }
+
+  io_rings[slot].sq_head = 0
+  io_rings[slot].sq_tail = 0
+  io_rings[slot].cq_head = 0
+  io_rings[slot].cq_tail = 0
+  io_rings[slot].active = 1
+  spinlock.spinlock_release(&async_io_lock)
+
   foundation.serial_write_string("[AsyncIO] Created ring ")
-  foundation.serial_write_hex(ring_id)
+  foundation.serial_write_hex(slot)
   foundation.serial_write_string("\n")
-  
-  return ring_id
+
+  return slot
 }
 
 export fn async_io_submit(ring_id: u32, op: u32, fd: u32, buffer: u64, size: u32, offset: u64, user_data: u64): u32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len { return 0 }
-  
+  if op > IO_OP_POLL { return 0 }
+  if (op == IO_OP_READ or op == IO_OP_WRITE) {
+    if size == 0 or size > ASYNC_IO_MAX_XFER { return 0 }
+    let need_write: u32 = if op == IO_OP_READ { 1 } else { 0 }
+    if ptr_safety.ptr_check_user_range(buffer, @as(u64, size), need_write) == 0 {
+      return 0
+    }
+  }
+
+  spinlock.spinlock_acquire(&async_io_lock)
+  if ring_id >= ring_count or ring_id >= io_rings.len or io_rings[ring_id].active == 0 {
+    spinlock.spinlock_release(&async_io_lock)
+    return 0
+  }
+
   let tail: u32 = io_rings[ring_id].sq_tail & (SQ_SIZE - 1)
   let next_tail: u32 = (tail + 1) & (SQ_SIZE - 1)
-  
+
   if next_tail == io_rings[ring_id].sq_head {
+    spinlock.spinlock_release(&async_io_lock)
     return 0  // Queue full
   }
-  
+
   io_rings[ring_id].sq_entries[tail].op = op
   io_rings[ring_id].sq_entries[tail].fd = fd
   io_rings[ring_id].sq_entries[tail].buffer = buffer
   io_rings[ring_id].sq_entries[tail].size = size
   io_rings[ring_id].sq_entries[tail].offset = offset
   io_rings[ring_id].sq_entries[tail].user_data = user_data
-  
+
   io_rings[ring_id].sq_tail = next_tail
-  
+  spinlock.spinlock_release(&async_io_lock)
+
   return 1
 }
 
+fn async_io_copy_from_user(dst: u64, src: u64, size: u32) {
+  foundation.asm_stac()
+  var i: u32 = 0
+  while i < size {
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+    i = i + 1
+  }
+  foundation.asm_clac()
+}
+
+fn async_io_copy_to_user(dst: u64, src: u64, size: u32) {
+  foundation.asm_stac()
+  var i: u32 = 0
+  while i < size {
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+    i = i + 1
+  }
+  foundation.asm_clac()
+}
+
 export fn async_io_process(ring_id: u32): u32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len { return 0 }
-  
   var processed: u32 = 0
-  
-  while io_rings[ring_id].sq_head != io_rings[ring_id].sq_tail {
+
+  loop {
+    spinlock.spinlock_acquire(&async_io_lock)
+    if ring_id >= ring_count or ring_id >= io_rings.len or io_rings[ring_id].active == 0 {
+      spinlock.spinlock_release(&async_io_lock)
+      break
+    }
+    if io_rings[ring_id].sq_head == io_rings[ring_id].sq_tail {
+      spinlock.spinlock_release(&async_io_lock)
+      break
+    }
     let head: u32 = io_rings[ring_id].sq_head & (SQ_SIZE - 1)
     var req: IORequest = io_rings[ring_id].sq_entries[head]
-    
-    var result: i32 = 0
-    
+    io_rings[ring_id].sq_head = (head + 1) & (SQ_SIZE - 1)
+    spinlock.spinlock_release(&async_io_lock)
+
+    var result: i32 = -22  // -EINVAL
     if req.op == IO_OP_READ {
-      result = @bitCast(filesystem.vfs_read(req.fd, req.buffer, req.size), i32)
+      if req.size > 0 and req.size <= ASYNC_IO_MAX_XFER and
+         ptr_safety.ptr_check_user_range(req.buffer, @as(u64, req.size), 1) != 0 {
+        let kbuf: u64 = memory.kmalloc(@as(u64, req.size))
+        if kbuf != 0 {
+          let nread: u64 = filesystem.vfs_pread(req.fd, kbuf, @as(u64, req.size), req.offset)
+          if nread == 0xFFFFFFFFFFFFFFFF {
+            result = -5
+          } else {
+            let copy_len: u32 = if nread > @as(u64, req.size) { req.size } else { @truncate(nread, u32) }
+            async_io_copy_to_user(req.buffer, kbuf, copy_len)
+            result = @as(i32, copy_len)
+          }
+          memory.kfree(kbuf)
+        } else {
+          result = -12
+        }
+      } else {
+        result = -14  // -EFAULT
+      }
     } else if req.op == IO_OP_WRITE {
-      result = @bitCast(filesystem.vfs_write(req.fd, req.buffer, req.size), i32)
+      if req.size > 0 and req.size <= ASYNC_IO_MAX_XFER and
+         ptr_safety.ptr_check_user_range(req.buffer, @as(u64, req.size), 0) != 0 {
+        let kbuf: u64 = memory.kmalloc(@as(u64, req.size))
+        if kbuf != 0 {
+          async_io_copy_from_user(kbuf, req.buffer, req.size)
+          let nwritten: u64 = filesystem.vfs_pwrite(req.fd, kbuf, @as(u64, req.size), req.offset)
+          if nwritten == 0xFFFFFFFFFFFFFFFF {
+            result = -5
+          } else {
+            result = @truncate(nwritten, i32)
+          }
+          memory.kfree(kbuf)
+        } else {
+          result = -12
+        }
+      } else {
+        result = -14  // -EFAULT
+      }
     } else if req.op == IO_OP_FSYNC {
       result = @bitCast(filesystem.vfs_fsync(req.fd), i32)
     }
-    
-    // Add to completion queue
-    let cq_tail: u32 = io_rings[ring_id].cq_tail & (CQ_SIZE - 1)
-    let next_cq_tail: u32 = (cq_tail + 1) & (CQ_SIZE - 1)
-    
-    if next_cq_tail != io_rings[ring_id].cq_head {
-      io_rings[ring_id].cq_entries[cq_tail].user_data = req.user_data
-      io_rings[ring_id].cq_entries[cq_tail].result = result
-      io_rings[ring_id].cq_entries[cq_tail].flags = 0
-      
-      io_rings[ring_id].cq_tail = next_cq_tail
+
+    // Post completion under lock
+    spinlock.spinlock_acquire(&async_io_lock)
+    if ring_id < ring_count and ring_id < io_rings.len and io_rings[ring_id].active != 0 {
+      let cq_tail: u32 = io_rings[ring_id].cq_tail & (CQ_SIZE - 1)
+      let next_cq_tail: u32 = (cq_tail + 1) & (CQ_SIZE - 1)
+      if next_cq_tail != io_rings[ring_id].cq_head {
+        io_rings[ring_id].cq_entries[cq_tail].user_data = req.user_data
+        io_rings[ring_id].cq_entries[cq_tail].result = result
+        io_rings[ring_id].cq_entries[cq_tail].flags = 0
+        io_rings[ring_id].cq_tail = next_cq_tail
+      }
     }
-    
-    io_rings[ring_id].sq_head = (head + 1) & (SQ_SIZE - 1)
+    spinlock.spinlock_release(&async_io_lock)
     processed = processed + 1
   }
-  
+
   return processed
 }
 
 export fn async_io_reap(ring_id: u32, user_data_out: u64, result_out: u64): u32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len { return 0 }
-  if user_data_out == 0 or result_out == 0 { return 0 }
-  
+  if ptr_safety.ptr_check_user_range(user_data_out, 8, 1) == 0 { return 0 }
+  if ptr_safety.ptr_check_user_range(result_out, 4, 1) == 0 { return 0 }
+
+  spinlock.spinlock_acquire(&async_io_lock)
+  if ring_id >= ring_count or ring_id >= io_rings.len or io_rings[ring_id].active == 0 {
+    spinlock.spinlock_release(&async_io_lock)
+    return 0
+  }
+
   if io_rings[ring_id].cq_head == io_rings[ring_id].cq_tail {
+    spinlock.spinlock_release(&async_io_lock)
     return 0  // No completions
   }
-  
+
   let head: u32 = io_rings[ring_id].cq_head & (CQ_SIZE - 1)
   var comp: IOCompletion = io_rings[ring_id].cq_entries[head]
-  
-  @as(*u64, @ptrFromInt(user_data_out)).* = comp.user_data
-  @as(*i32, @ptrFromInt(result_out)).* = comp.result
-  
   io_rings[ring_id].cq_head = (head + 1) & (CQ_SIZE - 1)
-  
+  spinlock.spinlock_release(&async_io_lock)
+
+  foundation.asm_stac()
+  unsafe {
+    @as(*u64, @ptrFromInt(user_data_out)).* = comp.user_data
+    @as(*i32, @ptrFromInt(result_out)).* = comp.result
+  }
+  foundation.asm_clac()
+
   return 1
 }
 
 export fn async_io_destroy_ring(ring_id: u32): u32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len { return 0 }
-  
+  spinlock.spinlock_acquire(&async_io_lock)
+  if ring_id >= ring_count or ring_id >= io_rings.len or io_rings[ring_id].active == 0 {
+    spinlock.spinlock_release(&async_io_lock)
+    return 0
+  }
   io_rings[ring_id].active = 0
-  
+  io_rings[ring_id].sq_head = 0
+  io_rings[ring_id].sq_tail = 0
+  io_rings[ring_id].cq_head = 0
+  io_rings[ring_id].cq_tail = 0
+  spinlock.spinlock_release(&async_io_lock)
   return 1
 }
 
 export fn async_io_get_pending(ring_id: u32): u32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len { return 0 }
-  
+  spinlock.spinlock_acquire(&async_io_lock)
+  if ring_id >= ring_count or ring_id >= io_rings.len or io_rings[ring_id].active == 0 {
+    spinlock.spinlock_release(&async_io_lock)
+    return 0
+  }
   var sq_count: u32 = 0
   if io_rings[ring_id].sq_tail >= io_rings[ring_id].sq_head {
     sq_count = io_rings[ring_id].sq_tail - io_rings[ring_id].sq_head
   } else {
     sq_count = SQ_SIZE - io_rings[ring_id].sq_head + io_rings[ring_id].sq_tail
   }
-  
+  spinlock.spinlock_release(&async_io_lock)
   return sq_count
 }
 
 export fn async_io_get_completions(ring_id: u32): u32 {
-  if ring_id >= ring_count or ring_id >= io_rings.len { return 0 }
-  
+  spinlock.spinlock_acquire(&async_io_lock)
+  if ring_id >= ring_count or ring_id >= io_rings.len or io_rings[ring_id].active == 0 {
+    spinlock.spinlock_release(&async_io_lock)
+    return 0
+  }
   var cq_count: u32 = 0
   if io_rings[ring_id].cq_tail >= io_rings[ring_id].cq_head {
     cq_count = io_rings[ring_id].cq_tail - io_rings[ring_id].cq_head
   } else {
     cq_count = CQ_SIZE - io_rings[ring_id].cq_head + io_rings[ring_id].cq_tail
   }
-  
+  spinlock.spinlock_release(&async_io_lock)
   return cq_count
 }

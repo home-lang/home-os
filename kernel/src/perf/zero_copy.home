@@ -4,8 +4,10 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/filesystem.home" as filesystem
+import "../sync/spinlock.home" as spinlock
 
 const MAX_ZERO_COPY_BUFFERS: u32 = 1000
+const ZERO_COPY_MAX_IO: u32 = 0x7FFFFFFF  // Cap transfers to positive i32 range
 
 struct ZeroCopyBuffer {
   phys_addr: u64,
@@ -18,19 +20,42 @@ struct ZeroCopyBuffer {
 var zc_buffers: [ZeroCopyBuffer; 1000] = undefined
 var zc_buffer_count: u32 = 0
 var zero_copy_initialized: u32 = 0
+var zc_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 export fn zero_copy_init() {
   if zero_copy_initialized == 1 { return }
-  
+
+  spinlock.spinlock_acquire_irq(&zc_lock)
+  var i: u32 = 0
+  while i < zc_buffers.len {
+    zc_buffers[i].phys_addr = 0
+    zc_buffers[i].virt_addr = 0
+    zc_buffers[i].size = 0
+    zc_buffers[i].ref_count = 0
+    zc_buffers[i].in_use = 0
+    i = i + 1
+  }
   zc_buffer_count = 0
-  
   zero_copy_initialized = 1
+  spinlock.spinlock_release_irq(&zc_lock)
   foundation.serial_write_string("[ZeroCopy] Initialized\n")
 }
 
 export fn zero_copy_alloc_buffer(size: u32): u32 {
-  if size == 0 { return 0xFFFFFFFF }
+  if size == 0 or size > ZERO_COPY_MAX_IO { return 0xFFFFFFFF }
 
+  // Allocate physically contiguous pages from PMM outside zc_lock
+  let pages: u64 = (@as(u64, size) + 4095) / 4096
+  var phys: u64 = memory.pmm_alloc_pages(pages)
+  if phys == 0 { return 0xFFFFFFFF }
+
+  spinlock.spinlock_acquire_irq(&zc_lock)
   // Reuse a freed slot first so transferring >64 MiB never exhausts MAX_ZERO_COPY_BUFFERS.
   var id: u32 = 0xFFFFFFFF
   var s: u32 = 0
@@ -45,22 +70,17 @@ export fn zero_copy_alloc_buffer(size: u32): u32 {
     s = s + 1
   }
   if id == 0xFFFFFFFF {
-    if zc_buffer_count >= MAX_ZERO_COPY_BUFFERS { return 0xFFFFFFFF }
+    if zc_buffer_count >= MAX_ZERO_COPY_BUFFERS or zc_buffer_count >= zc_buffers.len {
+      spinlock.spinlock_release_irq(&zc_lock)
+      memory.pmm_free_pages(phys, pages)
+      return 0xFFFFFFFF
+    }
     id = zc_buffer_count
   }
 
   let slot: u32 = id
-  if slot >= zc_buffers.len { return 0xFFFFFFFF }
-
-  // Allocate physically contiguous pages from PMM (identity-mapped in kernel)
-  let pages: u64 = (@as(u64, size) + 4095) / 4096
-  var phys: u64 = memory.pmm_alloc_pages(pages)
-  if phys == 0 { return 0xFFFFFFFF }
-
-  var virt: u64 = phys
-
   zc_buffers[slot].phys_addr = phys
-  zc_buffers[slot].virt_addr = virt
+  zc_buffers[slot].virt_addr = phys
   zc_buffers[slot].size = size
   zc_buffers[slot].ref_count = 1
   zc_buffers[slot].in_use = 1
@@ -68,112 +88,143 @@ export fn zero_copy_alloc_buffer(size: u32): u32 {
   if slot == zc_buffer_count {
     zc_buffer_count = zc_buffer_count + 1
   }
+  spinlock.spinlock_release_irq(&zc_lock)
 
   return slot
 }
 
 export fn zero_copy_free_buffer(id: u32) {
-  if id >= zc_buffer_count { return }
-  if id >= zc_buffers.len { return }
-  if zc_buffers[id].in_use == 0 or zc_buffers[id].ref_count == 0 { return }
-  
-  zc_buffers[id].ref_count = zc_buffers[id].ref_count - 1
-  
-  if zc_buffers[id].ref_count == 0 {
-    let pages: u64 = (@as(u64, zc_buffers[id].size) + 4095) / 4096
-    memory.pmm_free_pages(zc_buffers[id].phys_addr, pages)
-    zc_buffers[id].phys_addr = 0
-    zc_buffers[id].virt_addr = 0
-    zc_buffers[id].in_use = 0
+  var free_phys: u64 = 0
+  var free_pages: u64 = 0
+
+  spinlock.spinlock_acquire_irq(&zc_lock)
+  if id < zc_buffer_count and id < zc_buffers.len {
+    if zc_buffers[id].in_use != 0 and zc_buffers[id].ref_count > 0 {
+      zc_buffers[id].ref_count = zc_buffers[id].ref_count - 1
+      if zc_buffers[id].ref_count == 0 {
+        free_phys = zc_buffers[id].phys_addr
+        free_pages = (@as(u64, zc_buffers[id].size) + 4095) / 4096
+        zc_buffers[id].phys_addr = 0
+        zc_buffers[id].virt_addr = 0
+        zc_buffers[id].size = 0
+        zc_buffers[id].in_use = 0
+      }
+    }
+  }
+  spinlock.spinlock_release_irq(&zc_lock)
+
+  if free_phys != 0 and free_pages > 0 {
+    memory.pmm_free_pages(free_phys, free_pages)
   }
 }
 
 export fn zero_copy_get_buffer(id: u32): u64 {
-  if id >= zc_buffer_count { return 0 }
-  if id >= zc_buffers.len { return 0 }
-  if zc_buffers[id].in_use == 0 { return 0 }
-  return zc_buffers[id].virt_addr
+  spinlock.spinlock_acquire_irq(&zc_lock)
+  var addr: u64 = 0
+  if id < zc_buffer_count and id < zc_buffers.len and zc_buffers[id].in_use != 0 {
+    addr = zc_buffers[id].virt_addr
+  }
+  spinlock.spinlock_release_irq(&zc_lock)
+  return addr
 }
 
 export fn zero_copy_get_phys(id: u32): u64 {
-  if id >= zc_buffer_count { return 0 }
-  if id >= zc_buffers.len { return 0 }
-  if zc_buffers[id].in_use == 0 { return 0 }
-  return zc_buffers[id].phys_addr
+  spinlock.spinlock_acquire_irq(&zc_lock)
+  var addr: u64 = 0
+  if id < zc_buffer_count and id < zc_buffers.len and zc_buffers[id].in_use != 0 {
+    addr = zc_buffers[id].phys_addr
+  }
+  spinlock.spinlock_release_irq(&zc_lock)
+  return addr
 }
 
 export fn zero_copy_ref(id: u32) {
-  if id >= zc_buffer_count { return }
-  if id >= zc_buffers.len { return }
-  if zc_buffers[id].in_use == 0 { return }
-  if zc_buffers[id].ref_count == 0xFFFFFFFF { return }
-  zc_buffers[id].ref_count = zc_buffers[id].ref_count + 1
+  spinlock.spinlock_acquire_irq(&zc_lock)
+  if id < zc_buffer_count and id < zc_buffers.len and zc_buffers[id].in_use != 0 {
+    if zc_buffers[id].ref_count < 0xFFFFFFFF {
+      zc_buffers[id].ref_count = zc_buffers[id].ref_count + 1
+    }
+  }
+  spinlock.spinlock_release_irq(&zc_lock)
+}
+
+// Helper: write all `total` bytes from `buf` to `fd`, looping across short writes
+fn zero_copy_write_all(fd: u32, buf: u64, total: u64): u64 {
+  var written: u64 = 0
+  while written < total {
+    let n: u64 = filesystem.vfs_write(fd, buf + written, total - written)
+    if n == 0 or n == 0xFFFFFFFFFFFFFFFF { break }
+    written = written + n
+  }
+  return written
 }
 
 // Sendfile implementation (zero-copy file to output descriptor)
 export fn zero_copy_sendfile(out_fd: u32, in_fd: u32, offset: u64, count: u32): i32 {
+  var limit: u32 = count
+  if limit > ZERO_COPY_MAX_IO { limit = ZERO_COPY_MAX_IO }
   var sent: u32 = 0
   var current_offset: u64 = offset
-  
-  while sent < count {
-    var chunk_size: u32 = count - sent
+
+  while sent < limit {
+    var chunk_size: u32 = limit - sent
     if chunk_size > 65536 { chunk_size = 65536 }
-    
+
     var buf_id: u32 = zero_copy_alloc_buffer(chunk_size)
-    if buf_id == 0xFFFFFFFF { return @bitCast(sent, i32) }
+    if buf_id == 0xFFFFFFFF { return @as(i32, sent) }
     var buf: u64 = zero_copy_get_buffer(buf_id)
-    
+
     let nread: u64 = filesystem.vfs_pread(in_fd, buf, @as(u64, chunk_size), current_offset)
-    if nread == 0 {
+    if nread == 0 or nread == 0xFFFFFFFFFFFFFFFF {
       zero_copy_free_buffer(buf_id)
-      return @bitCast(sent, i32)
+      return @as(i32, sent)
     }
-    
-    let nwritten: u64 = filesystem.vfs_write(out_fd, buf, nread)
+
+    let nwritten: u64 = zero_copy_write_all(out_fd, buf, nread)
     zero_copy_free_buffer(buf_id)
-    if nwritten == 0 { return @bitCast(sent, i32) }
-    
+    if nwritten == 0 { return @as(i32, sent) }
+
     let step: u32 = @truncate(nwritten, u32)
     sent = sent + step
     current_offset = current_offset + nwritten
+    if nwritten < nread { return @as(i32, sent) }
   }
-  
-  return @bitCast(sent, i32)
+
+  return @as(i32, sent)
 }
 
 // Splice implementation (zero-copy pipe to pipe/socket)
 export fn zero_copy_splice(fd_in: u32, fd_out: u32, len: u32, flags: u32): i32 {
   let _flags: u32 = flags
-  // Move data between file descriptors without copying to user space
+  var limit: u32 = len
+  if limit > ZERO_COPY_MAX_IO { limit = ZERO_COPY_MAX_IO }
   var moved: u32 = 0
-  
-  while moved < len {
-    var chunk: u32 = len - moved
+
+  while moved < limit {
+    var chunk: u32 = limit - moved
     if chunk > 65536 { chunk = 65536 }
-    
-    // Get buffer from input
+
     var buf_id: u32 = zero_copy_alloc_buffer(chunk)
-    if buf_id == 0xFFFFFFFF { return @bitCast(moved, i32) }
-    
+    if buf_id == 0xFFFFFFFF { return @as(i32, moved) }
     var buf: u64 = zero_copy_get_buffer(buf_id)
-    
-    // Read into buffer
+
     let nread: u64 = filesystem.vfs_read(fd_in, buf, @as(u64, chunk))
-    if nread == 0 {
+    if nread == 0 or nread == 0xFFFFFFFFFFFFFFFF {
       zero_copy_free_buffer(buf_id)
-      return @bitCast(moved, i32)
+      return @as(i32, moved)
     }
-    
-    // Write from buffer
-    let nwritten: u64 = filesystem.vfs_write(fd_out, buf, nread)
+
+    // Loop writes until all nread bytes are drained (never silently drop tail bytes on partial write)
+    let nwritten: u64 = zero_copy_write_all(fd_out, buf, nread)
     zero_copy_free_buffer(buf_id)
-    
-    if nwritten == 0 { return @bitCast(moved, i32) }
-    
+
+    if nwritten == 0 { return @as(i32, moved) }
+
     moved = moved + @truncate(nwritten, u32)
+    if nwritten < nread { return @as(i32, moved) }
   }
-  
-  return @bitCast(moved, i32)
+
+  return @as(i32, moved)
 }
 
 export fn zero_copy_get_count(): u32 {

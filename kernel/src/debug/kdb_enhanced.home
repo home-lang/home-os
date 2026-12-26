@@ -4,7 +4,7 @@
 import "../core/foundation.home" as foundation
 
 const MAX_BREAKPOINTS: u32 = 32
-const MAX_WATCHPOINTS: u32 = 8
+const MAX_WATCHPOINTS: u32 = 4   // x86_64 provides 4 hardware debug registers (DR0-DR3)
 const MAX_STACK_FRAMES: u32 = 64
 
 struct Breakpoint {
@@ -33,11 +33,33 @@ struct StackFrame {
 
 var breakpoints: [Breakpoint; 32] = undefined
 var breakpoint_count: u32 = 0
-var watchpoints: [Watchpoint; 8] = undefined
+var watchpoints: [Watchpoint; 4] = undefined
 var watchpoint_count: u32 = 0
 var kdb_enabled: u32 = 0
 var single_step_mode: u32 = 0
 var kdb_trap_rflags_ptr: u64 = 0
+var kdb_trap_rip_ptr: u64 = 0
+var kdb_pending_rearm_bp: u32 = 0xFFFFFFFF
+
+fn kdb_read_rbp(): u64 {
+  var fp: u64 = 0
+  if @targetIs("x86_64") {
+    asm volatile ("mov %%rbp, %[v]" : [v] "=r" (fp))
+  } else if @targetIs("aarch64") {
+    asm volatile ("mov %[v], x29" : [v] "=r" (fp))
+  }
+  return fp
+}
+
+fn kdb_read_rsp(): u64 {
+  var sp: u64 = 0
+  if @targetIs("x86_64") {
+    asm volatile ("mov %%rsp, %[v]" : [v] "=r" (sp))
+  } else if @targetIs("aarch64") {
+    asm volatile ("mov %[v], sp" : [v] "=r" (sp))
+  }
+  return sp
+}
 
 export fn kdb_init() {
   if kdb_enabled == 1 { return }
@@ -165,51 +187,103 @@ fn kdb_clear_int3(bp_id: u32, addr: u64) {
 
 fn kdb_set_hw_watchpoint(index: u32, addr: u64, size: u32, type: u32) {
   if index >= 4 { return }
-  // Set debug register DR0-DR3 shadow state
+  // Program hardware debug registers DR0-DR3 and DR7
   if index == 0 {
     kdb_dr0 = addr
+    if @targetIs("x86_64") { asm volatile ("mov %[v], %%dr0" : : [v] "r" (addr)) }
   } else if index == 1 {
     kdb_dr1 = addr
+    if @targetIs("x86_64") { asm volatile ("mov %[v], %%dr1" : : [v] "r" (addr)) }
   } else if index == 2 {
     kdb_dr2 = addr
+    if @targetIs("x86_64") { asm volatile ("mov %[v], %%dr2" : : [v] "r" (addr)) }
   } else if index == 3 {
     kdb_dr3 = addr
+    if @targetIs("x86_64") { asm volatile ("mov %[v], %%dr3" : : [v] "r" (addr)) }
   }
 
-  // Configure DR7 (encode type/size fields directly — never dereference as pointers)
+  // Configure DR7 (encode local enable, type, and length fields)
   var dr7: u64 = kdb_dr7
-
-  // Enable watchpoint
+  let shift: u32 = 16 + (index * 4)
+  dr7 = dr7 & ~(@as(u64, 0xF) << shift)
   dr7 = dr7 | (@as(u64, 1) << (index * 2))
-
-  // Set type and size
-  var shift: u32 = 16 + (index * 4)
   dr7 = dr7 | (@as(u64, type & 3) << shift)
   dr7 = dr7 | (@as(u64, size & 3) << (shift + 2))
 
   kdb_dr7 = dr7
+  if @targetIs("x86_64") {
+    asm volatile ("mov %[v], %%dr7" : : [v] "r" (dr7))
+  }
 }
 
 export fn kdb_handle_breakpoint(rip: u64) {
-  foundation.serial_write_string("[KDB] Breakpoint hit at 0x")
-  foundation.serial_write_hex(rip)
-  foundation.serial_write_string("\n")
-  
-  // Find breakpoint
+  // INT3 advances RIP by 1 on x86_64; match either exact addr or rip - 1
+  var bp_addr: u64 = rip
+  var found_bp: u32 = 0xFFFFFFFF
   var i: u32 = 0
   while i < breakpoint_count {
     let bi: u32 = i
     if bi < breakpoints.len {
-      if breakpoints[bi].addr == rip and breakpoints[bi].enabled == 1 {
-        breakpoints[bi].hit_count = breakpoints[bi].hit_count + 1
-        
-        // Enter debugger prompt
-        kdb_prompt(rip)
-        break
+      if breakpoints[bi].enabled == 1 {
+        if breakpoints[bi].addr == rip {
+          found_bp = bi
+          bp_addr = rip
+          break
+        } else if rip > 0 and breakpoints[bi].addr == rip - 1 {
+          found_bp = bi
+          bp_addr = rip - 1
+          break
+        }
       }
     }
     i = i + 1
   }
+
+  foundation.serial_write_string("[KDB] Breakpoint hit at 0x")
+  foundation.serial_write_hex(bp_addr)
+  foundation.serial_write_string("\n")
+
+  if found_bp != 0xFFFFFFFF and found_bp < breakpoints.len {
+    breakpoints[found_bp].hit_count = breakpoints[found_bp].hit_count + 1
+
+    // Rewind trapped RIP to the breakpoint address and restore the original opcode byte
+    // so execution resumes cleanly; arm single-step to re-insert INT3 after 1 instruction.
+    if kdb_trap_rip_ptr != 0 {
+      unsafe { @as(*u64, @ptrFromInt(kdb_trap_rip_ptr)).* = bp_addr }
+    }
+    kdb_clear_int3(found_bp, bp_addr)
+    kdb_pending_rearm_bp = found_bp
+
+    kdb_prompt(bp_addr)
+
+    // Always single-step one instruction when resuming from a software breakpoint so we can re-arm 0xCC
+    kdb_enable_single_step()
+  }
+}
+
+// Called from #DB (debug exception) handler after single-stepping past a restored breakpoint
+export fn kdb_handle_debug_trap(rip: u64, trap_rflags_ptr: u64) {
+  let prev_ptr: u64 = kdb_trap_rflags_ptr
+  kdb_trap_rflags_ptr = trap_rflags_ptr
+
+  if kdb_pending_rearm_bp != 0xFFFFFFFF and kdb_pending_rearm_bp < breakpoints.len {
+    let bp_id: u32 = kdb_pending_rearm_bp
+    kdb_pending_rearm_bp = 0xFFFFFFFF
+    if breakpoints[bp_id].enabled == 1 {
+      kdb_set_int3(bp_id, breakpoints[bp_id].addr)
+    }
+    if single_step_mode == 0 {
+      kdb_disable_single_step()
+      kdb_trap_rflags_ptr = prev_ptr
+      return
+    }
+  }
+
+  if single_step_mode != 0 {
+    kdb_disable_single_step()
+    kdb_prompt(rip)
+  }
+  kdb_trap_rflags_ptr = prev_ptr
 }
 
 fn kdb_prompt(rip: u64) {
@@ -223,9 +297,10 @@ fn kdb_prompt(rip: u64) {
     let c0: u8 = if cmd.len > 0 { cmd[0] } else { 0 }
     
     if c0 == 'c' {  // continue
+      single_step_mode = 0
       break
     } else if c0 == 's' {  // step
-      single_step_mode = 1
+      kdb_enable_single_step()
       break
     } else if c0 == 'b' {  // backtrace
       kdb_print_backtrace(rip)
@@ -244,7 +319,7 @@ fn kdb_prompt(rip: u64) {
 fn kdb_print_backtrace(rip: u64) {
   foundation.serial_write_string("\n[KDB] Stack trace:\n")
 
-  var rbp: u64 = arch_read_stack_pointer()
+  var rbp: u64 = kdb_read_rbp()
   var frame: u32 = 0
 
   foundation.serial_write_string("  #0  0x")
@@ -280,7 +355,9 @@ fn kdb_print_registers() {
   foundation.serial_write_string("\n  DR7: 0x")
   foundation.serial_write_hex(kdb_dr7)
   foundation.serial_write_string("\n  RSP: 0x")
-  foundation.serial_write_hex(arch_read_stack_pointer())
+  foundation.serial_write_hex(kdb_read_rsp())
+  foundation.serial_write_string("\n  RBP: 0x")
+  foundation.serial_write_hex(kdb_read_rbp())
   foundation.serial_write_string("\n")
 }
 
@@ -322,11 +399,18 @@ fn kdb_print_help() {
   foundation.serial_write_string("  ? - this help\n\n")
 }
 
-export fn kdb_handle_breakpoint_frame(rip: u64, trap_rflags_ptr: u64) {
-  let prev_ptr: u64 = kdb_trap_rflags_ptr
+export fn kdb_handle_breakpoint_ex(rip: u64, trap_rip_ptr: u64, trap_rflags_ptr: u64) {
+  let prev_rip_ptr: u64 = kdb_trap_rip_ptr
+  let prev_rflags_ptr: u64 = kdb_trap_rflags_ptr
+  kdb_trap_rip_ptr = trap_rip_ptr
   kdb_trap_rflags_ptr = trap_rflags_ptr
   kdb_handle_breakpoint(rip)
-  kdb_trap_rflags_ptr = prev_ptr
+  kdb_trap_rip_ptr = prev_rip_ptr
+  kdb_trap_rflags_ptr = prev_rflags_ptr
+}
+
+export fn kdb_handle_breakpoint_frame(rip: u64, trap_rflags_ptr: u64) {
+  kdb_handle_breakpoint_ex(rip, 0, trap_rflags_ptr)
 }
 
 export fn kdb_enable_single_step() {

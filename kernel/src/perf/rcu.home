@@ -10,6 +10,7 @@ const MAX_CPUS: u32 = 64
 struct RCUCallback {
   func: u64,
   data: u64,
+  target_gp: u64,
   next: u32
 }
 
@@ -127,6 +128,8 @@ export fn rcu_call(func: u64, data: u64): u32 {
 
   rcu_callbacks[cb_idx].func = func
   rcu_callbacks[cb_idx].data = data
+  // Require a full grace period strictly AFTER the current one to complete before invoking
+  rcu_callbacks[cb_idx].target_gp = foundation.atomic_load_u64(@intFromPtr(&rcu_global_gp)) + 1
   rcu_callbacks[cb_idx].next = 0xFFFFFFFF
 
   // Add to per-CPU callback list
@@ -152,9 +155,9 @@ export fn rcu_synchronize() {
   // clobber quiescent_state or complete prematurely (preventing UAF).
   spinlock.spinlock_acquire(&rcu_gp_lock)
 
-  // Start new grace period and reset quiescent_state for every online CPU
-  rcu_global_gp = rcu_global_gp + 1
-  let target_gp: u64 = rcu_global_gp
+  // Reset remote CPUs' quiescent_state = 0 BEFORE publishing incremented rcu_global_gp
+  // so a remote CPU observing target_gp can never have its QS overwritten back to 0.
+  let target_gp: u64 = foundation.atomic_load_u64(@intFromPtr(&rcu_global_gp)) + 1
   let online: u32 = if rcu_online_cpus == 0 { 1 } else if rcu_online_cpus > MAX_CPUS { MAX_CPUS } else { rcu_online_cpus }
   let self_cpu: u32 = foundation.get_cpu_id()
 
@@ -163,8 +166,8 @@ export fn rcu_synchronize() {
     let idx: u32 = c
     if idx < rcu_per_cpu.len {
       if idx == self_cpu {
-        rcu_per_cpu[idx].quiescent_state = 1
         rcu_per_cpu[idx].grace_period = target_gp
+        rcu_per_cpu[idx].quiescent_state = 1
       } else {
         rcu_per_cpu[idx].quiescent_state = 0
       }
@@ -173,6 +176,8 @@ export fn rcu_synchronize() {
     }
     c = c + 1
   }
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u64(@intFromPtr(&rcu_global_gp), target_gp)
   foundation.memory_barrier()
 
   // Wait only for online CPUs (never hang forever waiting on offline CPUs).
@@ -184,7 +189,9 @@ export fn rcu_synchronize() {
     while cpu < online {
       let idx: u32 = cpu
       if idx < rcu_per_cpu.len {
-        if rcu_per_cpu[idx].grace_period < target_gp or rcu_per_cpu[idx].quiescent_state == 0 {
+        let cpu_gp: u64 = foundation.atomic_load_u64(@intFromPtr(&rcu_per_cpu[idx].grace_period))
+        let cpu_qs: u32 = foundation.atomic_load_u32(@intFromPtr(&rcu_per_cpu[idx].quiescent_state))
+        if cpu_gp < target_gp or cpu_qs == 0 {
           all_done = 0
         }
       } else {
@@ -200,22 +207,53 @@ export fn rcu_synchronize() {
 
   spinlock.spinlock_release(&rcu_gp_lock)
   
-  // Process local CPU's callbacks after grace period completes
-  rcu_process_callbacks_cpu(self_cpu)
+  // Process only callbacks whose target_gp <= target_gp (never invoke post-GP callbacks prematurely)
+  rcu_process_callbacks_cpu(self_cpu, target_gp)
 }
 
-fn rcu_process_callbacks_cpu(cpu: u32) {
+fn rcu_process_callbacks_cpu(cpu: u32, completed_gp: u64) {
   if cpu >= MAX_CPUS or cpu >= rcu_per_cpu.len { return }
 
-  // Detach the CPU's pending callback list under lock, invoke callbacks unlocked,
-  // then return nodes to the shared free list under IRQ-safe spinlock.
+  // Partition per-CPU list under lock: detach only ready callbacks (target_gp <= completed_gp),
+  // retaining any callbacks queued after this grace period started.
   spinlock.spinlock_acquire_irq(&rcu_cb_lock)
-  var cb_idx: u32 = rcu_per_cpu[cpu].callbacks_head
-  rcu_per_cpu[cpu].callbacks_head = 0xFFFFFFFF
-  rcu_per_cpu[cpu].callbacks_tail = 0xFFFFFFFF
-  rcu_per_cpu[cpu].callback_count = 0
+  var ready_head: u32 = 0xFFFFFFFF
+  var ready_tail: u32 = 0xFFFFFFFF
+  var keep_head: u32 = 0xFFFFFFFF
+  var keep_tail: u32 = 0xFFFFFFFF
+  var keep_count: u32 = 0
+
+  var cur: u32 = rcu_per_cpu[cpu].callbacks_head
+  while cur != 0xFFFFFFFF and cur < rcu_callbacks.len {
+    let nxt: u32 = rcu_callbacks[cur].next
+    rcu_callbacks[cur].next = 0xFFFFFFFF
+    if rcu_callbacks[cur].target_gp <= completed_gp {
+      if ready_tail == 0xFFFFFFFF {
+        ready_head = cur
+        ready_tail = cur
+      } else {
+        rcu_callbacks[ready_tail].next = cur
+        ready_tail = cur
+      }
+    } else {
+      if keep_tail == 0xFFFFFFFF {
+        keep_head = cur
+        keep_tail = cur
+      } else {
+        rcu_callbacks[keep_tail].next = cur
+        keep_tail = cur
+      }
+      keep_count = keep_count + 1
+    }
+    cur = nxt
+  }
+
+  rcu_per_cpu[cpu].callbacks_head = keep_head
+  rcu_per_cpu[cpu].callbacks_tail = keep_tail
+  rcu_per_cpu[cpu].callback_count = keep_count
   spinlock.spinlock_release_irq(&rcu_cb_lock)
 
+  var cb_idx: u32 = ready_head
   while cb_idx != 0xFFFFFFFF {
     let idx: u32 = cb_idx
     if idx < rcu_callbacks.len {
@@ -241,7 +279,7 @@ fn rcu_process_callbacks_cpu(cpu: u32) {
 }
 
 fn rcu_process_callbacks() {
-  rcu_process_callbacks_cpu(foundation.get_cpu_id())
+  rcu_process_callbacks_cpu(foundation.get_cpu_id(), foundation.atomic_load_u64(@intFromPtr(&rcu_global_gp)))
 }
 
 export fn rcu_quiescent_state() {
@@ -249,18 +287,21 @@ export fn rcu_quiescent_state() {
   let cpu: u32 = foundation.get_cpu_id()
   if cpu >= MAX_CPUS or cpu >= rcu_per_cpu.len { return }
   foundation.memory_barrier()
-  rcu_per_cpu[cpu].grace_period = rcu_global_gp
-  rcu_per_cpu[cpu].quiescent_state = 1
+  let gp: u64 = foundation.atomic_load_u64(@intFromPtr(&rcu_global_gp))
+  foundation.atomic_store_u64(@intFromPtr(&rcu_per_cpu[cpu].grace_period), gp)
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&rcu_per_cpu[cpu].quiescent_state), 1)
 }
 
 export fn rcu_barrier() {
   if rcu_initialized == 0 { return }
-  // Wait for a full grace period, then drain pending RCU callbacks across ALL online CPUs.
+  // Wait for a full grace period, then drain ready RCU callbacks across ALL online CPUs.
   rcu_synchronize()
+  let completed_gp: u64 = foundation.atomic_load_u64(@intFromPtr(&rcu_global_gp))
   let online: u32 = if rcu_online_cpus == 0 { 1 } else if rcu_online_cpus > MAX_CPUS { MAX_CPUS } else { rcu_online_cpus }
   var cpu: u32 = 0
   while cpu < online {
-    rcu_process_callbacks_cpu(cpu)
+    rcu_process_callbacks_cpu(cpu, completed_gp)
     cpu = cpu + 1
   }
 }
