@@ -2,7 +2,10 @@
 // Packet filtering and firewall with audit integration
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
 import "../security/audit.home" as audit
+import "../security/capabilities.home" as capabilities
+import "../sync/spinlock.home" as spinlock
 
 const NF_DROP: u32 = 0
 const NF_ACCEPT: u32 = 1
@@ -33,14 +36,35 @@ struct FirewallRule {
 var rules: [FirewallRule; 128] = undefined
 var rule_count: u32 = 0
 var netfilter_enabled: u32 = 0
+var netfilter_lock: spinlock.Spinlock = undefined
+var netfilter_lock_init: u32 = 0
 var audit_drops: u32 = 1        // Log dropped packets (default: yes)
 var audit_accepts: u32 = 0      // Log accepted packets (default: no, too verbose)
 var total_drops: u64 = 0
 var total_accepts: u64 = 0
 
+fn ensure_netfilter_lock() {
+  if netfilter_lock_init == 0 {
+    spinlock.spinlock_init(&netfilter_lock)
+    netfilter_lock_init = 1
+  }
+}
+
+fn netfilter_caller_has_admin(): u32 {
+  let pid: u32 = process.process_get_current()
+  if pid == 0 { return 1 }  // Kernel bootstrap/thread
+  if capabilities.cap_has_capability(pid, capabilities.CAP_NET_ADMIN) != 0 {
+    return 1
+  }
+  return 0
+}
+
 export fn netfilter_init() {
+  ensure_netfilter_lock()
+  spinlock.spinlock_acquire_irq(&netfilter_lock)
   rule_count = 0
   netfilter_enabled = 1
+  spinlock.spinlock_release_irq(&netfilter_lock)
   foundation.serial_write_string("[Netfilter] Initialized\n")
 }
 
@@ -66,10 +90,17 @@ export fn netfilter_add_rule(src_ip: u32, dst_ip: u32, protocol: u8, action: u32
   return netfilter_add_rule_priority(src_ip, dst_ip, protocol, action, 100)
 }
 
-// Full-control variant that lets callers set priority.
+// Full-control variant that lets callers set priority (requires CAP_NET_ADMIN).
 export fn netfilter_add_rule_priority(src_ip: u32, dst_ip: u32, protocol: u8, action: u32, priority: u32): u32 {
+  if netfilter_caller_has_admin() == 0 { return 0xFFFFFFFF }
+  ensure_netfilter_lock()
+  spinlock.spinlock_acquire_irq(&netfilter_lock)
+
   var slot: u32 = netfilter_find_free_slot()
-  if slot == 0xFFFFFFFF or slot >= rules.len { return 0xFFFFFFFF }
+  if slot == 0xFFFFFFFF or slot >= rules.len {
+    spinlock.spinlock_release_irq(&netfilter_lock)
+    return 0xFFFFFFFF
+  }
 
   rules[slot].src_ip = src_ip
   rules[slot].dst_ip = dst_ip
@@ -82,6 +113,7 @@ export fn netfilter_add_rule_priority(src_ip: u32, dst_ip: u32, protocol: u8, ac
   rules[slot].hit_count = 0
 
   var id: u32 = slot
+  spinlock.spinlock_release_irq(&netfilter_lock)
 
   // Audit log the rule addition
   var rule_data: u64 = (@as(u64, src_ip) << 32) | @as(u64, dst_ip)
@@ -109,7 +141,12 @@ export fn netfilter_check_packet(src_ip: u32, dst_ip: u32, protocol: u8): u32 {
 // said "drop dst port 22" only dropped *everything* at the first
 // matching (src_ip, dst_ip, protocol), ignoring the port entirely.
 export fn netfilter_check_packet_ports(src_ip: u32, dst_ip: u32, protocol: u8, src_port: u16, dst_port: u16): u32 {
-  if netfilter_enabled == 0 { return NF_ACCEPT }
+  ensure_netfilter_lock()
+  spinlock.spinlock_acquire_irq(&netfilter_lock)
+  if netfilter_enabled == 0 {
+    spinlock.spinlock_release_irq(&netfilter_lock)
+    return NF_ACCEPT
+  }
 
   var pass_priority: u32 = 0
   var passes: u32 = 0
@@ -147,19 +184,22 @@ export fn netfilter_check_packet_ports(src_ip: u32, dst_ip: u32, protocol: u8, s
 
             var action: u32 = rules[idx].action
             var pkt_addr: u64 = (@as(u64, src_ip) << 32) | @as(u64, dst_ip)
+            let do_audit_drop: u32 = if action == NF_DROP and audit_drops == 1 { 1 } else { 0 }
+            let do_audit_accept: u32 = if action != NF_DROP and audit_accepts == 1 { 1 } else { 0 }
 
             if action == NF_DROP {
               total_drops = total_drops + 1
-              if audit_drops == 1 {
-                audit.audit_log_network(0, 0, pkt_addr,
-                                        (NF_AUDIT_PACKET_DROP << 16) | @as(u32, protocol), -1)
-              }
             } else {
               total_accepts = total_accepts + 1
-              if audit_accepts == 1 {
-                audit.audit_log_network(0, 0, pkt_addr,
-                                        (NF_AUDIT_PACKET_ACCEPT << 16) | @as(u32, protocol), 0)
-              }
+            }
+            spinlock.spinlock_release_irq(&netfilter_lock)
+
+            if do_audit_drop == 1 {
+              audit.audit_log_network(0, 0, pkt_addr,
+                                      (NF_AUDIT_PACKET_DROP << 16) | @as(u32, protocol), -1)
+            } else if do_audit_accept == 1 {
+              audit.audit_log_network(0, 0, pkt_addr,
+                                      (NF_AUDIT_PACKET_ACCEPT << 16) | @as(u32, protocol), 0)
             }
 
             return action
@@ -177,34 +217,46 @@ export fn netfilter_check_packet_ports(src_ip: u32, dst_ip: u32, protocol: u8, s
   }
 
   total_accepts = total_accepts + 1
+  spinlock.spinlock_release_irq(&netfilter_lock)
   return NF_ACCEPT
 }
 
 export fn netfilter_enable() {
+  if netfilter_caller_has_admin() == 0 { return }
+  ensure_netfilter_lock()
+  spinlock.spinlock_acquire_irq(&netfilter_lock)
   netfilter_enabled = 1
-  // Audit log state change
+  spinlock.spinlock_release_irq(&netfilter_lock)
   audit.audit_log_network(0, 0, 0, (NF_AUDIT_STATE_CHANGE << 16) | 1, 0)
   foundation.serial_write_string("[Netfilter] Enabled\n")
 }
 
 export fn netfilter_disable() {
+  if netfilter_caller_has_admin() == 0 { return }
+  ensure_netfilter_lock()
+  spinlock.spinlock_acquire_irq(&netfilter_lock)
   netfilter_enabled = 0
-  // Audit log state change
+  spinlock.spinlock_release_irq(&netfilter_lock)
   audit.audit_log_network(0, 0, 0, (NF_AUDIT_STATE_CHANGE << 16) | 0, 0)
   foundation.serial_write_string("[Netfilter] Disabled\n")
 }
 
-// Delete a rule by ID
+// Delete a rule by ID (requires CAP_NET_ADMIN)
 export fn netfilter_delete_rule(rule_id: u32): u32 {
-  if rule_id >= rule_count or rule_id >= rules.len { return 0 }
+  if netfilter_caller_has_admin() == 0 { return 0 }
+  ensure_netfilter_lock()
+  spinlock.spinlock_acquire_irq(&netfilter_lock)
+  if rule_id >= rule_count or rule_id >= rules.len {
+    spinlock.spinlock_release_irq(&netfilter_lock)
+    return 0
+  }
 
-  // Audit log the deletion
   var rule_data: u64 = (@as(u64, rules[rule_id].src_ip) << 32) | @as(u64, rules[rule_id].dst_ip)
-  audit.audit_log_network(0, 0, rule_data,
-                          (NF_AUDIT_RULE_DELETE << 16) | @as(u32, rules[rule_id].protocol), 0)
-
-  // Mark rule as disabled (or shift rules)
+  let proto: u32 = @as(u32, rules[rule_id].protocol)
   rules[rule_id].enabled = 0
+  spinlock.spinlock_release_irq(&netfilter_lock)
+
+  audit.audit_log_network(0, 0, rule_data, (NF_AUDIT_RULE_DELETE << 16) | proto, 0)
 
   foundation.serial_write_string("[Netfilter] Rule deleted: ")
   foundation.serial_write_hex(rule_id)
@@ -213,12 +265,14 @@ export fn netfilter_delete_rule(rule_id: u32): u32 {
   return 1
 }
 
-// Configure audit logging
+// Configure audit logging (requires CAP_NET_ADMIN)
 export fn netfilter_set_audit_drops(enabled: u32) {
+  if netfilter_caller_has_admin() == 0 { return }
   audit_drops = enabled
 }
 
 export fn netfilter_set_audit_accepts(enabled: u32) {
+  if netfilter_caller_has_admin() == 0 { return }
   audit_accepts = enabled
 }
 

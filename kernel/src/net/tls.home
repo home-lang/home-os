@@ -9,6 +9,7 @@ import "../crypto/chacha20.home" as chacha20
 import "../crypto/rsa.home" as rsa
 import "../crypto/sha256.home" as sha256
 import "../security/audit.home" as audit
+import "../security/random.home" as random
 import "../sync/spinlock.home" as spinlock
 import "tcp.home" as tcp
 
@@ -185,45 +186,38 @@ fn wr_u8(base: u64, off: u32, val: u8) {
   unsafe { @as(*u8, @ptrFromInt(base + @as(u64, off))).* = val }
 }
 
+fn tls_volatile_zero(base: u64, len: u32) {
+  var i: u32 = 0
+  while i < len {
+    unsafe { @as(*volatile u8, @ptrFromInt(base + @as(u64, i))).* = 0 }
+    i = i + 1
+  }
+}
+
 fn tls_random_reseed() {
-  // Gather entropy from multiple sources to avoid single-source weakness
-  var entropy: [u8; 64] = [0; 64]
+  // Seed directly from the kernel CSPRNG (ChaCha20-DRBG / hardware RNG),
+  // mixed with previous pool state and monotonic counter for backtracking resistance.
+  var entropy: [u8; 72] = [0; 72]
   let eb: u64 = @intFromPtr(&entropy)
   let pb: u64 = @intFromPtr(&random_pool)
+
+  random.random_get_bytes(eb, 32)
+
   var i: u32 = 0
-
-  // Source 1: Hardware timer ticks (varies per call)
-  var ticks: u64 = foundation.timer_get_ticks()
-  while i < 8 {
-    wr_u8(eb, i, @intCast((ticks >> (i * 8)) & 0xFF))
-    i = i + 1
-  }
-
-  // Source 2: Timestamp
-  var ts: u64 = foundation.get_timestamp()
-  i = 0
-  while i < 8 {
-    wr_u8(eb, 8 + i, @intCast((ts >> (i * 8)) & 0xFF))
-    i = i + 1
-  }
-
-  // Source 3: Mix in previous pool state (forward secrecy)
-  i = 0
   while i < 32 {
-    wr_u8(eb, 16 + i, rd_u8(pb, i))
+    wr_u8(eb, 32 + i, rd_u8(pb, i))
     i = i + 1
   }
 
-  // Source 4: Counter to ensure uniqueness even with identical timestamps
   random_counter = random_counter + 1
   i = 0
   while i < 8 {
-    wr_u8(eb, 48 + i, @intCast((random_counter >> (i * 8)) & 0xFF))
+    wr_u8(eb, 64 + i, @intCast((random_counter >> (i * 8)) & 0xFF))
     i = i + 1
   }
 
-  // Hash all entropy into new pool
-  sha256.sha256_hash(@ptrFromInt(eb), 64, @ptrFromInt(pb))
+  sha256.sha256_hash(eb, 72, pb)
+  tls_volatile_zero(eb, 72)
   random_pool_index = 0
   random_seeded = 1
 }
@@ -342,57 +336,37 @@ export fn tls_close(connection_id: u32): u32 {
     return 1
   }
 
-  if connection_id < tls_connections.len {
-    if tls_connections[connection_id].state != TLS_STATE_IDLE {
-      // Audit log the disconnect
-      audit.audit_log_network(0, 0, connection_id, TLS_AUDIT_DISCONNECT, 0)
-
-      // Send close_notify alert
-      tls_send_alert(connection_id, TLS_ALERT_WARNING, TLS_ALERT_CLOSE_NOTIFY)
-
-      // Close TCP connection
-      tcp.tcp_close(tls_connections[connection_id].socket_fd)
-
-      // Zeroize session secrets & traffic keys before freeing slot.
-      tls_connections[connection_id].state = TLS_STATE_CLOSED
-
-      let ms_base: u64 = @intFromPtr(&tls_connections[connection_id].session.master_secret)
-      let cwk_base: u64 = @intFromPtr(&tls_connections[connection_id].keys.client_write_key)
-      let swk_base: u64 = @intFromPtr(&tls_connections[connection_id].keys.server_write_key)
-      let cwm_base: u64 = @intFromPtr(&tls_connections[connection_id].keys.client_write_mac)
-      let swm_base: u64 = @intFromPtr(&tls_connections[connection_id].keys.server_write_mac)
-      let cwi_base: u64 = @intFromPtr(&tls_connections[connection_id].keys.client_write_iv)
-      let swi_base: u64 = @intFromPtr(&tls_connections[connection_id].keys.server_write_iv)
-
-      var z: u32 = 0
-      while z < 48 {
-        wr_u8(ms_base, z, 0)
-        z = z + 1
-      }
-      z = 0
-      while z < 32 {
-        wr_u8(cwk_base, z, 0)
-        wr_u8(swk_base, z, 0)
-        wr_u8(cwm_base, z, 0)
-        wr_u8(swm_base, z, 0)
-        z = z + 1
-      }
-      z = 0
-      while z < 16 {
-        wr_u8(cwi_base, z, 0)
-        wr_u8(swi_base, z, 0)
-        z = z + 1
-      }
-
-      tls_stats.connections_closed = tls_stats.connections_closed + 1
-      if tls_connection_count > 0 {
-        tls_connection_count = tls_connection_count - 1
-      }
-
-      // Finally mark slot reusable
-      tls_connections[connection_id].state = TLS_STATE_IDLE
-    }
+  spinlock.spinlock_acquire_irq(&tls_table_lock)
+  if tls_connections[connection_id].state == TLS_STATE_IDLE {
+    spinlock.spinlock_release_irq(&tls_table_lock)
+    return 0
   }
+  let sock_fd: u32 = tls_connections[connection_id].socket_fd
+  tls_connections[connection_id].state = TLS_STATE_CLOSED
+  spinlock.spinlock_release_irq(&tls_table_lock)
+
+  // Audit log & notify peer outside the table lock
+  audit.audit_log_network(0, 0, connection_id, TLS_AUDIT_DISCONNECT, 0)
+  tls_send_alert(connection_id, TLS_ALERT_WARNING, TLS_ALERT_CLOSE_NOTIFY)
+  tcp.tcp_close(sock_fd)
+
+  // Volatile-zero session secrets & traffic keys and release slot under tls_table_lock
+  spinlock.spinlock_acquire_irq(&tls_table_lock)
+  tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].session.master_secret), 48)
+  tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.client_write_key), 32)
+  tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.server_write_key), 32)
+  tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.client_write_mac), 32)
+  tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.server_write_mac), 32)
+  tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.client_write_iv), 16)
+  tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.server_write_iv), 16)
+
+  tls_stats.connections_closed = tls_stats.connections_closed + 1
+  if tls_connection_count > 0 {
+    tls_connection_count = tls_connection_count - 1
+  }
+
+  tls_connections[connection_id].state = TLS_STATE_IDLE
+  spinlock.spinlock_release_irq(&tls_table_lock)
 
   return 0
 }
@@ -648,12 +622,72 @@ fn tls_decrypt_record(conn_idx: u32, data: u64, data_len: u32, output: u64, max_
 // KEY DERIVATION
 // ============================================================================
 
+// RFC 5246 §5 TLS 1.2 PRF: P_SHA256(secret, label || seed) using HMAC-SHA256.
+fn tls_prf_sha256(secret: u64, secret_len: u32, label_seed: u64, label_seed_len: u32,
+                  output: u64, out_len: u32) {
+  if secret == 0 or label_seed == 0 or output == 0 or out_len == 0 or label_seed_len > 96 { return }
+
+  // A(1) = HMAC-SHA256(secret, label || seed)
+  var a_cur: [u8; 32] = [0; 32]
+  var a_next: [u8; 32] = [0; 32]
+  var p_input: [u8; 128] = [0; 128]
+  var p_block: [u8; 32] = [0; 32]
+  let ac_base: u64 = @intFromPtr(&a_cur)
+  let an_base: u64 = @intFromPtr(&a_next)
+  let pi_base: u64 = @intFromPtr(&p_input)
+  let pb_base: u64 = @intFromPtr(&p_block)
+
+  sha256.hmac_sha256(secret, secret_len, label_seed, label_seed_len, ac_base)
+
+  var produced: u32 = 0
+  while produced < out_len {
+    // P_i = HMAC-SHA256(secret, A(i) || label || seed)
+    var i: u32 = 0
+    while i < 32 {
+      wr_u8(pi_base, i, rd_u8(ac_base, i))
+      i = i + 1
+    }
+    i = 0
+    while i < label_seed_len {
+      wr_u8(pi_base, 32 + i, rd_u8(label_seed, i))
+      i = i + 1
+    }
+    sha256.hmac_sha256(secret, secret_len, pi_base, 32 + label_seed_len, pb_base)
+
+    var take: u32 = out_len - produced
+    if take > 32 { take = 32 }
+    i = 0
+    while i < take {
+      wr_u8(output, produced + i, rd_u8(pb_base, i))
+      i = i + 1
+    }
+    produced = produced + take
+
+    if produced < out_len {
+      // A(i+1) = HMAC-SHA256(secret, A(i))
+      sha256.hmac_sha256(secret, secret_len, ac_base, 32, an_base)
+      i = 0
+      while i < 32 {
+        wr_u8(ac_base, i, rd_u8(an_base, i))
+        i = i + 1
+      }
+    }
+  }
+
+  tls_volatile_zero(ac_base, 32)
+  tls_volatile_zero(an_base, 32)
+  tls_volatile_zero(pi_base, 128)
+  tls_volatile_zero(pb_base, 32)
+}
+
 fn tls_derive_keys(conn_idx: u32) {
   if conn_idx >= tls_connections.len { return }
 
   if conn_idx < tls_connections.len {
-    var seed: [u8; 64] = [0; 64]
-    let sb: u64 = @intFromPtr(&seed)
+    // RFC 5246 §6.3: key_block = PRF(master_secret, "key expansion", server_random + client_random)
+    var label_seed: [u8; 77] = [0; 77]
+    let ls_base: u64 = @intFromPtr(&label_seed)
+    let lbl: u64 = @intFromPtr("key expansion")
     let cr_base: u64 = @intFromPtr(&tls_connections[conn_idx].session.client_random)
     let sr_base: u64 = @intFromPtr(&tls_connections[conn_idx].session.server_random)
     let ms_base: u64 = @intFromPtr(&tls_connections[conn_idx].session.master_secret)
@@ -663,69 +697,41 @@ fn tls_derive_keys(conn_idx: u32) {
     let swi_base: u64 = @intFromPtr(&tls_connections[conn_idx].keys.server_write_iv)
 
     var i: u32 = 0
+    while i < 13 {
+      wr_u8(ls_base, i, rd_u8(lbl, i))
+      i = i + 1
+    }
+    i = 0
     while i < 32 {
-      wr_u8(sb, i, rd_u8(cr_base, i))
-      wr_u8(sb, 32 + i, rd_u8(sr_base, i))
+      wr_u8(ls_base, 13 + i, rd_u8(sr_base, i))
+      wr_u8(ls_base, 45 + i, rd_u8(cr_base, i))
       i = i + 1
     }
 
-    var hash_input: [u8; 112] = [0; 112]
-    let hi_base: u64 = @intFromPtr(&hash_input)
-    i = 0
-    while i < 48 {
-      wr_u8(hi_base, i, rd_u8(ms_base, i))
-      i = i + 1
-    }
-    i = 0
-    while i < 64 {
-      wr_u8(hi_base, 48 + i, rd_u8(sb, i))
-      i = i + 1
-    }
-
-    var key_material: [u8; 32] = [0; 32]
-    let km_base: u64 = @intFromPtr(&key_material)
-    sha256.sha256_hash(hi_base, 112, km_base)
+    // Derive 96 bytes: client_write_key[32] || server_write_key[32] || client_iv[16] || server_iv[16]
+    var key_block: [u8; 96] = [0; 96]
+    let kb_base: u64 = @intFromPtr(&key_block)
+    tls_prf_sha256(ms_base, 48, ls_base, 77, kb_base, 96)
 
     i = 0
     while i < 32 {
-      wr_u8(cwk_base, i, rd_u8(km_base, i))
+      wr_u8(cwk_base, i, rd_u8(kb_base, i))
+      wr_u8(swk_base, i, rd_u8(kb_base, 32 + i))
       i = i + 1
     }
-
-    sha256.sha256_hash(km_base, 32, km_base)
-    i = 0
-    while i < 32 {
-      wr_u8(swk_base, i, rd_u8(km_base, i))
-      i = i + 1
-    }
-
-    sha256.sha256_hash(km_base, 32, km_base)
     i = 0
     while i < 16 {
-      wr_u8(cwi_base, i, rd_u8(km_base, i))
-      wr_u8(swi_base, i, rd_u8(km_base, 16 + i))
+      wr_u8(cwi_base, i, rd_u8(kb_base, 64 + i))
+      wr_u8(swi_base, i, rd_u8(kb_base, 80 + i))
       i = i + 1
     }
 
-    // Zeroize stack secret material
-    i = 0
-    while i < 112 {
-      wr_u8(hi_base, i, 0)
-      i = i + 1
-    }
-    i = 0
-    while i < 64 {
-      wr_u8(sb, i, 0)
-      i = i + 1
-    }
-    i = 0
-    while i < 32 {
-      wr_u8(km_base, i, 0)
-      i = i + 1
-    }
+    // Volatile-zero stack key derivation buffers
+    tls_volatile_zero(kb_base, 96)
+    tls_volatile_zero(ls_base, 77)
   }
 
-  foundation.serial_write_string("[TLS] Keys derived\n")
+  foundation.serial_write_string("[TLS] Keys derived via RFC 5246 P_SHA256 PRF\n")
 }
 
 // ============================================================================
@@ -840,7 +846,7 @@ export fn tls_complete_handshake(connection_id: u32): u32 {
 // ============================================================================
 
 export fn tls_get_stats(): *TlsStats {
-  return @ptrFromInt(tls_stats)
+  return &tls_stats
 }
 
 export fn tls_print_stats() {

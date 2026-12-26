@@ -10,7 +10,8 @@ import "tcp.home" as tcp
 
 // SSH Protocol Constants
 const SSH_PORT: u16 = 22
-const SSH_VERSION: u64 = @ptrFromInt("SSH-2.0-HomeOS_1.0")
+const SSH_VERSION: u64 = @intFromPtr("SSH-2.0-HomeOS_1.0")
+const SSH_SEQ_REKEY_LIMIT: u32 = 0xFFFFFF00
 
 // SSH Message Types
 const SSH_MSG_DISCONNECT: u8 = 1
@@ -442,10 +443,10 @@ fn ssh_authenticate_password(conn_id: u32, password: u64): u32 {
     pos = pos + ssh_write_string(req_base + @as(u64, pos), ssh_sub_u32(512, pos), @intFromPtr(&ssh_connections[conn_id].username))
 
     // Service name
-    pos = pos + ssh_write_string(req_base + @as(u64, pos), ssh_sub_u32(512, pos), @ptrFromInt("ssh-connection"))
+    pos = pos + ssh_write_string(req_base + @as(u64, pos), ssh_sub_u32(512, pos), @intFromPtr("ssh-connection"))
 
     // Method name
-    pos = pos + ssh_write_string(req_base + @as(u64, pos), ssh_sub_u32(512, pos), @ptrFromInt("password"))
+    pos = pos + ssh_write_string(req_base + @as(u64, pos), ssh_sub_u32(512, pos), @intFromPtr("password"))
 
     // Boolean FALSE (no password change)
     if pos >= 512 { return 0 }
@@ -783,6 +784,14 @@ fn ssh_send_packet(conn_id: u32, payload: u64, payload_len: u32) {
           memory.kfree(packet_buf)
           return
         }
+        // Enforce mandatory rekey before 32-bit sequence number wraps (prevents AES-CTR nonce reuse)
+        if seq >= SSH_SEQ_REKEY_LIMIT {
+          memory.kfree(enc_buf)
+          memory.kfree(packet_buf)
+          foundation.serial_write_string("[SSH] Sequence limit reached: mandatory rekey required\n")
+          ssh_connections[conn_id].state = SSH_STATE_CLOSED
+          return
+        }
         var aes_ctx: aes.AesContext = undefined
         aes.aes_set_key(&aes_ctx, @ptrFromInt(tx_enc_key), 32)
 
@@ -827,13 +836,31 @@ fn ssh_send_packet(conn_id: u32, payload: u64, payload_len: u32) {
   }
 }
 
+fn ssh_tcp_recv_exact(sock_fd: u32, buffer: u64, exact_len: u32): u32 {
+  if buffer == 0 or exact_len == 0 { return 0 }
+  var total: u32 = 0
+  var retries: u32 = 0
+  while total < exact_len {
+    let chunk: u32 = tcp.tcp_socket_recv(sock_fd, buffer + @as(u64, total), exact_len - total)
+    if chunk == 0 {
+      retries = retries + 1
+      if retries >= 64 { return 0 }
+      continue
+    }
+    retries = 0
+    total = total + chunk
+  }
+  return total
+}
+
 fn ssh_recv_packet(conn_id: u32, buffer: u64, max_len: u32): u32 {
   if buffer == 0 or max_len == 0 { return 0 }
   if conn_id < ssh_connection_count {
     if conn_id < ssh_connections.len {
+      let sock_fd: u32 = ssh_connections[conn_id].socket_fd
       var header: [u8; 4] = [0; 4]
       let hdr_base: u64 = @intFromPtr(&header)
-      var received: u32 = tcp.tcp_socket_recv(ssh_connections[conn_id].socket_fd, hdr_base, 4)
+      var received: u32 = ssh_tcp_recv_exact(sock_fd, hdr_base, 4)
       if received < 4 { return 0 }
 
       var packet_len: u32 = (@as(u32, ssh_rd_u8(hdr_base, 0)) << 24) |
@@ -842,7 +869,7 @@ fn ssh_recv_packet(conn_id: u32, buffer: u64, max_len: u32): u32 {
                             @as(u32, ssh_rd_u8(hdr_base, 3))
       if packet_len < 5 or packet_len > max_len or packet_len > 65532 { return 0 }
 
-      received = tcp.tcp_socket_recv(ssh_connections[conn_id].socket_fd, buffer, packet_len)
+      received = ssh_tcp_recv_exact(sock_fd, buffer, packet_len)
       if received < packet_len { return 0 }
 
       let is_srv: u32 = ssh_connections[conn_id].is_server
@@ -851,10 +878,16 @@ fn ssh_recv_packet(conn_id: u32, buffer: u64, max_len: u32): u32 {
       let seq: u32 = if is_srv != 0 { ssh_connections[conn_id].seq_num_c2s } else { ssh_connections[conn_id].seq_num_s2c }
 
       if ssh_connections[conn_id].state >= SSH_STATE_ESTABLISHED {
+        // Refuse decrypt past 32-bit sequence rekey threshold (prevents AES-CTR nonce reuse)
+        if seq >= SSH_SEQ_REKEY_LIMIT {
+          foundation.serial_write_string("[SSH] Receive sequence limit reached: mandatory rekey required\n")
+          ssh_connections[conn_id].state = SSH_STATE_CLOSED
+          return 0
+        }
         // Read the separate 32-byte trailing HMAC-SHA256 appended after packet_len ciphertext
         var rx_mac: [u8; 32] = [0; 32]
         let rx_mac_base: u64 = @intFromPtr(&rx_mac)
-        let mac_got: u32 = tcp.tcp_socket_recv(ssh_connections[conn_id].socket_fd, rx_mac_base, 32)
+        let mac_got: u32 = ssh_tcp_recv_exact(sock_fd, rx_mac_base, 32)
         if mac_got < 32 {
           foundation.serial_write_string("[SSH] Encrypted packet truncated MAC\n")
           return 0
@@ -888,6 +921,14 @@ fn ssh_recv_packet(conn_id: u32, buffer: u64, max_len: u32): u32 {
         let dec_buf: u64 = memory.kmalloc(@as(u64, packet_len))
         if dec_buf == 0 { return 0 }
 
+        // Enforce mandatory rekey before 32-bit sequence number wraps (prevents AES-CTR nonce reuse)
+        if seq >= SSH_SEQ_REKEY_LIMIT {
+          memory.kfree(enc_buf)
+          memory.kfree(packet_buf)
+          foundation.serial_write_string("[SSH] Sequence limit reached: mandatory rekey required\n")
+          ssh_connections[conn_id].state = SSH_STATE_CLOSED
+          return
+        }
         var aes_ctx: aes.AesContext = undefined
         aes.aes_set_key(&aes_ctx, @ptrFromInt(rx_enc_key), 32)
         var nonce: [u8; 12] = [0; 12]
@@ -960,7 +1001,7 @@ export fn ssh_disconnect(conn_id: u32, reason: u32, description: u64) {
         pos = pos + ssh_write_string(pkt_base + @as(u64, pos), ssh_sub_u32(512 - 4, pos), description)
 
         // Language tag (empty)
-        pos = pos + ssh_write_string(pkt_base + @as(u64, pos), ssh_sub_u32(512, pos), @ptrFromInt(""))
+        pos = pos + ssh_write_string(pkt_base + @as(u64, pos), ssh_sub_u32(512, pos), @intFromPtr(""))
 
         ssh_send_packet(conn_id, pkt_base, pos)
 

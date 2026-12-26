@@ -7,6 +7,7 @@ import "../crypto/chacha20.home" as chacha20
 import "../crypto/poly1305.home" as poly1305
 import "../crypto/curve25519.home" as curve25519
 import "../crypto/blake2s.home" as blake2s
+import "../security/random.home" as random
 import "udp.home" as udp
 
 // WireGuard Constants
@@ -64,6 +65,10 @@ struct WireGuardPeer {
   receiving_key: [u8; 32],
   sending_nonce: u64,
   receiving_nonce: u64,
+  // RFC 6479 sliding replay window (2048-bit bitmap = 32 x u64)
+  replay_bitmap: [u64; 32],
+  replay_last: u64,
+  replay_initialized: u32,
   sender_index: u32,
   receiver_index: u32,
 
@@ -284,11 +289,18 @@ export fn wireguard_add_peer(iface_id: u32, public_key: u64, preshared_key: u64,
         i = i + 1
       }
 
+      let psk_dst: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].preshared_key)
       if preshared_key != 0 {
-        let psk_dst: u64 = @intFromPtr(&wg_interfaces[iface_id].peers[peer_id].preshared_key)
         i = 0
         while i < WG_KEY_SIZE {
           wr_u8(psk_dst, i, rd_u8(preshared_key, i))
+          i = i + 1
+        }
+      } else {
+        // Explicitly zero preshared_key when omitted (prevents uninitialized memory in KDF3)
+        i = 0
+        while i < WG_KEY_SIZE {
+          wr_u8(psk_dst, i, 0)
           i = i + 1
         }
       }
@@ -299,6 +311,13 @@ export fn wireguard_add_peer(iface_id: u32, public_key: u64, preshared_key: u64,
       wg_interfaces[iface_id].peers[peer_id].allowed_mask = allowed_mask
       wg_interfaces[iface_id].peers[peer_id].sending_nonce = 0
       wg_interfaces[iface_id].peers[peer_id].receiving_nonce = 0
+      wg_interfaces[iface_id].peers[peer_id].replay_last = 0
+      wg_interfaces[iface_id].peers[peer_id].replay_initialized = 0
+      i = 0
+      while i < 32 {
+        wg_interfaces[iface_id].peers[peer_id].replay_bitmap[i] = 0
+        i = i + 1
+      }
       wg_interfaces[iface_id].peers[peer_id].tx_bytes = 0
       wg_interfaces[iface_id].peers[peer_id].rx_bytes = 0
       wg_interfaces[iface_id].peers[peer_id].active = 1
@@ -481,9 +500,19 @@ fn wireguard_initiate_handshake(iface_id: u32, peer_id: u32): u32 {
       wg_mix_hash(h_ptr, mb + @as(u64, pos), 28)
       pos = pos + 28
 
+      // Compute WireGuard §5.4.4 mac1_key = BLAKE2s("mac1----" || peer_public_key)
+      var mac1_in: [u8; 40] = [0; 40]
+      let m1i: u64 = @intFromPtr(&mac1_in)
+      wr_u8(m1i, 0, 'm'); wr_u8(m1i, 1, 'a'); wr_u8(m1i, 2, 'c'); wr_u8(m1i, 3, '1')
+      wr_u8(m1i, 4, '-'); wr_u8(m1i, 5, '-'); wr_u8(m1i, 6, '-'); wr_u8(m1i, 7, '-')
+      i = 0
+      while i < 32 { wr_u8(m1i, 8 + i, rd_u8(r_pub, i)); i = i + 1 }
+      var mac1_key: [u8; 32] = [0; 32]
+      blake2s.blake2s(@intFromPtr(&mac1_key), m1i, 40)
+
       var mac1_full: [u8; 32] = [0; 32]
       let mac1_b: u64 = @intFromPtr(&mac1_full)
-      blake2s.blake2s_keyed(mac1_b, r_pub, mb, pos)
+      blake2s.blake2s_keyed(mac1_b, @intFromPtr(&mac1_key), mb, pos)
       i = 0
       while i < 16 {
         wr_u8(mb, pos + i, rd_u8(mac1_b, i))
@@ -541,6 +570,30 @@ fn wireguard_process_handshake_response(iface_id: u32, message: u64, length: u32
   if iface_id < wg_interfaces.len {
     if peer_id < wg_interfaces[iface_id].peers.len {
       if wg_interfaces[iface_id].peers[peer_id].active == 0 { return }
+
+      // Verify WireGuard mac1 = BLAKE2s_16(BLAKE2s("mac1----" || our_pubkey), msg[0..60])
+      // before performing any Curve25519/AEAD computation.
+      var mac1_in: [u8; 40] = [0; 40]
+      let m1i: u64 = @intFromPtr(&mac1_in)
+      let our_pub: u64 = @intFromPtr(&wg_interfaces[iface_id].public_key)
+      wr_u8(m1i, 0, 'm'); wr_u8(m1i, 1, 'a'); wr_u8(m1i, 2, 'c'); wr_u8(m1i, 3, '1')
+      wr_u8(m1i, 4, '-'); wr_u8(m1i, 5, '-'); wr_u8(m1i, 6, '-'); wr_u8(m1i, 7, '-')
+      var mi: u32 = 0
+      while mi < 32 { wr_u8(m1i, 8 + mi, rd_u8(our_pub, mi)); mi = mi + 1 }
+      var mac1_key: [u8; 32] = [0; 32]
+      blake2s.blake2s(@intFromPtr(&mac1_key), m1i, 40)
+      var mac1_expected: [u8; 32] = [0; 32]
+      blake2s.blake2s_keyed(@intFromPtr(&mac1_expected), @intFromPtr(&mac1_key), message, 60)
+      var mac1_diff: u32 = 0
+      mi = 0
+      while mi < 16 {
+        mac1_diff = mac1_diff | (@as(u32, rd_u8(@intFromPtr(&mac1_expected), mi)) ^ @as(u32, rd_u8(message, 60 + mi)))
+        mi = mi + 1
+      }
+      if mac1_diff != 0 {
+        foundation.serial_write_string("[WireGuard] Handshake response mac1 verification failed\n")
+        return
+      }
 
       let re_pub: u64 = message + 12
       let enc_empty: u64 = message + 44
@@ -812,6 +865,57 @@ fn wireguard_process_handshake_initiation(iface_id: u32, message: u64, length: u
   foundation.serial_write_string("[WireGuard] Handshake initiation received\n")
 }
 
+// RFC 6479 2048-packet sliding replay window check (read-only before AEAD auth).
+const WG_REPLAY_WINDOW_BITS: u64 = 2048
+
+fn wg_replay_check(peer: *WireGuardPeer, counter: u64): u32 {
+  if counter >= WG_REJECT_AFTER_MESSAGES { return 0 }
+  if peer.replay_initialized == 0 { return 1 }
+  if counter > peer.replay_last { return 1 }
+  let diff: u64 = peer.replay_last - counter
+  if diff >= WG_REPLAY_WINDOW_BITS { return 0 }
+  let word_idx: u32 = @truncate((counter >> 6) & 31, u32)
+  let bit_mask: u64 = @as(u64, 1) << @truncate(counter & 63, u6)
+  if (peer.replay_bitmap[word_idx] & bit_mask) != 0 { return 0 }
+  return 1
+}
+
+// Commit counter into RFC 6479 sliding replay window ONLY after AEAD decrypt succeeds.
+fn wg_replay_accept(peer: *WireGuardPeer, counter: u64) {
+  if peer.replay_initialized == 0 {
+    var z: u32 = 0
+    while z < 32 { peer.replay_bitmap[z] = 0; z = z + 1 }
+    let w: u32 = @truncate((counter >> 6) & 31, u32)
+    peer.replay_bitmap[w] = @as(u64, 1) << @truncate(counter & 63, u6)
+    peer.replay_last = counter
+    peer.replay_initialized = 1
+    peer.receiving_nonce = counter
+    return
+  }
+
+  if counter > peer.replay_last {
+    let cur_blk: u64 = peer.replay_last >> 6
+    let new_blk: u64 = counter >> 6
+    let delta_blks: u64 = new_blk - cur_blk
+    if delta_blks >= 32 {
+      var z: u32 = 0
+      while z < 32 { peer.replay_bitmap[z] = 0; z = z + 1 }
+    } else {
+      var step: u64 = 1
+      while step <= delta_blks {
+        let clr_idx: u32 = @truncate((cur_blk + step) & 31, u32)
+        peer.replay_bitmap[clr_idx] = 0
+        step = step + 1
+      }
+    }
+    peer.replay_last = counter
+    peer.receiving_nonce = counter
+  }
+
+  let word_idx: u32 = @truncate((counter >> 6) & 31, u32)
+  peer.replay_bitmap[word_idx] = peer.replay_bitmap[word_idx] | (@as(u64, 1) << @truncate(counter & 63, u6))
+}
+
 fn wireguard_process_transport_data(iface_id: u32, message: u64, length: u32,
                                     buffer: u64, max_len: u32): u32 {
   if length < 32 or iface_id >= wg_interfaces.len { return 0 }
@@ -824,15 +928,12 @@ fn wireguard_process_transport_data(iface_id: u32, message: u64, length: u32,
 
   if iface_id < wg_interfaces.len {
     if peer_id < wg_interfaces[iface_id].peers.len {
+      let peer: *WireGuardPeer = &wg_interfaces[iface_id].peers[peer_id]
       // Reject removed/inactive peers and peers without an established handshake/key
-      if wg_interfaces[iface_id].peers[peer_id].active == 0 { return 0 }
-      if wg_interfaces[iface_id].peers[peer_id].last_handshake == 0 { return 0 }
-      if wg_is_all_zero32(@intFromPtr(&wg_interfaces[iface_id].peers[peer_id].receiving_key)) == 1 { return 0 }
-      if counter >= WG_REJECT_AFTER_MESSAGES { return 0 }
-      if wg_interfaces[iface_id].peers[peer_id].rx_bytes > 0 and
-         counter <= wg_interfaces[iface_id].peers[peer_id].receiving_nonce {
-        return 0
-      }
+      if peer.active == 0 { return 0 }
+      if peer.last_handshake == 0 { return 0 }
+      if wg_is_all_zero32(@intFromPtr(&peer.receiving_key)) == 1 { return 0 }
+      if wg_replay_check(peer, counter) == 0 { return 0 }
 
       var encrypted_data: u64 = message + 16
       var encrypted_len: u32 = length - 16
@@ -844,12 +945,14 @@ fn wireguard_process_transport_data(iface_id: u32, message: u64, length: u32,
         counter
       )
 
-      if decrypted_len == 0 { return 0 }
+      // Accept even 0-byte keepalives after AEAD auth, updating replay window
+      // (wireguard_decrypt returns body_len; detect failure via encrypted_len < tag or result)
+      if encrypted_len < WG_AEAD_TAG_SIZE { return 0 }
+      if encrypted_len > WG_AEAD_TAG_SIZE and decrypted_len == 0 { return 0 }
 
-      wg_interfaces[iface_id].peers[peer_id].receiving_nonce = counter
-      wg_interfaces[iface_id].peers[peer_id].rx_bytes =
-        wg_interfaces[iface_id].peers[peer_id].rx_bytes + decrypted_len
-      wg_interfaces[iface_id].peers[peer_id].last_received = foundation.get_tick_count()
+      wg_replay_accept(peer, counter)
+      peer.rx_bytes = peer.rx_bytes + @as(u64, decrypted_len)
+      peer.last_received = foundation.get_tick_count()
 
       return decrypted_len
     }
@@ -944,8 +1047,8 @@ fn wireguard_find_peer_for_ip(iface_id: u32, ip: u32): u32 {
       let ii: u32 = i
       if ii < wg_interfaces[iface_id].peers.len {
         if wg_interfaces[iface_id].peers[ii].active == 1 {
-          var masked: u32 = ip & wg_interfaces[iface_id].peers[ii].allowed_mask
-          if masked == wg_interfaces[iface_id].peers[ii].allowed_ip {
+          let mask: u32 = wg_interfaces[iface_id].peers[ii].allowed_mask
+          if (ip & mask) == (wg_interfaces[iface_id].peers[ii].allowed_ip & mask) {
             return ii
           }
         }
@@ -957,11 +1060,8 @@ fn wireguard_find_peer_for_ip(iface_id: u32, ip: u32): u32 {
 }
 
 fn wireguard_generate_private_key(key: u64) {
-  var i: u32 = 0
-  while i < 32 {
-    wr_u8(key, i, foundation.random_byte())
-    i = i + 1
-  }
+  if key == 0 { return }
+  random.random_get_bytes(key, 32)
 
   wr_u8(key, 0, rd_u8(key, 0) & 248)
   wr_u8(key, 31, (rd_u8(key, 31) & 127) | 64)
