@@ -335,13 +335,13 @@ fn xdr_encode_file_handle(buffer: *u8, offset: u32, handle: *NfsFileHandle): u32
     return xdr_encode_opaque(buffer, offset, &handle.data[0], handle.len)
 }
 
-fn xdr_decode_file_handle(buffer: *u8, offset: u32, handle: *NfsFileHandle): u32 {
+fn xdr_decode_file_handle_bounded(buffer: *u8, offset: u32, max_len: u32, handle: *NfsFileHandle): u32 {
     handle.len = 0
-    if offset > RPC_BUFFER_SIZE or RPC_BUFFER_SIZE - offset < 4 { return RPC_BUFFER_SIZE }
+    if offset > max_len or max_len - offset < 4 { return max_len + 1 }
     let len: u32 = xdr_decode_u32(buffer, offset)
     let start: u32 = offset + 4
-    let rem: u32 = RPC_BUFFER_SIZE - start
-    if len > rem { return RPC_BUFFER_SIZE }
+    let rem: u32 = max_len - start
+    if len > rem { return max_len + 1 }
 
     handle.len = if len < MAX_FILE_HANDLE_SIZE { len } else { MAX_FILE_HANDLE_SIZE }
     var i: u32 = 0
@@ -351,8 +351,12 @@ fn xdr_decode_file_handle(buffer: *u8, offset: u32, handle: *NfsFileHandle): u32
     }
 
     let padding: u32 = (4 - (len % 4)) % 4
-    if padding > rem - len { return RPC_BUFFER_SIZE }
+    if padding > rem - len { return max_len + 1 }
     return start + len + padding
+}
+
+fn xdr_decode_file_handle(buffer: *u8, offset: u32, handle: *NfsFileHandle): u32 {
+    return xdr_decode_file_handle_bounded(buffer, offset, RPC_BUFFER_SIZE, handle)
 }
 
 // ============================================================================
@@ -453,12 +457,22 @@ fn get_next_xid(): u32 {
 // RPC Communication
 // ============================================================================
 
+fn tcp_recv_exact(sock: i32, dst: u64, want: u32): i32 {
+    var got: u32 = 0
+    while got < want {
+        let n: i32 = tcp.tcp_recv(sock, @ptrFromInt(dst + @as(u64, got)), want - got)
+        if n <= 0 { return -1 }
+        got = got + (n as u32)
+    }
+    return got as i32
+}
+
 fn send_rpc(mount: *NfsMount, buffer: *u8, len: u32, reply: *u8, reply_max: u32): i32 {
     if len > RPC_BUFFER_SIZE or reply_max > RPC_BUFFER_SIZE {
         return -1
     }
     if mount.use_tcp == 1 {
-        // TCP: Send with record marking using NfsState.tcp_buffer (not on kernel stack)
+        // TCP: Send with RFC 5531 record marking using NfsState.tcp_buffer (not on kernel stack)
         let record_len: u32 = len | 0x80000000  // Last fragment
 
         nfs_state.tcp_buffer[0] = ((record_len >> 24) & 0xFF) as u8
@@ -478,33 +492,45 @@ fn send_rpc(mount: *NfsMount, buffer: *u8, len: u32, reply: *u8, reply_max: u32)
             return -1
         }
 
-        // Receive reply
-        let recv_len: i32 = tcp.tcp_recv(mount.tcp_socket, &nfs_state.tcp_buffer[0], reply_max + 4)
-        if recv_len <= 4 {
-            return -1
+        // Loop across RFC 5531 TCP record-marking fragments until last-fragment bit (0x80000000) is set
+        var total: u32 = 0
+        var last_frag: u32 = 0
+        var hdr: [u8; 4] = [0; 4]
+        while last_frag == 0 {
+            if tcp_recv_exact(mount.tcp_socket, @intFromPtr(&hdr[0]), 4) < 0 {
+                return -1
+            }
+            let rm: u32 = ((hdr[0] as u32) << 24) | ((hdr[1] as u32) << 16) | ((hdr[2] as u32) << 8) | (hdr[3] as u32)
+            last_frag = if (rm & 0x80000000) != 0 { 1 } else { 0 }
+            let frag_len: u32 = rm & 0x7FFFFFFF
+            if frag_len > reply_max - total {
+                return -1
+            }
+            if frag_len > 0 {
+                if tcp_recv_exact(mount.tcp_socket, @intFromPtr(reply) + @as(u64, total), frag_len) < 0 {
+                    return -1
+                }
+                total = total + frag_len
+            }
         }
 
-        var copy_len: u32 = (recv_len - 4) as u32
-        if copy_len > reply_max { copy_len = reply_max }
-        // Skip record marker
-        i = 0
-        while i < copy_len {
-            ptr_write_u8(reply, i, nfs_state.tcp_buffer[4 + i])
-            i = i + 1
-        }
-
-        return copy_len as i32
+        return total as i32
     } else {
-        // UDP: Send directly
+        // UDP: Send directly and validate reply source IP & port to prevent off-path spoofing
         let sent: i32 = udp.udp_sendto(mount.udp_socket, buffer, len, mount.server_ip, NFS_PORT)
         if sent < 0 {
             return -1
         }
 
-        // Receive reply
         var src_ip: u32 = 0
         var src_port: u16 = 0
         let recv_len: i32 = udp.udp_recvfrom(mount.udp_socket, reply, reply_max, &src_ip, &src_port)
+        if recv_len < 0 {
+            return -1
+        }
+        if src_ip != mount.server_ip or src_port != NFS_PORT {
+            return -1
+        }
 
         return recv_len
     }
@@ -754,23 +780,29 @@ export fn nfs_lookup(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_
         return -1
     }
 
-    // Parse LOOKUP reply
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    // Parse LOOKUP reply bounded by actual reply_len
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     if status != NFS3_OK {
         return status as i32
     }
 
-    var pos: u32 = (data_offset + 4) as u32
+    var pos: u32 = status_off + 4
 
     // File handle
-    pos = xdr_decode_file_handle(reply, pos, result_handle)
+    pos = xdr_decode_file_handle_bounded(reply, pos, rlen, result_handle)
+    if pos > rlen { return -1 }
 
     // Post-op attributes (optional)
-    let attrs_follow: u32 = xdr_decode_u32(reply, pos)
-    pos = pos + 4
-
-    if attrs_follow == 1 and attrs != null {
-        pos = decode_file_attrs(reply, pos, attrs)
+    if rlen - pos >= 4 {
+        let attrs_follow: u32 = xdr_decode_u32(reply, pos)
+        pos = pos + 4
+        if attrs_follow == 1 and attrs != null {
+            if rlen - pos < 84 { return -1 }
+            pos = decode_file_attrs(reply, pos, attrs)
+        }
     }
 
     mount.lookups = mount.lookups + 1
@@ -857,12 +889,17 @@ export fn nfs_getattr(mount_id: i32, handle: *NfsFileHandle, attrs: *NfsFileAttr
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     if status != NFS3_OK {
         return status as i32
     }
 
-    decode_file_attrs(reply, (data_offset + 4) as u32, attrs)
+    let attr_off: u32 = status_off + 4
+    if rlen - attr_off < 84 { return -1 }
+    decode_file_attrs(reply, attr_off, attrs)
     return 0
 }
 
@@ -995,28 +1032,33 @@ export fn nfs_write(mount_id: i32, handle: *NfsFileHandle, offset: u64, count: u
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     if status != NFS3_OK {
         return -(status as i32)
     }
 
-    var pos: u32 = (data_offset + 4) as u32
+    var pos: u32 = status_off + 4
 
-    // Skip wcc_data
-    // pre_op_attr
+    // Skip wcc_data with strict reply_len bounds checks
+    if pos > rlen or rlen - pos < 4 { return -1 }
     let pre_attrs: u32 = xdr_decode_u32(reply, pos)
     pos = pos + 4
     if pre_attrs == 1 {
+        if rlen - pos < 24 { return -1 }
         pos = pos + 24  // Skip wcc_attr
     }
-    // post_op_attr
+    if rlen - pos < 4 { return -1 }
     let post_attrs: u32 = xdr_decode_u32(reply, pos)
     pos = pos + 4
     if post_attrs == 1 {
+        if rlen - pos < 84 { return -1 }
         pos = pos + 84  // Skip fattr3
     }
 
-    // count
+    if rlen - pos < 4 { return -1 }
     let written: u32 = xdr_decode_u32(reply, pos)
 
     mount.writes = mount.writes + 1
@@ -1076,20 +1118,25 @@ export fn nfs_create(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     if status != NFS3_OK {
         return status as i32
     }
 
-    // Parse result
-    var pos: u32 = (data_offset + 4) as u32
+    // Parse result bounded by actual reply_len
+    var pos: u32 = status_off + 4
+    if pos > rlen or rlen - pos < 4 { return -1 }
 
     // post_op_fh3
     let handle_follows: u32 = xdr_decode_u32(reply, pos)
     pos = pos + 4
 
     if handle_follows == 1 {
-        xdr_decode_file_handle(reply, pos, result_handle)
+        let next_pos: u32 = xdr_decode_file_handle_bounded(reply, pos, rlen, result_handle)
+        if next_pos > rlen { return -1 }
     }
 
     return 0
@@ -1174,17 +1221,22 @@ export fn nfs_mkdir(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_l
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     if status != NFS3_OK {
         return status as i32
     }
 
-    var pos: u32 = (data_offset + 4) as u32
+    var pos: u32 = status_off + 4
+    if pos > rlen or rlen - pos < 4 { return -1 }
     let handle_follows: u32 = xdr_decode_u32(reply, pos)
     pos = pos + 4
 
     if handle_follows == 1 {
-        xdr_decode_file_handle(reply, pos, result_handle)
+        let next_pos: u32 = xdr_decode_file_handle_bounded(reply, pos, rlen, result_handle)
+        if next_pos > rlen { return -1 }
     }
 
     return 0

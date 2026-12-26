@@ -533,10 +533,11 @@ fn allocate_connection(): u32 {
   return 0xFFFFFFFF
 }
 
-fn init_connection(conn_idx: u32) {
-  if conn_idx >= MAX_TCP_CONNECTIONS or conn_idx >= tcp_connections.len { return }
+fn init_connection(conn_idx: u32): u32 {
+  if conn_idx >= MAX_TCP_CONNECTIONS or conn_idx >= tcp_connections.len { return 0 }
   tcp_connections[conn_idx].id = conn_idx
   tcp_connections[conn_idx].state = TCP_STATE_CLOSED
+  tcp_connections[conn_idx].accepted = 0
   tcp_connections[conn_idx].snd_mss = TCP_MSS
   tcp_connections[conn_idx].rcv_mss = TCP_MSS
   tcp_connections[conn_idx].rcv_wnd = TCP_WINDOW_SIZE
@@ -564,10 +565,12 @@ fn init_connection(conn_idx: u32) {
     tcp_connections[conn_idx].send_buffer = 0
     tcp_connections[conn_idx].recv_buffer_size = 0
     tcp_connections[conn_idx].send_buffer_size = 0
+    return 0
   }
 
   tcp_connections[conn_idx].retx_queue_head = 0
   tcp_connections[conn_idx].retx_queue_tail = 0
+  return 1
 }
 
 fn free_connection(conn_idx: u32) {
@@ -1244,7 +1247,9 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       // Create new connection for incoming SYN
       let new_idx: u32 = allocate_connection()
       if new_idx < MAX_TCP_CONNECTIONS and new_idx < tcp_connections.len {
-        init_connection(new_idx)
+        if init_connection(new_idx) == 0 {
+          return
+        }
         tcp_connections[new_idx].local_ip = local_ip
         tcp_connections[new_idx].local_port = dst_port
         tcp_connections[new_idx].remote_ip = src_ip
@@ -1385,9 +1390,10 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       }
     }
 
-    // Process data
+    // Process data (save orig_data_len before clamping so FIN is never accepted while dropping tail bytes)
     var data_start: u32 = data_offset
-    var data_len: u32 = tcp_len - data_offset
+    var orig_data_len: u32 = tcp_len - data_offset
+    var data_len: u32 = orig_data_len
 
     if data_len > 0 and seq_num == tcp_connections[ci].rcv_nxt and
        tcp_connections[ci].recv_buffer != 0 and
@@ -1415,8 +1421,8 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       schedule_delayed_ack(ci)
     }
 
-    // Handle FIN only when its sequence number matches RCV.NXT (RFC 5961 / RFC 793).
-    if (flags & TCP_FIN) != 0 and (seq_num + data_len) == tcp_connections[ci].rcv_nxt {
+    // Handle FIN only when ALL payload bytes were accepted AND its sequence number matches RCV.NXT.
+    if (flags & TCP_FIN) != 0 and data_len == orig_data_len and (seq_num + data_len) == tcp_connections[ci].rcv_nxt {
       tcp_connections[ci].rcv_nxt = tcp_connections[ci].rcv_nxt + 1
       tcp_connections[ci].delayed_ack_timer = 0
       tcp_connections[ci].delayed_ack_segs = 0
@@ -1542,10 +1548,20 @@ export fn tcp_connect(host: u64, port: u16): u32 {
     return 0xFFFFFFFF
   }
 
-  init_connection(conn_idx)
+  if init_connection(conn_idx) == 0 {
+    tcp_stats.failed_attempts = tcp_stats.failed_attempts + 1
+    return 0xFFFFFFFF
+  }
+
+  let eph_port: u16 = allocate_ephemeral_port()
+  if eph_port == 0 {
+    free_connection(conn_idx)
+    tcp_stats.failed_attempts = tcp_stats.failed_attempts + 1
+    return 0xFFFFFFFF
+  }
 
   tcp_connections[conn_idx].local_ip = local_ip
-  tcp_connections[conn_idx].local_port = allocate_ephemeral_port()
+  tcp_connections[conn_idx].local_port = eph_port
   // The address the caller asked for. This used to substitute the gateway and
   // call it a simplification, which meant every connection went to the same
   // machine whatever address was passed — and looked correct whenever that
@@ -1587,7 +1603,9 @@ export fn tcp_listen(port: u16): u32 {
     return 0xFFFFFFFF
   }
 
-  init_connection(conn_idx)
+  if init_connection(conn_idx) == 0 {
+    return 0xFFFFFFFF
+  }
 
   tcp_connections[conn_idx].local_ip = local_ip
   tcp_connections[conn_idx].local_port = port
@@ -1870,15 +1888,38 @@ export fn tcp_has_data(conn_id: u32): u32 {
   return 0
 }
 
-// Half-close. shutdown(SHUT_WR) sends FIN and moves to FIN_WAIT_1 while the
-// receive side stays open — the peer may still have data for us, and closing
-// the whole connection here would discard it.
+export fn tcp_get_state(conn_id: u32): u32 {
+  if conn_id >= MAX_TCP_CONNECTIONS or conn_id >= tcp_connections.len { return TCP_STATE_CLOSED }
+  return tcp_connections[conn_id].state
+}
+
+export fn tcp_has_pending_connection(listen_id: u32): u32 {
+  if listen_id >= MAX_TCP_CONNECTIONS or listen_id >= tcp_connections.len { return 0 }
+  if tcp_connections[listen_id].state != TCP_STATE_LISTEN { return 0 }
+  let listen_port: u16 = tcp_connections[listen_id].local_port
+  var i: u32 = 0
+  while i < MAX_TCP_CONNECTIONS and i < tcp_connections.len {
+    if i != listen_id and
+       tcp_connections[i].state == TCP_STATE_ESTABLISHED and
+       tcp_connections[i].accepted == 0 and
+       tcp_connections[i].local_port == listen_port {
+      return 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+// Half-close. shutdown(SHUT_WR) sends FIN, enqueues it for retransmission, and advances snd_nxt.
 export fn tcp_shutdown_write(conn_id: u32): u32 {
   if conn_id >= MAX_TCP_CONNECTIONS or conn_id >= tcp_connections.len { return 1 }
   var state: u32 = tcp_connections[conn_id].state
   if state != TCP_STATE_ESTABLISHED and state != TCP_STATE_CLOSE_WAIT { return 1 }
 
+  let fin_seq: u32 = tcp_connections[conn_id].snd_nxt
   send_tcp_segment(conn_id, TCP_FIN | TCP_ACK, 0, 0)
+  add_to_retx_queue(conn_id, fin_seq, 0, 0, TCP_FIN | TCP_ACK)
+  tcp_connections[conn_id].snd_nxt = fin_seq + 1
   if state == TCP_STATE_ESTABLISHED {
     tcp_connections[conn_id].state = TCP_STATE_FIN_WAIT_1
   } else {
