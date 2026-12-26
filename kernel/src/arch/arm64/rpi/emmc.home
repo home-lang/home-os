@@ -2,6 +2,7 @@
 // BCM2711 EMMC2 and legacy SDHCI support
 
 import "../../../sync/spinlock.home" as spinlock
+import "../../../core/foundation.home" as foundation
 
 // =============================================================================
 // EMMC Base Addresses
@@ -252,23 +253,9 @@ struct SDCard {
     uhs_mode: u8,
 }
 
-struct Spinlock {
-    locked: u32,
-}
-
-impl Spinlock {
-    fn new(): Spinlock {
-        return Spinlock { locked: 0 }
-    }
-
-    fn init(self: &mut Self) {
-        self.locked = 0
-    }
-}
-
 struct EMMCController {
     base: u64,
-    lock: Spinlock,
+    lock: spinlock.Spinlock,
     has_card: bool,
     card: SDCard,
     base_clock: u32,        // Base clock frequency
@@ -280,7 +267,7 @@ struct EMMCController {
 
 static mut EMMC: EMMCController = EMMCController {
     base: EMMC2_BASE_PI4,
-    lock: Spinlock::new(),
+    lock: undefined,
     has_card: false,
     card: SDCard {
         rca: 0,
@@ -304,15 +291,28 @@ static mut EMMC: EMMCController = EMMCController {
     timeout_clks: 0,
 }
 
+fn emmc_lock_irq(): u64 {
+    let flags: u64 = foundation.irq_save()
+    unsafe { spinlock.spinlock_acquire(&EMMC.lock) }
+    return flags
+}
+
+fn emmc_unlock_irq(flags: u64) {
+    unsafe { spinlock.spinlock_release(&EMMC.lock) }
+    foundation.irq_restore(flags)
+}
+
 // =============================================================================
-// Register Access
+// Register Access (with ARM64 Outer Shareable peripheral barriers)
 // =============================================================================
 
 fn emmc_read32(offset: u64): u32 {
     unsafe {
         let addr = EMMC.base + offset
         var value: u32 = 0
+        asm!("dmb osh")
         asm!("ldr {0:w}, [{1}]", out(reg) value, in(reg) addr)
+        asm!("dmb osh")
         return value
     }
 }
@@ -320,7 +320,9 @@ fn emmc_read32(offset: u64): u32 {
 fn emmc_write32(offset: u64, value: u32) {
     unsafe {
         let addr = EMMC.base + offset
+        asm!("dmb osh")
         asm!("str {0:w}, [{1}]", in(reg) value, in(reg) addr)
+        asm!("dmb osh")
     }
 }
 
@@ -328,7 +330,9 @@ fn emmc_read16(offset: u64): u16 {
     unsafe {
         let addr = EMMC.base + offset
         var value: u16 = 0
+        asm!("dmb osh")
         asm!("ldrh {0:w}, [{1}]", out(reg) value, in(reg) addr)
+        asm!("dmb osh")
         return value
     }
 }
@@ -336,7 +340,9 @@ fn emmc_read16(offset: u64): u16 {
 fn emmc_write16(offset: u64, value: u16) {
     unsafe {
         let addr = EMMC.base + offset
+        asm!("dmb osh")
         asm!("strh {0:w}, [{1}]", in(reg) value, in(reg) addr)
+        asm!("dmb osh")
     }
 }
 
@@ -344,7 +350,9 @@ fn emmc_read8(offset: u64): u8 {
     unsafe {
         let addr = EMMC.base + offset
         var value: u8 = 0
+        asm!("dmb osh")
         asm!("ldrb {0:w}, [{1}]", out(reg) value, in(reg) addr)
+        asm!("dmb osh")
         return value
     }
 }
@@ -352,7 +360,9 @@ fn emmc_read8(offset: u64): u8 {
 fn emmc_write8(offset: u64, value: u8) {
     unsafe {
         let addr = EMMC.base + offset
+        asm!("dmb osh")
         asm!("strb {0:w}, [{1}]", in(reg) value, in(reg) addr)
+        asm!("dmb osh")
     }
 }
 
@@ -372,7 +382,7 @@ export fn emmc_init(base: u64, base_clock: u32): i32 {
     unsafe {
         EMMC.base = base
         EMMC.base_clock = base_clock
-        EMMC.lock.init()
+        spinlock.spinlock_init(&EMMC.lock)
     }
 
     // Read host version
@@ -763,184 +773,256 @@ export fn emmc_init_card(): i32 {
 // Data Transfer
 // =============================================================================
 
-// Read blocks
+// Unaligned-safe little-endian 32-bit memory helpers
+fn store_u32_le_unaligned(addr: u64, word: u32) {
+    unsafe {
+        @as(*u8, @ptrFromInt(addr)).* = (word & 0xFF) as u8
+        @as(*u8, @ptrFromInt(addr + 1)).* = ((word >> 8) & 0xFF) as u8
+        @as(*u8, @ptrFromInt(addr + 2)).* = ((word >> 16) & 0xFF) as u8
+        @as(*u8, @ptrFromInt(addr + 3)).* = ((word >> 24) & 0xFF) as u8
+    }
+}
+
+fn load_u32_le_unaligned(addr: u64): u32 {
+    unsafe {
+        let b0: u32 = @as(*u8, @ptrFromInt(addr)).* as u32
+        let b1: u32 = @as(*u8, @ptrFromInt(addr + 1)).* as u32
+        let b2: u32 = @as(*u8, @ptrFromInt(addr + 2)).* as u32
+        let b3: u32 = @as(*u8, @ptrFromInt(addr + 3)).* as u32
+        return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+}
+
+// Read blocks (IRQ-safe locked, bounds-checked, chunked <= 65535 blocks, unaligned-safe)
 export fn emmc_read_blocks(start_block: u64, count: u32, buffer: *mut u8): i32 {
+    if count == 0 {
+        return 0
+    }
+    let buf_base: u64 = @intFromPtr(buffer)
+    if buf_base == 0 {
+        return -1
+    }
+
+    let irq_flags: u64 = emmc_lock_irq()
     unsafe {
         if !EMMC.has_card {
+            emmc_unlock_irq(irq_flags)
             return -1
         }
         let card = &EMMC.card
 
-        if count == 0 {
-            return 0
+        // Overflow-safe capacity bounds check
+        if card.block_count > 0 {
+            if start_block >= card.block_count or @as(u64, count) > (card.block_count - start_block) {
+                emmc_unlock_irq(irq_flags)
+                return -1
+            }
         }
 
-        // Wait for data line
-        if emmc_wait_data() != 0 {
-            return -1
-        }
+        let mut remaining: u32 = count
+        let mut cur_block: u64 = start_block
+        let mut buf_offset: u64 = 0
 
-        // Calculate address
-        let addr = if card.high_capacity {
-            start_block as u32
-        } else {
-            (start_block * card.block_size as u64) as u32
-        }
+        while remaining > 0 {
+            let chunk: u32 = if remaining > 65535 { 65535 } else { remaining }
 
-        // Set block size and count
-        emmc_write16(SDHCI_BLOCK_SIZE, card.block_size as u16)
-        emmc_write16(SDHCI_BLOCK_COUNT, count as u16)
+            if emmc_wait_data() != 0 {
+                emmc_unlock_irq(irq_flags)
+                return -1
+            }
 
-        // Set transfer mode
-        let transfer_mode = TM_READ | TM_BLOCK_COUNT_ENABLE |
-                           if count > 1 { TM_MULTI_BLOCK | TM_AUTO_CMD12 } else { 0 }
-        emmc_write16(SDHCI_TRANSFER_MODE, transfer_mode)
+            let addr_64: u64 = if card.high_capacity {
+                cur_block
+            } else {
+                cur_block * @as(u64, card.block_size)
+            }
+            if addr_64 > 0xFFFFFFFF {
+                emmc_unlock_irq(irq_flags)
+                return -1
+            }
+            let addr: u32 = addr_64 as u32
 
-        // Send read command
-        let cmd = if count > 1 { CMD18_READ_MULTIPLE_BLOCK } else { CMD17_READ_SINGLE_BLOCK }
-        if emmc_send_cmd(cmd, addr, CMD_RESP_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK, CMD_DATA_PRESENT) != 0 {
-            return -1
-        }
+            emmc_write16(SDHCI_BLOCK_SIZE, card.block_size as u16)
+            emmc_write16(SDHCI_BLOCK_COUNT, chunk as u16)
 
-        // Read data
-        let mut buf_offset: usize = 0
-        for _ in 0..count {
-            // Wait for buffer read ready
+            let transfer_mode = TM_READ | TM_BLOCK_COUNT_ENABLE |
+                               if chunk > 1 { TM_MULTI_BLOCK | TM_AUTO_CMD12 } else { 0 }
+            emmc_write16(SDHCI_TRANSFER_MODE, transfer_mode)
+
+            let cmd = if chunk > 1 { CMD18_READ_MULTIPLE_BLOCK } else { CMD17_READ_SINGLE_BLOCK }
+            if emmc_send_cmd(cmd, addr, CMD_RESP_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK, CMD_DATA_PRESENT) != 0 {
+                emmc_unlock_irq(irq_flags)
+                return -1
+            }
+
+            let words_per_block: u32 = card.block_size / 4
+            for _ in 0..chunk {
+                let mut timeout = 1000000
+                loop {
+                    let status = emmc_read32(SDHCI_INT_STATUS)
+                    if (status & INT_ERROR_MASK) != 0 {
+                        emmc_write32(SDHCI_INT_STATUS, status)
+                        emmc_unlock_irq(irq_flags)
+                        return -1
+                    }
+                    if (status & INT_BUFFER_READ_READY) != 0 {
+                        emmc_write32(SDHCI_INT_STATUS, INT_BUFFER_READ_READY)
+                        break
+                    }
+                    if timeout == 0 {
+                        emmc_unlock_irq(irq_flags)
+                        return -1
+                    }
+                    timeout -= 1
+                }
+
+                for _ in 0..words_per_block {
+                    let word = emmc_read32(SDHCI_BUFFER_DATA_PORT)
+                    store_u32_le_unaligned(buf_base + buf_offset, word)
+                    buf_offset += 4
+                }
+            }
+
             let mut timeout = 1000000
             loop {
                 let status = emmc_read32(SDHCI_INT_STATUS)
-                if (status & INT_ERROR_MASK) != 0 {
-                    emmc_write32(SDHCI_INT_STATUS, status)
-                    return -1
-                }
-                if (status & INT_BUFFER_READ_READY) != 0 {
-                    emmc_write32(SDHCI_INT_STATUS, INT_BUFFER_READ_READY)
+                if (status & INT_TRANSFER_COMPLETE) != 0 {
+                    emmc_write32(SDHCI_INT_STATUS, INT_TRANSFER_COMPLETE)
                     break
                 }
+                if (status & INT_ERROR_MASK) != 0 {
+                    emmc_write32(SDHCI_INT_STATUS, status)
+                    emmc_unlock_irq(irq_flags)
+                    return -1
+                }
                 if timeout == 0 {
+                    emmc_unlock_irq(irq_flags)
                     return -1
                 }
                 timeout -= 1
             }
 
-            // Read block (512 bytes = 128 words)
-            for _ in 0..128 {
-                let word = emmc_read32(SDHCI_BUFFER_DATA_PORT)
-                let ptr: *u32 = @ptrFromInt(@intFromPtr(buffer) + @as(u64, buf_offset))
-                unsafe { ptr.* = word }
-                buf_offset += 4
-            }
-        }
-
-        // Wait for transfer complete
-        let mut timeout = 1000000
-        loop {
-            let status = emmc_read32(SDHCI_INT_STATUS)
-            if (status & INT_TRANSFER_COMPLETE) != 0 {
-                emmc_write32(SDHCI_INT_STATUS, INT_TRANSFER_COMPLETE)
-                break
-            }
-            if (status & INT_ERROR_MASK) != 0 {
-                emmc_write32(SDHCI_INT_STATUS, status)
-                return -1
-            }
-            if timeout == 0 {
-                return -1
-            }
-            timeout -= 1
+            cur_block += @as(u64, chunk)
+            remaining -= chunk
         }
     }
-
+    emmc_unlock_irq(irq_flags)
     return 0
 }
 
-// Write blocks
+// Write blocks (IRQ-safe locked, bounds-checked, chunked <= 65535 blocks, unaligned-safe)
 export fn emmc_write_blocks(start_block: u64, count: u32, buffer: *const u8): i32 {
+    if count == 0 {
+        return 0
+    }
+    let buf_base: u64 = @intFromPtr(buffer)
+    if buf_base == 0 {
+        return -1
+    }
+
+    let irq_flags: u64 = emmc_lock_irq()
     unsafe {
         if !EMMC.has_card {
+            emmc_unlock_irq(irq_flags)
             return -1
         }
         let card = &EMMC.card
 
-        if count == 0 {
-            return 0
+        if card.block_count > 0 {
+            if start_block >= card.block_count or @as(u64, count) > (card.block_count - start_block) {
+                emmc_unlock_irq(irq_flags)
+                return -1
+            }
         }
 
-        // Wait for data line
-        if emmc_wait_data() != 0 {
-            return -1
-        }
+        let mut remaining: u32 = count
+        let mut cur_block: u64 = start_block
+        let mut buf_offset: u64 = 0
 
-        // Calculate address
-        let addr = if card.high_capacity {
-            start_block as u32
-        } else {
-            (start_block * card.block_size as u64) as u32
-        }
+        while remaining > 0 {
+            let chunk: u32 = if remaining > 65535 { 65535 } else { remaining }
 
-        // Set block size and count
-        emmc_write16(SDHCI_BLOCK_SIZE, card.block_size as u16)
-        emmc_write16(SDHCI_BLOCK_COUNT, count as u16)
+            if emmc_wait_data() != 0 {
+                emmc_unlock_irq(irq_flags)
+                return -1
+            }
 
-        // Set transfer mode (no TM_READ for write)
-        let transfer_mode = TM_BLOCK_COUNT_ENABLE |
-                           if count > 1 { TM_MULTI_BLOCK | TM_AUTO_CMD12 } else { 0 }
-        emmc_write16(SDHCI_TRANSFER_MODE, transfer_mode)
+            let addr_64: u64 = if card.high_capacity {
+                cur_block
+            } else {
+                cur_block * @as(u64, card.block_size)
+            }
+            if addr_64 > 0xFFFFFFFF {
+                emmc_unlock_irq(irq_flags)
+                return -1
+            }
+            let addr: u32 = addr_64 as u32
 
-        // Send write command
-        let cmd = if count > 1 { CMD25_WRITE_MULTIPLE_BLOCK } else { CMD24_WRITE_BLOCK }
-        if emmc_send_cmd(cmd, addr, CMD_RESP_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK, CMD_DATA_PRESENT) != 0 {
-            return -1
-        }
+            emmc_write16(SDHCI_BLOCK_SIZE, card.block_size as u16)
+            emmc_write16(SDHCI_BLOCK_COUNT, chunk as u16)
 
-        // Write data
-        let mut buf_offset: usize = 0
-        for _ in 0..count {
-            // Wait for buffer write ready
+            let transfer_mode = TM_BLOCK_COUNT_ENABLE |
+                               if chunk > 1 { TM_MULTI_BLOCK | TM_AUTO_CMD12 } else { 0 }
+            emmc_write16(SDHCI_TRANSFER_MODE, transfer_mode)
+
+            let cmd = if chunk > 1 { CMD25_WRITE_MULTIPLE_BLOCK } else { CMD24_WRITE_BLOCK }
+            if emmc_send_cmd(cmd, addr, CMD_RESP_48 | CMD_CRC_CHECK | CMD_INDEX_CHECK, CMD_DATA_PRESENT) != 0 {
+                emmc_unlock_irq(irq_flags)
+                return -1
+            }
+
+            let words_per_block: u32 = card.block_size / 4
+            for _ in 0..chunk {
+                let mut timeout = 1000000
+                loop {
+                    let status = emmc_read32(SDHCI_INT_STATUS)
+                    if (status & INT_ERROR_MASK) != 0 {
+                        emmc_write32(SDHCI_INT_STATUS, status)
+                        emmc_unlock_irq(irq_flags)
+                        return -1
+                    }
+                    if (status & INT_BUFFER_WRITE_READY) != 0 {
+                        emmc_write32(SDHCI_INT_STATUS, INT_BUFFER_WRITE_READY)
+                        break
+                    }
+                    if timeout == 0 {
+                        emmc_unlock_irq(irq_flags)
+                        return -1
+                    }
+                    timeout -= 1
+                }
+
+                for _ in 0..words_per_block {
+                    let word: u32 = load_u32_le_unaligned(buf_base + buf_offset)
+                    emmc_write32(SDHCI_BUFFER_DATA_PORT, word)
+                    buf_offset += 4
+                }
+            }
+
             let mut timeout = 1000000
             loop {
                 let status = emmc_read32(SDHCI_INT_STATUS)
-                if (status & INT_ERROR_MASK) != 0 {
-                    emmc_write32(SDHCI_INT_STATUS, status)
-                    return -1
-                }
-                if (status & INT_BUFFER_WRITE_READY) != 0 {
-                    emmc_write32(SDHCI_INT_STATUS, INT_BUFFER_WRITE_READY)
+                if (status & INT_TRANSFER_COMPLETE) != 0 {
+                    emmc_write32(SDHCI_INT_STATUS, INT_TRANSFER_COMPLETE)
                     break
                 }
+                if (status & INT_ERROR_MASK) != 0 {
+                    emmc_write32(SDHCI_INT_STATUS, status)
+                    emmc_unlock_irq(irq_flags)
+                    return -1
+                }
                 if timeout == 0 {
+                    emmc_unlock_irq(irq_flags)
                     return -1
                 }
                 timeout -= 1
             }
 
-            // Write block
-            for _ in 0..128 {
-                let ptr: *u32 = @ptrFromInt(@intFromPtr(buffer) + @as(u64, buf_offset))
-                emmc_write32(SDHCI_BUFFER_DATA_PORT, unsafe { ptr.* })
-                buf_offset += 4
-            }
-        }
-
-        // Wait for transfer complete
-        let mut timeout = 1000000
-        loop {
-            let status = emmc_read32(SDHCI_INT_STATUS)
-            if (status & INT_TRANSFER_COMPLETE) != 0 {
-                emmc_write32(SDHCI_INT_STATUS, INT_TRANSFER_COMPLETE)
-                break
-            }
-            if (status & INT_ERROR_MASK) != 0 {
-                emmc_write32(SDHCI_INT_STATUS, status)
-                return -1
-            }
-            if timeout == 0 {
-                return -1
-            }
-            timeout -= 1
+            cur_block += @as(u64, chunk)
+            remaining -= chunk
         }
     }
-
+    emmc_unlock_irq(irq_flags)
     return 0
 }
 
