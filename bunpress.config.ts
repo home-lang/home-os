@@ -37,9 +37,9 @@ export default {
       {
         text: 'Links',
         items: [
-          { text: 'GitHub', link: 'https://github.com/home-language/os' },
-          { text: 'Changelog', link: 'https://github.com/home-language/os/blob/main/CHANGELOG.md' },
-          { text: 'Contributing', link: 'https://github.com/home-language/os/blob/main/CONTRIBUTING.md' },
+          { text: 'GitHub', link: 'https://github.com/home-lang/home-os' },
+          { text: 'Changelog', link: 'https://github.com/home-lang/home-os/blob/main/CHANGELOG.md' },
+          { text: 'Contributing', link: 'https://github.com/home-lang/home-os/blob/main/CONTRIBUTING.md' },
         ],
       },
     ],
@@ -106,12 +106,12 @@ export default {
     },
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/home-language/os' },
+      { icon: 'github', link: 'https://github.com/home-lang/home-os' },
       { icon: 'discord', link: 'https://discord.gg/home-language' },
     ],
 
     editLink: {
-      pattern: 'https://github.com/home-language/os/edit/main/docs/:path',
+      pattern: 'https://github.com/home-lang/home-os/edit/main/docs/:path',
       text: 'Edit this page on GitHub',
     },
 

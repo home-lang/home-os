@@ -28,6 +28,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "$DURATION" =~ ^[0-9]+$ ]] || (( DURATION <= 0 )); then
+    echo "Error: --duration must be a positive integer (got '$DURATION')" >&2
+    exit 1
+fi
+
 log_info() { echo -e "${BLUE}[INFO]${NC} $1"; }
 log_pass() { echo -e "${GREEN}[PASS]${NC} $1"; }
 log_fail() { echo -e "${RED}[FAIL]${NC} $1"; }
@@ -150,27 +155,31 @@ stress_memory() {
 
     log_info "Allocating ${test_mb}MB..."
 
+    local dd_pid=""
+    local file="$WORK_DIR/stress_mem_$$"
     (
-        # Allocate and touch memory
-        dd if=/dev/zero of=/dev/null bs=1M count=$test_mb 2>/dev/null &
-        DD_PID=$!
-
-        # Create memory pressure
-        local file="$WORK_DIR/stress_mem_$$"
-        dd if=/dev/zero of="$file" bs=1M count=$test_mb 2>/dev/null || true
+        trap 'kill "$inner_dd" 2>/dev/null || true; rm -f "$file"; exit 0' TERM INT
+        dd if=/dev/zero of=/dev/null bs=1M count="$test_mb" 2>/dev/null &
+        inner_dd=$!
+        dd if=/dev/zero of="$file" bs=1M count="$test_mb" 2>/dev/null || true
         sync
-
-        # Read it back
         dd if="$file" of=/dev/null bs=1M 2>/dev/null || true
         rm -f "$file"
-
-        kill $DD_PID 2>/dev/null || true
+        kill "$inner_dd" 2>/dev/null || true
+        wait "$inner_dd" 2>/dev/null || true
     ) &
     MEM_PID=$!
 
-    sleep $((DURATION / 2))
-    kill $MEM_PID 2>/dev/null || true
-    wait $MEM_PID 2>/dev/null || true
+    local wait_secs=$(( DURATION / 2 ))
+    [ "$wait_secs" -lt 1 ] && wait_secs=1
+    sleep "$wait_secs"
+    kill -TERM "$MEM_PID" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "$MEM_PID" 2>/dev/null || true
+    wait "$MEM_PID" 2>/dev/null || true
+    rm -f "$file"
+    _unused_dd_pid="$dd_pid"
+    unset _unused_dd_pid
 
     log_pass "Memory stress completed"
 }

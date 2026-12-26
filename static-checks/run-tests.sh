@@ -12,6 +12,7 @@ TEST_SUITE="all"
 ARCH="aarch64"
 VERBOSE=0
 PARALLEL=1
+MAX_WORKERS=2
 OUTPUT_DIR="$SCRIPT_DIR/results"
 
 # Parse arguments
@@ -108,11 +109,33 @@ run_test() {
   local status_file="$OUTPUT_DIR/${test_name}.status"
   local rc=0
 
-  if command -v timeout >/dev/null 2>&1; then
-    timeout 300 bash "$test_script" > "$output_file" 2>&1 || rc=$?
-  else
-    bash "$test_script" > "$output_file" 2>&1 || rc=$?
-  fi
+  # Run test in its own process group with a 300s hard timeout and full-group SIGKILL reap
+  python3 - "$test_script" "$output_file" 300 <<'PYRUN' || rc=$?
+import os, signal, subprocess, sys
+script, out_path, secs = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with open(out_path, "wb") as out:
+    proc = subprocess.Popen(
+        ["bash", script],
+        stdout=out,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    try:
+        rc = proc.wait(timeout=secs)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+        rc = 124
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+sys.exit(rc)
+PYRUN
 
   if [ "$rc" -eq 0 ]; then
     echo "PASS" > "$status_file"
@@ -169,6 +192,30 @@ echo "Output:       $OUTPUT_DIR"
 echo "=========================================="
 echo ""
 
+# Bounded parallel launcher (caps concurrency at MAX_WORKERS to prevent OOM)
+ACTIVE_PIDS=()
+wait_for_slot() {
+  while [ "${#ACTIVE_PIDS[@]}" -ge "$MAX_WORKERS" ]; do
+    local next_pids=() p
+    for p in "${ACTIVE_PIDS[@]}"; do
+      if kill -0 "$p" 2>/dev/null; then
+        next_pids+=("$p")
+      else
+        wait "$p" 2>/dev/null || true
+      fi
+    done
+    ACTIVE_PIDS=("${next_pids[@]+"${next_pids[@]}"}")
+    [ "${#ACTIVE_PIDS[@]}" -ge "$MAX_WORKERS" ] && sleep 0.2
+  done
+}
+drain_workers() {
+  local p
+  for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+    wait "$p" 2>/dev/null || true
+  done
+  ACTIVE_PIDS=()
+}
+
 # Run unit tests
 if [ "$TEST_SUITE" == "all" ] || [ "$TEST_SUITE" == "unit" ]; then
   log_info "Running unit tests..."
@@ -176,16 +223,16 @@ if [ "$TEST_SUITE" == "all" ] || [ "$TEST_SUITE" == "unit" ]; then
   for test in "$SCRIPT_DIR"/unit/*.sh; do
     if [ -f "$test" ]; then
       test_name=$(basename "$test" .sh)
-      run_test "unit-$test_name" "$test" &
       if [ $PARALLEL -eq 0 ]; then
-        wait
+        run_test "unit-$test_name" "$test" || true
+      else
+        wait_for_slot
+        run_test "unit-$test_name" "$test" &
+        ACTIVE_PIDS+=($!)
       fi
     fi
   done
-
-  if [ $PARALLEL -eq 1 ]; then
-    wait
-  fi
+  drain_workers
 fi
 
 # Run integration tests
@@ -195,16 +242,16 @@ if [ "$TEST_SUITE" == "all" ] || [ "$TEST_SUITE" == "integration" ]; then
   for test in "$SCRIPT_DIR"/integration/*.sh; do
     if [ -f "$test" ]; then
       test_name=$(basename "$test" .sh)
-      run_test "integration-$test_name" "$test" &
       if [ $PARALLEL -eq 0 ]; then
-        wait
+        run_test "integration-$test_name" "$test" || true
+      else
+        wait_for_slot
+        run_test "integration-$test_name" "$test" &
+        ACTIVE_PIDS+=($!)
       fi
     fi
   done
-
-  if [ $PARALLEL -eq 1 ]; then
-    wait
-  fi
+  drain_workers
 fi
 
 # Run system tests
@@ -227,16 +274,16 @@ if [ "$TEST_SUITE" == "all" ] || [ "$TEST_SUITE" == "perf" ]; then
   for test in "$SCRIPT_DIR"/perf/*.sh; do
     if [ -f "$test" ]; then
       test_name=$(basename "$test" .sh)
-      run_test "perf-$test_name" "$test" &
       if [ $PARALLEL -eq 0 ]; then
-        wait
+        run_test "perf-$test_name" "$test" || true
+      else
+        wait_for_slot
+        run_test "perf-$test_name" "$test" &
+        ACTIVE_PIDS+=($!)
       fi
     fi
   done
-
-  if [ $PARALLEL -eq 1 ]; then
-    wait
-  fi
+  drain_workers
 fi
 
 # Run stress tests

@@ -27,9 +27,30 @@ PLATFORM="x86-64"
 PLATFORM_ID=100
 MEMORY_MB=0
 CPU_FREQ=0
+OUTPUT_DIR=""
+MODEL_OVERRIDE=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --model=*) MODEL_OVERRIDE="${1#*=}"; shift ;;
+        --model)
+            if [[ $# -lt 2 ]]; then echo "Error: --model requires a value" >&2; exit 1; fi
+            MODEL_OVERRIDE="$2"; shift 2 ;;
+        --output=*) OUTPUT_DIR="${1#*=}"; shift ;;
+        --output)
+            if [[ $# -lt 2 ]]; then echo "Error: --output requires a path" >&2; exit 1; fi
+            OUTPUT_DIR="$2"; shift 2 ;;
+        --help|-h)
+            echo "Usage: $0 [--model=pi3|pi4|pi5] [--output=DIR]"
+            exit 0 ;;
+        *) shift ;;
+    esac
+done
 
 detect_platform() {
-    if [ -f /proc/device-tree/model ]; then
+    if [ -n "$MODEL_OVERRIDE" ]; then
+        PLATFORM="$MODEL_OVERRIDE"
+    elif [ -f /proc/device-tree/model ]; then
         MODEL=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\0' || echo "")
         if [[ "$MODEL" == *"Raspberry Pi 3 Model B+"* ]]; then
             PLATFORM="pi3_plus"
@@ -296,11 +317,11 @@ if [[ "$PLATFORM" == pi* ]]; then
         test_skip "CPU temperature" "Thermal zone not found"
     fi
 
-    # SD card speed test (simple)
+    # SD card speed test (portable awk parsing, no GNU grep -oP)
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -b /dev/mmcblk0 ]; then
-        # Read speed test
-        SPEED=$(dd if=/dev/mmcblk0 of=/dev/null bs=4M count=100 iflag=direct 2>&1 | grep -oP '\d+\.?\d* [MG]B/s' || echo "N/A")
+        SPEED=$(dd if=/dev/mmcblk0 of=/dev/null bs=4M count=100 iflag=direct 2>&1 | awk '{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+(\.[0-9]+)?$/ && $(i+1) ~ /^[MG]B\/s$/){print $i, $(i+1); exit}}' || true)
+        [ -z "$SPEED" ] && SPEED="N/A"
         if [ "$SPEED" != "N/A" ]; then
             test_pass "SD read speed" "$SPEED"
         else
@@ -310,13 +331,9 @@ if [[ "$PLATFORM" == pi* ]]; then
         test_skip "SD read speed" "SD card not found"
     fi
 
-    # Simple CPU benchmark
+    # Simple CPU benchmark (portable monotonic ms timing via python3)
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    START_TIME=$(date +%s%N)
-    # Count to 10 million
-    seq 1 10000000 > /dev/null
-    END_TIME=$(date +%s%N)
-    DURATION_MS=$(( (END_TIME - START_TIME) / 1000000 ))
+    DURATION_MS=$(python3 -c 'import time, subprocess; t0=time.monotonic(); subprocess.run(["seq","1","10000000"], stdout=subprocess.DEVNULL); print(int((time.monotonic()-t0)*1000))')
     test_pass "CPU integer benchmark" "10M iterations in ${DURATION_MS}ms"
 
 else
@@ -331,7 +348,8 @@ echo -e "\n${YELLOW}--- Boot Time Analysis ---${NC}"
 
 if command -v systemd-analyze >/dev/null 2>&1; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    BOOT_TIME=$(systemd-analyze 2>/dev/null | grep "Startup finished" | grep -oP '\d+\.\d+s' | head -1 || echo "N/A")
+    BOOT_TIME=$(systemd-analyze 2>/dev/null | awk '/Startup finished/ { for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+s$/) { print $i; exit } }' || true)
+    [ -z "$BOOT_TIME" ] && BOOT_TIME="N/A"
     if [ "$BOOT_TIME" != "N/A" ]; then
         test_pass "Boot time measurement" "$BOOT_TIME"
     else
@@ -348,7 +366,8 @@ fi
 # Check kernel boot messages for timing
 if dmesg 2>/dev/null | grep -q "Freeing unused kernel"; then
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    KERNEL_BOOT=$(dmesg 2>/dev/null | grep "Freeing unused kernel" | head -1 | grep -oP '^\[\s*\d+\.\d+\]' | tr -d '[]' | xargs || echo "N/A")
+    KERNEL_BOOT=$(dmesg 2>/dev/null | awk '/Freeing unused kernel/ { if (match($0, /^\[[ ]*[0-9]+\.[0-9]+\]/)) { s=substr($0, RSTART+1, RLENGTH-2); gsub(/ /, "", s); print s; exit } }' || true)
+    [ -z "$KERNEL_BOOT" ] && KERNEL_BOOT="N/A"
     if [ "$KERNEL_BOOT" != "N/A" ]; then
         test_pass "Kernel boot time" "${KERNEL_BOOT}s to init"
     else
@@ -402,11 +421,27 @@ echo "  RAM (headless): Pi3: 64MB, Pi4: 96MB"
 echo "  SD read:      Pi3: 23MB/s, Pi4: 45MB/s, Pi5: 90MB/s"
 echo "  SD write:     Pi3: 10MB/s, Pi4: 25MB/s, Pi5: 45MB/s"
 
+if [ -n "$OUTPUT_DIR" ]; then
+    mkdir -p "$OUTPUT_DIR"
+    cat > "$OUTPUT_DIR/benchmark-summary.json" <<JSONEOF
+{
+  "platform": "$PLATFORM",
+  "memory_mb": $MEMORY_MB,
+  "cpu_freq_mhz": $CPU_FREQ,
+  "total": $TESTS_TOTAL,
+  "passed": $TESTS_PASSED,
+  "failed": $TESTS_FAILED
+}
+JSONEOF
+fi
+
 if [ $TESTS_FAILED -eq 0 ]; then
+    [ -n "$OUTPUT_DIR" ] && touch "$OUTPUT_DIR/PASSED"
     echo ""
     echo -e "${GREEN}*** ALL TESTS PASSED ***${NC}"
     exit 0
 else
+    [ -n "$OUTPUT_DIR" ] && touch "$OUTPUT_DIR/FAILED"
     echo ""
     echo -e "${RED}*** SOME TESTS FAILED ***${NC}"
     exit 1

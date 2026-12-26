@@ -68,8 +68,9 @@ log_warn() {
     echo -e "${YELLOW}[WARN]${NC} $1"
 }
 
-# Create results directory
+# Create results directory and clear stale markers from prior runs
 mkdir -p "$RESULTS_DIR"
+rm -f "$RESULTS_DIR/PASSED" "$RESULTS_DIR/FAILED"
 
 echo ""
 echo -e "${BLUE}========================================${NC}"
@@ -117,21 +118,30 @@ fi
 test_kernel_exists() {
     log_info "Checking kernel image..."
 
-    local kernel_paths=(
-        "/boot/kernel8.img"
-        "/boot/firmware/kernel8.img"
-        "$PROJECT_ROOT/build/arm64/kernel8.img"
-    )
+    local kernel_paths=()
+    if [ "$PI_MODEL" = "pi5" ]; then
+        kernel_paths=(
+            "/boot/kernel_2712.img"
+            "/boot/firmware/kernel_2712.img"
+            "$PROJECT_ROOT/build/rpi5/boot/kernel_2712.img"
+        )
+    else
+        kernel_paths=(
+            "/boot/kernel8.img"
+            "/boot/firmware/kernel8.img"
+            "$PROJECT_ROOT/build/arm64/kernel8.img"
+        )
+    fi
 
     for path in "${kernel_paths[@]}"; do
-        if [ -f "$path" ]; then
+        if [ -s "$path" ]; then
             log_pass "Kernel found: $path"
             ls -lh "$path"
             return 0
         fi
     done
 
-    log_fail "Kernel image not found"
+    log_fail "Kernel image not found for model $PI_MODEL"
     return 1
 }
 
@@ -234,43 +244,53 @@ test_gpu_memory() {
 test_serial_output() {
     log_info "Testing serial output..."
 
-    # If serial device exists, capture output
+    # If serial device exists, capture output directly without leaking cat
     if [ -e "$SERIAL_DEVICE" ]; then
         log_info "Capturing serial output for ${TIMEOUT}s..."
 
         # Set up serial port
-        stty -F "$SERIAL_DEVICE" $SERIAL_BAUD cs8 -cstopb -parenb 2>/dev/null || true
+        stty -F "$SERIAL_DEVICE" "$SERIAL_BAUD" cs8 -cstopb -parenb 2>/dev/null || true
 
-        # Capture with timeout
-        timeout $TIMEOUT cat "$SERIAL_DEVICE" > "$LOG_FILE" 2>&1 &
-        CAPTURE_PID=$!
+        : > "$LOG_FILE"
+        cat "$SERIAL_DEVICE" > "$LOG_FILE" 2>&1 &
+        local capture_pid=$!
 
-        # Wait for boot messages
-        sleep 10
-
-        # Check for boot indicators
-        if [ -f "$LOG_FILE" ]; then
-            if grep -q "HomeOS\|home-os\|Kernel\|Boot" "$LOG_FILE"; then
-                log_pass "Boot messages detected in serial output"
-                kill $CAPTURE_PID 2>/dev/null || true
-                return 0
+        local waited=0
+        local max_wait=$(( TIMEOUT < 30 ? TIMEOUT : 30 ))
+        local found=0
+        while [ "$waited" -lt "$max_wait" ]; do
+            if grep -qaE "HomeOS|home-os" "$LOG_FILE" 2>/dev/null; then
+                found=1
+                break
             fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+
+        kill "$capture_pid" 2>/dev/null || true
+        sleep 0.1
+        kill -9 "$capture_pid" 2>/dev/null || true
+        wait "$capture_pid" 2>/dev/null || true
+
+        if [ "$found" -eq 1 ]; then
+            log_pass "HomeOS boot messages detected in serial output"
+            return 0
         fi
 
-        log_warn "No HomeOS boot messages in serial output"
-        kill $CAPTURE_PID 2>/dev/null || true
+        log_fail "No HomeOS boot messages observed in serial output"
+        return 1
     else
         log_info "Serial device not available, checking kernel log..."
 
-        # Check dmesg for our kernel
-        if dmesg | grep -q "HomeOS\|home-os" 2>/dev/null; then
+        if dmesg 2>/dev/null | grep -qaE "HomeOS|home-os"; then
             log_pass "HomeOS boot messages in dmesg"
-            dmesg > "$LOG_FILE"
+            dmesg > "$LOG_FILE" 2>/dev/null || true
             return 0
         fi
-    fi
 
-    return 0
+        log_fail "No HomeOS boot messages found in dmesg (and no serial device)"
+        return 1
+    fi
 }
 
 test_framebuffer() {
