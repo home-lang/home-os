@@ -49,7 +49,7 @@ done < <(find kernel/src -name '*.home' | sort)
 echo "check-kernel-corpus: $clean/$total kernel/src .home files pass typecheck with 0 errors"
 
 if [ -z "$FLOOR" ] && [ -f "$FLOOR_FILE" ]; then
-    FLOOR="$(grep -vE '^\s*#' "$FLOOR_FILE" | tr -dc '0-9')"
+    FLOOR="$(awk '{ sub(/#.*/, ""); gsub(/[^0-9]/, ""); if ($0 != "") { print; exit } }' "$FLOOR_FILE")"
 fi
 
 if [ -n "$FLOOR" ]; then

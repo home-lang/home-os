@@ -35,6 +35,10 @@ if [ -z "$ZIG" ]; then
         done
     fi
 fi
+if [ -z "$ZIG" ] || ! command -v "$ZIG" >/dev/null 2>&1; then
+    echo "error: zig assembler not found (set ZIG)" >&2
+    exit 2
+fi
 
 cd "$REPO_ROOT"
 tmpdir="$(mktemp -d)"
@@ -48,19 +52,22 @@ failed=""
 while IFS= read -r rel; do
     [ -z "$rel" ] && continue
     total=$((total + 1))
-    check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1 || true)"
-    check_errs="$(printf '%s\n' "$check_out" | grep -cE '^error:|^[^[:space:]].*:[0-9]+:[0-9]+: error:' || true)"
+    check_rc=0
+    check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1)" || check_rc=$?
+    check_errs="$(printf '%s\n' "$check_out" \
+        | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' \
+        | grep -cE '^error:|^[^[:space:]].*:[0-9]+:[0-9]+: error:' || true)"
     ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null || true)"
     ver_ok=0
     if printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
         ver_ok=1
         verified=$((verified + 1))
     fi
-    if [ "${check_errs:-0}" -eq 0 ] && [ "$ver_ok" -eq 1 ] &&
+    if [ "$check_rc" -eq 0 ] && [ "${check_errs:-0}" -eq 0 ] && [ "$ver_ok" -eq 1 ] &&
        "$HOME_COMPILER" build "$rel" --kernel -o "$tmpdir/out.s" >"$tmpdir/out.log" 2>&1 &&
        [ -s "$tmpdir/out.s" ] &&
        ! grep -qE '# (ERROR|unsupported)' "$tmpdir/out.s" &&
-       { [ -z "$ZIG" ] || "$ZIG" cc -c -x assembler -target x86_64-freestanding "$tmpdir/out.s" -o "$tmpdir/out.o" >"$tmpdir/as.log" 2>&1; }; then
+       "$ZIG" cc -c -x assembler -target x86_64-freestanding "$tmpdir/out.s" -o "$tmpdir/out.o" >"$tmpdir/as.log" 2>&1; then
         ok=$((ok + 1))
         [ "$LIST" = 1 ] && echo "PASS $rel"
     else

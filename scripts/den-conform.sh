@@ -138,8 +138,6 @@ for t in "${tests[@]}"; do
 done
 
 log="$workdir/serial.log"
-{
-    waited=0
 # The console banner is not the moment the kernel starts reading. It prints
 # "[Shell] serial console ready" and a prompt, and then runs another forty
 # lines of self-tests — net, crypto, ACPI, FPU, homefs, and an RSA signature —
@@ -186,6 +184,7 @@ qemu_pid=$!
 # reported that the shell had diverged.
 ready=0
 while [ "$ready" -lt "$BOOT_TIMEOUT" ]; do
+    kill -0 "$qemu_pid" 2>/dev/null || break
     if [ -s "$log" ] && grep -qaF '[Kernel] Entering main loop' "$log" 2>/dev/null; then
         break
     fi
@@ -197,6 +196,7 @@ quiet=0
 elapsed=0
 last_size=-1
 while [ "$elapsed" -lt "$(( BOOT_TIMEOUT + 300 ))" ]; do
+    kill -0 "$qemu_pid" 2>/dev/null || break
     size="$(wc -c < "$log" 2>/dev/null | tr -d ' ')"
     if [ "$size" = "$last_size" ]; then
         quiet=$(( quiet + 1 ))

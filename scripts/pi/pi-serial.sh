@@ -1,21 +1,43 @@
 #!/bin/bash
-# Load trusted rig defaults without exporting power credentials to the reader.
-set -e
+# Load trusted rig defaults without executing arbitrary shell code or exporting power credentials.
+set -euo pipefail
 umask 077
 reader="$(cd "$(dirname "$0")" && pwd)/serial_capture.py"
-if [[ -f "$HOME/.config/homeos/pi.env" ]]; then
-    for key in PI_SERIAL_DEV PI_SERIAL_BAUD PI_ARTIFACT_DIR; do
-        if [[ ${!key+x} ]]; then
-            printf -v "saved_$key" '%s' "${!key}"
+env_file="$HOME/.config/homeos/pi.env"
+
+if [[ -e "$env_file" ]]; then
+    if [[ -L "$env_file" || ! -f "$env_file" ]]; then
+        echo "error: refusing symlink or non-regular file: $env_file" >&2
+        exit 1
+    fi
+    # Reject files owned by another user or writable by group/others
+    file_uid="$(stat -c '%u' "$env_file" 2>/dev/null || stat -f '%u' "$env_file")"
+    file_perm="$(stat -c '%a' "$env_file" 2>/dev/null || stat -f '%Lp' "$env_file")"
+    if [[ "$file_uid" != "$(id -u)" ]] || (( (8#${file_perm} & 022) != 0 )); then
+        echo "error: insecure ownership or permissions ($file_perm) on $env_file" >&2
+        exit 1
+    fi
+
+    # Parse ONLY whitelisted KEY=VALUE pairs without sourcing/executing the file
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+        if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?(PI_SERIAL_DEV|PI_SERIAL_BAUD|PI_ARTIFACT_DIR)=(.*)$ ]]; then
+            k="${BASH_REMATCH[2]}"
+            v="${BASH_REMATCH[3]}"
+            # Strip optional matching single or double quotes
+            if [[ "$v" =~ ^\"(.*)\"$ || "$v" =~ ^\'(.*)\'$ ]]; then
+                v="${BASH_REMATCH[1]}"
+            fi
+            # Respect caller-supplied environment overrides
+            if [[ -z "${!k+x}" ]]; then
+                printf -v "$k" '%s' "$v"
+            fi
         fi
-    done
-    source "$HOME/.config/homeos/pi.env"
-    for key in PI_SERIAL_DEV PI_SERIAL_BAUD PI_ARTIFACT_DIR; do
-        saved="saved_$key"
-        if [[ ${!saved+x} ]]; then
-            printf -v "$key" '%s' "${!saved}"
-        fi
-    done
+    done < "$env_file"
 fi
-export PI_SERIAL_DEV PI_SERIAL_BAUD PI_ARTIFACT_DIR
+
+export PI_SERIAL_DEV="${PI_SERIAL_DEV:-}"
+export PI_SERIAL_BAUD="${PI_SERIAL_BAUD:-}"
+export PI_ARTIFACT_DIR="${PI_ARTIFACT_DIR:-}"
 exec python3 "$reader" "$@"

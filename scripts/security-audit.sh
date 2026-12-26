@@ -2,11 +2,17 @@
 # Security Audit Script for home-os
 # Performs comprehensive security checks on the kernel codebase
 
-set -e
+set -euo pipefail
 
 REPO_ROOT=$(git rev-parse --show-toplevel)
 KERNEL_SRC="$REPO_ROOT/kernel/src"
-REPORT_FILE="$REPO_ROOT/security-report.md"
+mkdir -p "$REPO_ROOT/build"
+REPORT_FILE="${REPORT_FILE:-$REPO_ROOT/build/security-report.md}"
+
+# Strip single-line comments before matching so TODO/doc comments don't cause false positives
+code_lines() {
+  find "$KERNEL_SRC" -name '*.home' -type f -exec sed 's|//.*||' {} + 2>/dev/null
+}
 
 echo "=========================================="
 echo "home-os Security Audit"
@@ -108,8 +114,8 @@ fi
 echo "[4/10] Scanning for null pointer dereferences..."
 add_section "Null Pointer Analysis"
 
-NULL_CHECKS=$(grep -rE "if .* (==|!=) 0 \{" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
-POINTER_DEREFS=$(grep -rE "\*[a-zA-Z_]+" "$KERNEL_SRC" --include="*.home" | wc -l || echo 0)
+NULL_CHECKS=$(code_lines | grep -cE "if .* (==|!=) 0 \{" || true)
+POINTER_DEREFS=$(code_lines | grep -cE "@as\(\*|\.\*" || true)
 
 CHECK_RATIO=$(awk -v n="$NULL_CHECKS" -v p="$POINTER_DEREFS" 'BEGIN { if (p > 0) printf "%.2f", (n * 100.0) / p; else print "0.00" }')
 add_finding "INFO" "Null Pointer Checking" \
@@ -195,42 +201,42 @@ add_section "Kernel Hardening Features"
 
 HARDENING_FEATURES=0
 
-if grep -qr "stack_canary" "$KERNEL_SRC"; then
+if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*stack_canary"; then
   echo "- ✅ Stack canaries" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Stack canaries" >> "$REPORT_FILE"
 fi
 
-if grep -qr "kaslr" "$KERNEL_SRC"; then
+if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*kaslr"; then
   echo "- ✅ KASLR" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ KASLR" >> "$REPORT_FILE"
 fi
 
-if grep -qr "smep\|smap\|pxn\|pan" "$KERNEL_SRC"; then
+if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(smep|smap|pxn|pan)"; then
   echo "- ✅ Privileged execute protection" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Privileged execute protection" >> "$REPORT_FILE"
 fi
 
-if grep -qr "seccomp" "$KERNEL_SRC"; then
+if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*seccomp"; then
   echo "- ✅ Seccomp filtering" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Seccomp filtering" >> "$REPORT_FILE"
 fi
 
-if grep -qr "kasan\|asan" "$KERNEL_SRC"; then
+if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(kasan|asan)"; then
   echo "- ✅ Address sanitizer" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Address sanitizer" >> "$REPORT_FILE"
 fi
 
-if grep -qr "write_protect\|ro_after_init" "$KERNEL_SRC"; then
+if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(write_protect|ro_after_init)"; then
   echo "- ✅ Write protection" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else

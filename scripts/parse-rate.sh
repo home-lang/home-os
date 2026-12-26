@@ -25,6 +25,7 @@ for arg in "$@"; do
     case "$arg" in
         --list) LIST_ONLY=1 ;;
         --strict) STRICT=1 ;;
+        *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
 
@@ -47,6 +48,10 @@ while IFS= read -r f; do
     fi
 done < <(find "$REPO_ROOT/kernel" -name '*.home' | sort)
 
+if [ "$total" -eq 0 ]; then
+    echo "error: no kernel .home files found under $REPO_ROOT/kernel" >&2
+    exit 2
+fi
 pass=$((total - fail))
 echo "parse-rate: $pass/$total ($(( pass * 100 / total ))%)"
 if [ "$STRICT" = 1 ] && [ "$fail" -gt 0 ]; then

@@ -111,7 +111,7 @@ MONITOR_PORT=$(( 24000 + ($$ % 1000) ))
 workdir="$(mktemp -d)"
 cleanup() {
     local p
-    for p in "${qemu_pid:-}" "${feeder_pid:-}" "${keypress_pid:-}" "${kbd_pid:-}" "${ps2_pid:-}" "${s3_pid:-}" "${echo_srv_pid:-}" "${echo_client_pid:-}"; do
+    for p in "${qemu_pid:-}" "${feeder_pid:-}" "${keypress_pid:-}" "${kbd_pid:-}" "${kbd_feeder_pid:-}" "${ps2_pid:-}" "${ps2_feeder_pid:-}" "${s3_pid:-}" "${s3_feeder_pid:-}" "${echo_srv_pid:-}" "${echo_client_pid:-}"; do
         if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
             # Reap child subshells/processes as well as direct PID
             pkill -TERM -P "$p" 2>/dev/null || true
@@ -201,11 +201,18 @@ fi
 # at the address userland/elf.ld names, which is where the kernel's loader
 # maps it. The whole set is linked together so a program can import the libc
 # beside it.
+# Stage initramfs in $workdir/initramfs so tracked $REPO_ROOT/initramfs is never mutated in-place.
+stage_initramfs="$workdir/initramfs"
+mkdir -p "$stage_initramfs"
+if [ -d "$REPO_ROOT/initramfs" ]; then
+    cp -a "$REPO_ROOT/initramfs/." "$stage_initramfs/"
+fi
+
 if [ -d "$REPO_ROOT/userland/bin" ]; then
-    mkdir -p "$REPO_ROOT/initramfs/bin"
+    mkdir -p "$stage_initramfs/bin"
 
     # The library objects every program links against, compiled once.
-    user_lib_objs=""
+    user_lib_objs=()
     for lib in "$REPO_ROOT"/userland/lib/*.home; do
         [ -e "$lib" ] || continue
         libname="$(basename "$lib" .home)"
@@ -219,7 +226,7 @@ if [ -d "$REPO_ROOT/userland/bin" ]; then
         "$ZIG" cc -c -x assembler -target x86_64-freestanding \
             "$workdir/ul_$libname.s" -o "$workdir/ul_$libname.o" >/dev/null 2>&1 || {
             echo "error: could not assemble $lib" >&2; exit 2; }
-        user_lib_objs="$user_lib_objs $workdir/ul_$libname.o"
+        user_lib_objs+=("$workdir/ul_$libname.o")
     done
 
     for src in "$REPO_ROOT"/userland/bin/*.home; do
@@ -235,16 +242,16 @@ if [ -d "$REPO_ROOT/userland/bin" ]; then
         "$ZIG" cc -c -x assembler -target x86_64-freestanding \
             "$workdir/ub_$name.s" -o "$workdir/ub_$name.o" >/dev/null 2>&1 || {
             echo "error: could not assemble $src" >&2; exit 2; }
-        "$ZIG" build-exe "$workdir/ub_$name.o" $user_lib_objs \
+        "$ZIG" build-exe "$workdir/ub_$name.o" "${user_lib_objs[@]}" \
             -target x86_64-freestanding -O ReleaseSmall \
             -T "$REPO_ROOT/userland/elf.ld" \
-            --name "$name" -femit-bin="$REPO_ROOT/initramfs/bin/$name" >/dev/null 2>&1 || {
+            --name "$name" -femit-bin="$stage_initramfs/bin/$name" >/dev/null 2>&1 || {
             echo "error: could not link $src" >&2; exit 2; }
     done
 fi
 
 if [ -d "$REPO_ROOT/userland" ]; then
-    mkdir -p "$REPO_ROOT/initramfs/bin"
+    mkdir -p "$stage_initramfs/bin"
     for src in "$REPO_ROOT"/userland/*.s; do
         [ -e "$src" ] || continue
         name="$(basename "$src" .s)"
@@ -266,9 +273,9 @@ if [ -d "$REPO_ROOT/userland" ]; then
             echo "error: could not link $src" >&2; exit 2; }
 
         if [ "$flatten" = 1 ]; then
-            "$ZIG" objcopy -O binary "$workdir/$name.elf" "$REPO_ROOT/initramfs/bin/$name"
+            "$ZIG" objcopy -O binary "$workdir/$name.elf" "$stage_initramfs/bin/$name"
         else
-            cp "$workdir/$name.elf" "$REPO_ROOT/initramfs/bin/$name"
+            cp "$workdir/$name.elf" "$stage_initramfs/bin/$name"
         fi
     done
 fi
@@ -277,14 +284,14 @@ fi
 # authored there, and lives in the image rather than the kernel so a wrong
 # pixel is a change to a reviewable file.
 if [ -f "$REPO_ROOT/assets/fonts/default.psf" ]; then
-    mkdir -p "$REPO_ROOT/initramfs/usr/share/fonts"
+    mkdir -p "$stage_initramfs/usr/share/fonts"
     cp "$REPO_ROOT/assets/fonts/default.psf" \
-       "$REPO_ROOT/initramfs/usr/share/fonts/default.psf"
+       "$stage_initramfs/usr/share/fonts/default.psf"
 fi
 
 initrd=""
-if [ -d "$REPO_ROOT/initramfs" ] && command -v cpio >/dev/null 2>&1; then
-    ( cd "$REPO_ROOT/initramfs" && find . -print0 | cpio --null -o --format=newc ) \
+if [ -d "$stage_initramfs" ] && command -v cpio >/dev/null 2>&1; then
+    ( cd "$stage_initramfs" && find . -print0 | cpio --null -o --format=newc ) \
         > "$workdir/initrd.cpio" 2>/dev/null
     if [ -s "$workdir/initrd.cpio" ]; then
         initrd="$workdir/initrd.cpio"
@@ -557,7 +564,7 @@ last_milestone="$(grep -vE '^\s*(#|$)' "$MILESTONES" | tail -n 1 | sed 's/^ *//;
 deadline=$(( $(date +%s) + $FEED_TIMEOUT ))
 cut_short=1
 while kill -0 "$qemu_pid" 2>/dev/null && [ "$(date +%s)" -lt "$deadline" ]; do
-    if [ -s "$log" ] && grep -qF -e "$last_milestone" "$log" 2>/dev/null; then
+    if [ -s "$log" ] && grep -qaF -e "$last_milestone" "$log" 2>/dev/null; then
         cut_short=0
         break
     fi
@@ -691,7 +698,9 @@ sed 's/^/boot-gate: /' "$workdir/usbcheck.out"
 # mouse uses, and this is the only test that reaches that branch.
 kbdlog="$workdir/serial-kbd.log"
 KBD_MONITOR_PORT=$(( MONITOR_PORT + 1 ))
-{
+kbd_fifo="$workdir/kbd.fifo"
+mkfifo "$kbd_fifo"
+(
     kwait=0
     while [ "$kwait" -lt "$BOOT_TIMEOUT" ]; do
         if [ -s "$kbdlog" ] && grep -qaF '[Kernel] Entering main loop' "$kbdlog" 2>/dev/null; then
@@ -701,16 +710,6 @@ KBD_MONITOR_PORT=$(( MONITOR_PORT + 1 ))
         kwait=$(( kwait + 1 ))
     done
     sleep 1
-    # Press a key, then ask the kernel what the HID device reported. The key
-    # has to come first: a HID endpoint NAKs until something changes, so
-    # polling an idle keyboard correctly finds nothing.
-    #
-    # Repeated rather than sent once. A single keypress and a single poll have
-    # to coincide to within the driver's polling window, and they did not
-    # always: this test reported keycode 4 on one run, 5 on the next and
-    # nothing on a third, which is a gate asserting on a race rather than on
-    # the driver. Retrying removes the coincidence without weakening what is
-    # asserted — the report still has to arrive and still has to decode.
     tries=0
     while [ "$tries" -lt 12 ]; do
         (
@@ -725,24 +724,29 @@ KBD_MONITOR_PORT=$(( MONITOR_PORT + 1 ))
         tries=$(( tries + 1 ))
     done
     sleep 3
-} | "$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
+) > "$kbd_fifo" &
+kbd_feeder_pid=$!
+
+"$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
     -drive file="$disk",format=raw,if=ide,index=0 \
     -serial stdio \
     -device qemu-xhci,id=xhci \
     -device usb-kbd,bus=xhci.0 \
     -monitor "telnet:127.0.0.1:$KBD_MONITOR_PORT,server,nowait" \
-    -display none -vga std -no-reboot -m 256M > "$kbdlog" 2>&1 &
+    -display none -vga std -no-reboot -m 256M < "$kbd_fifo" > "$kbdlog" 2>&1 &
 kbd_pid=$!
 
 kbd_deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
 while kill -0 "$kbd_pid" 2>/dev/null && [ "$(date +%s)" -lt "$kbd_deadline" ]; do
-    if [ -s "$kbdlog" ] && grep -qF '[HID] keyboard report:' "$kbdlog" 2>/dev/null; then
+    if [ -s "$kbdlog" ] && grep -qaF '[HID] keyboard report:' "$kbdlog" 2>/dev/null; then
         break
     fi
     sleep 1
 done
-kill "$kbd_pid" 2>/dev/null
-wait "$kbd_pid" 2>/dev/null
+kill "$kbd_pid" "$kbd_feeder_pid" 2>/dev/null || true
+wait "$kbd_pid" "$kbd_feeder_pid" 2>/dev/null || true
+kbd_pid=""
+kbd_feeder_pid=""
 
 kbd_report="$(grep -aF '[HID] keyboard report:' "$kbdlog" 2>/dev/null | head -1)"
 if [ -z "$kbd_report" ]; then
@@ -781,6 +785,8 @@ echo "boot-gate: usb keyboard reported keycode $kbd_key"
 # the whole path — interrupt, decode, buffer, console, command.
 ps2log="$workdir/ps2.log"
 PS2_MONITOR_PORT=$(( MONITOR_PORT + 3 ))
+ps2_fifo="$workdir/ps2.fifo"
+mkfifo "$ps2_fifo"
 (
     kwait=0
     while [ "$kwait" -lt "$BOOT_TIMEOUT" ]; do
@@ -797,11 +803,14 @@ PS2_MONITOR_PORT=$(( MONITOR_PORT + 3 ))
         sleep 1
     done
     sleep 3
-) | "$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
+) > "$ps2_fifo" &
+ps2_feeder_pid=$!
+
+"$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
     -drive file="$disk",format=raw,if=ide,index=0 \
     -serial stdio \
     -monitor "telnet:127.0.0.1:$PS2_MONITOR_PORT,server,nowait" \
-    -display none -vga std -no-reboot -m 256M > "$ps2log" 2>&1 &
+    -display none -vga std -no-reboot -m 256M < "$ps2_fifo" > "$ps2log" 2>&1 &
 ps2_pid=$!
 
 ps2_deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
@@ -811,8 +820,10 @@ while kill -0 "$ps2_pid" 2>/dev/null && [ "$(date +%s)" -lt "$ps2_deadline" ]; d
     fi
     sleep 1
 done
-kill "$ps2_pid" 2>/dev/null
-wait "$ps2_pid" 2>/dev/null
+kill "$ps2_pid" "$ps2_feeder_pid" 2>/dev/null || true
+wait "$ps2_pid" "$ps2_feeder_pid" 2>/dev/null || true
+ps2_pid=""
+ps2_feeder_pid=""
 
 if ! grep -qaF 'home-os home-os x86_64' "$ps2log" 2>/dev/null; then
     echo "" >&2
@@ -835,7 +846,9 @@ echo "boot-gate: ps2 keyboard typed a command and the shell ran it"
 # suspended is the part the guest cannot fake.
 s3log="$workdir/serial-s3.log"
 S3_MONITOR_PORT=$(( MONITOR_PORT + 2 ))
-{
+s3_fifo="$workdir/s3.fifo"
+mkfifo "$s3_fifo"
+(
     swait=0
     while [ "$swait" -lt "$BOOT_TIMEOUT" ]; do
         if [ -s "$s3log" ] && grep -qaF '[Kernel] Entering main loop' "$s3log" 2>/dev/null; then
@@ -847,18 +860,21 @@ S3_MONITOR_PORT=$(( MONITOR_PORT + 2 ))
     sleep 1
     printf 'suspend\n'
     sleep "$BOOT_TIMEOUT"
-} | "$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
+) > "$s3_fifo" &
+s3_feeder_pid=$!
+
+"$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
     -drive file="$disk",format=raw,if=ide,index=0 \
     -serial stdio \
     -monitor "telnet:127.0.0.1:$S3_MONITOR_PORT,server,nowait" \
-    -display none -vga std -no-reboot -m 256M > "$s3log" 2>&1 &
+    -display none -vga std -no-reboot -m 256M < "$s3_fifo" > "$s3log" 2>&1 &
 s3_pid=$!
 
 # Wait for the guest to say it is going down, then for QEMU to agree it has.
 s3_suspended=0
 s3_deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
 while kill -0 "$s3_pid" 2>/dev/null && [ "$(date +%s)" -lt "$s3_deadline" ]; do
-    if [ -s "$s3log" ] && grep -qF '[S3] suspending' "$s3log" 2>/dev/null; then
+    if [ -s "$s3log" ] && grep -qaF '[S3] suspending' "$s3log" 2>/dev/null; then
         # `read -t` rather than a timeout(1) that macOS does not ship.
         # The monitor answers "VM status: ..." and then waits for more input,
         # so the read has to stop on that line rather than on end of stream.
@@ -887,14 +903,16 @@ if [ "$s3_suspended" = 1 ]; then
     )
     wake_deadline=$(( $(date +%s) + 30 ))
     while kill -0 "$s3_pid" 2>/dev/null && [ "$(date +%s)" -lt "$wake_deadline" ]; do
-        if grep -qF '[S3] resumed from suspend-to-RAM' "$s3log" 2>/dev/null; then
+        if grep -qaF '[S3] resumed from suspend-to-RAM' "$s3log" 2>/dev/null; then
             break
         fi
         sleep 1
     done
 fi
-kill "$s3_pid" 2>/dev/null
-wait "$s3_pid" 2>/dev/null
+kill "$s3_pid" "$s3_feeder_pid" 2>/dev/null || true
+wait "$s3_pid" "$s3_feeder_pid" 2>/dev/null || true
+s3_pid=""
+s3_feeder_pid=""
 
 if [ "$s3_suspended" != 1 ]; then
     echo "" >&2
@@ -903,7 +921,7 @@ if [ "$s3_suspended" != 1 ]; then
     tail -15 "$s3log" >&2
     exit 1
 fi
-if ! grep -qF '[S3] resumed from suspend-to-RAM' "$s3log" 2>/dev/null; then
+if ! grep -qaF '[S3] resumed from suspend-to-RAM' "$s3log" 2>/dev/null; then
     echo "" >&2
     echo "RATCHET BROKEN: the machine suspended but did not resume." >&2
     echo "Last 15 lines of that run's serial output:" >&2

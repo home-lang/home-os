@@ -60,10 +60,7 @@ fi
 [ -n "$files" ] || { echo "error: no files to check" >&2; exit 2; }
 
 cd "$REPO_ROOT"
-CHECK_FLAGS=()
-if "$HOME_COMPILER" check --kernel kernel/src/os/cpu.home >/dev/null 2>&1; then
-    CHECK_FLAGS=(--kernel)
-fi
+CHECK_FLAGS=(--kernel)
 total=0
 clean=0
 detail=""
@@ -75,28 +72,31 @@ while IFS= read -r rel; do
         detail="${detail}MISSING $rel"$'\n'
         continue
     fi
-    # Count diagnostics, not the exit status: `home check` exits 0 either way.
-    #
-    # Match the checker's diagnostic form exactly: "error:" optionally wrapped
-    # in colour codes. The compiler's debug allocator also writes lines
-    # beginning "error(DebugAllocator):", and a looser pattern counts those —
-    # which is how an earlier version of this script reported every file as
-    # having hundreds of type errors.
-    n="$("$HOME_COMPILER" check "${CHECK_FLAGS[@]}" "$rel" 2>&1 \
-        | grep -cE $'^(\x1b\\[[0-9;]*m)?error(\x1b\\[[0-9;]*m)?:' || true)"
-    if [ "${n:-0}" -eq 0 ]; then
+    # Run the checker, capturing both output and exit status. Strip ANSI color
+    # codes and match both `error:` and `path:line:col: error:` diagnostics while
+    # ignoring `error(DebugAllocator):`. Also fail closed on non-zero exit/crash.
+    rc=0
+    out="$("$HOME_COMPILER" check "${CHECK_FLAGS[@]}" "$rel" 2>&1)" || rc=$?
+    n="$(printf '%s\n' "$out" \
+        | sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' \
+        | grep -cE '^error:|^[^[:space:]].*:[0-9]+:[0-9]+: error:' || true)"
+    if [ "${n:-0}" -eq 0 ] && [ "$rc" -eq 0 ]; then
         clean=$((clean + 1))
         [ "$LIST" = 1 ] && echo "CLEAN $rel"
     else
-        detail="${detail}${n} $rel"$'\n'
-        [ "$LIST" = 1 ] && echo "ERRORS $n $rel"
+        err_count="${n:-0}"
+        if [ "$err_count" -eq 0 ]; then
+            err_count=1
+        fi
+        detail="${detail}${err_count} $rel (rc=$rc)"$'\n'
+        [ "$LIST" = 1 ] && echo "ERRORS $err_count $rel (rc=$rc)"
     fi
 done <<< "$files"
 
 echo "typecheck: $clean/$total files have zero type errors"
 
 if [ -z "$FLOOR" ] && [ -f "$FLOOR_FILE" ] && [ "$ALL" = 0 ]; then
-    FLOOR="$(grep -vE '^\s*#' "$FLOOR_FILE" | tr -dc '0-9')"
+    FLOOR="$(awk '{ sub(/#.*/, ""); gsub(/[^0-9]/, ""); if ($0 != "") { print; exit } }' "$FLOOR_FILE")"
 fi
 
 if [ -n "$FLOOR" ]; then

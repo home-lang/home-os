@@ -80,10 +80,10 @@ fi
 if [ -n "$ZIG" ] && command -v "$ZIG" >/dev/null 2>&1; then
     ASSEMBLER="$ZIG"
     ASSEMBLER_ARGS="cc -c -x assembler -target ${ARCH}-freestanding"
-elif [ "$ARCH" = "x86_64" ] && command -v cc >/dev/null 2>&1; then
+elif [ "$ARCH" = "x86_64" ] && [ "$(uname -m)" = "x86_64" ] && command -v cc >/dev/null 2>&1; then
     ASSEMBLER="cc"
     ASSEMBLER_ARGS="-c -x assembler"
-elif [ "$ARCH" = "x86_64" ] && command -v as >/dev/null 2>&1; then
+elif [ "$ARCH" = "x86_64" ] && [ "$(uname -m)" = "x86_64" ] && command -v as >/dev/null 2>&1; then
     ASSEMBLER="as"
     ASSEMBLER_ARGS=""
 else
@@ -157,7 +157,7 @@ done <<< "$files"
 echo "mvk-compiles ($ARCH): $ok/$total Appendix A files reach codegen"
 
 if [ -z "$FLOOR" ] && [ -f "$FLOOR_FILE" ]; then
-    FLOOR="$(grep -vE '^\s*#' "$FLOOR_FILE" | tr -dc '0-9')"
+    FLOOR="$(awk '{ sub(/#.*/, ""); gsub(/[^0-9]/, ""); if ($0 != "") { print; exit } }' "$FLOOR_FILE")"
 fi
 
 if [ -n "$FLOOR" ]; then

@@ -96,9 +96,19 @@ fi
 [ -f "$LINKER" ]     || fail "linker script $LINKER not found"
 [ -f "$MILESTONES" ] || fail "milestone list $MILESTONES not found"
 
-BUILD="$REPO_ROOT/build/aarch64-virt"
-mkdir -p "$BUILD"
-[ "$KEEP" = 1 ] || trap 'rm -rf "$BUILD"' EXIT
+BUILD="$(mktemp -d "${TMPDIR:-/tmp}/homeos-aarch64-virt.XXXXXX")"
+ACTIVE_QPID=""
+cleanup_aarch64_boot() {
+    if [ -n "${ACTIVE_QPID:-}" ] && kill -0 "$ACTIVE_QPID" 2>/dev/null; then
+        kill "$ACTIVE_QPID" 2>/dev/null || true
+        sleep 0.1
+        kill -9 "$ACTIVE_QPID" 2>/dev/null || true
+    fi
+    if [ "${KEEP:-0}" != 1 ] && [ -n "${BUILD:-}" ]; then
+        rm -rf "$BUILD"
+    fi
+}
+trap cleanup_aarch64_boot EXIT INT TERM
 
 # --- collect the module set ---------------------------------------------------
 # An imported module's declarations are registered in the importing file, but
@@ -133,7 +143,7 @@ echo "==> module set:"
 echo "$MODULES" | sed "s|^$REPO_ROOT/|    |"
 
 # --- build --------------------------------------------------------------------
-OBJECTS=""
+OBJECTS=()
 while IFS= read -r module; do
     [ -z "$module" ] && continue
     name="$(echo "${module#$REPO_ROOT/}" | sed 's|/|_|g; s|\.home$||')"
@@ -153,7 +163,7 @@ while IFS= read -r module; do
     fi
     "$ZIG" cc -c -x assembler -target aarch64-freestanding "$BUILD/$name.s" \
         -o "$BUILD/$name.o" || fail "assembler rejected the code generated from $module"
-    OBJECTS="$OBJECTS $BUILD/$name.o"
+    OBJECTS+=("$BUILD/$name.o")
 done <<< "$MODULES"
 
 echo "==> assembling boot code and linking"
@@ -162,21 +172,8 @@ echo "==> assembling boot code and linking"
 # boot.o first: the linker script keeps .text.boot at the start of the image,
 # and an ELF loader honours the entry symbol but a raw binary is jumped to at
 # its first byte.
-"$ZIG" ld.lld -T "$LINKER" -o "$BUILD/kernel.elf" "$BUILD/boot.o" $OBJECTS \
+"$ZIG" ld.lld -T "$LINKER" -o "$BUILD/kernel.elf" "$BUILD/boot.o" "${OBJECTS[@]}" \
     || fail "link failed"
-
-ACTIVE_QPID=""
-cleanup_aarch64_boot() {
-    if [ -n "${ACTIVE_QPID:-}" ] && kill -0 "$ACTIVE_QPID" 2>/dev/null; then
-        kill "$ACTIVE_QPID" 2>/dev/null || true
-        sleep 0.1
-        kill -9 "$ACTIVE_QPID" 2>/dev/null || true
-    fi
-    if [ "${KEEP:-0}" != 1 ] && [ -n "${BUILD:-}" ]; then
-        rm -rf "$BUILD"
-    fi
-}
-trap cleanup_aarch64_boot EXIT INT TERM
 
 # --- boot --------------------------------------------------------------------
 boot() {
@@ -192,7 +189,7 @@ boot() {
     deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
     last_needed="$(grep -vE '^\s*(#|$)' "$MILESTONES" | tail -1)"
     while [ "$(date +%s)" -lt "$deadline" ]; do
-        if [ -n "$last_needed" ] && grep -qF "$last_needed" "$LOG" 2>/dev/null; then
+        if [ -n "$last_needed" ] && grep -qaF -e "$last_needed" "$LOG" 2>/dev/null; then
             break
         fi
         kill -0 "$QPID" 2>/dev/null || break
@@ -205,25 +202,26 @@ boot() {
     ACTIVE_QPID=""
 
     # --- assert ------------------------------------------------------------------
-    # Order matters: a milestone appearing before the one that must precede it means
-    # initialisation ran out of sequence, which is a defect even though every line
-    # is present.
+    # Order matters: search strictly after the previous milestone's line number so
+    # repeated lines cannot trigger false out-of-order errors or match earlier text.
     rc=0
     pos=0
     missing=0
     while IFS= read -r line; do
         case "$line" in ''|\#*) continue ;; esac
-        found="$(grep -nF "$line" "$LOG" 2>/dev/null | head -1 | cut -d: -f1)"
-        if [ -z "$found" ]; then
-            echo "MISSING  $line" >&2
-            missing=$((missing + 1))
-            rc=1
-        elif [ "$found" -lt "$pos" ]; then
-            echo "OUT OF ORDER  $line (line $found, after $pos)" >&2
-            rc=1
-        else
-            pos="$found"
+        rel_found="$(tail -n +"$((pos + 1))" "$LOG" 2>/dev/null | grep -anF -m1 -e "$line" | cut -d: -f1)"
+        if [ -n "$rel_found" ]; then
+            pos=$((pos + rel_found))
             echo "ok  $line"
+        else
+            earlier="$(grep -anF -m1 -e "$line" "$LOG" 2>/dev/null | cut -d: -f1)"
+            if [ -n "$earlier" ]; then
+                echo "OUT OF ORDER  $line (line $earlier, expected after $pos)" >&2
+            else
+                echo "MISSING  $line" >&2
+                missing=$((missing + 1))
+            fi
+            rc=1
         fi
     done < "$MILESTONES"
 

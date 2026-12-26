@@ -3,7 +3,7 @@
 # Auto-generates syscall and driver reference documentation from .home sources
 # Usage: ./scripts/generate-docs.sh [--syscalls] [--drivers] [--all]
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -68,11 +68,11 @@ home-os provides a POSIX-compatible system call interface. System calls are the 
 |--------|------|-------------|
 HEADER
 
-    # Extract syscall definitions
-    grep -E "^(export )?const SYS_[A-Z_]+:" "$SYSCALL_FILE" 2>/dev/null | \
+    # Extract syscall definitions (include digits for SYS_WAIT4, SYS_PREAD64, etc.)
+    grep -E "^(export )?const SYS_[A-Z0-9_]+:" "$SYSCALL_FILE" 2>/dev/null | \
     while read -r line; do
         # Parse: const SYS_NAME: u32 = NUMBER
-        name=$(echo "$line" | grep -oE "SYS_[A-Z_]+" | head -1)
+        name=$(echo "$line" | grep -oE "SYS_[A-Z0-9_]+" | head -1)
         number=$(echo "$line" | grep -oE "= [0-9]+" | grep -oE "[0-9]+")
 
         if [ -n "$name" ] && [ -n "$number" ]; then
@@ -259,7 +259,7 @@ DETAILS
         echo "**Exported Functions:**" >> "$OUTPUT_FILE"
         echo "" >> "$OUTPUT_FILE"
         echo '```' >> "$OUTPUT_FILE"
-        grep -E "^export fn [a-z_]+\(" "$driver_file" 2>/dev/null | \
+        grep -E "^export fn [a-z0-9_]+\(" "$driver_file" 2>/dev/null | \
             sed 's/export fn //' | \
             sed 's/ {$//' | \
             head -20 >> "$OUTPUT_FILE" || echo "// No exported functions found" >> "$OUTPUT_FILE"
@@ -267,7 +267,7 @@ DETAILS
         echo "" >> "$OUTPUT_FILE"
 
         # Extract constants
-        local const_count=$(grep -cE "^(export )?const [A-Z_]+:" "$driver_file" 2>/dev/null | tr -d '\n' || echo "0")
+        local const_count=$(grep -cE "^(export )?const [A-Z0-9_]+:" "$driver_file" 2>/dev/null | tr -d '\n' || echo "0")
         const_count=${const_count:-0}
         if [ "$const_count" -gt 0 ] 2>/dev/null; then
             echo "**Constants:** $const_count defined" >> "$OUTPUT_FILE"
@@ -338,6 +338,10 @@ HEADER
     # Statistics
     local total_modules=$(find "$KERNEL_SRC" -name "*.home" -type f 2>/dev/null | wc -l | tr -d ' ')
     local total_lines=$(find "$KERNEL_SRC" -name "*.home" -type f -exec cat {} \; 2>/dev/null | wc -l | tr -d ' ')
+    local avg_lines=0
+    if [ "${total_modules:-0}" -gt 0 ]; then
+        avg_lines=$((total_lines / total_modules))
+    fi
 
     cat >> "$OUTPUT_FILE" << STATS
 
@@ -345,7 +349,7 @@ HEADER
 
 - **Total Modules:** $total_modules
 - **Total Lines of Code:** $total_lines
-- **Average Lines per Module:** $((total_lines / total_modules))
+- **Average Lines per Module:** $avg_lines
 
 ## Build Information
 
@@ -398,7 +402,7 @@ HEADER
             echo "**Functions:**" >> "$OUTPUT_FILE"
             echo "" >> "$OUTPUT_FILE"
             echo '```c' >> "$OUTPUT_FILE"
-            grep -E "^export fn [a-z_]+\(" "$module_file" 2>/dev/null | \
+            grep -E "^export fn [a-z0-9_]+\(" "$module_file" 2>/dev/null | \
                 sed 's/export fn //' | \
                 sed 's/ {$/;/' | \
                 head -30 >> "$OUTPUT_FILE" || echo "// No exported functions" >> "$OUTPUT_FILE"

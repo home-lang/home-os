@@ -2,14 +2,24 @@
 # QEMU Boot Test Script for home-os
 # Tests that the kernel boots successfully in QEMU
 
-set -e
+set -euo pipefail
 
 # Default values
 MACHINE="raspi3b"
 KERNEL=""
 TIMEOUT=60
+QEMU_PID=""
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-boot.XXXXXX")"
-trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+cleanup() {
+  if [ -n "${QEMU_PID:-}" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    kill "$QEMU_PID" 2>/dev/null || true
+    sleep 0.1
+    kill -9 "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+  fi
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT INT TERM
 SERIAL_LOG="$WORK_DIR/home-os-boot.log"
 
 # Parse arguments
@@ -101,10 +111,10 @@ expect {
     send_user "\n✓ Init process started\n"
     exp_continue
   }
-  "hsh$" {
+  "home-os> " {
     send_user "\n✓ Shell prompt reached\n"
     send "help\r"
-    expect "hsh$"
+    expect "home-os> "
     send "exit\r"
     expect eof
     exit 0
@@ -143,41 +153,56 @@ if command -v expect &> /dev/null; then
     exit 1
   fi
 else
-  # Fallback to timeout-based testing
-  echo "Warning: 'expect' not found, using simple timeout test"
+  # Fallback to direct QEMU process with portable timeout poll loop (works on macOS + Linux)
+  echo "Warning: 'expect' not found, using direct QEMU poll loop (timeout=${TIMEOUT}s)"
 
-  timeout "$TIMEOUT" qemu-system-aarch64 \
+  qemu-system-aarch64 \
     -M "$QEMU_MACHINE" \
     -m 1G \
     -kernel "$KERNEL" \
     -nographic \
-    -serial file:"$SERIAL_LOG" &
+    -serial file:"$SERIAL_LOG" >/dev/null 2>&1 &
 
   QEMU_PID=$!
 
-  # Wait for boot
-  sleep 5
+  deadline=$(( $(date +%s) + TIMEOUT ))
+  booted=0
+  panicked=0
+  while [ "$(date +%s)" -lt "$deadline" ]; do
+    if [ -f "$SERIAL_LOG" ]; then
+      if grep -qa "Kernel panic" "$SERIAL_LOG" 2>/dev/null; then
+        panicked=1
+        break
+      fi
+      if grep -qa "home-os kernel initialized" "$SERIAL_LOG" 2>/dev/null; then
+        booted=1
+        break
+      fi
+    fi
+    if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.25
+  done
 
-  # Check if QEMU is still running
-  if ! kill -0 $QEMU_PID 2>/dev/null; then
-    echo "✗ QEMU exited prematurely"
+  # Reap QEMU directly (no orphaned child behind timeout wrapper)
+  if kill -0 "$QEMU_PID" 2>/dev/null; then
+    kill "$QEMU_PID" 2>/dev/null || true
+    sleep 0.1
+    kill -9 "$QEMU_PID" 2>/dev/null || true
+  fi
+  wait "$QEMU_PID" 2>/dev/null || true
+  QEMU_PID=""
+
+  if [ "$panicked" -eq 1 ] || grep -qa "Kernel panic" "$SERIAL_LOG" 2>/dev/null; then
+    echo "✗ Kernel panic detected"
     exit 1
   fi
 
-  # Kill QEMU
-  kill $QEMU_PID 2>/dev/null || true
-  wait $QEMU_PID 2>/dev/null || true
-
-  # Check log for success markers
-  if grep -q "home-os kernel initialized" "$SERIAL_LOG"; then
+  if [ "$booted" -eq 1 ] || grep -qa "home-os kernel initialized" "$SERIAL_LOG" 2>/dev/null; then
     echo "✓ Kernel initialized"
   else
-    echo "✗ Kernel initialization not found in log"
-    exit 1
-  fi
-
-  if grep -q "Kernel panic" "$SERIAL_LOG"; then
-    echo "✗ Kernel panic detected"
+    echo "✗ Kernel initialization not found in log within ${TIMEOUT}s"
     exit 1
   fi
 

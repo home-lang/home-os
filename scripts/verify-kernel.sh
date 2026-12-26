@@ -70,7 +70,7 @@ done <<< "$files"
 echo "verify-kernel: $verified/$total $SCOPE_LABEL files statically VERIFIED (RFC 0002)"
 
 if [ "$ALL" = 0 ] && [ -z "$FLOOR" ] && [ -f "$FLOOR_FILE" ]; then
-    FLOOR="$(grep -vE '^\s*#' "$FLOOR_FILE" | tr -dc '0-9')"
+    FLOOR="$(awk '{ sub(/#.*/, ""); gsub(/[^0-9]/, ""); if ($0 != "") { print; exit } }' "$FLOOR_FILE")"
 fi
 
 if [ -n "$FLOOR" ]; then

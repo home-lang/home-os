@@ -2,10 +2,22 @@
 # HomeOS - Comprehensive Testing Framework
 # Tests all 210+ kernel modules
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+# Auto-discover Home compiler if HOME_COMPILER is not already set
+HOME_COMPILER="${HOME_COMPILER:-}"
+if [ -z "$HOME_COMPILER" ]; then
+    for root in "${HOME_REPO:-}" "$PROJECT_ROOT/../home" "$PROJECT_ROOT/../lang"; do
+        [ -z "$root" ] && continue
+        if [ -x "$root/zig-out/bin/home" ]; then HOME_COMPILER="$root/zig-out/bin/home"; break; fi
+    done
+fi
+
+TMP_TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/homeos-test-all.XXXXXX")"
+trap 'rm -rf "$TMP_TEST_DIR"' EXIT INT TERM
 
 # Colors
 RED='\033[0;31m'
@@ -54,9 +66,10 @@ test_module() {
         return
     fi
 
-    local out
-    out="$(mktemp)"
+    local out="$TMP_TEST_DIR/out.s"
+    rm -f "$out"
     if "$HOME_COMPILER" build "$src" --kernel -o "$out" >/dev/null 2>&1 &&
+       [ -s "$out" ] &&
        ! grep -qE '# (ERROR|unsupported)' "$out"; then
         echo -e "${GREEN}PASS${NC}"
         TESTS_PASSED=$((TESTS_PASSED + 1))
@@ -67,7 +80,7 @@ test_module() {
         # Unanchored, matching scripts/mvk-compiles.sh. The backend indents
         # some markers, and an anchored pattern reads those as a clean
         # compile — which is the same shape of hole this function replaced.
-        grep -m3 -E '# (ERROR|unsupported)' "$out" 2>/dev/null | sed 's/^/      /'
+        grep -m3 -E '# (ERROR|unsupported)' "$out" 2>/dev/null | sed 's/^/      /' || true
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
     rm -f "$out"
@@ -160,7 +173,7 @@ echo ""
 echo -e "${YELLOW}=== Test Suite 6: Hardware Drivers ===${NC}"
 
 # Storage
-echo "  ${BLUE}Storage Drivers:${NC}"
+echo -e "  ${BLUE}Storage Drivers:${NC}"
 test_module "drivers/ata" "ATA disk detection"
 test_module "drivers/ahci" "AHCI initialization"
 test_module "drivers/nvme" "NVMe commands"
@@ -168,45 +181,45 @@ test_module "drivers/raid" "RAID rebuild"
 test_module "drivers/cdrom" "CD-ROM reading"
 
 # Input
-echo "  ${BLUE}Input Drivers:${NC}"
+echo -e "  ${BLUE}Input Drivers:${NC}"
 test_module "drivers/keyboard" "Keyboard input"
 test_module "drivers/mouse" "Mouse movement"
 test_module "drivers/touchpad" "Touchpad gestures"
 test_module "drivers/gamepad" "Gamepad buttons"
 
 # Network
-echo "  ${BLUE}Network Drivers:${NC}"
+echo -e "  ${BLUE}Network Drivers:${NC}"
 test_module "drivers/e1000" "E1000 packet TX/RX"
 test_module "drivers/wifi" "WiFi scanning"
 test_module "drivers/bluetooth" "Bluetooth pairing"
 
 # USB
-echo "  ${BLUE}USB Drivers:${NC}"
+echo -e "  ${BLUE}USB Drivers:${NC}"
 test_module "drivers/usb" "USB enumeration"
 test_module "drivers/xhci" "XHCI transfers"
 
 # Video
-echo "  ${BLUE}Video Drivers:${NC}"
+echo -e "  ${BLUE}Video Drivers:${NC}"
 test_module "drivers/vga_graphics" "VGA text mode"
 test_module "drivers/framebuffer" "Framebuffer drawing"
 test_module "drivers/gpu" "GPU acceleration"
 
 # System
-echo "  ${BLUE}System Drivers:${NC}"
+echo -e "  ${BLUE}System Drivers:${NC}"
 test_module "drivers/pci" "PCI device scan"
 test_module "drivers/acpi" "ACPI table parsing"
 test_module "drivers/rtc" "RTC read/write"
 test_module "drivers/timer" "Timer interrupts"
 
 # Peripherals
-echo "  ${BLUE}Peripheral Drivers:${NC}"
+echo -e "  ${BLUE}Peripheral Drivers:${NC}"
 test_module "drivers/gpio" "GPIO pin control"
 test_module "drivers/i2c" "I2C communication"
 test_module "drivers/spi" "SPI transfers"
 test_module "drivers/audio" "Audio playback"
 
 # Power/Security
-echo "  ${BLUE}Power & Security:${NC}"
+echo -e "  ${BLUE}Power & Security:${NC}"
 test_module "drivers/battery" "Battery status"
 test_module "drivers/tpm" "TPM operations"
 test_module "drivers/fingerprint" "Fingerprint scan"

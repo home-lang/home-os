@@ -20,9 +20,39 @@ Usage: scripts/generate_status.py [--no-boot] [--check]
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+
+
+def run_bounded(cmd, *, timeout, cwd=None, env=None, text=True):
+    """Run cmd in its own process group and ALWAYS reap the full process group on exit/timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=cwd,
+        env=env,
+        text=text,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return SimpleNamespace(returncode=proc.returncode, stdout=stdout, stderr=stderr)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = proc.communicate()
+        return SimpleNamespace(returncode=124, stdout=stdout, stderr=stderr)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLAN = os.path.join(REPO, "docs", "MASTER_PLAN.md")
@@ -46,8 +76,7 @@ def compiler_revision(path):
     """Best-effort: the git revision of the compiler checkout we are using."""
     repo = os.path.dirname(os.path.dirname(os.path.dirname(path)))
     try:
-        r = subprocess.run(["git", "-C", repo, "rev-parse", "--short", "HEAD"],
-                           capture_output=True, text=True, timeout=10)
+        r = run_bounded(["git", "-C", repo, "rev-parse", "--short", "HEAD"], timeout=10)
         if r.returncode == 0:
             return r.stdout.strip()
     except Exception:
@@ -68,7 +97,7 @@ def parse_rate(home):
     files = home_files("kernel")
     failing = []
     for f in files:
-        r = subprocess.run([home, "ast", f], capture_output=True)
+        r = run_bounded([home, "ast", f], timeout=30, text=False)
         if r.returncode != 0:
             failing.append(os.path.relpath(f, REPO))
     return len(files), len(files) - len(failing), failing
@@ -141,7 +170,7 @@ def run_codegen_ratchet(home, arch="x86_64"):
     cmd = [os.path.join(REPO, "scripts", "mvk-compiles.sh")]
     if arch != "x86_64":
         cmd.append("--arch=" + arch)
-    r = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=REPO)
+    r = run_bounded(cmd, timeout=600, env=env, cwd=REPO)
     m = re.search(r"mvk-compiles \((\S+)\): (\d+)/(\d+)", r.stdout or "")
     if not m or m.group(1) != arch:
         return None
@@ -156,8 +185,8 @@ def run_boot_gate_aarch64(home):
     and the boot handoff work, and says nothing about the Pi's peripherals.
     """
     env = dict(os.environ, HOME_COMPILER=home)
-    r = subprocess.run([os.path.join(REPO, "scripts", "boot-gate-aarch64.sh")],
-                       capture_output=True, text=True, env=env, cwd=REPO)
+    r = run_bounded([os.path.join(REPO, "scripts", "boot-gate-aarch64.sh")],
+                    timeout=300, env=env, cwd=REPO)
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode == 0:
         for line in out.splitlines():
@@ -322,8 +351,8 @@ def phase_gate_status(gate, full_state, boot_out, den):
 
 def run_stub_gate():
     """Run the stub-register gate. Returns (state, detail)."""
-    r = subprocess.run([os.path.join(REPO, "scripts", "stub-check.sh")],
-                       capture_output=True, text=True, cwd=REPO)
+    r = run_bounded([os.path.join(REPO, "scripts", "stub-check.sh")],
+                    timeout=60, cwd=REPO)
     line = (r.stdout or r.stderr).strip().splitlines()[-1:] or [""]
     return ("PASS" if r.returncode == 0 else "FAIL"), line[0]
 
@@ -348,8 +377,8 @@ def run_full_boot_gate(home, keep_kernel=None):
     env = dict(os.environ, HOME_COMPILER=home)
     if keep_kernel:
         env["BUILD_OUT"] = keep_kernel
-    r = subprocess.run([os.path.join(REPO, "scripts", "boot-gate.sh")],
-                       capture_output=True, text=True, env=env, cwd=REPO)
+    r = run_bounded([os.path.join(REPO, "scripts", "boot-gate.sh")],
+                    timeout=900, env=env, cwd=REPO)
     out = (r.stdout or "") + (r.stderr or "")
     m = re.search(r"boot-gate: (\d+)/(\d+) milestones reached", out)
     if "qemu-system-x86_64 not found" in out or "home compiler not found" in out:
@@ -384,28 +413,31 @@ def run_den_conform(kernel_bin=None):
     env = dict(os.environ)
     if kernel_bin and os.path.exists(kernel_bin):
         env["KERNEL_BIN"] = kernel_bin
-    r = subprocess.run([os.path.join(REPO, "scripts", "den-conform.sh")],
-                       capture_output=True, text=True, cwd=REPO, env=env)
+    r = run_bounded([os.path.join(REPO, "scripts", "den-conform.sh")],
+                    timeout=900, cwd=REPO, env=env)
     out = (r.stdout or "") + (r.stderr or "")
     m = re.search(r"den-conform: (\d+) lines identical to the reference shell"
                   r" \((\d+) script", out)
     if r.returncode == 0 and m:
         return "PASS", f"{m.group(1)} lines identical to the reference den, {m.group(2)} script(s)"
-    if "kernel build failed" in out:
-        return "UNVERIFIED", "the kernel would not build in this run"
+    if r.returncode == 2 or "kernel build failed" in out or "not found" in out:
+        tail = out.strip().splitlines()[-1:] or ["den-conform setup/environment error"]
+        return "UNVERIFIED", f"setup/environment error: {tail[0]}"
+    if r.returncode == 124:
+        return "FAIL", "den-conform timed out"
     return "FAIL", "home-os's shell diverged from the reference den"
 
 
 def run_boot_gate(home):
     """Build the MVK and boot it. Returns (state, detail)."""
     env = dict(os.environ, HOME_COMPILER=home)
-    build = subprocess.run([os.path.join(REPO, "scripts", "build.sh"), "mvk"],
-                           capture_output=True, text=True, env=env, cwd=REPO)
+    build = run_bounded([os.path.join(REPO, "scripts", "build.sh"), "mvk"],
+                        timeout=600, env=env, cwd=REPO)
     if build.returncode != 0:
         tail = (build.stderr or build.stdout).strip().splitlines()[-1:] or [""]
         return "FAIL", f"MVK build failed: {tail[0]}"
-    boot = subprocess.run([os.path.join(REPO, "scripts", "boot-test.sh")],
-                          capture_output=True, text=True, env=env, cwd=REPO)
+    boot = run_bounded([os.path.join(REPO, "scripts", "boot-test.sh")],
+                       timeout=300, env=env, cwd=REPO)
     if boot.returncode == 0:
         # Quote what the serial console actually said, not what we asked for:
         # only lines after the serial-output banner count.
@@ -670,8 +702,12 @@ def main():
     if check_structure:
         current = open(OUT).read() if os.path.exists(OUT) else ""
         def extract_section(doc, heading):
-            m = re.search(rf"(^## {re.escape(heading)}\n.*?)(?=^## |\Z)", doc, re.M | re.S)
+            m = re.search(rf"(^## {re.escape(heading)}[^\n]*\n.*?)(?=^## |\Z)", doc, re.M | re.S)
             return m.group(1).strip() if m else ""
+        def extract_inventory_areas(section):
+            return re.findall(r"^\| `([^`]+)` \| (\d+) \|", section, re.M)
+        def extract_phase_gate_rows(section):
+            return re.findall(r"^\| ([0-9.]+) \| `([^`]+)` \|", section, re.M)
         errors = []
         if failing:
             errors.append(f"{len(failing)} kernel file(s) failed to parse")
@@ -683,6 +719,14 @@ def main():
         new_stub = extract_section(text, "Stub-Burndown Register")
         if cur_stub != new_stub:
             errors.append("Stub-Burndown Register in IMPLEMENTATION_STATUS.md is stale")
+        cur_inv = extract_inventory_areas(extract_section(current, "Source inventory"))
+        new_inv = extract_inventory_areas(extract_section(text, "Source inventory"))
+        if cur_inv != new_inv:
+            errors.append("Source inventory file counts in IMPLEMENTATION_STATUS.md are stale")
+        cur_gates = extract_phase_gate_rows(extract_section(current, "Phase gates"))
+        new_gates = extract_phase_gate_rows(extract_section(text, "Phase gates"))
+        if cur_gates != new_gates:
+            errors.append("Phase gates table structure in IMPLEMENTATION_STATUS.md is stale")
         if errors:
             for err in errors:
                 print(f"IMPLEMENTATION_STATUS.md check failed: {err}", file=sys.stderr)
