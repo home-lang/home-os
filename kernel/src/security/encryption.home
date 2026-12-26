@@ -33,6 +33,8 @@ struct EncryptedFile {
 }
 
 var encrypted_files: [EncryptedFile; 1000] = undefined
+var staged_wrap_keys: [[u8; 40]; 1000] = undefined
+var staged_wrap_mask: [u8; 1000] = undefined
 var encrypted_file_count: u32 = 0
 var encryption_initialized: u32 = 0
 var master_key: [u8; 32] = undefined   // HKDF-derived 256-bit KEK
@@ -225,45 +227,81 @@ export fn encryption_set_master_key(key: u64, size: u32): u32 {
   var new_kek: [u8; 32] = [0; 32]
   encryption_derive_kek(key, size, @intFromPtr(&new_kek[0]))
 
-  // Re-wrap all existing active file keys from the previous KEK (or raw) to new_kek
-  // so master-key rotation never corrupts already-encrypted files.
+  // Stage all re-wrapped file keys before committing so a single unwrap/wrap
+  // failure aborts cleanly without leaving files split across two master keys.
+  var limit: u32 = encrypted_file_count
+  if limit > encrypted_files.len { limit = encrypted_files.len }
   var f: u32 = 0
-  while f < encrypted_file_count and f < encrypted_files.len {
+  while f < limit {
+    staged_wrap_mask[f] = 0
+    f = f + 1
+  }
+
+  var stage_failed: u32 = 0
+  f = 0
+  while f < limit {
     let fi: u32 = f
-    if fi < encrypted_files.len {
-      if encrypted_files[fi].enabled == 1 {
-        var plain: [u8; 32] = [0; 32]
-        var unwrap_ok: u32 = 1
-        if encrypted_files[fi].key_wrapped == 1 and master_key_set == 1 {
+    if encrypted_files[fi].enabled == 1 {
+      var plain: [u8; 32] = [0; 32]
+      var unwrap_ok: u32 = 0
+      if encrypted_files[fi].key_wrapped == 1 {
+        if master_key_set == 1 {
           unwrap_ok = aes_key_unwrap_32(@intFromPtr(&master_key[0]), @intFromPtr(&encrypted_files[fi].key[0]), @intFromPtr(&plain[0]))
-        } else {
-          var k: u32 = 0
-          while k < 32 {
-            let ki: u32 = k
-            if ki < plain.len and ki < encrypted_files[fi].key.len {
-              plain[ki] = encrypted_files[fi].key[ki]
-            }
-            k = k + 1
-          }
         }
-        if unwrap_ok == 1 {
-          var wrapped: [u8; 40] = [0; 40]
-          if aes_key_wrap_32(@intFromPtr(&new_kek[0]), @intFromPtr(&plain[0]), @intFromPtr(&wrapped[0])) == 1 {
-            var k: u32 = 0
-            while k < 40 {
-              let ki: u32 = k
-              if ki < wrapped.len and ki < encrypted_files[fi].key.len {
-                encrypted_files[fi].key[ki] = wrapped[ki]
-              }
-              k = k + 1
-            }
-            encrypted_files[fi].key_wrapped = 1
-            encrypted_files[fi].key_version = master_key_version + 1
-          }
-          encryption_secure_zero(@intFromPtr(&wrapped[0]), 40)
+      } else {
+        var k: u32 = 0
+        while k < 32 {
+          plain[k] = encrypted_files[fi].key[k]
+          k = k + 1
         }
-        encryption_secure_zero(@intFromPtr(&plain[0]), 32)
+        unwrap_ok = 1
       }
+
+      if unwrap_ok == 0 {
+        encryption_secure_zero(@intFromPtr(&plain[0]), 32)
+        stage_failed = 1
+        break
+      }
+
+      if aes_key_wrap_32(@intFromPtr(&new_kek[0]), @intFromPtr(&plain[0]), @intFromPtr(&staged_wrap_keys[fi][0])) == 0 {
+        encryption_secure_zero(@intFromPtr(&plain[0]), 32)
+        stage_failed = 1
+        break
+      }
+      staged_wrap_mask[fi] = 1
+      encryption_secure_zero(@intFromPtr(&plain[0]), 32)
+    }
+    f = f + 1
+  }
+
+  if stage_failed != 0 {
+    f = 0
+    while f < limit {
+      if staged_wrap_mask[f] != 0 {
+        encryption_secure_zero(@intFromPtr(&staged_wrap_keys[f][0]), 40)
+        staged_wrap_mask[f] = 0
+      }
+      f = f + 1
+    }
+    encryption_secure_zero(@intFromPtr(&new_kek[0]), 32)
+    return 0
+  }
+
+  // Commit staged wrapped keys and new master KEK atomically.
+  let next_version: u32 = master_key_version + 1
+  f = 0
+  while f < limit {
+    let fi: u32 = f
+    if staged_wrap_mask[fi] != 0 {
+      var k: u32 = 0
+      while k < 40 {
+        encrypted_files[fi].key[k] = staged_wrap_keys[fi][k]
+        k = k + 1
+      }
+      encrypted_files[fi].key_wrapped = 1
+      encrypted_files[fi].key_version = next_version
+      encryption_secure_zero(@intFromPtr(&staged_wrap_keys[fi][0]), 40)
+      staged_wrap_mask[fi] = 0
     }
     f = f + 1
   }
@@ -280,7 +318,7 @@ export fn encryption_set_master_key(key: u64, size: u32): u32 {
   encryption_secure_zero(@intFromPtr(&new_kek[0]), 32)
 
   master_key_set = 1
-  master_key_version = master_key_version + 1
+  master_key_version = next_version
   foundation.serial_write_string("[Encryption] Master key set (RFC 3394 KEK derived)\n")
   return 1
 }
@@ -546,12 +584,113 @@ export fn encryption_decrypt_block_at(inode: u32, block_num: u64, block_in: u64,
   return 0
 }
 
+// Build 12-byte AAD binding (inode, block_num) to prevent cross-block/cross-file swaps.
+fn encryption_build_block_aad(inode: u32, block_num: u64, aad_out: u64) {
+  var i: u32 = 0
+  while i < 4 {
+    let shift: u5 = @truncate(i * 8, u5)
+    unsafe { @as(*u8, @ptrFromInt(aad_out + @as(u64, i))).* = @truncate((inode >> shift) & 0xFF, u8) }
+    i = i + 1
+  }
+  i = 0
+  while i < 8 {
+    let shift: u6 = @truncate(i * 8, u6)
+    unsafe { @as(*u8, @ptrFromInt(aad_out + 4 + @as(u64, i))).* = @truncate((block_num >> shift) & 0xFF, u8) }
+    i = i + 1
+  }
+}
+
+// Authenticated per-block encryption (ChaCha20-Poly1305 AEAD, 16-byte tag).
+export fn encryption_encrypt_block_aead(inode: u32, block_num: u64, block_in: u64, block_out: u64, size: u32, tag_out: u64): u32 {
+  if block_in == 0 or block_out == 0 or tag_out == 0 or size == 0 { return 0 }
+  var i: u32 = 0
+  while i < encrypted_file_count and i < encrypted_files.len {
+    let idx: u32 = i
+    if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
+      if encrypted_files[idx].algorithm != ENCRYPT_CHACHA20 { return 0 }
+      var plain_key: [u8; 32] = [0; 32]
+      var block_iv: [u8; 16] = [0; 16]
+      var aad: [u8; 12] = [0; 12]
+      if encryption_unwrap_file_key(idx, @intFromPtr(&plain_key[0])) == 0 {
+        return 0
+      }
+      encryption_derive_block_iv(@intFromPtr(&encrypted_files[idx].iv[0]), inode, block_num, @intFromPtr(&block_iv[0]))
+      encryption_build_block_aad(inode, block_num, @intFromPtr(&aad[0]))
+
+      let rc: u32 = chacha20.chacha20_poly1305_encrypt(
+        @intFromPtr(&plain_key[0]),
+        @intFromPtr(&block_iv[0]),
+        @intFromPtr(&aad[0]),
+        12,
+        block_in,
+        size,
+        block_out,
+        tag_out
+      )
+      encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+      encryption_secure_zero(@intFromPtr(&block_iv[0]), 16)
+      return if rc == 0 { 1 } else { 0 }
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+// Authenticated per-block decryption (ChaCha20-Poly1305 AEAD, verifies 16-byte tag before release).
+export fn encryption_decrypt_block_aead(inode: u32, block_num: u64, block_in: u64, block_out: u64, size: u32, tag_in: u64): u32 {
+  if block_in == 0 or block_out == 0 or tag_in == 0 or size == 0 { return 0 }
+  var i: u32 = 0
+  while i < encrypted_file_count and i < encrypted_files.len {
+    let idx: u32 = i
+    if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
+      if encrypted_files[idx].algorithm != ENCRYPT_CHACHA20 { return 0 }
+      var plain_key: [u8; 32] = [0; 32]
+      var block_iv: [u8; 16] = [0; 16]
+      var aad: [u8; 12] = [0; 12]
+      if encryption_unwrap_file_key(idx, @intFromPtr(&plain_key[0])) == 0 {
+        return 0
+      }
+      encryption_derive_block_iv(@intFromPtr(&encrypted_files[idx].iv[0]), inode, block_num, @intFromPtr(&block_iv[0]))
+      encryption_build_block_aad(inode, block_num, @intFromPtr(&aad[0]))
+
+      let rc: u32 = chacha20.chacha20_poly1305_decrypt(
+        @intFromPtr(&plain_key[0]),
+        @intFromPtr(&block_iv[0]),
+        @intFromPtr(&aad[0]),
+        12,
+        block_in,
+        size,
+        tag_in,
+        block_out
+      )
+      if rc != 0 {
+        encryption_secure_zero(block_out, size)
+      }
+      encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+      encryption_secure_zero(@intFromPtr(&block_iv[0]), 16)
+      return if rc == 0 { 1 } else { 0 }
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+// Legacy wrappers without block_num fail closed to prevent catastrophic IV/nonce reuse across blocks.
+// Callers must pass an explicit block number via encryption_{encrypt,decrypt}_block_at or *_aead.
 export fn encryption_encrypt_block(inode: u32, block_in: u64, block_out: u64, size: u32): u32 {
-  return encryption_encrypt_block_at(inode, 0, block_in, block_out, size)
+  let _ = inode
+  let _ = block_in
+  let _ = block_out
+  let _ = size
+  return 0
 }
 
 export fn encryption_decrypt_block(inode: u32, block_in: u64, block_out: u64, size: u32): u32 {
-  return encryption_decrypt_block_at(inode, 0, block_in, block_out, size)
+  let _ = inode
+  let _ = block_in
+  let _ = block_out
+  let _ = size
+  return 0
 }
 
 // AES-256 encryption — delegates to the real AES implementation in crypto/aes.home.

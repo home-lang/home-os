@@ -3,10 +3,38 @@
 
 import "../core/foundation.home" as foundation
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "capabilities.home" as capabilities
 
 const CAP_AUDIT_CONTROL: u64 = 1 << 30
 import "../core/filesystem.home" as filesystem
+
+var audit_lock: spinlock.Spinlock = undefined
+var audit_lock_state: u32 = 0
+
+fn audit_lock_acquire() {
+  if foundation.atomic_load_u32(@intFromPtr(&audit_lock_state)) != 2 {
+    if foundation.atomic_cas_u32(@intFromPtr(&audit_lock_state), 0, 1) == 1 {
+      spinlock.spinlock_init(&audit_lock)
+      foundation.atomic_store_u32(@intFromPtr(&audit_lock_state), 2)
+    } else {
+      while foundation.atomic_load_u32(@intFromPtr(&audit_lock_state)) != 2 {
+        foundation.cpu_pause()
+      }
+    }
+  }
+  spinlock.spinlock_acquire_irq(&audit_lock)
+}
+
+fn audit_lock_release() {
+  spinlock.spinlock_release_irq(&audit_lock)
+}
+
+fn audit_caller_has_control(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, CAP_AUDIT_CONTROL)
+}
 
 // Audit event types
 const AUDIT_SYSCALL: u32 = 1
@@ -27,6 +55,7 @@ var audit_persist_to_disk: u32 = 0
 var audit_persist_fd: u32 = 0
 
 export fn audit_enable_persistence(): u32 {
+  if audit_caller_has_control() == 0 { return 0 }
   if audit_persist_fd != 0 and audit_persist_fd != 0xFFFFFFFF { return 1 }
   let fd: u32 = filesystem.vfs_open(AUDIT_LOG_PATH, 0x0441, 0o600)
   if fd == 0 or fd == 0xFFFFFFFF { return 0 }
@@ -35,10 +64,21 @@ export fn audit_enable_persistence(): u32 {
   return 1
 }
 
+// Write in the same escaped ASCII text format as audit_flush_to_disk so
+// /var/log/audit.log never mixes raw binary structs with text lines.
 fn audit_persist_entry(entry: *AuditEntry) {
   if audit_persist_to_disk == 0 { return }
   if audit_persist_fd == 0 or audit_persist_fd == 0xFFFFFFFF { return }
-  _ = filesystem.vfs_write(audit_persist_fd, @intFromPtr(entry), @sizeOf(AuditEntry))
+  var line: [u8; 512] = [0; 512]
+  audit_format_entry(entry.*, @intFromPtr(&line[0]))
+  var line_len: u32 = 0
+  while line_len < line.len {
+    if line[line_len] == 0 { break }
+    line_len = line_len + 1
+  }
+  if line_len > 0 {
+    _ = filesystem.vfs_write(audit_persist_fd, @intFromPtr(&line[0]), line_len)
+  }
 }
 
 struct AuditEntry {
@@ -132,6 +172,11 @@ export fn audit_log_network(pid: u32, uid: u32, addr: u64, port: u32, result: i3
   entry.result = result
   var z: u32 = 0
   while z < 256 { entry.data[z] = 0; z = z + 1 }
+  // Record remote address in entry.data ("addr=0x<16-hex>")
+  entry.data[0] = 'a'; entry.data[1] = 'd'; entry.data[2] = 'd'; entry.data[3] = 'r'
+  entry.data[4] = '='; entry.data[5] = '0'; entry.data[6] = 'x'
+  audit_append_hex(@intFromPtr(&entry.data[0]), 7, addr)
+  entry.data[23] = 0
   
   audit_add_entry(entry)
 }
@@ -148,6 +193,12 @@ export fn audit_log_process(pid: u32, uid: u32, action: u32, target_pid: u32, re
   entry.result = result
   var z: u32 = 0
   while z < 256 { entry.data[z] = 0; z = z + 1 }
+  // Record target_pid in entry.data ("target=0x<16-hex>")
+  entry.data[0] = 't'; entry.data[1] = 'a'; entry.data[2] = 'r'; entry.data[3] = 'g'
+  entry.data[4] = 'e'; entry.data[5] = 't'; entry.data[6] = '='; entry.data[7] = '0'
+  entry.data[8] = 'x'
+  audit_append_hex(@intFromPtr(&entry.data[0]), 9, @as(u64, target_pid))
+  entry.data[25] = 0
   
   audit_add_entry(entry)
 }
@@ -263,6 +314,7 @@ export fn audit_log_security(pid: u32, uid: u32, event: u32, data: u64) {
 }
 
 fn audit_add_entry(entry: AuditEntry) {
+  audit_lock_acquire()
   if audit_count >= MAX_AUDIT_ENTRIES {
     // Buffer full, drop oldest entry
     audit_tail = (audit_tail + 1) & (MAX_AUDIT_ENTRIES - 1)
@@ -276,10 +328,16 @@ fn audit_add_entry(entry: AuditEntry) {
     audit_buffer[hpos] = entry
   }
   audit_head = (audit_head + 1) & (MAX_AUDIT_ENTRIES - 1)
+  audit_lock_release()
 }
 
 export fn audit_flush_to_disk(): u32 {
-  if audit_count == 0 { return 0 }
+  if audit_caller_has_control() == 0 { return 0 }
+  audit_lock_acquire()
+  let count_snap: u32 = audit_count
+  let tail_snap: u32 = audit_tail
+  audit_lock_release()
+  if count_snap == 0 { return 0 }
   
   // Open audit log file with O_WRONLY | O_CREAT | O_APPEND and 0600 permissions
   var fd: u32 = filesystem.vfs_open(AUDIT_LOG_PATH, 0x0441, 0o600)
@@ -288,42 +346,33 @@ export fn audit_flush_to_disk(): u32 {
     return 0
   }
   
-  // Write entries
+  // Pop entries one by one under lock and write formatted text outside lock
   var written: u32 = 0
-  var idx: u32 = audit_tail & (MAX_AUDIT_ENTRIES - 1)
-  
-  while written < audit_count {
-    let slot: u32 = idx & (MAX_AUDIT_ENTRIES - 1)
-    if slot < audit_buffer.len {
-      var entry: AuditEntry = audit_buffer[slot]
-      
-      // Format entry as text
-      var line: [u8; 512] = [0; 512]
-      audit_format_entry(entry, @intFromPtr(&line[0]))
-      
-      // Write to file (check bound BEFORE indexing line[line_len]).
-      var line_len: u32 = 0
-      while line_len < line.len {
-        let li: u32 = line_len
-        if li < line.len {
-          if line[li] == 0 { break }
-        }
-        line_len = line_len + 1
-      }
-      
-      _ = filesystem.vfs_write(fd, @intFromPtr(&line[0]), line_len)
+  let _ts: u32 = tail_snap
+  while written < count_snap {
+    audit_lock_acquire()
+    if audit_count == 0 {
+      audit_lock_release()
+      break
     }
-    
-    idx = (idx + 1) & (MAX_AUDIT_ENTRIES - 1)
+    let slot: u32 = audit_tail & (MAX_AUDIT_ENTRIES - 1)
+    var entry: AuditEntry = audit_buffer[slot]
+    audit_tail = (audit_tail + 1) & (MAX_AUDIT_ENTRIES - 1)
+    audit_count = audit_count - 1
+    audit_lock_release()
+
+    var line: [u8; 512] = [0; 512]
+    audit_format_entry(entry, @intFromPtr(&line[0]))
+    var line_len: u32 = 0
+    while line_len < line.len {
+      if line[line_len] == 0 { break }
+      line_len = line_len + 1
+    }
+    _ = filesystem.vfs_write(fd, @intFromPtr(&line[0]), line_len)
     written = written + 1
   }
   
   filesystem.vfs_close(fd)
-  
-  // Clear buffer
-  audit_count = 0
-  audit_head = 0
-  audit_tail = 0
   
   foundation.serial_write_string("[Audit] Flushed ")
   foundation.serial_write_hex(written)
@@ -372,10 +421,12 @@ fn audit_format_entry(entry: AuditEntry, buffer: u64) {
   @as(*u8, @ptrFromInt(buffer + offset)).* = ' '
   offset = offset + 1
   
-  // Data
+  // Data (escape control characters < 0x20 and 0x7F including \r/\n to prevent log injection)
   var i: u32 = 0
-  while i < 255 and entry.data[i] != 0 {
-    @as(*u8, @ptrFromInt(buffer + offset)).* = entry.data[i]
+  while i < 255 and entry.data[i] != 0 and offset < 509 {
+    let ch: u8 = entry.data[i]
+    let safe_ch: u8 = if ch < 0x20 or ch == 0x7F { '?' } else { ch }
+    @as(*u8, @ptrFromInt(buffer + offset)).* = safe_ch
     offset = offset + 1
     i = i + 1
   }
