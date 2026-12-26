@@ -28,6 +28,7 @@ interface AuditReport {
   readonly toolsHomeFiles: number;
   readonly packagesZigFiles: number;
   readonly mvkFloor: number;
+  readonly mvkFloorAarch64: number;
   readonly typecheckFloor: number;
   readonly verifyFloor: number;
   readonly verifyAllFloor: number;
@@ -127,10 +128,12 @@ export function runAudit(repoRoot: string): AuditReport {
       "gate:corpus",
       "gate:apps",
       "gate:libc",
+      "gate:tools",
       "gate:userland",
       "gate:verify",
       "gate:verify-all",
       "gate:mvk",
+      "gate:mvk-arm64",
       "gate:stubs",
       "gate:pi-serial",
       "audit",
@@ -361,6 +364,7 @@ export function runAudit(repoRoot: string): AuditReport {
     "scripts/check-userland.sh",
     "scripts/check-apps.sh",
     "scripts/check-libc.sh",
+    "scripts/check-tools.sh",
     "scripts/verify-kernel.sh",
     "scripts/check-kernel-corpus.sh",
   ]) {
@@ -432,6 +436,7 @@ export function runAudit(repoRoot: string): AuditReport {
     toolsHomeFiles,
     packagesZigFiles,
     mvkFloor,
+    mvkFloorAarch64,
     typecheckFloor,
     verifyFloor,
     verifyAllFloor,
