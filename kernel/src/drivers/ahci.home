@@ -157,7 +157,20 @@ struct AhciPort {
 var ahci_base: u64 = 0
 var ahci_initialized: u32 = 0
 var ahci_port_count: u32 = 0
+var ahci_s64a: u32 = 0
 var ahci_ports: [AhciPort; 32] = undefined
+var ahci_port_locks: [u32; 32] = [0; 32]
+
+fn ahci_port_lock(port: u32) {
+  if port >= ahci_port_locks.len { return }
+  while foundation.atomic_cas_u32(@intFromPtr(&ahci_port_locks[port]), 0, 1) == 0 {}
+}
+
+fn ahci_port_unlock(port: u32) {
+  if port >= ahci_port_locks.len { return }
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&ahci_port_locks[port]), 0)
+}
 
 // ============================================================================
 // LOW-LEVEL ACCESS
@@ -348,6 +361,8 @@ fn ahci_find_cmdslot(port: u32): i32 {
 
 fn ahci_issue_command(port: u32, slot: u32, lba: u64, count: u32, buffer: u64, write: u32): u32 {
   if port >= ahci_ports.len or slot >= 32 or count == 0 or count > 8192 or buffer == 0 { return 1 }
+  // AHCI PRDT requires word-aligned (even) DBA and even byte count
+  if (buffer & 1) != 0 { return 1 }
   if slot >= ahci_ports[port].ctba.len { return 1 }
   let ctba_addr: u64 = ahci_ports[port].ctba[slot]
   if ctba_addr == 0 or ahci_ports[port].clb == 0 { return 1 }
@@ -377,6 +392,8 @@ fn ahci_issue_command(port: u32, slot: u32, lba: u64, count: u32, buffer: u64, w
       let page_off: u64 = cur_va & 0xFFF
       var seg_len: u64 = 4096 - page_off
       if seg_len > rem { seg_len = rem }
+      // AHCI PRDT DBC must represent an even byte count and DBA must be even
+      if seg_len == 0 or (seg_len & 1) != 0 { return 1 }
 
       var phys: u64 = memory.vmm_get_kernel_physical(cur_va & ~@as(u64, 0xFFF))
       if phys == 0 {
@@ -384,6 +401,8 @@ fn ahci_issue_command(port: u32, slot: u32, lba: u64, count: u32, buffer: u64, w
       } else {
         phys = phys + page_off
       }
+      if (phys & 1) != 0 { return 1 }
+      if ahci_s64a == 0 and (phys >> 32) != 0 { return 1 }
 
       cmd_tbl.prdt[prdt_idx].dba = (phys & 0xFFFFFFFF) as u32
       cmd_tbl.prdt[prdt_idx].dbau = ((phys >> 32) & 0xFFFFFFFF) as u32
@@ -480,8 +499,8 @@ export fn ahci_init() {
       var subclass: u8 = pci.pci_read_config8(dev, 0x0A)
 
       if class_code == AHCI_CLASS and subclass == AHCI_SUBCLASS {
-        // Found AHCI controller - read BAR5
-        let bar5: u64 = pci.pci_read_bar(dev, 5) & ~0xF
+        // Found AHCI controller - read full 64-bit BAR5
+        let bar5: u64 = pci.pci_get_bar(dev, 5) & ~@as(u64, 0xF)
         if bar5 == 0 {
           i = i + 1
           continue
@@ -511,9 +530,10 @@ export fn ahci_init() {
   var ghc: u32 = ahci_read32(HBA_GHC)
   ahci_write32(HBA_GHC, ghc | 0x80000000)  // Set AE (AHCI Enable)
 
-  // Get ports implemented
+  // Get ports implemented and 64-bit addressing capability (CAP.S64A bit 31)
   var pi: u32 = ahci_read32(HBA_PI)
   var cap: u32 = ahci_read32(HBA_CAP)
+  ahci_s64a = (cap >> 31) & 1
   var num_ports: u32 = (cap & 0x1F) + 1
 
   foundation.serial_write_string("[AHCI] Ports implemented: 0x")
@@ -576,10 +596,19 @@ export fn ahci_read_sectors(port: u32, lba: u64, count: u32, buffer: u64): u32 {
   if port >= 32 or port >= ahci_ports.len { return 1 }
   if ahci_ports[port].active == 0 { return 1 }
 
+  let irq_flags: u64 = foundation.irq_save()
+  ahci_port_lock(port)
   var slot: i32 = ahci_find_cmdslot(port)
-  if slot < 0 { return 1 }
+  if slot < 0 {
+    ahci_port_unlock(port)
+    foundation.irq_restore(irq_flags)
+    return 1
+  }
 
-  return ahci_issue_command(port, slot as u32, lba, count, buffer, 0)
+  let res: u32 = ahci_issue_command(port, slot as u32, lba, count, buffer, 0)
+  ahci_port_unlock(port)
+  foundation.irq_restore(irq_flags)
+  return res
 }
 
 export fn ahci_write_sector(port: u32, lba: u64, buffer: u64): u32 {
@@ -591,10 +620,19 @@ export fn ahci_write_sectors(port: u32, lba: u64, count: u32, buffer: u64): u32 
   if port >= 32 or port >= ahci_ports.len { return 1 }
   if ahci_ports[port].active == 0 { return 1 }
 
+  let irq_flags: u64 = foundation.irq_save()
+  ahci_port_lock(port)
   var slot: i32 = ahci_find_cmdslot(port)
-  if slot < 0 { return 1 }
+  if slot < 0 {
+    ahci_port_unlock(port)
+    foundation.irq_restore(irq_flags)
+    return 1
+  }
 
-  return ahci_issue_command(port, slot as u32, lba, count, buffer, 1)
+  let res: u32 = ahci_issue_command(port, slot as u32, lba, count, buffer, 1)
+  ahci_port_unlock(port)
+  foundation.irq_restore(irq_flags)
+  return res
 }
 
 export fn ahci_flush(port: u32): u32 {
@@ -602,13 +640,31 @@ export fn ahci_flush(port: u32): u32 {
   if port >= 32 or port >= ahci_ports.len { return 1 }
   if ahci_ports[port].active == 0 { return 1 }
 
+  let irq_flags: u64 = foundation.irq_save()
+  ahci_port_lock(port)
+
   var slot: i32 = ahci_find_cmdslot(port)
-  if slot < 0 { return 1 }
+  if slot < 0 {
+    ahci_port_unlock(port)
+    foundation.irq_restore(irq_flags)
+    return 1
+  }
   let slot_u: u32 = slot as u32
-  if slot_u >= ahci_ports[port].ctba.len { return 1 }
+  if slot_u >= ahci_ports[port].ctba.len {
+    ahci_port_unlock(port)
+    foundation.irq_restore(irq_flags)
+    return 1
+  }
 
   let ctba_addr: u64 = ahci_ports[port].ctba[slot_u]
-  if ctba_addr == 0 or ahci_ports[port].clb == 0 { return 1 }
+  if ctba_addr == 0 or ahci_ports[port].clb == 0 {
+    ahci_port_unlock(port)
+    foundation.irq_restore(irq_flags)
+    return 1
+  }
+
+  // Clear stale interrupt status before issuing flush
+  port_write32(port, PORT_IS, 0xFFFFFFFF)
 
   // Clear command table and setup flush FIS using the physical address directly
   memory.memset(ctba_addr, 0, 256)
@@ -628,15 +684,26 @@ export fn ahci_flush(port: u32): u32 {
   // Issue command
   port_write32(port, PORT_CI, 1 << slot_u)
 
-  // Wait for completion
+  // Wait for completion and check Task File Error (bit 30)
+  var res: u32 = 1
   var timeout: u32 = 100000
   while timeout > 0 {
+    var is_val: u32 = port_read32(port, PORT_IS)
+    if (is_val & 0x40000000) != 0 {
+      res = 1
+      break
+    }
     var ci: u32 = port_read32(port, PORT_CI)
-    if (ci & (1 << slot_u)) == 0 { break }
+    if (ci & (1 << slot_u)) == 0 {
+      res = 0
+      break
+    }
     timeout = timeout - 1
   }
 
-  return if timeout == 0 { 1 } else { 0 }
+  ahci_port_unlock(port)
+  foundation.irq_restore(irq_flags)
+  return res
 }
 
 export fn ahci_get_port_count(): u32 {

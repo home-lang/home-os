@@ -8,9 +8,9 @@ import "../arch/arm64/timer.home" as timer
 
 // EMMC2 Register Base Addresses
 // Pi 4: 0xFE340000 (BCM2711)
-// Pi 5: 0x1100FFF000 (BCM2712, accessed via RP1)
+// Pi 5: 0x1000FFF000 (BCM2712 SDIO0/EMMC2)
 const EMMC2_BASE_PI4: u64 = 0xFE340000
-const EMMC2_BASE_PI5: u64 = 0x1100FFF000
+const EMMC2_BASE_PI5: u64 = 0x1000FFF000
 
 // SDHCI Standard Registers (offsets from base)
 const EMMC2_ARG2: u32 = 0x00           // Argument2 register
@@ -162,6 +162,16 @@ struct EMMC2Controller {
 
 var emmc2: EMMC2Controller = undefined
 var initialized: u32 = 0
+var emmc2_lock_flag: u32 = 0
+
+fn emmc2_lock() {
+  while foundation.atomic_cas_u32(@intFromPtr(&emmc2_lock_flag), 0, 1) == 0 {}
+}
+
+fn emmc2_unlock() {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&emmc2_lock_flag), 0)
+}
 
 // Statistics
 var total_reads: u64 = 0
@@ -359,13 +369,17 @@ fn emmc2_set_clock(freq_hz: u32): u32 {
 
   timer.timer_delay_ms(10)
 
-  // Calculate 10-bit SDHCI v3 divided-clock value: SDCLK = base_clock / (2 * div)
-  let base_clock: u32 = 200000000
+  // Calculate 10-bit SDHCI v3 divided-clock value in u64 to prevent overflow:
+  // SDCLK = base_clock / (2 * div)
+  let base_clock: u64 = 200000000
+  let freq64: u64 = @as(u64, freq_hz)
   var div: u32 = 0
-  if freq_hz < base_clock {
-    div = (base_clock + (freq_hz * 2) - 1) / (freq_hz * 2)
-    if div == 0 { div = 1 }
-    if div > 1023 { div = 1023 }
+  if freq64 < base_clock {
+    let denom: u64 = freq64 * 2
+    var div64: u64 = (base_clock + denom - 1) / denom
+    if div64 == 0 { div64 = 1 }
+    if div64 > 1023 { div64 = 1023 }
+    div = @truncate(div64, u32)
   }
 
   // Encode 10-bit divider: bits [7:0] -> CONTROL1[15:8], bits [9:8] -> CONTROL1[7:6]
@@ -464,6 +478,30 @@ fn emmc2_card_init(): u32 {
 
   emmc2.rca = emmc2_read(EMMC2_RESP0) & 0xFFFF0000
 
+  // Send CMD9 - SEND_CSD (must be issued in Standby state, before CMD7)
+  // SDHCI shifts 128-bit R2 response right by 8 bits (stripping CRC7+stop bit).
+  let cmd9: u32 = (SD_CMD_SEND_CSD << 24) | CMD_RSPNS_TYPE_136 | CMD_CRCCHK_EN
+  if emmc2_send_command(cmd9, emmc2.rca, EMMC2_TIMEOUT_MS) == 0 {
+    let resp1: u32 = emmc2_read(EMMC2_RESP1)
+    let resp2: u32 = emmc2_read(EMMC2_RESP2)
+    let resp3: u32 = emmc2_read(EMMC2_RESP3)
+    let csd_ver: u32 = (resp3 >> 22) & 0x3
+    if csd_ver == 1 {
+      // CSD Version 2.0 (SDHC/SDXC): C_SIZE = CSD[69:48] -> RESP[61:40] = (resp1 >> 8) & 0x3FFFFF
+      let c_size: u64 = @as(u64, (resp1 >> 8) & 0x3FFFFF)
+      emmc2.num_blocks = (c_size + 1) * 1024
+    } else if csd_ver == 0 {
+      // CSD Version 1.0 (SDSC)
+      let read_bl_len: u32 = (resp2 >> 8) & 0xF
+      let c_size: u64 = @as(u64, ((resp2 & 0x3) << 10) | ((resp1 >> 22) & 0x3FF))
+      let c_size_mult: u32 = (resp1 >> 7) & 0x7
+      let shift: u32 = c_size_mult + 2 + read_bl_len
+      if shift >= 9 and shift < 50 {
+        emmc2.num_blocks = (c_size + 1) << (shift - 9)
+      }
+    }
+  }
+
   // Send CMD7 - SELECT_CARD
   let cmd7: u32 = (SD_CMD_CARD_SELECT << 24) | CMD_RSPNS_TYPE_48B
   if emmc2_send_command(cmd7, emmc2.rca, EMMC2_TIMEOUT_MS) != 0 {
@@ -496,13 +534,22 @@ export fn emmc2_read_block(block_num: u64, buffer: *u8): u32 {
   if initialized == 0 || emmc2.card_initialized == 0 || buffer == null {
     return 1
   }
-
-  // Convert block number for non-SDHC cards
-  let addr: u32 = if emmc2.is_sdhc == 1 {
-    block_num as u32
-  } else {
-    (block_num * 512) as u32
+  if emmc2.num_blocks > 0 and block_num >= emmc2.num_blocks {
+    return 1
   }
+
+  // Validate LBA range before narrowing to u32 so out-of-range LBAs never wrap onto MBR
+  var addr: u32 = 0
+  if emmc2.is_sdhc == 1 {
+    if block_num > 0xFFFFFFFF { return 1 }
+    addr = @truncate(block_num, u32)
+  } else {
+    if block_num > (0xFFFFFFFF / 512) { return 1 }
+    addr = @truncate(block_num * 512, u32)
+  }
+
+  let irq_flags: u64 = foundation.irq_save()
+  emmc2_lock()
 
   // Set block size and count
   emmc2_write(EMMC2_BLKSIZECNT, (1 << 16) | 512)
@@ -511,11 +558,15 @@ export fn emmc2_read_block(block_num: u64, buffer: *u8): u32 {
   let cmd: u32 = (SD_CMD_READ_SINGLE << 24) | CMD_RSPNS_TYPE_48 | CMD_CRCCHK_EN | CMD_ISDATA | TM_DAT_DIR_READ
 
   if emmc2_send_command(cmd, addr, EMMC2_TIMEOUT_MS) != 0 {
+    emmc2_unlock()
+    foundation.irq_restore(irq_flags)
     return 1
   }
 
   // Wait for data ready
   if emmc2_wait_interrupt(INT_READ_RDY, EMMC2_TIMEOUT_MS) != 0 {
+    emmc2_unlock()
+    foundation.irq_restore(irq_flags)
     return 1
   }
 
@@ -538,10 +589,14 @@ export fn emmc2_read_block(block_num: u64, buffer: *u8): u32 {
 
   // Wait for transfer complete
   if emmc2_wait_interrupt(INT_DATA_DONE, EMMC2_TIMEOUT_MS) != 0 {
+    emmc2_unlock()
+    foundation.irq_restore(irq_flags)
     return 1
   }
 
   total_reads = total_reads + 1
+  emmc2_unlock()
+  foundation.irq_restore(irq_flags)
   return 0
 }
 
@@ -550,13 +605,22 @@ export fn emmc2_write_block(block_num: u64, buffer: *u8): u32 {
   if initialized == 0 || emmc2.card_initialized == 0 || buffer == null {
     return 1
   }
-
-  // Convert block number for non-SDHC cards
-  let addr: u32 = if emmc2.is_sdhc == 1 {
-    block_num as u32
-  } else {
-    (block_num * 512) as u32
+  if emmc2.num_blocks > 0 and block_num >= emmc2.num_blocks {
+    return 1
   }
+
+  // Validate LBA range before narrowing to u32 so out-of-range LBAs never wrap onto MBR
+  var addr: u32 = 0
+  if emmc2.is_sdhc == 1 {
+    if block_num > 0xFFFFFFFF { return 1 }
+    addr = @truncate(block_num, u32)
+  } else {
+    if block_num > (0xFFFFFFFF / 512) { return 1 }
+    addr = @truncate(block_num * 512, u32)
+  }
+
+  let irq_flags: u64 = foundation.irq_save()
+  emmc2_lock()
 
   // Set block size and count
   emmc2_write(EMMC2_BLKSIZECNT, (1 << 16) | 512)
@@ -565,11 +629,15 @@ export fn emmc2_write_block(block_num: u64, buffer: *u8): u32 {
   let cmd: u32 = (SD_CMD_WRITE_SINGLE << 24) | CMD_RSPNS_TYPE_48 | CMD_CRCCHK_EN | CMD_ISDATA
 
   if emmc2_send_command(cmd, addr, EMMC2_TIMEOUT_MS) != 0 {
+    emmc2_unlock()
+    foundation.irq_restore(irq_flags)
     return 1
   }
 
   // Wait for write ready
   if emmc2_wait_interrupt(INT_WRITE_RDY, EMMC2_TIMEOUT_MS) != 0 {
+    emmc2_unlock()
+    foundation.irq_restore(irq_flags)
     return 1
   }
 
@@ -595,10 +663,14 @@ export fn emmc2_write_block(block_num: u64, buffer: *u8): u32 {
 
   // Wait for transfer complete
   if emmc2_wait_interrupt(INT_DATA_DONE, EMMC2_TIMEOUT_MS) != 0 {
+    emmc2_unlock()
+    foundation.irq_restore(irq_flags)
     return 1
   }
 
   total_writes = total_writes + 1
+  emmc2_unlock()
+  foundation.irq_restore(irq_flags)
   return 0
 }
 

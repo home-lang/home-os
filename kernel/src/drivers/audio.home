@@ -323,12 +323,14 @@ fn ac97_set_sample_rate(rate: u32) {
 }
 
 fn ac97_set_volume_internal(volume: u8) {
-  // AC97 volume is 0-63 (0 = max, 63 = min), with mute bit at 15
+  // AC97 volume is 0-63 (0 = max, 63 = min), with mute bit at 15.
+  // Clamp volume <= 100 so callers passing 0..255 cannot underflow u16 into mute bit 15.
   var ac97_vol: u16 = 0
   if volume == 0 {
     ac97_vol = 0x8000  // Mute
   } else {
-    var scaled: u16 = 63 - ((volume * 63) / 100)
+    var clamped: u16 = if volume > 100 { 100 } else { @as(u16, volume) }
+    var scaled: u16 = 63 - ((clamped * 63) / 100)
     ac97_vol = (scaled << 8) | scaled  // Left and right channels
   }
 
@@ -342,14 +344,26 @@ fn ac97_init_buffers(): u32 {
   if ac97_bdl_phys == 0 { return 1 }
   memory.memset(ac97_bdl_phys, 0, 4096)
 
-  // Allocate page-aligned DMA buffers.
+  // Allocate page-aligned DMA buffers; unwind all prior pages on OOM.
   var i: u32 = 0
   while i < MAX_BUFFERS {
     let idx: u32 = i
     if idx < ac97_buffers.len {
       if idx < ac97_buffer_descriptors.len {
         let buf: u64 = memory.pmm_alloc_pages(1)
-        if buf == 0 { return 1 }
+        if buf == 0 {
+          var u: u32 = 0
+          while u < idx {
+            if ac97_buffers[u] != 0 {
+              memory.pmm_free_pages(ac97_buffers[u], 1)
+              ac97_buffers[u] = 0
+            }
+            u = u + 1
+          }
+          memory.pmm_free_pages(ac97_bdl_phys, 1)
+          ac97_bdl_phys = 0
+          return 1
+        }
         ac97_buffers[idx] = buf
 
         // Setup buffer descriptor:
@@ -542,22 +556,26 @@ fn hda_send_command(codec: u8, node: u8, verb: u32): u32 {
   // Build command
   var cmd: u32 = (@as(u32, codec) << 28) | (@as(u32, node) << 20) | verb
 
+  // Sample RIRBWP BEFORE ringing CORBWP so a fast codec response can never race ahead
+  var rp: u16 = hda_read16(HDA_RIRBWP) & 0xFF
+
   // Get CORB write pointer
   var wp: u16 = hda_read16(HDA_CORBWP) & 0xFF
   wp = (wp + 1) & 0xFF
 
-  // Write command to CORB
+  // Write command to CORB and flush before updating CORBWP doorbell
   @as(*volatile u32, @ptrFromInt(hda_corb + (@as(u64, wp) * 4))).* = cmd
+  foundation.memory_barrier()
 
   // Update write pointer
   hda_write16(HDA_CORBWP, wp)
 
   // Wait for response
-  var rp: u16 = hda_read16(HDA_RIRBWP) & 0xFF
   var timeout: u32 = 10000
   while timeout > 0 {
     var new_rp: u16 = hda_read16(HDA_RIRBWP) & 0xFF
     if new_rp != rp {
+      foundation.memory_barrier()
       // Read response
       var response: u64 = unsafe { @as(*volatile u64, @ptrFromInt(hda_rirb + (@as(u64, new_rp) * 8))).* }
       return @truncate(response & 0xFFFFFFFF, u32)
@@ -589,7 +607,19 @@ fn hda_init_stream(): u32 {
     if idx < hda_buffers.len {
       if idx < hda_buffer_descriptors.len {
         let buf: u64 = memory.pmm_alloc_pages(1)
-        if buf == 0 { return 1 }
+        if buf == 0 {
+          var u: u32 = 0
+          while u < idx {
+            if hda_buffers[u] != 0 {
+              memory.pmm_free_pages(hda_buffers[u], 1)
+              hda_buffers[u] = 0
+            }
+            u = u + 1
+          }
+          memory.pmm_free_pages(hda_bdl_phys, 1)
+          hda_bdl_phys = 0
+          return 1
+        }
         hda_buffers[idx] = buf
         memory.memset(buf, 0, BUFFER_SIZE)
 
@@ -620,29 +650,32 @@ fn hda_init_stream(): u32 {
   // Set LVI
   mmio_write16(hda_stream_base + HDA_SD_LVI, MAX_BUFFERS - 1)
 
+  // Configure non-zero Stream Tag (STRM = 1 in bits 23:20 -> byte +0x02 bits 7:4)
+  var ctl_hi: u8 = mmio_read8(hda_stream_base + HDA_SD_CTL + 2)
+  ctl_hi = (ctl_hi & 0x0F) | 0x10
+  mmio_write8(hda_stream_base + HDA_SD_CTL + 2, ctl_hi)
+
   // Set format: 48kHz, 16-bit, stereo
-  // Format: bits[15:14]=base rate (0=48kHz), [13:11]=mult, [10:8]=div
-  //         [7]=bits per sample (1=16bit), [6:4]=reserved, [3:0]=channels-1
   var format: u16 = 0x0011  // 48kHz, 16-bit, stereo
   mmio_write16(hda_stream_base + HDA_SD_FMT, format)
   return 0
 }
 
 fn hda_start_playback() {
-  // Enable stream
-  var ctl: u32 = mmio_read32(hda_stream_base + HDA_SD_CTL)
+  // Write 16-bit SD_CTL low half so RW1C SD_STS at byte +0x03 is never clobbered
+  var ctl: u16 = mmio_read16(hda_stream_base + HDA_SD_CTL)
   ctl = ctl | 0x02  // Run
   ctl = ctl | 0x04  // Interrupt on completion
-  mmio_write32(hda_stream_base + HDA_SD_CTL, ctl)
+  mmio_write16(hda_stream_base + HDA_SD_CTL, ctl)
 
   audio_playing = 1
 }
 
 fn hda_stop_playback() {
-  // Disable stream
-  var ctl: u32 = mmio_read32(hda_stream_base + HDA_SD_CTL)
-  ctl = ctl & ~0x02
-  mmio_write32(hda_stream_base + HDA_SD_CTL, ctl)
+  // Write 16-bit SD_CTL low half so RW1C SD_STS at byte +0x03 is never clobbered
+  var ctl: u16 = mmio_read16(hda_stream_base + HDA_SD_CTL)
+  ctl = ctl & ~@as(u16, 0x02)
+  mmio_write16(hda_stream_base + HDA_SD_CTL, ctl)
 
   audio_playing = 0
 }
