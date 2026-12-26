@@ -189,13 +189,30 @@ export fn process_tick(pid: u32): u32 {
 // PROCESS SYSCALLS
 // ============================================================================
 
-// Signal delivery is not implemented, so this does the one thing it can do
-// honestly: SIGKILL (9) and SIGTERM (15) terminate the target, and every
-// other signal is accepted and dropped. Returns 0 on success, and a nonzero
-// errno-shaped value otherwise.
+const USER_ADDR_MAX: u64 = 0x0000_8000_0000_0000
+
+// Check whether current_pid is authorized to signal or debug target slot.
+fn process_check_caller_privilege(target_slot: u32): u32 {
+  if target_slot >= process_table.len { return 0 }
+  let caller_slot: u32 = slot_of(current_pid)
+  if caller_slot >= process_table.len {
+    // Kernel/boot context (no user PCB) is privileged
+    return if current_pid == 0 { 1 } else { 0 }
+  }
+  let caller_uid: u32 = process_table[caller_slot].uid
+  if caller_uid == 0 { return 1 }
+  if process_table[target_slot].pid == current_pid { return 1 }
+  if process_table[target_slot].uid == caller_uid { return 1 }
+  return 0
+}
+
+// Signal delivery: enforce PID-1 / kernel-thread protection and UID privilege checks.
+// Returns 0 on success, 1 (EPERM) if denied, or 3 (ESRCH) if not found.
 export fn sys_kill(pid: u32, sig: u32): u32 {
   let slot: u32 = slot_of(pid)
   if slot >= process_table.len { return 3 }  // ESRCH
+  if pid <= 1 or process_table[slot].is_kernel != 0 { return 1 }  // EPERM
+  if process_check_caller_privilege(slot) == 0 { return 1 }       // EPERM
   if sig == 9 or sig == 15 {
     process_table[slot].exit_code = 128 + sig
     process_table[slot].state = PROCESS_ZOMBIE
@@ -233,6 +250,8 @@ export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
   } else {
     let found: u32 = slot_of(pid)
     if found >= process_table.len { return 0xFFFFFFFF }
+    // Enforce parent-child ownership so unrelated processes cannot reap another's child
+    if process_table[found].parent_pid != current_pid { return 0xFFFFFFFF }
     if process_table[found].state != PROCESS_ZOMBIE {
       return 0
     }
@@ -259,14 +278,14 @@ export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
     }
   }
   var reaped: u32 = process_table[s].pid
-  // Release kernel stack and page table owned by the reaped zombie.
+  // Release kernel stack and full user address space owned by the reaped zombie.
   if process_table[s].stack_phys != 0 and process_table[s].stack_pages > 0 {
     memory.pmm_free_pages(process_table[s].stack_phys, @as(u64, process_table[s].stack_pages))
     process_table[s].stack_phys = 0
     process_table[s].stack_pages = 0
   }
   if process_table[s].page_table != 0 {
-    memory.pmm_free_page(process_table[s].page_table)
+    memory.vmm_destroy_user_space(process_table[s].page_table)
     process_table[s].page_table = 0
   }
   process_table[s].state = PROCESS_UNUSED
@@ -450,8 +469,8 @@ export fn process_create(entry_point: u64): u32 {
   pcb.heap_start = 0x0000_0000_1000_0000
   pcb.heap_end = pcb.heap_start
 
-  // Create page table (clone kernel mappings). On failure release the stack run.
-  pcb.page_table = memory.pmm_alloc_page()
+  // Create full user address space (clone kernel mappings + isolated user PDPT).
+  pcb.page_table = memory.vmm_create_user_space()
   if pcb.page_table == 0 {
     memory.pmm_free_pages(stack_base_phys, @as(u64, stack_allocated))
     return PROCESS_CREATE_FAILED
@@ -494,8 +513,11 @@ export fn process_destroy(pid: u32): u32 {
           k = k + 1
         }
 
-        // Free page table
-        memory.pmm_free_page(process_table[idx].page_table)
+        // Free full user address space (all intermediate page tables & user pages)
+        if process_table[idx].page_table != 0 {
+          memory.vmm_destroy_user_space(process_table[idx].page_table)
+          process_table[idx].page_table = 0
+        }
 
         // Mark as unused
         process_table[idx].state = PROCESS_UNUSED
@@ -629,13 +651,15 @@ export fn sys_exit(exit_code: u32) {
 }
 
 export fn sys_wait(pid: u32): u32 {
-  // Wait for child process
+  // Wait for child process (enforce parent ownership)
   var i: u32 = 0
   
   while i < process_table.len {
     let idx: u32 = i
     if idx < process_table.len {
-      if process_table[idx].pid == pid {
+      if process_table[idx].state != PROCESS_UNUSED and
+         process_table[idx].pid == pid and
+         process_table[idx].parent_pid == current_pid {
         while process_table[idx].state != PROCESS_ZOMBIE {
           // Yield CPU
           scheduler_switch()
@@ -824,16 +848,35 @@ export fn process_set_registers(pid: u32, regs: u64): u32 {
   if regs == 0 { return 1 }
   let idx: u32 = slot_of(pid)
   if idx >= process_table.len { return 1 }
-  process_table[idx].rip = unsafe { @as(*u64, @ptrFromInt(regs)).* }
-  process_table[idx].rsp = unsafe { @as(*u64, @ptrFromInt(regs + 8)).* }
-  process_table[idx].rbp = unsafe { @as(*u64, @ptrFromInt(regs + 16)).* }
-  process_table[idx].rflags = unsafe { @as(*u64, @ptrFromInt(regs + 24)).* }
+  if process_table[idx].is_kernel != 0 { return 1 }
+  if process_check_caller_privilege(idx) == 0 { return 1 }
+
+  let new_rip: u64 = unsafe { @as(*u64, @ptrFromInt(regs)).* }
+  let new_rsp: u64 = unsafe { @as(*u64, @ptrFromInt(regs + 8)).* }
+  let new_rbp: u64 = unsafe { @as(*u64, @ptrFromInt(regs + 16)).* }
+  let raw_rflags: u64 = unsafe { @as(*u64, @ptrFromInt(regs + 24)).* }
+
+  // Reject kernel or non-canonical RIP/RSP addresses
+  if new_rip >= USER_ADDR_MAX or new_rsp >= USER_ADDR_MAX { return 1 }
+
+  // Sanitize RFLAGS: permit only safe user arithmetic/status/TF/DF/AC/ID bits;
+  // clear IOPL, NT, RF, VM, VIF, VIP and force IF=1 and reserved bit 1.
+  let safe_rflags: u64 = (raw_rflags & 0x00240FD5) | 0x202
+
+  process_table[idx].rip = new_rip
+  process_table[idx].rsp = new_rsp
+  process_table[idx].rbp = new_rbp
+  process_table[idx].rflags = safe_rflags
   return 0
 }
 
 export fn process_read_memory(pid: u32, addr: u64, size: u64): u64 {
-  if process_exists(pid) == 0 or addr < 0x1000 or size == 0 or size > 8 { return 0 }
-  if addr + size < addr { return 0 }
+  let idx: u32 = slot_of(pid)
+  if idx >= process_table.len { return 0 }
+  if process_table[idx].is_kernel != 0 { return 0 }
+  if process_check_caller_privilege(idx) == 0 { return 0 }
+  if addr < 0x1000 or size == 0 or size > 8 { return 0 }
+  if addr > USER_ADDR_MAX or size > USER_ADDR_MAX - addr { return 0 }
   // Reject cross-page reads that could span non-contiguous physical pages.
   if (addr & ~@as(u64, 0xFFF)) != ((addr + size - 1) & ~@as(u64, 0xFFF)) { return 0 }
   let phys: u64 = memory.vmm_get_physical(pid, addr)
@@ -845,9 +888,16 @@ export fn process_read_memory(pid: u32, addr: u64, size: u64): u64 {
 }
 
 export fn process_write_memory(pid: u32, addr: u64, data: u64, size: u64): u32 {
-  if process_exists(pid) == 0 or addr < 0x1000 or size == 0 or size > 8 { return 1 }
-  if addr + size < addr { return 1 }
+  let idx: u32 = slot_of(pid)
+  if idx >= process_table.len { return 1 }
+  if process_table[idx].is_kernel != 0 { return 1 }
+  if process_check_caller_privilege(idx) == 0 { return 1 }
+  if addr < 0x1000 or size == 0 or size > 8 { return 1 }
+  if addr > USER_ADDR_MAX or size > USER_ADDR_MAX - addr { return 1 }
   if (addr & ~@as(u64, 0xFFF)) != ((addr + size - 1) & ~@as(u64, 0xFFF)) { return 1 }
+  // Trigger COW resolution if this page is shared copy-on-write so we never mutate
+  // pages shared with another process.
+  let _ = memory.vmm_handle_cow(pid, addr & ~@as(u64, 0xFFF))
   let phys: u64 = memory.vmm_get_physical(pid, addr)
   if phys == 0 { return 1 }
   if size == 1 {

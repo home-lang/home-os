@@ -2,6 +2,7 @@
 // Provides NUMA-aware memory allocation and CPU scheduling for multi-socket systems
 
 // Import dependencies
+import "foundation.home" as foundation
 import "memory.home" as memory
 import "../drivers/acpi.home" as acpi
 
@@ -9,7 +10,31 @@ import "../drivers/acpi.home" as acpi
 const MAX_NUMA_NODES: u32 = 32
 const MAX_CPUS_PER_NODE: u32 = 64
 const MAX_MEMORY_RANGES: u32 = 256
+const MAX_NUMA_ALLOCS: u32 = 1024
+const NUMA_PAGE_SIZE: u64 = 4096
+const NUMA_RESERVED_LOW_RAM: u64 = 0x1000000  // Exclude reserved low 16 MiB RAM
 const CACHE_LINE_SIZE: u32 = 64
+
+struct NumaAllocEntry {
+  addr: u64,
+  pages: u64,
+  node_id: u32,
+  in_use: u32
+}
+
+var numa_allocs: [NumaAllocEntry; 1024] = undefined
+var numa_lock_flag: u32 = 0
+
+fn numa_lock() {
+  while foundation.atomic_cas_u32(@intFromPtr(&numa_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+}
+
+fn numa_unlock() {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&numa_lock_flag), 0)
+}
 
 // NUMA Distance Matrix
 const NUMA_LOCAL_DISTANCE: u32 = 10   // Local node access cost
@@ -142,6 +167,29 @@ fn numa_parse_srat() {
       var base_addr: u64 = (@as(u64, base_addr_high) << 32) | @as(u64, base_addr_low)
       var length: u64 = (@as(u64, length_high) << 32) | @as(u64, length_low)
 
+      // Clip out reserved low RAM (< 16 MiB) and page-align range boundaries
+      if base_addr < NUMA_RESERVED_LOW_RAM {
+        let skip: u64 = NUMA_RESERVED_LOW_RAM - base_addr
+        if skip >= length {
+          offset = offset + @as(u32, entry_length)
+          continue
+        }
+        base_addr = NUMA_RESERVED_LOW_RAM
+        length = length - skip
+      }
+      let aligned_base: u64 = (base_addr + NUMA_PAGE_SIZE - 1) & ~(NUMA_PAGE_SIZE - 1)
+      let pad: u64 = aligned_base - base_addr
+      if pad >= length {
+        offset = offset + @as(u32, entry_length)
+        continue
+      }
+      base_addr = aligned_base
+      length = (length - pad) & ~(NUMA_PAGE_SIZE - 1)
+      if length == 0 {
+        offset = offset + @as(u32, entry_length)
+        continue
+      }
+
       // Add memory range to NUMA node
       if proximity_domain < MAX_NUMA_NODES {
         var node: *NumaNode = &numa_topology.nodes[proximity_domain]
@@ -262,6 +310,16 @@ export fn numa_init() {
     i = i + 1
   }
 
+  // Clear tracked NUMA allocations
+  i = 0
+  while i < MAX_NUMA_ALLOCS and i < numa_allocs.len {
+    numa_allocs[i].addr = 0
+    numa_allocs[i].pages = 0
+    numa_allocs[i].node_id = 0
+    numa_allocs[i].in_use = 0
+    i = i + 1
+  }
+
   // Parse ACPI tables
   numa_parse_srat()
   numa_parse_slit()
@@ -319,45 +377,63 @@ fn numa_find_nearest_node(preferred_node: u32, size: u64): u32 {
   return best_node
 }
 
-// Allocate memory on specific NUMA node
+// Allocate page-aligned memory backed by PMM and tracked per NUMA node
 export fn numa_alloc_on_node(size: u64, node_id: u32): u64 {
   if size == 0 or node_id >= numa_topology.num_nodes or node_id >= MAX_NUMA_NODES {
     return 0  // Invalid size or node
   }
+  if size > 0xFFFFFFFFFFFFFFFF - (NUMA_PAGE_SIZE - 1) { return 0 }
+  let aligned_size: u64 = (size + NUMA_PAGE_SIZE - 1) & ~(NUMA_PAGE_SIZE - 1)
+  let pages: u64 = aligned_size / NUMA_PAGE_SIZE
+  if pages == 0 { return 0 }
+
+  let flags: u64 = foundation.irq_save()
+  numa_lock()
 
   var node: *NumaNode = &numa_topology.nodes[node_id]
 
-  // Find suitable memory range
-  var i: u32 = 0
-  while i < node.num_ranges and i < MAX_MEMORY_RANGES {
-    var range: *MemoryRange = &node.memory_ranges[i]
-
-    if range.available == 1 and range.size >= size {
-      // Allocate from this range
-      var addr: u64 = range.base_addr
-
-      // Update range
-      range.base_addr = range.base_addr + size
-      range.size = range.size - size
-
-      // Update node statistics
-      if node.free_memory >= size {
-        node.free_memory = node.free_memory - size
-      } else {
-        node.free_memory = 0
-      }
-      node.local_allocations = node.local_allocations + 1
-      numa_topology.total_allocations = numa_topology.total_allocations + 1
-
-      return addr
+  // Find a free tracking slot before allocating physical pages
+  var slot: u32 = MAX_NUMA_ALLOCS
+  var s: u32 = 0
+  while s < MAX_NUMA_ALLOCS and s < numa_allocs.len {
+    if numa_allocs[s].in_use == 0 {
+      slot = s
+      break
     }
-
-    i = i + 1
+    s = s + 1
+  }
+  if slot >= MAX_NUMA_ALLOCS or slot >= numa_allocs.len {
+    node.allocation_failures = node.allocation_failures + 1
+    numa_unlock()
+    foundation.irq_restore(flags)
+    return 0
   }
 
-  // No suitable range found
-  node.allocation_failures = node.allocation_failures + 1
-  return 0
+  // Back allocation with PMM so it never collides with reserved low RAM or kernel pages
+  let addr: u64 = memory.pmm_alloc_pages(pages)
+  if addr == 0 {
+    node.allocation_failures = node.allocation_failures + 1
+    numa_unlock()
+    foundation.irq_restore(flags)
+    return 0
+  }
+
+  numa_allocs[slot].addr = addr
+  numa_allocs[slot].pages = pages
+  numa_allocs[slot].node_id = node_id
+  numa_allocs[slot].in_use = 1
+
+  if node.free_memory >= aligned_size {
+    node.free_memory = node.free_memory - aligned_size
+  } else {
+    node.free_memory = 0
+  }
+  node.local_allocations = node.local_allocations + 1
+  numa_topology.total_allocations = numa_topology.total_allocations + 1
+
+  numa_unlock()
+  foundation.irq_restore(flags)
+  return addr
 }
 
 // Allocate memory using NUMA policy
@@ -421,43 +497,47 @@ export fn numa_alloc(size: u64, policy: u32, preferred_node: u32): u64 {
   return addr
 }
 
-// Free NUMA-allocated memory
+// Free NUMA-allocated memory (returns PMM pages; never passes raw SRAT addresses to kfree)
 export fn numa_free(addr: u64, size: u64) {
-  if addr == 0 or size == 0 { return }
-  // Find which node this memory belongs to
+  if addr == 0 { return }
+  let _sz: u64 = size
+
+  let flags: u64 = foundation.irq_save()
+  numa_lock()
+
   var i: u32 = 0
-  while i < numa_topology.num_nodes and i < MAX_NUMA_NODES {
-    var node: *NumaNode = &numa_topology.nodes[i]
+  while i < MAX_NUMA_ALLOCS and i < numa_allocs.len {
+    if numa_allocs[i].in_use == 1 and numa_allocs[i].addr == addr {
+      let pages: u64 = numa_allocs[i].pages
+      let node_id: u32 = numa_allocs[i].node_id
+      numa_allocs[i].in_use = 0
+      numa_allocs[i].addr = 0
+      numa_allocs[i].pages = 0
 
-    var j: u32 = 0
-    while j < node.num_ranges and j < MAX_MEMORY_RANGES {
-      var range: *MemoryRange = &node.memory_ranges[j]
-
-      // Check if address falls within original range boundaries without overflow
-      var range_start: u64 = range.base_addr
-      var range_end: u64 = range.base_addr + range.size
-      var lower: u64 = if range_start >= size { range_start - size } else { 0 }
-
-      if addr >= lower and (addr < range_end or (addr - range_end) < size) {
-        // Return memory to this range (capped at total_memory)
-        if node.free_memory + size <= node.total_memory {
-          node.free_memory = node.free_memory + size
+      if node_id < MAX_NUMA_NODES {
+        var node: *NumaNode = &numa_topology.nodes[node_id]
+        let freed_bytes: u64 = pages * NUMA_PAGE_SIZE
+        if node.free_memory + freed_bytes <= node.total_memory {
+          node.free_memory = node.free_memory + freed_bytes
         } else {
           node.free_memory = node.total_memory
         }
-
-        // Note: In a real implementation, we'd merge adjacent free ranges
-        return
       }
 
-      j = j + 1
+      numa_unlock()
+      foundation.irq_restore(flags)
+      memory.pmm_free_pages(addr, pages)
+      return
     }
-
     i = i + 1
   }
 
-  // Fallback to regular free
-  memory.kfree(addr)
+  numa_unlock()
+  foundation.irq_restore(flags)
+  // Only free heap addresses if numa_alloc fell back to kmalloc before numa_init
+  if numa_topology.initialized == 0 {
+    memory.kfree(addr)
+  }
 }
 
 // ============================================================================

@@ -22,34 +22,53 @@ const EBR_RETIRE_CAP: u32 = 256
 var ebr_global_epoch: u64 = 1
 var ebr_cpu_epoch: [EBR_MAX_CPUS]u64 = [0; 256]
 var ebr_cpu_active: [EBR_MAX_CPUS]u32 = [0; 256]
+var ebr_cpu_depth: [EBR_MAX_CPUS]u32 = [0; 256]
 var ebr_retire_ptr: [EBR_RETIRE_CAP]u64 = [0; 256]
 var ebr_retire_epoch: [EBR_RETIRE_CAP]u64 = [0; 256]
-var ebr_lock: spinlock.Spinlock = undefined
-var ebr_lock_init: u32 = 0
+var ebr_lock_flag: u32 = 0
 
-fn ebr_ensure_init() {
-  if ebr_lock_init == 0 {
-    spinlock.spinlock_init(&ebr_lock)
-    ebr_lock_init = 1
+fn ebr_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&ebr_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
   }
+  return flags
+}
+
+fn ebr_lock_release(flags: u64) {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&ebr_lock_flag), 0)
+  foundation.irq_restore(flags)
 }
 
 fn ebr_enter() {
+  // Disable preemption so the thread cannot migrate CPUs mid-critical-section
+  foundation.preempt_disable()
   let cpu: u32 = foundation.get_cpu_id() & 255
-  if cpu < ebr_cpu_active.len and cpu < ebr_cpu_epoch.len {
-    let ep: u64 = atomic_load_64(@intFromPtr(&ebr_global_epoch))
-    atomic_store_64(@intFromPtr(&ebr_cpu_epoch[cpu]), ep)
-    foundation.atomic_store_u32(@intFromPtr(&ebr_cpu_active[cpu]), 1)
-    memory_fence_full()
+  if cpu < ebr_cpu_depth.len and cpu < ebr_cpu_active.len and cpu < ebr_cpu_epoch.len {
+    let depth: u32 = ebr_cpu_depth[cpu]
+    ebr_cpu_depth[cpu] = depth + 1
+    if depth == 0 {
+      let ep: u64 = atomic_load_64(@intFromPtr(&ebr_global_epoch))
+      atomic_store_64(@intFromPtr(&ebr_cpu_epoch[cpu]), ep)
+      foundation.atomic_store_u32(@intFromPtr(&ebr_cpu_active[cpu]), 1)
+      memory_fence_full()
+    }
   }
 }
 
 fn ebr_exit() {
   memory_fence_full()
   let cpu: u32 = foundation.get_cpu_id() & 255
-  if cpu < ebr_cpu_active.len {
-    foundation.atomic_store_u32(@intFromPtr(&ebr_cpu_active[cpu]), 0)
+  if cpu < ebr_cpu_depth.len and cpu < ebr_cpu_active.len {
+    if ebr_cpu_depth[cpu] > 0 {
+      ebr_cpu_depth[cpu] = ebr_cpu_depth[cpu] - 1
+      if ebr_cpu_depth[cpu] == 0 {
+        foundation.atomic_store_u32(@intFromPtr(&ebr_cpu_active[cpu]), 0)
+      }
+    }
   }
+  foundation.preempt_enable()
 }
 
 fn ebr_collect_reclaim_locked(out_ptrs: u64): u32 {
@@ -101,14 +120,13 @@ fn ebr_free_batch(ptrs: u64, count: u32) {
 
 fn ebr_retire(ptr: u64) {
   if ptr == 0 { return }
-  ebr_ensure_init()
 
   var to_free: [u64; 32] = [0; 32]
   let tf_ptr: u64 = @intFromPtr(&to_free)
   var to_free_count: u32 = 0
   var stored: u32 = 0
 
-  spinlock.spinlock_acquire_irq(&ebr_lock)
+  let flags: u64 = ebr_lock_acquire()
   to_free_count = ebr_collect_reclaim_locked(tf_ptr)
   let ep: u64 = atomic_load_64(@intFromPtr(&ebr_global_epoch))
   var i: u32 = 0
@@ -125,6 +143,8 @@ fn ebr_retire(ptr: u64) {
     i = i + 1
   }
   if stored == 0 {
+    // Try one more reclamation pass; NEVER forcibly free an entry whose
+    // epoch >= min_active_epoch (doing so would cause a kernel UAF).
     var extra_free: [u64; 32] = [0; 32]
     let ef_ptr: u64 = @intFromPtr(&extra_free)
     let extra_cnt: u32 = ebr_collect_reclaim_locked(ef_ptr)
@@ -141,34 +161,12 @@ fn ebr_retire(ptr: u64) {
       }
       j = j + 1
     }
-    if stored == 0 and to_free_count < 32 {
-      var oldest_idx: u32 = 0
-      var oldest_ep: u64 = 0xFFFFFFFFFFFFFFFF
-      j = 0
-      while j < EBR_RETIRE_CAP {
-        let jdx: u32 = j
-        if jdx < ebr_retire_ptr.len and jdx < ebr_retire_epoch.len {
-          if ebr_retire_ptr[jdx] != 0 and ebr_retire_epoch[jdx] < oldest_ep {
-            oldest_ep = ebr_retire_epoch[jdx]
-            oldest_idx = jdx
-          }
-        }
-        j = j + 1
-      }
-      let oi: u32 = oldest_idx
-      if oi < ebr_retire_ptr.len and oi < ebr_retire_epoch.len {
-        unsafe { @as(*u64, @ptrFromInt(tf_ptr + @as(u64, to_free_count) * 8)).* = ebr_retire_ptr[oi] }
-        to_free_count = to_free_count + 1
-        ebr_retire_ptr[oi] = ptr
-        ebr_retire_epoch[oi] = ep
-      }
-    }
-    spinlock.spinlock_release_irq(&ebr_lock)
+    ebr_lock_release(flags)
     ebr_free_batch(tf_ptr, to_free_count)
     ebr_free_batch(ef_ptr, extra_cnt)
     return
   }
-  spinlock.spinlock_release_irq(&ebr_lock)
+  ebr_lock_release(flags)
 
   // Always call kfree outside the IRQ-disabled spinlock
   ebr_free_batch(tf_ptr, to_free_count)
@@ -288,37 +286,37 @@ export fn lockfree_queue_enqueue(queue: u64, data: u64): u32 {
   var retries: u32 = 0
 
   while retries < MAX_CAS_RETRIES {
-    var tail_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(q.tail)))
+    var tail_tagged: u64 = atomic_load_64(@intFromPtr(&q.tail))
     var tail_ptr: u64 = get_ptr_from_tagged(tail_tagged)
     var tail_tag: u16 = get_tag_from_tagged(tail_tagged)
     var tail_node: *QueueNode = @ptrFromInt(tail_ptr)
 
-    var next_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(tail_node.next)))
+    var next_tagged: u64 = atomic_load_64(@intFromPtr(&tail_node.next))
 
     // Check if tail is still consistent
-    if tail_tagged == atomic_load_64(@ptrFromInt(@addrOf(q.tail))) {
+    if tail_tagged == atomic_load_64(@intFromPtr(&q.tail)) {
       if get_ptr_from_tagged(next_tagged) == 0 {
         // Tail is pointing to last node - try to link new node
         var new_tagged: u64 = make_tagged_ptr(new_node_addr, tail_tag + 1)
-        if atomic_cas_64(@ptrFromInt(@addrOf(tail_node.next)), 0, new_tagged) == 1 {
+        if atomic_cas_64(@intFromPtr(&tail_node.next), 0, new_tagged) == 1 {
           // Successfully enqueued - try to swing tail
           var new_tail: u64 = make_tagged_ptr(new_node_addr, tail_tag + 1)
-          atomic_cas_64(@ptrFromInt(@addrOf(q.tail)), tail_tagged, new_tail)
+          atomic_cas_64(@intFromPtr(&q.tail), tail_tagged, new_tail)
 
-          atomic_fetch_add_64(@ptrFromInt(@addrOf(q.size)), 1)
-          atomic_fetch_add_64(@ptrFromInt(@addrOf(q.enqueue_count)), 1)
+          atomic_fetch_add_64(@intFromPtr(&q.size), 1)
+          atomic_fetch_add_64(@intFromPtr(&q.enqueue_count), 1)
           ebr_exit()
           return 0
         }
       } else {
         // Tail is lagging - try to advance it
         var new_tail: u64 = make_tagged_ptr(get_ptr_from_tagged(next_tagged), tail_tag + 1)
-        atomic_cas_64(@ptrFromInt(@addrOf(q.tail)), tail_tagged, new_tail)
+        atomic_cas_64(@intFromPtr(&q.tail), tail_tagged, new_tail)
       }
 
       retries = retries + 1
       if retries > 1 {
-        atomic_fetch_add_64(@ptrFromInt(@addrOf(q.enqueue_retries)), 1)
+        atomic_fetch_add_64(@intFromPtr(&q.enqueue_retries), 1)
       }
     }
   }
@@ -337,18 +335,18 @@ export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
   var retries: u32 = 0
 
   while retries < MAX_CAS_RETRIES {
-    var head_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(q.head)))
-    var tail_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(q.tail)))
+    var head_tagged: u64 = atomic_load_64(@intFromPtr(&q.head))
+    var tail_tagged: u64 = atomic_load_64(@intFromPtr(&q.tail))
 
     var head_ptr: u64 = get_ptr_from_tagged(head_tagged)
     var head_tag: u16 = get_tag_from_tagged(head_tagged)
     var head_node: *QueueNode = @ptrFromInt(head_ptr)
 
-    var next_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(head_node.next)))
+    var next_tagged: u64 = atomic_load_64(@intFromPtr(&head_node.next))
     var next_ptr: u64 = get_ptr_from_tagged(next_tagged)
 
     // Check if head is still consistent
-    if head_tagged == atomic_load_64(@ptrFromInt(@addrOf(q.head))) {
+    if head_tagged == atomic_load_64(@intFromPtr(&q.head)) {
       if head_ptr == get_ptr_from_tagged(tail_tagged) {
         // Queue is empty or tail is lagging
         if next_ptr == 0 {
@@ -358,7 +356,7 @@ export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
 
         // Tail is lagging - try to advance it
         var new_tail: u64 = make_tagged_ptr(next_ptr, get_tag_from_tagged(tail_tagged) + 1)
-        atomic_cas_64(@ptrFromInt(@addrOf(q.tail)), tail_tagged, new_tail)
+        atomic_cas_64(@intFromPtr(&q.tail), tail_tagged, new_tail)
       } else {
         // Read data from next node
         var next_node: *QueueNode = @ptrFromInt(next_ptr)
@@ -366,14 +364,14 @@ export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
 
         // Try to swing head to next node
         var new_head: u64 = make_tagged_ptr(next_ptr, head_tag + 1)
-        if atomic_cas_64(@ptrFromInt(@addrOf(q.head)), head_tagged, new_head) == 1 {
+        if atomic_cas_64(@intFromPtr(&q.head), head_tagged, new_head) == 1 {
           // Successfully dequeued
           if data_out != 0 {
             unsafe { @as(*u64, @ptrFromInt(data_out)).* = data }
           }
 
-          atomic_fetch_sub_64(@ptrFromInt(@addrOf(q.size)), 1)
-          atomic_fetch_add_64(@ptrFromInt(@addrOf(q.dequeue_count)), 1)
+          atomic_fetch_sub_64(@intFromPtr(&q.size), 1)
+          atomic_fetch_add_64(@intFromPtr(&q.dequeue_count), 1)
           ebr_exit()
 
           // Defer reclamation of old dummy node until current epoch drains
@@ -384,7 +382,7 @@ export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
 
       retries = retries + 1
       if retries > 1 {
-        atomic_fetch_add_64(@ptrFromInt(@addrOf(q.dequeue_retries)), 1)
+        atomic_fetch_add_64(@intFromPtr(&q.dequeue_retries), 1)
       }
     }
   }
@@ -395,8 +393,9 @@ export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
 
 // Get queue size (approximate)
 export fn lockfree_queue_size(queue: u64): u64 {
+  if queue == 0 { return 0 }
   var q: *LockFreeQueue = @ptrFromInt(queue)
-  return atomic_load_64(@ptrFromInt(@addrOf(q.size)))
+  return atomic_load_64(@intFromPtr(&q.size))
 }
 
 // ============================================================================
@@ -445,21 +444,21 @@ export fn lockfree_stack_push(stack: u64, data: u64): u32 {
   var retries: u32 = 0
 
   while retries < MAX_CAS_RETRIES {
-    var top_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(s.top)))
+    var top_tagged: u64 = atomic_load_64(@intFromPtr(&s.top))
     var top_tag: u16 = get_tag_from_tagged(top_tagged)
 
     new_node.next = top_tagged
 
     var new_top: u64 = make_tagged_ptr(new_node_addr, top_tag + 1)
-    if atomic_cas_64(@ptrFromInt(@addrOf(s.top)), top_tagged, new_top) == 1 {
-      atomic_fetch_add_64(@ptrFromInt(@addrOf(s.size)), 1)
-      atomic_fetch_add_64(@ptrFromInt(@addrOf(s.push_count)), 1)
+    if atomic_cas_64(@intFromPtr(&s.top), top_tagged, new_top) == 1 {
+      atomic_fetch_add_64(@intFromPtr(&s.size), 1)
+      atomic_fetch_add_64(@intFromPtr(&s.push_count), 1)
       return 0
     }
 
     retries = retries + 1
     if retries > 1 {
-      atomic_fetch_add_64(@ptrFromInt(@addrOf(s.push_retries)), 1)
+      atomic_fetch_add_64(@intFromPtr(&s.push_retries), 1)
     }
   }
 
@@ -470,12 +469,13 @@ export fn lockfree_stack_push(stack: u64, data: u64): u32 {
 
 // Pop element (lock-free with epoch-based reclamation)
 export fn lockfree_stack_pop(stack: u64, data_out: u64): u32 {
+  if stack == 0 { return 1 }
   var s: *LockFreeStack = @ptrFromInt(stack)
   var retries: u32 = 0
   ebr_enter()
 
   while retries < MAX_CAS_RETRIES {
-    var top_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(s.top)))
+    var top_tagged: u64 = atomic_load_64(@intFromPtr(&s.top))
     var top_ptr: u64 = get_ptr_from_tagged(top_tagged)
 
     if top_ptr == 0 {
@@ -484,11 +484,11 @@ export fn lockfree_stack_pop(stack: u64, data_out: u64): u32 {
     }
 
     var top_node: *StackNode = @ptrFromInt(top_ptr)
-    var next_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(top_node.next)))
+    var next_tagged: u64 = atomic_load_64(@intFromPtr(&top_node.next))
     var top_tag: u16 = get_tag_from_tagged(top_tagged)
 
     var new_top: u64 = make_tagged_ptr(get_ptr_from_tagged(next_tagged), top_tag + 1)
-    if atomic_cas_64(@ptrFromInt(@addrOf(s.top)), top_tagged, new_top) == 1 {
+    if atomic_cas_64(@intFromPtr(&s.top), top_tagged, new_top) == 1 {
       var data: u64 = top_node.data
 
       if data_out != 0 {
@@ -498,14 +498,14 @@ export fn lockfree_stack_pop(stack: u64, data_out: u64): u32 {
       ebr_exit()
       ebr_retire(top_ptr)
 
-      atomic_fetch_sub_64(@ptrFromInt(@addrOf(s.size)), 1)
-      atomic_fetch_add_64(@ptrFromInt(@addrOf(s.pop_count)), 1)
+      atomic_fetch_sub_64(@intFromPtr(&s.size), 1)
+      atomic_fetch_add_64(@intFromPtr(&s.pop_count), 1)
       return 0
     }
 
     retries = retries + 1
     if retries > 1 {
-      atomic_fetch_add_64(@ptrFromInt(@addrOf(s.pop_retries)), 1)
+      atomic_fetch_add_64(@intFromPtr(&s.pop_retries), 1)
     }
   }
 
@@ -515,8 +515,9 @@ export fn lockfree_stack_pop(stack: u64, data_out: u64): u32 {
 
 // Get stack size (approximate)
 export fn lockfree_stack_size(stack: u64): u64 {
+  if stack == 0 { return 0 }
   var s: *LockFreeStack = @ptrFromInt(stack)
-  return atomic_load_64(@ptrFromInt(@addrOf(s.size)))
+  return atomic_load_64(@intFromPtr(&s.size))
 }
 
 // ============================================================================
@@ -601,7 +602,7 @@ export fn lockfree_hashtable_insert(table: u64, key: u64, value: u64): u32 {
   ebr_enter()
   var retries: u32 = 0
   while retries < MAX_CAS_RETRIES {
-    var head_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(bucket.head)))
+    var head_tagged: u64 = atomic_load_64(@intFromPtr(&bucket.head))
     var head_ptr: u64 = get_ptr_from_tagged(head_tagged) & ~HASH_MARK_BIT
     var head_tag: u16 = get_tag_from_tagged(head_tagged)
 
@@ -609,10 +610,10 @@ export fn lockfree_hashtable_insert(table: u64, key: u64, value: u64): u32 {
     var current_ptr: u64 = head_ptr
     while current_ptr != 0 {
       var current_node: *HashNode = @ptrFromInt(current_ptr)
-      var next_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(current_node.next)))
+      var next_tagged: u64 = atomic_load_64(@intFromPtr(&current_node.next))
       if (next_tagged & HASH_MARK_BIT) == 0 and current_node.key == key {
         // Key exists - update value atomically
-        atomic_store_64(@ptrFromInt(@addrOf(current_node.value)), value)
+        atomic_store_64(@intFromPtr(&current_node.value), value)
         ebr_exit()
         memory.kfree(new_node_addr)  // Free unused node
         return 0
@@ -624,11 +625,11 @@ export fn lockfree_hashtable_insert(table: u64, key: u64, value: u64): u32 {
     new_node.next = make_tagged_ptr(head_ptr, head_tag)
     var new_head: u64 = make_tagged_ptr(new_node_addr, head_tag + 1)
 
-    if atomic_cas_64(@ptrFromInt(@addrOf(bucket.head)), head_tagged, new_head) == 1 {
-      atomic_fetch_add_64(@ptrFromInt(@addrOf(ht.size)), 1)
-      atomic_fetch_add_64(@ptrFromInt(@addrOf(ht.insert_count)), 1)
+    if atomic_cas_64(@intFromPtr(&bucket.head), head_tagged, new_head) == 1 {
+      atomic_fetch_add_64(@intFromPtr(&ht.size), 1)
+      atomic_fetch_add_64(@intFromPtr(&ht.insert_count), 1)
       if head_ptr != 0 {
-        atomic_fetch_add_64(@ptrFromInt(@addrOf(ht.collision_count)), 1)
+        atomic_fetch_add_64(@intFromPtr(&ht.collision_count), 1)
       }
       ebr_exit()
       return 0
@@ -650,18 +651,18 @@ export fn lockfree_hashtable_lookup(table: u64, key: u64, value_out: u64): u32 {
   var bucket_idx: u32 = hash_function(key, ht.num_buckets)
   var bucket: *HashBucket = @ptrFromInt(ht.buckets + (bucket_idx * @sizeOf(HashBucket)))
 
-  atomic_fetch_add_64(@ptrFromInt(@addrOf(ht.lookup_count)), 1)
+  atomic_fetch_add_64(@intFromPtr(&ht.lookup_count), 1)
   ebr_enter()
 
-  var head_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(bucket.head)))
+  var head_tagged: u64 = atomic_load_64(@intFromPtr(&bucket.head))
   var current_ptr: u64 = get_ptr_from_tagged(head_tagged) & ~HASH_MARK_BIT
 
   while current_ptr != 0 {
     var current_node: *HashNode = @ptrFromInt(current_ptr)
-    var next_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(current_node.next)))
+    var next_tagged: u64 = atomic_load_64(@intFromPtr(&current_node.next))
     let is_marked: u64 = next_tagged & HASH_MARK_BIT
     if is_marked == 0 and current_node.key == key {
-      var value: u64 = atomic_load_64(@ptrFromInt(@addrOf(current_node.value)))
+      var value: u64 = atomic_load_64(@intFromPtr(&current_node.value))
       if value_out != 0 {
         unsafe { @as(*u64, @ptrFromInt(value_out)).* = value }
       }
@@ -686,7 +687,7 @@ export fn lockfree_hashtable_remove(table: u64, key: u64): u32 {
   ebr_enter()
   var retries: u32 = 0
   while retries < MAX_CAS_RETRIES {
-    var head_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(bucket.head)))
+    var head_tagged: u64 = atomic_load_64(@intFromPtr(&bucket.head))
     var head_ptr: u64 = get_ptr_from_tagged(head_tagged) & ~HASH_MARK_BIT
     var head_tag: u16 = get_tag_from_tagged(head_tagged)
 
@@ -696,12 +697,12 @@ export fn lockfree_hashtable_remove(table: u64, key: u64): u32 {
     }
 
     var head_node: *HashNode = @ptrFromInt(head_ptr)
-    var head_next_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(head_node.next)))
+    var head_next_tagged: u64 = atomic_load_64(@intFromPtr(&head_node.next))
 
     // If head is already logically deleted, help unlink it and retry.
     if (head_next_tagged & HASH_MARK_BIT) != 0 {
       let clean_next: u64 = make_tagged_ptr(get_ptr_from_tagged(head_next_tagged) & ~HASH_MARK_BIT, head_tag + 1)
-      let _ = atomic_cas_64(@ptrFromInt(@addrOf(bucket.head)), head_tagged, clean_next)
+      let _ = atomic_cas_64(@intFromPtr(&bucket.head), head_tagged, clean_next)
       retries = retries + 1
       continue
     }
@@ -709,14 +710,14 @@ export fn lockfree_hashtable_remove(table: u64, key: u64): u32 {
     if head_node.key == key {
       // Phase 1: logically delete head_node by setting HASH_MARK_BIT on head_node.next.
       let marked_next: u64 = head_next_tagged | HASH_MARK_BIT
-      if atomic_cas_64(@ptrFromInt(@addrOf(head_node.next)), head_next_tagged, marked_next) == 1 {
+      if atomic_cas_64(@intFromPtr(&head_node.next), head_next_tagged, marked_next) == 1 {
         // Phase 2: physically unlink via CAS on bucket.head, then retire via EBR.
         let new_head: u64 = make_tagged_ptr(get_ptr_from_tagged(head_next_tagged) & ~HASH_MARK_BIT, head_tag + 1)
-        let _ = atomic_cas_64(@ptrFromInt(@addrOf(bucket.head)), head_tagged, new_head)
+        let _ = atomic_cas_64(@intFromPtr(&bucket.head), head_tagged, new_head)
         ebr_exit()
         ebr_retire(head_ptr)
-        atomic_fetch_sub_64(@ptrFromInt(@addrOf(ht.size)), 1)
-        atomic_fetch_add_64(@ptrFromInt(@addrOf(ht.remove_count)), 1)
+        atomic_fetch_sub_64(@intFromPtr(&ht.size), 1)
+        atomic_fetch_add_64(@intFromPtr(&ht.remove_count), 1)
         return 0
       }
       retries = retries + 1
@@ -731,13 +732,13 @@ export fn lockfree_hashtable_remove(table: u64, key: u64): u32 {
 
     while current_ptr != 0 {
       var current_node: *HashNode = @ptrFromInt(current_ptr)
-      var curr_next_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(current_node.next)))
+      var curr_next_tagged: u64 = atomic_load_64(@intFromPtr(&current_node.next))
 
       if (curr_next_tagged & HASH_MARK_BIT) != 0 {
         // Help physically unlink a previously marked node.
         var prev_node: *HashNode = @ptrFromInt(prev_ptr)
         let clean_next: u64 = make_tagged_ptr(get_ptr_from_tagged(curr_next_tagged) & ~HASH_MARK_BIT, get_tag_from_tagged(prev_next_tagged) + 1)
-        if atomic_cas_64(@ptrFromInt(@addrOf(prev_node.next)), prev_next_tagged, clean_next) == 0 {
+        if atomic_cas_64(@intFromPtr(&prev_node.next), prev_next_tagged, clean_next) == 0 {
           restart = 1
           break
         }
@@ -749,15 +750,15 @@ export fn lockfree_hashtable_remove(table: u64, key: u64): u32 {
       if current_node.key == key {
         // Phase 1: logically mark current_node.next via CAS.
         let marked_next: u64 = curr_next_tagged | HASH_MARK_BIT
-        if atomic_cas_64(@ptrFromInt(@addrOf(current_node.next)), curr_next_tagged, marked_next) == 1 {
+        if atomic_cas_64(@intFromPtr(&current_node.next), curr_next_tagged, marked_next) == 1 {
           // Phase 2: physically unlink from prev_node.next via CAS, then retire via EBR.
           var prev_node: *HashNode = @ptrFromInt(prev_ptr)
           let unlinked_next: u64 = make_tagged_ptr(get_ptr_from_tagged(curr_next_tagged) & ~HASH_MARK_BIT, get_tag_from_tagged(prev_next_tagged) + 1)
-          let _ = atomic_cas_64(@ptrFromInt(@addrOf(prev_node.next)), prev_next_tagged, unlinked_next)
+          let _ = atomic_cas_64(@intFromPtr(&prev_node.next), prev_next_tagged, unlinked_next)
           ebr_exit()
           ebr_retire(current_ptr)
-          atomic_fetch_sub_64(@ptrFromInt(@addrOf(ht.size)), 1)
-          atomic_fetch_add_64(@ptrFromInt(@addrOf(ht.remove_count)), 1)
+          atomic_fetch_sub_64(@intFromPtr(&ht.size), 1)
+          atomic_fetch_add_64(@intFromPtr(&ht.remove_count), 1)
           return 0
         }
         restart = 1
@@ -782,8 +783,9 @@ export fn lockfree_hashtable_remove(table: u64, key: u64): u32 {
 
 // Get hash table size (approximate)
 export fn lockfree_hashtable_size(table: u64): u64 {
+  if table == 0 { return 0 }
   var ht: *LockFreeHashTable = @ptrFromInt(table)
-  return atomic_load_64(@ptrFromInt(@addrOf(ht.size)))
+  return atomic_load_64(@intFromPtr(&ht.size))
 }
 
 // Get hash table statistics
@@ -793,10 +795,10 @@ export fn lockfree_hashtable_stats(table: u64, stats_buffer: u64) {
 
   unsafe {
     @as(*u64, @ptrFromInt(stats_buffer)).* = ht.num_buckets
-    @as(*u64, @ptrFromInt(stats_buffer + 8)).* = atomic_load_64(@ptrFromInt(@addrOf(ht.size)))
-    @as(*u64, @ptrFromInt(stats_buffer + 16)).* = atomic_load_64(@ptrFromInt(@addrOf(ht.insert_count)))
-    @as(*u64, @ptrFromInt(stats_buffer + 24)).* = atomic_load_64(@ptrFromInt(@addrOf(ht.remove_count)))
-    @as(*u64, @ptrFromInt(stats_buffer + 32)).* = atomic_load_64(@ptrFromInt(@addrOf(ht.lookup_count)))
-    @as(*u64, @ptrFromInt(stats_buffer + 40)).* = atomic_load_64(@ptrFromInt(@addrOf(ht.collision_count)))
+    @as(*u64, @ptrFromInt(stats_buffer + 8)).* = atomic_load_64(@intFromPtr(&ht.size))
+    @as(*u64, @ptrFromInt(stats_buffer + 16)).* = atomic_load_64(@intFromPtr(&ht.insert_count))
+    @as(*u64, @ptrFromInt(stats_buffer + 24)).* = atomic_load_64(@intFromPtr(&ht.remove_count))
+    @as(*u64, @ptrFromInt(stats_buffer + 32)).* = atomic_load_64(@intFromPtr(&ht.lookup_count))
+    @as(*u64, @ptrFromInt(stats_buffer + 40)).* = atomic_load_64(@intFromPtr(&ht.collision_count))
   }
 }
