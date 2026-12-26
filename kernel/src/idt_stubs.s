@@ -121,6 +121,8 @@ isr_stub_addr:
 
 /* Common ISR stub - saves state and calls the Home interrupt dispatcher */
 isr_common_stub:
+    /* Clear DF per System V ABI so ring-3 DF=1 cannot reverse kernel string ops */
+    cld
     /* Save all registers */
     push %rax
     push %rbx
@@ -224,6 +226,8 @@ syscall_entry_addr:
 
 .global syscall_entry
 syscall_entry:
+    /* Clear DF per System V ABI so ring-3 DF=1 cannot reverse kernel string ops */
+    cld
     /* %rbp first, because this stub uses it as the scratch that holds the
      * stack pointer across the ABI alignment below. It is callee-saved, so
      * the handler would have preserved it — but the stub clobbered it before
@@ -429,6 +433,17 @@ process_switch:
 .global process_first_run
 process_first_run:
     mov %rbx, %rsp
+    mov $0x23, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    /* Scrub non-restored kernel registers so ring-3 cannot observe kernel pointers */
+    xor %rbx, %rbx
+    xor %r12, %r12
+    xor %r13, %r13
+    xor %r14, %r14
+    xor %r15, %r15
     pop %rax
     pop %r10
     pop %r9
@@ -530,16 +545,8 @@ return_to_kernel_underflow:
  */
 .global return_to_kernel
 return_to_kernel:
-    /* Re-enable interrupts.
-     *
-     * The syscall arrived through an interrupt gate, which clears IF, and
-     * this path never executes the iretq that would restore it. Returning
-     * with interrupts still masked left the kernel halted in its idle loop
-     * with nothing able to wake it: the console stopped responding the
-     * moment a program exited.
-     */
-    sti
-
+    /* Keep interrupts masked while updating saved_depth and switching %rsp */
+    cli
     mov saved_depth(%rip), %rax
     test %rax, %rax
     jz return_to_kernel_underflow
@@ -553,6 +560,8 @@ return_to_kernel:
     pop %r12
     pop %rbp
     pop %rbx
+    /* Re-enable interrupts only after kernel stack & saved_depth are consistent */
+    sti
     ret
 
 .section .bss

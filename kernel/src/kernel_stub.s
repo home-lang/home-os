@@ -10,13 +10,12 @@ kernel_main:
     lodsb
     test %al, %al
     jz .Lstub_halt
-    mov $0x3F8, %dx
+    mov $0x3FD, %dx
 .Lstub_wait:
-    add $5, %dx
     inb %dx, %al
     test $0x20, %al
     jz .Lstub_wait
-    sub $5, %dx
+    mov $0x3F8, %dx
     mov -1(%rsi), %al
     outb %al, %dx
     jmp .Lstub_loop

@@ -60,6 +60,9 @@ struct Slab {
   depot_full_count: u32
   depot_empty_count: u32
 
+  // Per-object allocation bitmap (SLAB_SIZE / 8 = 512 max slots) for O(1) double-free detection
+  alloc_bitmap: [64]u8
+
   // Statistics (: updated via atomic adds below)
   total_allocs: u64
   total_frees: u64
@@ -105,11 +108,42 @@ export fn slab_init() {
     return
   }
 
+  spinlock.spinlock_init(&slab_table_lock)
+  slab_table_lock_init = 1
   slab_count = 0
   current_cpu = 0
   slab_initialized = 1
 
   foundation.serial_write_string("[Slab] Initialized with per-CPU magazine caches\n")
+}
+
+fn slab_mark_allocated(slab: *Slab, obj: u64): u32 {
+  if obj < slab.memory or obj >= slab.memory + SLAB_SIZE or slab.size == 0 { return 1 }
+  let slot: u32 = @truncate((obj - slab.memory) / @as(u64, slab.size), u32)
+  let byte_idx: u32 = slot / 8
+  let bit_mask: u8 = @as(u8, 1) << @truncate(slot % 8, u3)
+  if byte_idx >= 64 { return 1 }
+  spinlock.spinlock_acquire(&slab.freelist_lock)
+  slab.alloc_bitmap[byte_idx] = slab.alloc_bitmap[byte_idx] | bit_mask
+  spinlock.spinlock_release(&slab.freelist_lock)
+  return 0
+}
+
+fn slab_mark_freed(slab: *Slab, obj: u64): u32 {
+  if obj < slab.memory or obj >= slab.memory + SLAB_SIZE or slab.size == 0 { return 1 }
+  let slot: u32 = @truncate((obj - slab.memory) / @as(u64, slab.size), u32)
+  let byte_idx: u32 = slot / 8
+  let bit_mask: u8 = @as(u8, 1) << @truncate(slot % 8, u3)
+  if byte_idx >= 64 { return 1 }
+  spinlock.spinlock_acquire(&slab.freelist_lock)
+  if (slab.alloc_bitmap[byte_idx] & bit_mask) == 0 {
+    spinlock.spinlock_release(&slab.freelist_lock)
+    foundation.serial_write_string("[Slab] Double-free detected and rejected\n")
+    return 1
+  }
+  slab.alloc_bitmap[byte_idx] = slab.alloc_bitmap[byte_idx] & ~bit_mask
+  spinlock.spinlock_release(&slab.freelist_lock)
+  return 0
 }
 
 // Get current CPU ID
@@ -243,8 +277,7 @@ export fn slab_create(object_size: u32, flags: u32): u32 {
   }
 
   if slab_table_lock_init == 0 {
-    spinlock.spinlock_init(&slab_table_lock)
-    slab_table_lock_init = 1
+    return 0xFFFFFFFF
   }
   spinlock.spinlock_acquire_irq(&slab_table_lock)
 
@@ -295,6 +328,13 @@ export fn slab_create(object_size: u32, flags: u32): u32 {
   *last_ptr = 0
 
   slab.free_list = slab.memory
+
+  // Zero allocation bitmap
+  var bi: u32 = 0
+  while bi < 64 {
+    slab.alloc_bitmap[bi] = 0
+    bi = bi + 1
+  }
 
   // Initialize statistics
   slab.total_allocs = 0
@@ -410,6 +450,7 @@ export fn slab_alloc(slab_id: u32): u64 {
   if cache.loaded_mag != 0 && cache.loaded_mag.count > 0 {
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
+      slab_mark_allocated(slab, obj)
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
       foundation.irq_restore(irq_flags)
       return obj
@@ -425,6 +466,7 @@ export fn slab_alloc(slab_id: u32): u64 {
 
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
+      slab_mark_allocated(slab, obj)
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
       foundation.irq_restore(irq_flags)
       return obj
@@ -445,6 +487,7 @@ export fn slab_alloc(slab_id: u32): u64 {
 
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
+      slab_mark_allocated(slab, obj)
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
       foundation.irq_restore(irq_flags)
       return obj
@@ -454,19 +497,15 @@ export fn slab_alloc(slab_id: u32): u64 {
   // No full magazines in depot, allocate directly from slab
   foundation.atomic_add_u64(@intFromPtr(&slab.cache_misses), 1)
 
-  // If the slab itself is empty, there's nothing to fill a magazine
-  // with. Avoid creating a magazine just to throw it away — that was
-  // a slow leak on every OOM-path allocation.
   if slab.free_count == 0 {
     foundation.irq_restore(irq_flags)
     return 0
   }
 
-  // Try to fill current magazine. If allocation of the magazine fails,
-  // fall through to a direct freelist allocation instead of leaving a
-  // dangling empty slot.
+  // Avoid calling memory.kmalloc() while IRQs are disabled; obtain an empty
+  // magazine only from the pre-existing depot, otherwise fall back directly to freelist.
   if cache.loaded_mag == 0 {
-    cache.loaded_mag = magazine_create()
+    cache.loaded_mag = depot_get_empty(slab)
   }
 
   if cache.loaded_mag != 0 {
@@ -474,18 +513,20 @@ export fn slab_alloc(slab_id: u32): u64 {
 
     if cache.loaded_mag.count > 0 {
       let res: u64 = magazine_pop(cache.loaded_mag)
+      slab_mark_allocated(slab, res)
       foundation.irq_restore(irq_flags)
       return res
     }
 
-    // Magazine created but slab produced nothing: return it to the
-    // empty depot so we don't leak it on the next OOM retry.
     depot_add_empty(slab, cache.loaded_mag)
     cache.loaded_mag = 0
   }
 
   // Direct allocation as last resort
   let direct: u64 = slab_alloc_from_freelist(slab)
+  if direct != 0 {
+    slab_mark_allocated(slab, direct)
+  }
   foundation.irq_restore(irq_flags)
   return direct
 }
@@ -511,6 +552,13 @@ export fn slab_free(slab_id: u32, obj: u64) {
   }
 
   let irq_flags: u64 = foundation.irq_save()
+
+  // Reject double-free before pushing to any magazine or freelist
+  if slab_mark_freed(slab, obj) != 0 {
+    foundation.irq_restore(irq_flags)
+    return
+  }
+
   let cpu: u32 = get_cpu_id()
   if cpu >= MAX_CPUS {
     slab_free_to_freelist(slab, obj)
@@ -541,15 +589,12 @@ export fn slab_free(slab_id: u32, obj: u64) {
     return
   }
 
-  // Both magazines full, move loaded to depot and get empty
+  // Both magazines full, move loaded to depot and try getting empty magazine from depot
+  // (never call kmalloc inside irq_save; fall back to freelist if depot is empty)
   if cache.loaded_mag != 0 && magazine_is_full(cache.loaded_mag) == 1 {
     depot_add_full(slab, cache.loaded_mag)
 
     let empty_mag: *Magazine = depot_get_empty(slab)
-    if empty_mag == 0 {
-      empty_mag = magazine_create()
-    }
-
     cache.loaded_mag = empty_mag
     cache.magazine_exchanges = cache.magazine_exchanges + 1
 

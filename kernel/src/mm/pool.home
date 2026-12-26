@@ -159,9 +159,22 @@ fn create_pool_for_config(config_idx: u32): u32 {
   return pool_idx
 }
 
-// Find pool index for a given size
+var pool_lock_flag: u32 = 0
+
+fn pool_lock() {
+  while foundation.atomic_cas_u32(@intFromPtr(&pool_lock_flag), 0, 1) == 0 {}
+}
+
+fn pool_unlock() {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&pool_lock_flag), 0)
+}
+
+// Find pool index for a given size (pick smallest sufficient object_size first,
+// breaking ties by highest free_count)
 fn find_pool_for_size(size: u32): i32 {
   var best_pool_idx: i32 = -1
+  var best_obj_size: u32 = 0xFFFFFFFF
   var best_free_count: u32 = 0
 
   var i: u32 = 0
@@ -174,29 +187,13 @@ fn find_pool_for_size(size: u32): i32 {
       if cidx < pool_configs.len {
         let config: *PoolConfig = &pool_configs[cidx]
 
-        // Check if this pool can fit the requested size
-        if config.object_size >= size {
-          // Prefer pools with more free objects
-          if pool.free_count > 0 {
-            if best_pool_idx == -1 || pool.free_count > best_free_count {
-              // Find a pool with the smallest sufficient size
-              if best_pool_idx == -1 {
-                best_pool_idx = @as(i32, pi)
-                best_free_count = pool.free_count
-              } else {
-                let bpi: u32 = @as(u32, best_pool_idx)
-                if bpi < pools.len {
-                  let bcidx: u32 = pools[bpi].config_idx
-                  if bcidx < pool_configs.len {
-                    let best_config: *PoolConfig = &pool_configs[bcidx]
-                    if config.object_size < best_config.object_size {
-                      best_pool_idx = @as(i32, pi)
-                      best_free_count = pool.free_count
-                    }
-                  }
-                }
-              }
-            }
+        if config.object_size >= size and pool.free_count > 0 {
+          if best_pool_idx == -1 or
+             config.object_size < best_obj_size or
+             (config.object_size == best_obj_size and pool.free_count > best_free_count) {
+            best_pool_idx = @as(i32, pi)
+            best_obj_size = config.object_size
+            best_free_count = pool.free_count
           }
         }
       }
@@ -216,8 +213,11 @@ export fn pool_alloc(size: u32): u64 {
     return memory.kmalloc(size)
   }
 
+  let irq_flags: u64 = foundation.irq_save()
+  pool_lock()
+
   // Find suitable pool
-  let pool_idx: i32 = find_pool_for_size(size)
+  var pool_idx: i32 = find_pool_for_size(size)
 
   if pool_idx == -1 {
     // No suitable pool found, try to create one or use kmalloc
@@ -231,7 +231,6 @@ export fn pool_alloc(size: u32): u64 {
         let config: *PoolConfig = &pool_configs[cidx]
 
         if config.object_size >= size {
-          // Check if we can create another pool for this config
           var existing_pools: u32 = 0
 
           var i: u32 = 0
@@ -249,7 +248,6 @@ export fn pool_alloc(size: u32): u64 {
           if existing_pools < config.max_pools {
             var old_pool_count: u32 = pool_count
             let new_pool_idx: u32 = create_pool_for_config(cidx)
-            // Verify pool was actually created by checking pool_count increased
             if pool_count > old_pool_count {
               pool_idx = @as(i32, new_pool_idx)
               found_config = 1
@@ -265,32 +263,37 @@ export fn pool_alloc(size: u32): u64 {
     }
 
     if found_config == 0 {
-      // Still no pool, use kmalloc
       total_fallback_allocs = total_fallback_allocs + 1
+      pool_unlock()
+      foundation.irq_restore(irq_flags)
       return memory.kmalloc(size)
     }
   }
 
   if pool_idx < 0 {
     total_fallback_allocs = total_fallback_allocs + 1
+    pool_unlock()
+    foundation.irq_restore(irq_flags)
     return memory.kmalloc(size)
   }
   let valid_pidx: u32 = @as(u32, pool_idx)
   if valid_pidx >= pools.len {
     total_fallback_allocs = total_fallback_allocs + 1
+    pool_unlock()
+    foundation.irq_restore(irq_flags)
     return memory.kmalloc(size)
   }
 
-  // Allocate from pool
   let pool: *MemoryPool = &pools[valid_pidx]
 
   if pool.free_count == 0 or pool.free_list == 0 {
-    foundation.serial_write_string("[Pool] Pool exhausted, using kmalloc\n")
     total_fallback_allocs = total_fallback_allocs + 1
+    pool_unlock()
+    foundation.irq_restore(irq_flags)
+    foundation.serial_write_string("[Pool] Pool exhausted, using kmalloc\n")
     return memory.kmalloc(size)
   }
 
-  // Pop from free list
   let node: *FreeNode = pool.free_list
   pool.free_list = node.next
   pool.free_count = pool.free_count - 1
@@ -298,7 +301,10 @@ export fn pool_alloc(size: u32): u64 {
   pool.allocations = pool.allocations + 1
   total_pool_allocs = total_pool_allocs + 1
 
-  return @intFromPtr(node)
+  let out_addr: u64 = @intFromPtr(node)
+  pool_unlock()
+  foundation.irq_restore(irq_flags)
+  return out_addr
 }
 
 // Free back to pool
@@ -310,6 +316,9 @@ export fn pool_free(ptr: u64) {
   }
 
   if ptr == 0 { return }
+
+  let irq_flags: u64 = foundation.irq_save()
+  pool_lock()
 
   // Find which pool this belongs to
   var found: u32 = 0
@@ -328,17 +337,30 @@ export fn pool_free(ptr: u64) {
         let pool_end: u64 = pool.base_addr + (obj_sz * @as(u64, config.objects_per_pool))
 
         if ptr >= pool.base_addr && ptr < pool_end {
-          // Verify object alignment and free_count bound before linking onto free list
-          if obj_sz > 0 {
-            if ((ptr - pool.base_addr) % obj_sz) == 0 and pool.free_count < pool.total_count {
-              let node: *FreeNode = @ptrFromInt(ptr)
+          if obj_sz > 0 and ((ptr - pool.base_addr) % obj_sz) == 0 and pool.free_count < pool.total_count {
+            // Walk freelist (bounded by free_count) to reject double-free cycles
+            var is_dup: u32 = 0
+            var scan: *FreeNode = pool.free_list
+            var steps: u32 = 0
+            while scan != 0 and steps < pool.free_count {
+              if @intFromPtr(scan) == ptr {
+                is_dup = 1
+                break
+              }
+              scan = scan.next
+              steps = steps + 1
+            }
 
+            if is_dup == 0 {
+              let node: *FreeNode = @ptrFromInt(ptr)
               node.next = pool.free_list
               pool.free_list = node
               pool.free_count = pool.free_count + 1
 
               pool.frees = pool.frees + 1
               total_pool_frees = total_pool_frees + 1
+            } else {
+              foundation.serial_write_string("[Pool] Double-free detected and rejected\n")
             }
           }
 
@@ -350,6 +372,9 @@ export fn pool_free(ptr: u64) {
 
     i = i + 1
   }
+
+  pool_unlock()
+  foundation.irq_restore(irq_flags)
 
   if found == 0 {
     // Not from a pool, use kfree
