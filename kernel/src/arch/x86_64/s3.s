@@ -41,6 +41,8 @@
 .set SAVE_FS_BASE, S3_SAVE + 160
 .set SAVE_GS_BASE, S3_SAVE + 168
 .set SAVE_KERNEL_GS_BASE, S3_SAVE + 176
+.set SAVE_CR0, S3_SAVE + 184
+.set SAVE_BOOT_CR3, S3_SAVE + 192
 
 .section .text
 .code64
@@ -68,8 +70,24 @@ asm_s3_suspend:
     pushq %r15
 
     /* The state the trampoline restores. */
+    movq %cr0, %rax
+    movq %rax, SAVE_CR0
     movq %cr3, %rax
     movq %rax, SAVE_CR3
+    /* 32-bit protected mode can only load a 32-bit CR3 on resume. If the
+     * active PML4 lives at or above 4 GiB and no low-4 GiB bootstrap PML4
+     * was registered in SAVE_BOOT_CR3, refuse to suspend rather than triple-
+     * faulting on resume. */
+    movl SAVE_CR3 + 4, %ecx
+    testl %ecx, %ecx
+    jz .Ls3_cr3_low_ok
+    movq SAVE_BOOT_CR3, %rcx
+    testq %rcx, %rcx
+    jz .Ls3_cr3_too_high
+    movl SAVE_BOOT_CR3 + 4, %edx
+    testl %edx, %edx
+    jnz .Ls3_cr3_too_high
+.Ls3_cr3_low_ok:
     movq %cr4, %rax
     movq %rax, SAVE_CR4
     movq %rsp, SAVE_RSP
@@ -156,13 +174,17 @@ asm_s3_suspend:
     jnz .Ls3_spin
 
     /* Never suspended. */
+.Ls3_cr3_too_high:
     xorq %rax, %rax
     jmp .Ls3_return
 
 .Ls3_resumed:
-    /* Reached from the trampoline, in 64-bit mode with rsp restored. */
+    /* Reached from the trampoline, in 64-bit mode with rsp restored.
+     * Restore CR4 and CR0 (preserving CR0.WP and FPU/SSE MP/NE/EM bits). */
     movq SAVE_CR4, %rax
     movq %rax, %cr4
+    movq SAVE_CR0, %rax
+    movq %rax, %cr0
 
     movq SAVE_RBX, %rbx
     movq SAVE_RBP, %rbp
@@ -268,9 +290,17 @@ s3_trampoline_start:
     orl $0x20, %eax
     movl %eax, %cr4
 
-    /* The page tables the kernel was using. They are still there — S3 keeps
-     * memory — so there is nothing to rebuild. */
+    /* Load a <4 GiB page table for the 32-bit->64-bit paging transition.
+     * If SAVE_CR3 >= 4 GiB, use the low-4 GiB bootstrap PML4 in SAVE_BOOT_CR3
+     * and switch to the full 64-bit SAVE_CR3 immediately after entering long mode. */
+    movl SAVE_CR3 + 4, %edx
+    testl %edx, %edx
+    jz .Lprot32_use_save_cr3
+    movl SAVE_BOOT_CR3, %eax
+    jmp .Lprot32_load_cr3
+.Lprot32_use_save_cr3:
     movl SAVE_CR3, %eax
+.Lprot32_load_cr3:
     movl %eax, %cr3
 
     /* Restore full saved EFER (including NXE=0x800 and SCE=0x1, plus LME=0x100)
@@ -297,6 +327,10 @@ s3_trampoline_start:
     movw %ax, %fs
     movw %ax, %gs
     movw %ax, %ss
+
+    /* Reload the full 64-bit CR3 (handles PML4 >= 4 GiB and full PCID bits). */
+    movq SAVE_CR3, %rax
+    movq %rax, %cr3
 
     movq SAVE_RSP, %rsp
     movq SAVE_RIP, %rax
