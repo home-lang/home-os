@@ -2,6 +2,7 @@
 // Secure kernel keyring with permission enforcement, cycle-bounded search, and zeroization
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
 
 // =============================================================================
 // Key Constants
@@ -100,15 +101,27 @@ var KEYRING: KeyringSystem = KeyringSystem {
 
 fn secure_zero_payload(idx: usize) {
     if idx >= MAX_KEYS { return }
+    let base: u64 = @intFromPtr(&KEYRING.keys[idx].payload[0])
     var i: usize = 0
     while i < MAX_KEY_PAYLOAD {
-        let bi: usize = i
-        if bi < MAX_KEY_PAYLOAD {
-            KEYRING.keys[idx].payload[bi] = 0
-        }
+        unsafe { @as(*volatile u8, @ptrFromInt(base + @as(u64, i))).* = 0 }
         i += 1
     }
     KEYRING.keys[idx].payload_len = 0
+}
+
+// Enforce KEY_PERM_* bitmask (user bits [23:16], group bits [15:8], other bits [7:0])
+fn key_perm_allowed(idx: usize, caller_uid: u32, caller_gid: u32, req_perm: u32): bool {
+    if idx >= MAX_KEYS or !KEYRING.keys[idx].active { return false }
+    if caller_uid == 0 { return true }
+    let perms: u32 = KEYRING.keys[idx].permissions
+    if caller_uid == KEYRING.keys[idx].uid {
+        return ((perms >> 16) & req_perm) == req_perm
+    }
+    if caller_gid == KEYRING.keys[idx].gid {
+        return ((perms >> 8) & req_perm) == req_perm
+    }
+    return (perms & req_perm) == req_perm
 }
 
 fn find_slot_by_serial(serial: i32): usize {
@@ -300,12 +313,26 @@ export fn key_invalidate(serial: i32, caller_uid: u32): i32 {
     return 0
 }
 
-export fn keyring_link(keyring_serial: i32, key_serial: i32): i32 {
+export fn keyring_link(keyring_serial: i32, key_serial: i32, caller_uid: u32 = 0xFFFFFFFF): i32 {
     if keyring_serial == key_serial { return -1 }  // Prevent trivial self-cycle
     let kr_idx: usize = find_slot_by_serial(keyring_serial)
     let k_idx: usize = find_slot_by_serial(key_serial)
     if kr_idx >= MAX_KEYS or k_idx >= MAX_KEYS { return -1 }
     if KEYRING.keys[kr_idx].key_type != KEY_TYPE_KEYRING { return -1 }
+    // Refuse linking revoked/expired/dead keyrings or keys
+    if KEYRING.keys[kr_idx].state != KEY_STATE_VALID or KEYRING.keys[k_idx].state != KEY_STATE_VALID {
+        return -1
+    }
+
+    let cur_pid: u32 = process.process_get_current()
+    let eff_uid: u32 = if caller_uid == 0xFFFFFFFF {
+        if cur_pid == 0 { 0 } else { process.process_get_uid(cur_pid) }
+    } else { caller_uid }
+    let eff_gid: u32 = if cur_pid == 0 { 0 } else { process.process_get_gid(cur_pid) }
+
+    // Require WRITE on target keyring and LINK on the key being linked
+    if !key_perm_allowed(kr_idx, eff_uid, eff_gid, KEY_PERM_WRITE) { return -13 }
+    if !key_perm_allowed(k_idx, eff_uid, eff_gid, KEY_PERM_LINK) { return -13 }
 
     // Deduplicate existing link
     var limit: usize = KEYRING.keys[kr_idx].child_count
@@ -326,10 +353,11 @@ export fn keyring_link(keyring_serial: i32, key_serial: i32): i32 {
     return 0
 }
 
-fn search_keyring_depth(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize, depth: u32): i32 {
+fn search_keyring_depth(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize, depth: u32, caller_uid: u32, caller_gid: u32): i32 {
     if depth >= MAX_SEARCH_DEPTH { return -1 }
     let kr_idx: usize = find_slot_by_serial(kr_serial)
     if kr_idx >= MAX_KEYS or KEYRING.keys[kr_idx].state != KEY_STATE_VALID { return -1 }
+    if !key_perm_allowed(kr_idx, caller_uid, caller_gid, KEY_PERM_SEARCH) { return -13 }
 
     var limit: usize = KEYRING.keys[kr_idx].child_count
     if limit > MAX_KEY_LINKS { limit = MAX_KEY_LINKS }
@@ -341,10 +369,12 @@ fn search_keyring_depth(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize
             let c_idx: usize = find_slot_by_serial(child_serial)
             if c_idx < MAX_KEYS and KEYRING.keys[c_idx].state == KEY_STATE_VALID {
                 if KEYRING.keys[c_idx].key_type == key_type and desc_matches(c_idx, desc, desc_len) {
-                    return child_serial
+                    if key_perm_allowed(c_idx, caller_uid, caller_gid, KEY_PERM_SEARCH) {
+                        return child_serial
+                    }
                 }
                 if KEYRING.keys[c_idx].key_type == KEY_TYPE_KEYRING {
-                    let found: i32 = search_keyring_depth(child_serial, key_type, desc, desc_len, depth + 1)
+                    let found: i32 = search_keyring_depth(child_serial, key_type, desc, desc_len, depth + 1, caller_uid, caller_gid)
                     if found > 0 { return found }
                 }
             }
@@ -354,8 +384,13 @@ fn search_keyring_depth(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize
     return -1
 }
 
-export fn keyring_search(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize): i32 {
-    return search_keyring_depth(kr_serial, key_type, desc, desc_len, 0)
+export fn keyring_search(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize, caller_uid: u32 = 0xFFFFFFFF): i32 {
+    let cur_pid: u32 = process.process_get_current()
+    let eff_uid: u32 = if caller_uid == 0xFFFFFFFF {
+        if cur_pid == 0 { 0 } else { process.process_get_uid(cur_pid) }
+    } else { caller_uid }
+    let eff_gid: u32 = if cur_pid == 0 { 0 } else { process.process_get_gid(cur_pid) }
+    return search_keyring_depth(kr_serial, key_type, desc, desc_len, 0, eff_uid, eff_gid)
 }
 
 export fn keyring_get_count(): usize {

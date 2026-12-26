@@ -5,6 +5,7 @@ import "../core/foundation.home" as foundation
 import "../core/filesystem.home" as filesystem
 import "../crypto/aes.home" as aes
 import "../crypto/chacha20.home" as chacha20
+import "../crypto/sha256.home" as sha256
 import "random.home" as random
 
 // Encryption algorithms
@@ -24,7 +25,9 @@ const MAX_ENCRYPTED_FILES: u32 = 1000
 struct EncryptedFile {
   inode: u32,
   algorithm: u32,
-  key: [u8; 32],
+  key: [u8; 40],       // RFC 3394 AES Key Wrap ciphertext (32B key + 8B integrity IV)
+  key_wrapped: u32,    // 1 if wrapped under KEK, 0 if raw (before master key set)
+  key_version: u32,    // Master key generation version
   iv: [u8; 16],
   enabled: u32
 }
@@ -32,8 +35,9 @@ struct EncryptedFile {
 var encrypted_files: [EncryptedFile; 1000] = undefined
 var encrypted_file_count: u32 = 0
 var encryption_initialized: u32 = 0
-var master_key: [u8; 32] = undefined
+var master_key: [u8; 32] = undefined   // HKDF-derived 256-bit KEK
 var master_key_set: u32 = 0
+var master_key_version: u32 = 0
 
 export fn encryption_init() {
   if encryption_initialized == 1 { return }
@@ -51,28 +55,188 @@ export fn encryption_init() {
 const ENCRYPTION_KEY_SIZE_128: u32 = 16
 const ENCRYPTION_KEY_SIZE_256: u32 = 32
 
+// Derive a full 256-bit KEK from a 128- or 256-bit master key via HMAC-SHA256
+// so AES-128 master keys never leave upper 128 bits zero/plaintext.
+fn encryption_derive_kek(raw_key: u64, size: u32, kek_out: u64) {
+  var label: [u8; 20] = [
+    'h','o','m','e','o','s','-','f','s','-','k','e','k','-','k','w','-','v','1',0
+  ]
+  sha256.hmac_sha256(@ptrFromInt(raw_key), size, @ptrFromInt(@intFromPtr(&label[0])), 19, @ptrFromInt(kek_out))
+}
+
+// RFC 3394 AES-256 Key Wrap: wraps 32-byte plaintext key into 40-byte ciphertext (A || R[1..4]).
+fn aes_key_wrap_32(kek: u64, plain32: u64, out40: u64): u32 {
+  var aes_ctx_buf: [256]u8 = [0; 256]
+  let ctx_addr: u64 = @intFromPtr(&aes_ctx_buf[0])
+  if aes.aes_set_key(@ptrFromInt(ctx_addr), @ptrFromInt(kek), 32) != 0 { return 0 }
+
+  var a: [u8; 8] = [0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6]
+  var r: [u8; 32] = [0; 32]
+  var i: u32 = 0
+  while i < 32 {
+    r[i] = unsafe { @as(*u8, @ptrFromInt(plain32 + @as(u64, i))).* }
+    i = i + 1
+  }
+
+  var b: [u8; 16] = [0; 16]
+  var j: u32 = 0
+  while j < 6 {
+    var blk: u32 = 0
+    while blk < 4 {
+      var k: u32 = 0
+      while k < 8 {
+        b[k] = a[k]
+        b[8 + k] = r[blk * 8 + k]
+        k = k + 1
+      }
+      aes.aes_encrypt_block(@ptrFromInt(ctx_addr), @ptrFromInt(@intFromPtr(&b[0])), @ptrFromInt(@intFromPtr(&b[0])))
+      let t: u64 = @as(u64, 4 * j + blk + 1)
+      k = 0
+      while k < 8 {
+        let shift: u6 = @truncate((7 - k) * 8, u6)
+        a[k] = b[k] ^ @truncate((t >> shift) & 0xFF, u8)
+        r[blk * 8 + k] = b[8 + k]
+        k = k + 1
+      }
+      blk = blk + 1
+    }
+    j = j + 1
+  }
+
+  i = 0
+  while i < 8 {
+    unsafe { @as(*u8, @ptrFromInt(out40 + @as(u64, i))).* = a[i] }
+    i = i + 1
+  }
+  i = 0
+  while i < 32 {
+    unsafe { @as(*u8, @ptrFromInt(out40 + 8 + @as(u64, i))).* = r[i] }
+    i = i + 1
+  }
+
+  encryption_secure_zero(ctx_addr, 256)
+  encryption_secure_zero(@intFromPtr(&a[0]), 8)
+  encryption_secure_zero(@intFromPtr(&r[0]), 32)
+  encryption_secure_zero(@intFromPtr(&b[0]), 16)
+  return 1
+}
+
+// RFC 3394 AES-256 Key Unwrap: unwraps 40-byte ciphertext into 32-byte key and verifies integrity IV.
+fn aes_key_unwrap_32(kek: u64, in40: u64, plain32: u64): u32 {
+  var aes_ctx_buf: [256]u8 = [0; 256]
+  let ctx_addr: u64 = @intFromPtr(&aes_ctx_buf[0])
+  if aes.aes_set_key(@ptrFromInt(ctx_addr), @ptrFromInt(kek), 32) != 0 { return 0 }
+
+  var a: [u8; 8] = [0; 8]
+  var r: [u8; 32] = [0; 32]
+  var i: u32 = 0
+  while i < 8 {
+    a[i] = unsafe { @as(*u8, @ptrFromInt(in40 + @as(u64, i))).* }
+    i = i + 1
+  }
+  i = 0
+  while i < 32 {
+    r[i] = unsafe { @as(*u8, @ptrFromInt(in40 + 8 + @as(u64, i))).* }
+    i = i + 1
+  }
+
+  var b: [u8; 16] = [0; 16]
+  var j_rev: u32 = 6
+  while j_rev > 0 {
+    j_rev = j_rev - 1
+    var blk_rev: u32 = 4
+    while blk_rev > 0 {
+      blk_rev = blk_rev - 1
+      let t: u64 = @as(u64, 4 * j_rev + blk_rev + 1)
+      var k: u32 = 0
+      while k < 8 {
+        let shift: u6 = @truncate((7 - k) * 8, u6)
+        b[k] = a[k] ^ @truncate((t >> shift) & 0xFF, u8)
+        b[8 + k] = r[blk_rev * 8 + k]
+        k = k + 1
+      }
+      aes.aes_decrypt_block(@ptrFromInt(ctx_addr), @ptrFromInt(@intFromPtr(&b[0])), @ptrFromInt(@intFromPtr(&b[0])))
+      k = 0
+      while k < 8 {
+        a[k] = b[k]
+        r[blk_rev * 8 + k] = b[8 + k]
+        k = k + 1
+      }
+    }
+  }
+
+  // Constant-time integrity verification against RFC 3394 default IV 0xA6A6A6A6A6A6A6A6
+  var diff: u8 = 0
+  i = 0
+  while i < 8 {
+    diff = diff | (a[i] ^ 0xA6)
+    i = i + 1
+  }
+  if diff == 0 {
+    i = 0
+    while i < 32 {
+      unsafe { @as(*u8, @ptrFromInt(plain32 + @as(u64, i))).* = r[i] }
+      i = i + 1
+    }
+  } else {
+    encryption_secure_zero(plain32, 32)
+  }
+
+  encryption_secure_zero(ctx_addr, 256)
+  encryption_secure_zero(@intFromPtr(&a[0]), 8)
+  encryption_secure_zero(@intFromPtr(&r[0]), 32)
+  encryption_secure_zero(@intFromPtr(&b[0]), 16)
+  return if diff == 0 { 1 } else { 0 }
+}
+
 export fn encryption_set_master_key(key: u64, size: u32): u32 {
   if key == 0 { return 0 }
   if size != ENCRYPTION_KEY_SIZE_128 and size != ENCRYPTION_KEY_SIZE_256 {
     return 0
   }
 
-  // Volatile-wipe the previous master key so a 32->16 byte change never leaves tail key bytes.
-  encryption_secure_zero(@intFromPtr(&master_key[0]), 32)
+  var new_kek: [u8; 32] = [0; 32]
+  encryption_derive_kek(key, size, @intFromPtr(&new_kek[0]))
 
-  var i: u32 = 0
-  while i < size {
-    let idx: u32 = i
-    if idx < master_key.len {
-      master_key[idx] = unsafe { @as(*u8, @ptrFromInt(key + @as(u64, idx))).* }
-    } else {
-      break
+  // Re-wrap all existing active file keys from the previous KEK (or raw) to new_kek
+  // so master-key rotation never corrupts already-encrypted files.
+  var f: u32 = 0
+  while f < encrypted_file_count and f < encrypted_files.len {
+    if encrypted_files[f].enabled == 1 {
+      var plain: [u8; 32] = [0; 32]
+      var unwrap_ok: u32 = 1
+      if encrypted_files[f].key_wrapped == 1 and master_key_set == 1 {
+        unwrap_ok = aes_key_unwrap_32(@intFromPtr(&master_key[0]), @intFromPtr(&encrypted_files[f].key[0]), @intFromPtr(&plain[0]))
+      } else {
+        var k: u32 = 0
+        while k < 32 { plain[k] = encrypted_files[f].key[k]; k = k + 1 }
+      }
+      if unwrap_ok == 1 {
+        var wrapped: [u8; 40] = [0; 40]
+        if aes_key_wrap_32(@intFromPtr(&new_kek[0]), @intFromPtr(&plain[0]), @intFromPtr(&wrapped[0])) == 1 {
+          var k: u32 = 0
+          while k < 40 { encrypted_files[f].key[k] = wrapped[k]; k = k + 1 }
+          encrypted_files[f].key_wrapped = 1
+          encrypted_files[f].key_version = master_key_version + 1
+        }
+        encryption_secure_zero(@intFromPtr(&wrapped[0]), 40)
+      }
+      encryption_secure_zero(@intFromPtr(&plain[0]), 32)
     }
-    i = i + 1
+    f = f + 1
   }
 
+  encryption_secure_zero(@intFromPtr(&master_key[0]), 32)
+  var i: u32 = 0
+  while i < 32 {
+    master_key[i] = new_kek[i]
+    i = i + 1
+  }
+  encryption_secure_zero(@intFromPtr(&new_kek[0]), 32)
+
   master_key_set = 1
-  foundation.serial_write_string("[Encryption] Master key set\n")
+  master_key_version = master_key_version + 1
+  foundation.serial_write_string("[Encryption] Master key set (RFC 3394 KEK derived)\n")
   return 1
 }
 
@@ -94,35 +258,19 @@ fn encryption_secure_zero(buf: u64, len: u32) {
   }
 }
 
-// Wrap/unwrap per-file keys under the master key so kernel memory disclosure
-// alone doesn't expose raw file keys.
-fn encryption_wrap_key_in_place(buf: u64, len: u32) {
-  if master_key_set == 0 or buf == 0 { return }
-  var i: u32 = 0
-  while i < len {
-    let mk_idx: u32 = i & 31
-    if mk_idx < master_key.len {
-      unsafe {
-        let cur: u8 = @as(*u8, @ptrFromInt(buf + @as(u64, i))).*
-        @as(*u8, @ptrFromInt(buf + @as(u64, i))).* = cur ^ master_key[mk_idx]
-      }
-    }
-    i = i + 1
+// Unwrap a per-file key using RFC 3394 AES-256 Key Unwrap (or copy raw if no master key yet).
+fn encryption_unwrap_file_key(slot: u32, dst: u64): u32 {
+  if dst == 0 or slot >= encrypted_files.len { return 0 }
+  if encrypted_files[slot].key_wrapped == 1 {
+    if master_key_set == 0 { return 0 }
+    return aes_key_unwrap_32(@intFromPtr(&master_key[0]), @intFromPtr(&encrypted_files[slot].key[0]), dst)
   }
-}
-
-fn encryption_unwrap_key(src: u64, dst: u64) {
-  if src == 0 or dst == 0 { return }
   var i: u32 = 0
   while i < 32 {
-    let idx: u32 = i
-    var b: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, idx))).* }
-    if master_key_set == 1 and idx < master_key.len {
-      b = b ^ master_key[idx]
-    }
-    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, idx))).* = b }
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = encrypted_files[slot].key[i] }
     i = i + 1
   }
+  return 1
 }
 
 // Derive a unique per-block 16-byte IV/nonce from (base_iv, inode, block_num)
@@ -181,12 +329,21 @@ export fn encryption_add_file(inode: u32, algorithm: u32): u32 {
   encrypted_files[slot].algorithm = algorithm
 
   var i: u32 = 0
-  while i < 32 {
-    let idx: u32 = i
-    if idx < key.len {
-      encrypted_files[slot].key[idx] = key[idx]
+  if master_key_set == 1 {
+    if aes_key_wrap_32(@intFromPtr(&master_key[0]), @intFromPtr(&key[0]), @intFromPtr(&encrypted_files[slot].key[0])) == 0 {
+      encryption_secure_zero(@intFromPtr(&key[0]), 32)
+      encryption_secure_zero(@intFromPtr(&iv[0]), 16)
+      return 0xFFFFFFFF
     }
-    i = i + 1
+    encrypted_files[slot].key_wrapped = 1
+    encrypted_files[slot].key_version = master_key_version
+  } else {
+    while i < 32 {
+      encrypted_files[slot].key[i] = key[i]
+      i = i + 1
+    }
+    encrypted_files[slot].key_wrapped = 0
+    encrypted_files[slot].key_version = 0
   }
   i = 0
   while i < 16 {
@@ -197,8 +354,7 @@ export fn encryption_add_file(inode: u32, algorithm: u32): u32 {
     i = i + 1
   }
 
-  // Wrap the stored key and scrub stack copies with volatile zeroing.
-  encryption_wrap_key_in_place(@intFromPtr(&encrypted_files[slot].key[0]), 32)
+  // Scrub stack copies with volatile zeroing.
   encryption_secure_zero(@intFromPtr(&key[0]), 32)
   encryption_secure_zero(@intFromPtr(&iv[0]), 16)
 
@@ -224,7 +380,9 @@ export fn encryption_remove_file(inode: u32): u32 {
     if idx < encrypted_files.len {
       if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
         encrypted_files[idx].enabled = 0
-        encryption_secure_zero(@intFromPtr(&encrypted_files[idx].key[0]), 32)
+        encrypted_files[idx].key_wrapped = 0
+        encrypted_files[idx].key_version = 0
+        encryption_secure_zero(@intFromPtr(&encrypted_files[idx].key[0]), 40)
         encryption_secure_zero(@intFromPtr(&encrypted_files[idx].iv[0]), 16)
         return 1
       }
@@ -261,9 +419,11 @@ export fn encryption_encrypt_block_at(inode: u32, block_num: u64, block_in: u64,
     let idx: u32 = i
     if idx < encrypted_files.len {
       if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
-        var plain_key: [u8; 32] = undefined
-        var block_iv: [u8; 16] = undefined
-        encryption_unwrap_key(@intFromPtr(&encrypted_files[idx].key[0]), @intFromPtr(&plain_key[0]))
+        var plain_key: [u8; 32] = [0; 32]
+        var block_iv: [u8; 16] = [0; 16]
+        if encryption_unwrap_file_key(idx, @intFromPtr(&plain_key[0])) == 0 {
+          return 0
+        }
         encryption_derive_block_iv(@intFromPtr(&encrypted_files[idx].iv[0]), inode, block_num, @intFromPtr(&block_iv[0]))
 
         var res: u32 = 0
@@ -302,9 +462,11 @@ export fn encryption_decrypt_block_at(inode: u32, block_num: u64, block_in: u64,
     let idx: u32 = i
     if idx < encrypted_files.len {
       if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
-        var plain_key: [u8; 32] = undefined
-        var block_iv: [u8; 16] = undefined
-        encryption_unwrap_key(@intFromPtr(&encrypted_files[idx].key[0]), @intFromPtr(&plain_key[0]))
+        var plain_key: [u8; 32] = [0; 32]
+        var block_iv: [u8; 16] = [0; 16]
+        if encryption_unwrap_file_key(idx, @intFromPtr(&plain_key[0])) == 0 {
+          return 0
+        }
         encryption_derive_block_iv(@intFromPtr(&encrypted_files[idx].iv[0]), inode, block_num, @intFromPtr(&block_iv[0]))
 
         var res: u32 = 0

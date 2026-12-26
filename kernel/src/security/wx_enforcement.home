@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../arch/x86_64/apic.home" as apic
 
 const WX_ENFORCEMENT_ENABLED: u32 = 1
 const NX_BIT_SUPPORTED: u32 = 1
@@ -13,36 +14,51 @@ const PAGE_PROT_READ: u32 = 0x1
 const PAGE_PROT_WRITE: u32 = 0x2
 const PAGE_PROT_EXEC: u32 = 0x4
 
-// NX bit position in page table entry (bit 63)
+// x86-64 NX bit position in page table entry (bit 63)
 const NX_BIT: u64 = 1 << 63
+const IPI_TLB_SHOOTDOWN_VECTOR: u32 = 0xFD
+
+// ARM64 stage-1 L3 descriptor bits
+const ARM64_PTE_VALID_PAGE: u64 = 0x3
+const ARM64_PTE_AP_RO: u64 = 1 << 7
+const ARM64_PTE_AF: u64 = 1 << 10
+const ARM64_PTE_PXN: u64 = 1 << 53
+const ARM64_PTE_UXN: u64 = 1 << 54
 
 var wx_enforcement_initialized: u32 = 0
 var wx_nx_supported: u32 = 0
 var wx_violations: u64 = 0
 
+// Enable NX bit on the calling CPU core (must be called on BSP and every AP).
+export fn wx_enforcement_init_cpu() {
+  if @targetIs("x86_64") {
+    if wx_check_nx_support() != 0 {
+      wx_enable_nx_bit()
+      wx_nx_supported = 1
+    }
+  } else if @targetIs("aarch64") {
+    wx_nx_supported = 1
+  }
+}
+
 export fn wx_enforcement_init() {
+  wx_enforcement_init_cpu()
   if wx_enforcement_initialized == 1 { return }
   
-  // Check if NX bit is supported by CPU
-  if wx_check_nx_support() == 0 {
-    wx_nx_supported = 0
+  if wx_nx_supported == 0 {
     foundation.serial_write_string("[W^X] WARNING: NX bit not supported by CPU\n")
-    wx_enforcement_initialized = 1
-    return
+  } else {
+    foundation.serial_write_string("[W^X] Enforcement enabled\n")
   }
   
-  // Enable NX bit in EFER MSR
-  wx_enable_nx_bit()
-  wx_nx_supported = 1
-  
   wx_enforcement_initialized = 1
-  foundation.serial_write_string("[W^X] Enforcement enabled\n")
 }
 
 fn wx_check_nx_support(): u32 {
-  // Check CPUID for NX bit support
-  // CPUID.80000001h:EDX[20] = NX bit support
-  
+  if @targetIs("aarch64") {
+    return 1  // ARM64 always supports PXN/UXN
+  }
+  // Check CPUID for NX bit support (CPUID.80000001h:EDX[20])
   var eax: u32 = 0x80000001
   var edx: u32 = foundation.cpuid_edx(eax)
   
@@ -54,15 +70,34 @@ fn wx_check_nx_support(): u32 {
 }
 
 fn wx_enable_nx_bit() {
-  // Enable NX bit in EFER MSR (Model Specific Register)
-  // EFER MSR address: 0xC0000080
-  // NXE bit: bit 11
-  
+  if !@targetIs("x86_64") { return }
+  // Enable NX bit in EFER MSR (0xC0000080), NXE bit = bit 11
   var efer: u64 = foundation.rdmsr(0xC0000080)
-  efer = efer | (1 << 11)  // Set NXE bit
+  efer = efer | (1 << 11)
   foundation.wrmsr(0xC0000080, efer)
-  
-  foundation.serial_write_string("[W^X] NX bit enabled in EFER\n")
+}
+
+fn wx_tlb_invalidate_smp(addr: u64) {
+  if @targetIs("x86_64") {
+    asm volatile ("invlpg (%[addr])"
+      :
+      : [addr] "r" (addr)
+    )
+    // Broadcast TLB shootdown IPI to all other online x86_64 CPUs
+    apic.apic_broadcast_ipi(IPI_TLB_SHOOTDOWN_VECTOR)
+  } else if @targetIs("aarch64") {
+    // Inner-shareable TLB invalidation broadcasts to all cores in the cluster
+    let va_page: u64 = (addr >> 12) & 0x0000_0FFF_FFFF_FFFF
+    asm volatile (
+      "dsb ishst\n"
+      "tlbi vae1is, %[va]\n"
+      "dsb ish\n"
+      "isb"
+      :
+      : [va] "r" (va_page)
+      : "memory"
+    )
+  }
 }
 
 export fn wx_check_page_protection(addr: u64, prot: u32): u32 {
@@ -97,39 +132,55 @@ export fn wx_set_page_protection(addr: u64, prot: u32): u32 {
   
   // Get page table entry
   var pte: u64 = memory.memory_get_pte(addr)
-  
-  // Clear only Present (bit 0) and Write (bit 1); preserve PTE_USER (bit 2)
-  pte = pte & ~@as(u64, 0x3)
-  
-  // Set new protection bits
-  if (prot & PAGE_PROT_READ) != 0 {
-    pte = pte | 0x1  // Present bit
-  }
-  
-  if (prot & PAGE_PROT_WRITE) != 0 {
-    pte = pte | 0x2  // Write bit
-  }
-  
-  if wx_nx_supported == 1 {
-    if (prot & PAGE_PROT_EXEC) == 0 {
-      // Set NX bit if NOT executable
-      pte = pte | NX_BIT
+
+  if @targetIs("aarch64") {
+    // ARM64 L3 page descriptor encoding (AP[2] = RO, PXN/UXN = non-executable)
+    if (prot & PAGE_PROT_READ) != 0 {
+      pte = pte | ARM64_PTE_VALID_PAGE | ARM64_PTE_AF
     } else {
-      // Clear NX bit if executable
-      pte = pte & ~NX_BIT
+      pte = pte & ~ARM64_PTE_VALID_PAGE
+    }
+
+    if (prot & PAGE_PROT_WRITE) != 0 {
+      pte = pte & ~ARM64_PTE_AP_RO
+    } else {
+      pte = pte | ARM64_PTE_AP_RO
+    }
+
+    if (prot & PAGE_PROT_EXEC) == 0 {
+      pte = pte | ARM64_PTE_PXN | ARM64_PTE_UXN
+    } else {
+      pte = pte & ~(ARM64_PTE_PXN | ARM64_PTE_UXN)
     }
   } else {
-    pte = pte & ~NX_BIT
+    // x86-64: clear only Present (bit 0) and Write (bit 1); preserve PTE_USER (bit 2)
+    pte = pte & ~@as(u64, 0x3)
+    
+    // Set new protection bits
+    if (prot & PAGE_PROT_READ) != 0 {
+      pte = pte | 0x1  // Present bit
+    }
+    
+    if (prot & PAGE_PROT_WRITE) != 0 {
+      pte = pte | 0x2  // Write bit
+    }
+    
+    if wx_nx_supported == 1 {
+      if (prot & PAGE_PROT_EXEC) == 0 {
+        // Set NX bit if NOT executable
+        pte = pte | NX_BIT
+      } else {
+        // Clear NX bit if executable
+        pte = pte & ~NX_BIT
+      }
+    } else {
+      pte = pte & ~NX_BIT
+    }
   }
   
-  // Update page table entry and invalidate TLB entry
+  // Update page table entry and invalidate TLB across all CPUs
   memory.memory_set_pte(addr, pte)
-  if @targetIs("x86_64") {
-    asm volatile ("invlpg (%[addr])"
-      :
-      : [addr] "r" (addr)
-    )
-  }
+  wx_tlb_invalidate_smp(addr)
   
   foundation.serial_write_string("[W^X] Set page protection: 0x")
   foundation.serial_write_hex(addr)
@@ -212,6 +263,7 @@ export fn wx_make_writable(addr: u64, size: u64): u32 {
 
 // Protect kernel code sections
 export fn wx_protect_kernel_code(code_start: u64, code_end: u64): u32 {
+  if code_end <= code_start { return 0 }
   foundation.serial_write_string("[W^X] Protecting kernel code: 0x")
   foundation.serial_write_hex(code_start)
   foundation.serial_write_string(" - 0x")
@@ -224,6 +276,7 @@ export fn wx_protect_kernel_code(code_start: u64, code_end: u64): u32 {
 
 // Protect kernel data sections
 export fn wx_protect_kernel_data(data_start: u64, data_end: u64): u32 {
+  if data_end <= data_start { return 0 }
   foundation.serial_write_string("[W^X] Protecting kernel data: 0x")
   foundation.serial_write_hex(data_start)
   foundation.serial_write_string(" - 0x")
@@ -236,6 +289,7 @@ export fn wx_protect_kernel_data(data_start: u64, data_end: u64): u32 {
 
 // Protect kernel rodata sections
 export fn wx_protect_kernel_rodata(rodata_start: u64, rodata_end: u64): u32 {
+  if rodata_end <= rodata_start { return 0 }
   foundation.serial_write_string("[W^X] Protecting kernel rodata: 0x")
   foundation.serial_write_hex(rodata_start)
   foundation.serial_write_string(" - 0x")
@@ -290,18 +344,26 @@ export fn wx_audit_all_pages(): u32 {
   while addr < kernel_end {
     var pte: u64 = memory.memory_get_pte(addr)
 
-    if (pte & 0x1) != 0 {  // Page is present
-      var is_writable: u32 = 0
-      if (pte & 0x2) != 0 { is_writable = 1 }
-      var is_executable: u32 = 0
-      if (pte & NX_BIT) == 0 { is_executable = 1 }
-
-      if is_writable == 1 and is_executable == 1 {
-        foundation.serial_write_string("  Violation at: 0x")
-        foundation.serial_write_hex(addr)
-        foundation.serial_write_string("\n")
-        violations_found = violations_found + 1
+    var is_present: u32 = 0
+    var is_writable: u32 = 0
+    var is_executable: u32 = 0
+    if @targetIs("aarch64") {
+      if (pte & 0x1) != 0 { is_present = 1 }
+      if (pte & ARM64_PTE_AP_RO) == 0 { is_writable = 1 }
+      if (pte & (ARM64_PTE_PXN | ARM64_PTE_UXN)) != (ARM64_PTE_PXN | ARM64_PTE_UXN) {
+        is_executable = 1
       }
+    } else {
+      if (pte & 0x1) != 0 { is_present = 1 }
+      if (pte & 0x2) != 0 { is_writable = 1 }
+      if (pte & NX_BIT) == 0 { is_executable = 1 }
+    }
+
+    if is_present == 1 and is_writable == 1 and is_executable == 1 {
+      foundation.serial_write_string("  Violation at: 0x")
+      foundation.serial_write_hex(addr)
+      foundation.serial_write_string("\n")
+      violations_found = violations_found + 1
     }
 
     addr = addr + 4096
