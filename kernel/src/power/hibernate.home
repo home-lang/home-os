@@ -491,13 +491,16 @@ export fn pm_hibernate(): i32 {
 // Resume Path
 // ============================================
 
+// Static BSS page buffer used for hibernate header/verify/invalidation I/O
+// (keeps 4 KiB buffers off the kernel stack).
+var hib_io_page: [4096]u8 = [0; 4096]
+
 // Check for hibernate image on boot
 export fn hibernate_check_image(): bool {
-    var header: HibernateHeader
-
-    if !read_from_swap(0, &header as *void, 4096) {
+    if !read_from_swap(0, &hib_io_page as *void, 4096) {
         return false
     }
+    let header: *HibernateHeader = &hib_io_page as *HibernateHeader
 
     // Verify magic
     if basics.memcmp(&header.magic, &HIBERNATE_MAGIC, 8) != 0 {
@@ -519,7 +522,8 @@ export fn hibernate_check_image(): bool {
     return true
 }
 
-// Resume from hibernate
+// Resume from hibernate (strictly verifies header, bounds, PFNs, and full
+// image checksum BEFORE overwriting a single page of live physical RAM).
 export fn hibernate_resume(): bool {
     basics.print("hibernate: Resuming from hibernate image...\n")
 
@@ -529,17 +533,67 @@ export fn hibernate_resume(): bool {
         return false
     }
 
+    // Validate header magic, version, CPU count, and PFN table bounds
+    if basics.memcmp(&hib_ctx.header.magic, &HIBERNATE_MAGIC, 8) != 0 {
+        basics.print("hibernate: Invalid magic\n")
+        return false
+    }
+    if hib_ctx.header.version != HIBERNATE_VERSION {
+        basics.print("hibernate: Unsupported version\n")
+        return false
+    }
+    if hib_ctx.header.num_cpus > 64 {
+        basics.print("hibernate: Invalid CPU count\n")
+        return false
+    }
+    let total_pages: u64 = kernel.get_total_pages() as u64
+    let entry_sz: u64 = @sizeOf(PageEntry) as u64
+    if entry_sz == 0 or hib_ctx.header.pfn_map_entries > total_pages or
+       hib_ctx.header.pfn_map_entries > (0xFFFFFFFFFFFFFFFF - hib_ctx.header.pfn_map_offset - 4095) / entry_sz {
+        basics.print("hibernate: Invalid pfn_map_entries\n")
+        return false
+    }
+
     hib_ctx.state = HIB_RESUME
 
-    // Recompute the Fletcher checksum over the loaded
-    // page data as we read it back, and abort if it doesn't match
-    // the header. Without this, a corrupted or tampered image was
-    // silently accepted.
     let expected_checksum = hib_ctx.header.checksum
+    let page_data_start = ((hib_ctx.header.pfn_map_offset +
+                           hib_ctx.header.pfn_map_entries * entry_sz) + 4095) & ~@as(u64, 4095)
+
+    // Pass 1: Verify every PageEntry PFN bound and full image checksum into scratch buffer
+    // BEFORE touching live physical RAM.
     hib_checksum_lo = 0
     hib_checksum_hi = 0
+    var verify_map_pos = hib_ctx.header.pfn_map_offset
+    var verify_data_pos = page_data_start
+    var vi: u64 = 0
+    while vi < hib_ctx.header.pfn_map_entries {
+        var ventry: PageEntry
+        if !read_from_swap(verify_map_pos, &ventry as *void, entry_sz) {
+            return false
+        }
+        if ventry.pfn >= total_pages {
+            basics.print("hibernate: Out-of-bounds PFN in image; aborting\n")
+            return false
+        }
+        verify_map_pos = verify_map_pos + entry_sz
 
-    // Read CPU states
+        if !read_from_swap(verify_data_pos, &hib_io_page as *void, 4096) {
+            return false
+        }
+        update_image_checksum(&hib_io_page as u64, 4096)
+        verify_data_pos = verify_data_pos + 4096
+        vi = vi + 1
+    }
+
+    hib_ctx.pages_written = hib_ctx.header.pfn_map_entries
+    let actual_checksum = calculate_image_checksum()
+    if actual_checksum != expected_checksum {
+        basics.print("hibernate: Checksum mismatch; aborting resume before RAM restore\n")
+        return false
+    }
+
+    // Read CPU states (only after image integrity verified)
     var cpu_offset = hib_ctx.header.cpu_state_offset
     var cpu_id: u32 = 0
     while cpu_id < hib_ctx.header.num_cpus {
@@ -553,33 +607,30 @@ export fn hibernate_resume(): bool {
         cpu_id = cpu_id + 1
     }
 
-    // Read page mapping and restore pages
+    // Pass 2: Restore verified pages into physical RAM
     basics.print("hibernate: Restoring ")
     basics.print_int(hib_ctx.header.pfn_map_entries as i32)
     basics.print(" pages...\n")
 
     var pfn_map_pos = hib_ctx.header.pfn_map_offset
-    let page_data_start = ((hib_ctx.header.pfn_map_offset +
-                           hib_ctx.header.pfn_map_entries * @sizeOf(PageEntry) as u64) + 4095) & ~@as(u64, 4095)
     var page_data_pos = page_data_start
 
     var i: u64 = 0
     while i < hib_ctx.header.pfn_map_entries {
         var entry: PageEntry
 
-        if !read_from_swap(pfn_map_pos, &entry as *void, @sizeOf(PageEntry)) {
+        if !read_from_swap(pfn_map_pos, &entry as *void, entry_sz) {
             return false
         }
-        pfn_map_pos = pfn_map_pos + @sizeOf(PageEntry) as u64
+        if entry.pfn >= total_pages {
+            return false
+        }
+        pfn_map_pos = pfn_map_pos + entry_sz
 
-        // Restore page data AND fold it into the rolling checksum
-        // so we can verify image integrity before handing control
-        // back to the resumed kernel.
         let page_addr: u64 = kernel.pfn_to_virt(entry.pfn) as u64
         if !read_from_swap(page_data_pos, page_addr as *void, 4096) {
             return false
         }
-        update_image_checksum(page_addr, 4096)
         page_data_pos = page_data_pos + 4096
 
         if (i % 1000) == 0 {
@@ -590,15 +641,6 @@ export fn hibernate_resume(): bool {
     }
 
     basics.print("\n")
-
-    // Validate the recomputed checksum. If it doesn't
-    // match, the image is corrupt — DO NOT hand control over.
-    hib_ctx.pages_written = hib_ctx.header.pfn_map_entries
-    let actual_checksum = calculate_image_checksum()
-    if actual_checksum != expected_checksum {
-        basics.print("hibernate: Checksum mismatch; aborting resume\n")
-        return false
-    }
 
     // Wipe the ENTIRE header (4 KiB), not just the 8-byte
     // magic. Otherwise a lenient bootloader could still partially
@@ -657,16 +699,12 @@ export fn hibernate_resume_entry(): void {
 // A lenient bootloader that checks only length / checksum fields
 // should also see nothing trustworthy.
 fn invalidate_hibernate_image(): void {
-    var zero_page: [4096]u8 = [0; 4096]
     var i: u32 = 0
     while i < 4096 {
-        let idx: u32 = i
-        if idx < zero_page.len {
-            zero_page[idx] = 0
-        }
+        hib_io_page[i] = 0
         i = i + 1
     }
-    write_to_swap(0, &zero_page as *void, 4096)
+    write_to_swap(0, &hib_io_page as *void, 4096)
 }
 
 // ============================================
