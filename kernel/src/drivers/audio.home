@@ -339,19 +339,24 @@ fn ac97_set_volume_internal(volume: u8) {
 }
 
 fn ac97_init_buffers(): u32 {
-  // Allocate a page-aligned physical page for the AC97 Buffer Descriptor List (BDL)
+  // Allocate a <4 GiB page-aligned physical page for the 32-bit AC97 Buffer Descriptor List (BDL)
   ac97_bdl_phys = memory.pmm_alloc_pages(1)
-  if ac97_bdl_phys == 0 { return 1 }
+  if ac97_bdl_phys == 0 or ac97_bdl_phys > 0xFFFFFFFF {
+    if ac97_bdl_phys != 0 { memory.pmm_free_pages(ac97_bdl_phys, 1) }
+    ac97_bdl_phys = 0
+    return 1
+  }
   memory.memset(ac97_bdl_phys, 0, 4096)
 
-  // Allocate page-aligned DMA buffers; unwind all prior pages on OOM.
+  // Allocate <4 GiB page-aligned DMA buffers; unwind all prior pages on OOM or >4 GiB.
   var i: u32 = 0
   while i < MAX_BUFFERS {
     let idx: u32 = i
     if idx < ac97_buffers.len {
       if idx < ac97_buffer_descriptors.len {
         let buf: u64 = memory.pmm_alloc_pages(1)
-        if buf == 0 {
+        if buf == 0 or buf > 0xFFFFFFFF {
+          if buf != 0 { memory.pmm_free_pages(buf, 1) }
           var u: u32 = 0
           while u < idx {
             let uidx: u32 = u
@@ -687,6 +692,16 @@ fn hda_stop_playback() {
 }
 
 fn hda_init(base_addr: u64): u32 {
+  if base_addr == 0 { return 1 }
+  // Map HDA MMIO BAR (16 KiB) uncacheable (Present | Writable | PCD = 0x13)
+  let page_base: u64 = base_addr & ~@as(u64, 0xFFF)
+  var mo: u64 = 0
+  while mo < 16384 {
+    if memory.vmm_map_page(page_base + mo, page_base + mo, 0x13) != 0 {
+      return 1
+    }
+    mo = mo + 4096
+  }
   hda_base = base_addr
 
   // Reset controller
@@ -708,7 +723,8 @@ fn hda_init(base_addr: u64): u32 {
   // Initialize CORB/RIRB
   if hda_init_corb_rirb() != 0 { return 1 }
 
-  // Wait for codec
+  // Wait for codec and fail closed if no codec responds
+  var codec_found: u32 = 0
   var timeout: u32 = 1000
   while timeout > 0 {
     var statests: u16 = hda_read16(HDA_STATESTS)
@@ -718,13 +734,18 @@ fn hda_init(base_addr: u64): u32 {
       while codec < 15 {
         if (statests & (1 << codec)) != 0 {
           hda_codec_id = codec
+          codec_found = 1
           break
         }
         codec = codec + 1
       }
-      break
+      if codec_found == 1 { break }
     }
     timeout = timeout - 1
+  }
+  if codec_found == 0 {
+    foundation.serial_write_string("[HDA] No codec detected\n")
+    return 1
   }
 
   // Initialize stream
@@ -791,14 +812,16 @@ export fn audio_play(samples: u64, count: u32): u32 {
     i = i + 1
   }
 
-  // If we have hardware, transfer to the next hardware DMA buffer slot
+  // If we have hardware, transfer to the next hardware DMA buffer slot and zero-pad
+  // any unused tail samples so stale DMA audio is never replayed.
+  let max_samples: u32 = BUFFER_SIZE / 2
   if audio_type == AUDIO_TYPE_AC97 {
     let buf_idx: u32 = ac97_current_buffer & (MAX_BUFFERS - 1)
     if buf_idx < ac97_buffers.len {
       var buf_ptr: u64 = ac97_buffers[buf_idx]
       if buf_ptr != 0 {
         i = 0
-        while i < count and i < (BUFFER_SIZE / 2) {
+        while i < count and i < max_samples {
           let rpos: u32 = (ring_read_pos + i) & RING_BUFFER_MASK
           if rpos < audio_ring_buffer.len {
             @as(*u16, @ptrFromInt(buf_ptr + (@as(u64, i) * 2))).* = audio_ring_buffer[rpos]
@@ -806,6 +829,11 @@ export fn audio_play(samples: u64, count: u32): u32 {
           i = i + 1
         }
         ring_read_pos = (ring_read_pos + i) & RING_BUFFER_MASK
+        while i < max_samples {
+          @as(*u16, @ptrFromInt(buf_ptr + (@as(u64, i) * 2))).* = 0
+          i = i + 1
+        }
+        foundation.memory_barrier()
         ac97_current_buffer = (buf_idx + 1) & (MAX_BUFFERS - 1)
       }
     }
@@ -815,7 +843,7 @@ export fn audio_play(samples: u64, count: u32): u32 {
       var buf_ptr: u64 = hda_buffers[buf_idx]
       if buf_ptr != 0 {
         i = 0
-        while i < count and i < (BUFFER_SIZE / 2) {
+        while i < count and i < max_samples {
           let rpos: u32 = (ring_read_pos + i) & RING_BUFFER_MASK
           if rpos < audio_ring_buffer.len {
             @as(*u16, @ptrFromInt(buf_ptr + (@as(u64, i) * 2))).* = audio_ring_buffer[rpos]
@@ -823,6 +851,11 @@ export fn audio_play(samples: u64, count: u32): u32 {
           i = i + 1
         }
         ring_read_pos = (ring_read_pos + i) & RING_BUFFER_MASK
+        while i < max_samples {
+          @as(*u16, @ptrFromInt(buf_ptr + (@as(u64, i) * 2))).* = 0
+          i = i + 1
+        }
+        foundation.memory_barrier()
         hda_current_buffer = (buf_idx + 1) & (MAX_BUFFERS - 1)
       }
     }
@@ -910,6 +943,27 @@ export fn audio_is_playing(): u32 {
   return audio_playing
 }
 
+// Refill a completed DMA buffer from audio_ring_buffer (zero-padding on underrun).
+fn audio_refill_dma_slot(buf_ptr: u64) {
+  if buf_ptr == 0 { return }
+  let max_samples: u32 = BUFFER_SIZE / 2
+  var avail: u32 = audio_get_buffer_status()
+  var i: u32 = 0
+  while i < avail and i < max_samples {
+    let rpos: u32 = (ring_read_pos + i) & RING_BUFFER_MASK
+    if rpos < audio_ring_buffer.len {
+      @as(*u16, @ptrFromInt(buf_ptr + (@as(u64, i) * 2))).* = audio_ring_buffer[rpos]
+    }
+    i = i + 1
+  }
+  ring_read_pos = (ring_read_pos + i) & RING_BUFFER_MASK
+  while i < max_samples {
+    @as(*u16, @ptrFromInt(buf_ptr + (@as(u64, i) * 2))).* = 0
+    i = i + 1
+  }
+  foundation.memory_barrier()
+}
+
 // Interrupt handler for audio DMA completion
 export fn audio_irq_handler() {
   if audio_type == AUDIO_TYPE_AC97 {
@@ -917,9 +971,13 @@ export fn audio_irq_handler() {
     var status: u16 = ac97_bus_read16(AC97_PO_SR)
 
     if (status & AC97_SR_BCIS) != 0 {
-      // Buffer completed, update LVI to keep playing
+      // Refill the just-completed descriptor from audio_ring_buffer before advancing LVI
       var civ: u8 = ac97_bus_read8(AC97_PO_CIV)
-      var new_lvi: u8 = @truncate((@as(u32, civ) + MAX_BUFFERS - 1) & (MAX_BUFFERS - 1), u8)
+      let completed_idx: u32 = (@as(u32, civ) + MAX_BUFFERS - 1) & (MAX_BUFFERS - 1)
+      if completed_idx < ac97_buffers.len {
+        audio_refill_dma_slot(ac97_buffers[completed_idx])
+      }
+      var new_lvi: u8 = @truncate(completed_idx, u8)
       ac97_bus_write8(AC97_PO_LVI, new_lvi)
 
       // Clear RW1C interrupt status bits in the full 16-bit AC97_PO_SR register
@@ -930,6 +988,12 @@ export fn audio_irq_handler() {
     var status: u8 = mmio_read8(hda_stream_base + HDA_SD_STS)
 
     if (status & 0x04) != 0 {
+      // Refill next HDA DMA buffer from ring buffer before clearing BCIS
+      let slot_idx: u32 = hda_current_buffer & (MAX_BUFFERS - 1)
+      if slot_idx < hda_buffers.len {
+        audio_refill_dma_slot(hda_buffers[slot_idx])
+        hda_current_buffer = (slot_idx + 1) & (MAX_BUFFERS - 1)
+      }
       // Buffer completed: clear RW1C BCIS bit via MMIO
       mmio_write8(hda_stream_base + HDA_SD_STS, 0x04)
     }

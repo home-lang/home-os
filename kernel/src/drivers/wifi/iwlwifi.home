@@ -241,6 +241,8 @@ struct TxQueue {
     tfds_dma: u64
     cmd: *IwlTxCmd
     cmd_dma: u64
+    tb1_dma: [TFD_QUEUE_SIZE_MAX]u64
+    tb1_len: [TFD_QUEUE_SIZE_MAX]u64
     write_ptr: u16
     read_ptr: u16
     active: bool
@@ -280,8 +282,9 @@ export fn iwlwifi_init(): void {
     while i < MAX_IWL_DEVICES {
         let idx: u32 = i
         if idx < devices.len {
-            devices[idx].pci_dev = null
-            devices[idx].started = false
+            // Zero the entire device struct (including txq/rxq pointers) so OOM cleanup
+            // in iwl_free_queues never frees uninitialized wild pointers.
+            foundation.mem_set(@intFromPtr(&devices[idx]), 0, @sizeOf(IwlDevice))
         } else {
             break
         }
@@ -311,6 +314,7 @@ fn iwl_pci_probe(dev: *pci.PCIDevice): bool {
     }
 
     let iwl = &devices[slot]
+    foundation.mem_set(@intFromPtr(iwl), 0, @sizeOf(IwlDevice))
 
     // Enable bus mastering and memory space
     pci.enable_bus_mastering(dev)
@@ -614,8 +618,8 @@ fn iwl_alloc_queues(iwl: *IwlDevice): bool {
 // Interrupt Handler
 // ============================================
 
-fn iwl_irq_handler(ctx: *void): void {
-    let iwl = ctx as *IwlDevice
+fn iwl_handle_device_irq(iwl: *IwlDevice): void {
+    if iwl == null or iwl.bar0 == null { return }
 
     let inta = read32(iwl, CSR_INT)
     if inta == 0 or inta == 0xFFFFFFFF {
@@ -661,11 +665,32 @@ fn iwl_irq_handler(ctx: *void): void {
     }
 }
 
+// IRQ dispatcher registered via foundation.register_irq_handler (which invokes
+// handlers without a per-device context pointer): dispatch to matching registered
+// iwl devices by polling their CSR_INT status.
+fn iwl_irq_handler(): void {
+    var i: u32 = 0
+    while i < num_devices and i < devices.len {
+        let idx: u32 = i
+        if devices[idx].bar0 != null {
+            iwl_handle_device_irq(&devices[idx])
+        }
+        i = i + 1
+    }
+}
+
 fn read_u8_at(base: *u8, offset: u32): u8 {
     return unsafe { @as(*u8, @ptrFromInt(@intFromPtr(base) + @as(u64, offset))).* }
 }
 
+const FH_RSCSR_CHNL0_WPTR: u32 = 0x1C80
+const FH_MEM_CBBC_QUEUE0_RDPTR: u32 = 0x1BE0
+
 fn iwl_rx_handler(iwl: *IwlDevice): void {
+    // Refresh hardware RX closed/write pointer from FH register before draining ring
+    iwl.rxq.write_ptr = (read32(iwl, FH_RSCSR_CHNL0_WPTR) & RX_QUEUE_MASK) as u16
+    foundation.memory_barrier()
+
     var budget: u32 = 0
     while iwl.rxq.read_ptr != iwl.rxq.write_ptr and budget < RX_QUEUE_SIZE {
         let rptr: u32 = @as(u32, iwl.rxq.read_ptr) & RX_QUEUE_MASK
@@ -805,16 +830,23 @@ fn handle_assoc_resp(iwl: *IwlDevice, data: *u8, len: u16): void {
 }
 
 fn iwl_tx_complete(iwl: *IwlDevice): void {
-    // Process TX completions for all active queues
+    // Process TX completions up to each queue's hardware read pointer and unmap DMA
     var i: u32 = 0
     while i < NUM_TX_QUEUES {
         let txq = &iwl.txq[i]
-        if txq.active {
-            // Check for completed descriptors
-            while txq.read_ptr != txq.write_ptr {
-                // Frame transmitted
+        if txq.active and txq.read_ptr != txq.write_ptr {
+            let hw_rdptr: u16 = (read_prph(iwl, FH_MEM_CBBC_QUEUE0_RDPTR + i * 4) & (TFD_QUEUE_SIZE_MAX - 1)) as u16
+            var budget: u32 = 0
+            while txq.read_ptr != hw_rdptr and txq.read_ptr != txq.write_ptr and budget < TFD_QUEUE_SIZE_MAX {
+                let slot: u32 = @as(u32, txq.read_ptr) & (TFD_QUEUE_SIZE_MAX - 1)
+                if txq.tb1_dma[slot] != 0 {
+                    dma.unmap_single(txq.tb1_dma[slot], txq.tb1_len[slot], dma.DMA_TO_DEVICE)
+                    txq.tb1_dma[slot] = 0
+                    txq.tb1_len[slot] = 0
+                }
                 iwl.tx_packets = iwl.tx_packets + 1
-                txq.read_ptr = (txq.read_ptr + 1) & (TFD_QUEUE_SIZE_MAX - 1) as u16
+                txq.read_ptr = ((slot + 1) & (TFD_QUEUE_SIZE_MAX - 1)) as u16
+                budget = budget + 1
             }
         }
         i = i + 1
@@ -903,11 +935,18 @@ fn iwl_start_xmit(netif: *net.NetworkInterface, skb: *net.SkBuff): i32 {
     tfd.tbs[1].lo = data_dma as u32
     tfd.tbs[1].hi_n_len = ((data_dma >> 32) as u32 & 0xF) | ((skb.len as u32) << 4)
 
+    let slot_idx: u32 = @as(u32, txq.write_ptr) & (TFD_QUEUE_SIZE_MAX - 1)
+    txq.tb1_dma[slot_idx] = data_dma
+    txq.tb1_len[slot_idx] = skb.len as u64
+
     // Ensure TX queue is marked active so iwl_tx_complete reaps completions
     txq.active = true
 
     // Advance write pointer
     txq.write_ptr = next_ptr
+
+    // Ensure TFD and TX command stores are globally visible before doorbell write
+    foundation.memory_barrier()
 
     // Notify hardware
     write_prph(iwl, 0x1BC0, txq.write_ptr as u32)
