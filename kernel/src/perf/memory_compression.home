@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 
 const MAX_COMPRESSED_PAGES: u32 = 10000
 const COMPRESSION_THRESHOLD: u32 = 50  // Compress if >50% savings
@@ -20,9 +21,19 @@ var compressed_count: u32 = 0
 var compression_enabled: u32 = 1
 var compression_initialized: u32 = 0
 var total_saved_bytes: u64 = 0
+var compression_lock: spinlock.Spinlock = undefined
+var compression_lock_init: u32 = 0
+
+fn ensure_compression_lock() {
+  if compression_lock_init == 0 {
+    spinlock.spinlock_init(&compression_lock)
+    compression_lock_init = 1
+  }
+}
 
 export fn memory_compression_init() {
   if compression_initialized == 1 { return }
+  ensure_compression_lock()
   
   compressed_count = 0
   compression_enabled = 1
@@ -34,15 +45,46 @@ export fn memory_compression_init() {
 
 export fn memory_compress_page(addr: u64, size: u32): u32 {
   if compression_enabled == 0 or addr == 0 or size == 0 { return 0 }
+  ensure_compression_lock()
 
-  // Reuse a freed slot first so compression never permanently exhausts MAX_COMPRESSED_PAGES.
-  // Also reject compressing an address that is already tracked to avoid leaking its buffer.
+  // Compress into a temporary staging buffer first so we can allocate an exact
+  // compressed_size buffer (actually freeing the saved bytes instead of retaining full size).
+  var scratch_buf: u64 = memory.kmalloc(@as(u64, size))
+  if scratch_buf == 0 { return 0 }
+
+  var compressed_size: u32 = memory_compress_rle(addr, scratch_buf, size)
+
+  if compressed_size == 0 or compressed_size >= size {
+    memory.memory_free(scratch_buf)
+    return 0
+  }
+  let size_u64: u64 = @as(u64, size)
+  var savings: u64 = (@as(u64, size - compressed_size) * 100) / size_u64
+  if savings < @as(u64, COMPRESSION_THRESHOLD) {
+    memory.memory_free(scratch_buf)
+    return 0
+  }
+
+  // Allocate exact-sized buffer for the compressed payload and release full-size scratch
+  var compressed_buf: u64 = memory.kmalloc(@as(u64, compressed_size))
+  if compressed_buf == 0 {
+    memory.memory_free(scratch_buf)
+    return 0
+  }
+  memory.memcpy(compressed_buf, scratch_buf, @as(u64, compressed_size))
+  memory.memory_free(scratch_buf)
+
+  spinlock.spinlock_acquire_irq(&compression_lock)
+
+  // Reuse a freed slot first and reject duplicate tracking under lock
   var slot: u32 = 0xFFFFFFFF
   var s: u32 = 0
   while s < compressed_count {
     let idx: u32 = s
     if idx < compressed_pages.len {
       if compressed_pages[idx].in_use == 1 and compressed_pages[idx].original_addr == addr {
+        spinlock.spinlock_release_irq(&compression_lock)
+        memory.memory_free(compressed_buf)
         return 0
       }
       if slot == 0xFFFFFFFF and compressed_pages[idx].in_use == 0 {
@@ -54,32 +96,17 @@ export fn memory_compress_page(addr: u64, size: u32): u32 {
     s = s + 1
   }
   if slot == 0xFFFFFFFF {
-    if compressed_count >= MAX_COMPRESSED_PAGES or compressed_count >= compressed_pages.len { return 0 }
+    if compressed_count >= MAX_COMPRESSED_PAGES or compressed_count >= compressed_pages.len {
+      spinlock.spinlock_release_irq(&compression_lock)
+      memory.memory_free(compressed_buf)
+      return 0
+    }
     slot = compressed_count
   }
 
   let target_slot: u32 = slot
-  if target_slot >= compressed_pages.len { return 0 }
-
-  // Allocate buffer for compressed data
-  var compressed_buf: u64 = memory.kmalloc(@as(u64, size))
-  if compressed_buf == 0 { return 0 }
-
-  // Simple RLE compression
-  var compressed_size: u32 = memory_compress_rle(addr, compressed_buf, size)
-
-  // Check if compression is worthwhile (using u64 to avoid u32 overflow)
-  if compressed_size >= size {
-    memory.memory_free(compressed_buf)
-    return 0
-  }
-  let size_u64: u64 = @as(u64, size)
-  if size_u64 == 0 {
-    memory.memory_free(compressed_buf)
-    return 0
-  }
-  var savings: u64 = (@as(u64, size - compressed_size) * 100) / size_u64
-  if savings < @as(u64, COMPRESSION_THRESHOLD) {
+  if target_slot >= compressed_pages.len {
+    spinlock.spinlock_release_irq(&compression_lock)
     memory.memory_free(compressed_buf)
     return 0
   }
@@ -95,6 +122,7 @@ export fn memory_compress_page(addr: u64, size: u32): u32 {
     compressed_count = compressed_count + 1
   }
 
+  spinlock.spinlock_release_irq(&compression_lock)
   return 1
 }
 
@@ -132,6 +160,8 @@ fn memory_compress_rle(input: u64, output: u64, size: u32): u32 {
 
 export fn memory_decompress_page(addr: u64): u32 {
   if addr == 0 { return 0 }
+  ensure_compression_lock()
+  spinlock.spinlock_acquire_irq(&compression_lock)
   var i: u32 = 0
   while i < compressed_count {
     let idx: u32 = i
@@ -140,14 +170,10 @@ export fn memory_decompress_page(addr: u64): u32 {
         let comp_buf: u64 = compressed_pages[idx].compressed_data
         let comp_sz: u32 = compressed_pages[idx].compressed_size
         let orig_sz: u32 = compressed_pages[idx].original_size
-        // Decompress
-        memory_decompress_rle(comp_buf, addr, comp_sz, orig_sz)
-        
-        // Free compressed data and clear slot pointer to prevent double-free
-        memory.memory_free(comp_buf)
+
+        // Detach slot under lock before decompressing/freeing
         compressed_pages[idx].compressed_data = 0
         compressed_pages[idx].in_use = 0
-        
         if orig_sz >= comp_sz {
           let saved: u64 = @as(u64, orig_sz - comp_sz)
           if total_saved_bytes >= saved {
@@ -156,7 +182,10 @@ export fn memory_decompress_page(addr: u64): u32 {
             total_saved_bytes = 0
           }
         }
-        
+        spinlock.spinlock_release_irq(&compression_lock)
+
+        memory_decompress_rle(comp_buf, addr, comp_sz, orig_sz)
+        memory.memory_free(comp_buf)
         return 1
       }
     } else {
@@ -164,7 +193,7 @@ export fn memory_decompress_page(addr: u64): u32 {
     }
     i = i + 1
   }
-  
+  spinlock.spinlock_release_irq(&compression_lock)
   return 0
 }
 

@@ -206,21 +206,25 @@ struct io_uring_ctx {
   sq_head: u64,             // Kernel head
   sq_tail: u64,             // User tail (mapped)
   sq_mask: u32,
-  sq_ring_ptr: u64,         // SQ ring memory
-  sq_sqes: u64,             // SQE array
+  sq_ring_ptr: u64,         // SQ ring memory (page-aligned)
+  sq_ring_size: u64,        // Allocated page-rounded SQ ring size
+  sq_sqes: u64,             // SQE array (page-aligned)
+  sqe_size: u64,            // Allocated page-rounded SQE array size
   sq_dropped: u64,          // Dropped submissions counter
 
   // Completion queue
   cq_head: u64,             // User head
   cq_tail: u64,             // Kernel tail
   cq_mask: u32,
-  cq_ring_ptr: u64,         // CQ ring memory
+  cq_ring_ptr: u64,         // CQ ring memory (page-aligned)
+  cq_ring_size: u64,        // Allocated page-rounded CQ ring size
   cq_overflow: u64,         // Overflow counter
 
   // State
-  refs: u32,                // Reference count
+  refs: u32,                // Reference count (table + active enters + mmaps)
   sq_thread_id: u32,        // SQ poll thread ID
   sq_thread_idle: u32,      // Idle timeout in ms
+  ring_lock: spinlock.Spinlock,
 
   // Registered resources
   fixed_files: u64,         // Pointer to file table
@@ -269,18 +273,93 @@ const MAX_CQ_SIZE: u32 = 65536
 const MAX_FIXED_FILES: u32 = 32768
 const MAX_FIXED_BUFS: u32 = 16384
 const RING_HEADER_SIZE: u64 = 72  // Matches sq_off.array and cq_off.cqes
+const IO_URING_PAGE_SIZE: u64 = 4096
+const IO_URING_USER_LIMIT: u64 = 0x00007FFFFFFFFFFF
+const AT_FDCWD: i32 = -100
 
 var io_rings: [u64; 256] = undefined    // Array of io_uring_ctx pointers
 var ring_count: u32 = 0
 var io_uring_initialized: u32 = 0
 var io_uring_lock: spinlock.Spinlock = undefined
+var io_uring_lock_init: u32 = 0
 
 fn io_ring_lock() {
+  if io_uring_lock_init == 0 {
+    spinlock.spinlock_init(&io_uring_lock)
+    io_uring_lock_init = 1
+  }
   spinlock.spinlock_acquire_irq(&io_uring_lock)
 }
 
 fn io_ring_unlock() {
   spinlock.spinlock_release_irq(&io_uring_lock)
+}
+
+fn io_uring_is_user_range(addr: u64, len: u64): u32 {
+  if addr == 0 or len == 0 { return 0 }
+  if addr >= IO_URING_USER_LIMIT or len > IO_URING_USER_LIMIT - addr { return 0 }
+  return 1
+}
+
+fn io_uring_round_page(size: u64): u64 {
+  return (size + IO_URING_PAGE_SIZE - 1) & ~(IO_URING_PAGE_SIZE - 1)
+}
+
+fn io_uring_ctx_free(ctx: u64) {
+  if ctx == 0 { return }
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  if c.fixed_files != 0 {
+    memory.kfree(c.fixed_files)
+    c.fixed_files = 0
+  }
+  if c.fixed_bufs != 0 {
+    memory.kfree(c.fixed_bufs)
+    c.fixed_bufs = 0
+  }
+  var work_raw: u64 = c.pending_work
+  while work_raw != 0 {
+    let w: *io_kiocb = @ptrFromInt(work_raw)
+    let next: u64 = w.work_list
+    memory.kfree(work_raw)
+    work_raw = next
+  }
+  if c.sq_ring_ptr != 0 { memory.kfree(c.sq_ring_ptr) }
+  if c.sq_sqes != 0 { memory.kfree(c.sq_sqes) }
+  if c.cq_ring_ptr != 0 { memory.kfree(c.cq_ring_ptr) }
+  memory.kfree(ctx)
+}
+
+fn io_uring_ctx_get_by_id(ring_id: u32): u64 {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len { return 0 }
+  io_ring_lock()
+  let ctx: u64 = io_rings[ring_id]
+  if ctx != 0 {
+    let c: *io_uring_ctx = @ptrFromInt(ctx)
+    if c.refs == 0 or c.refs == 0xFFFFFFFF {
+      io_ring_unlock()
+      return 0
+    }
+    c.refs = c.refs + 1
+  }
+  io_ring_unlock()
+  return ctx
+}
+
+fn io_uring_ctx_put(ctx: u64) {
+  if ctx == 0 { return }
+  io_ring_lock()
+  let c: *io_uring_ctx = @ptrFromInt(ctx)
+  var should_free: u32 = 0
+  if c.refs > 0 {
+    c.refs = c.refs - 1
+    if c.refs == 0 {
+      should_free = 1
+    }
+  }
+  io_ring_unlock()
+  if should_free == 1 {
+    io_uring_ctx_free(ctx)
+  }
 }
 
 // =============================================================================
@@ -291,6 +370,9 @@ export fn io_uring_init() {
   if io_uring_initialized == 1 {
     return
   }
+
+  spinlock.spinlock_init(&io_uring_lock)
+  io_uring_lock_init = 1
 
   var i: u32 = 0
   while i < MAX_IO_RINGS {
@@ -377,9 +459,9 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
   memory.memset(ctx_raw, 0, ctx_size)
   let c: *io_uring_ctx = @ptrFromInt(ctx_raw)
 
-  // Allocate SQ ring with full 72-byte header matching sq_off.array
-  var sq_ring_size: u64 = @zext(sq_entries, u64) * 4 + RING_HEADER_SIZE
-  var sq_ring: u64 = memory.kmalloc(sq_ring_size)
+  // Allocate page-aligned SQ ring with full 72-byte header matching sq_off.array
+  var sq_ring_size: u64 = io_uring_round_page(@zext(sq_entries, u64) * 4 + RING_HEADER_SIZE)
+  var sq_ring: u64 = memory.memory_alloc_aligned(sq_ring_size, IO_URING_PAGE_SIZE)
   if sq_ring == 0 {
     memory.kfree(ctx_raw)
     io_ring_unlock()
@@ -387,9 +469,9 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
   }
   memory.memset(sq_ring, 0, sq_ring_size)
 
-  // Allocate SQE array
-  var sqe_size: u64 = @zext(sq_entries, u64) * @sizeOf(io_uring_sqe)
-  var sqes: u64 = memory.kmalloc(sqe_size)
+  // Allocate page-aligned SQE array
+  var sqe_size: u64 = io_uring_round_page(@zext(sq_entries, u64) * @sizeOf(io_uring_sqe))
+  var sqes: u64 = memory.memory_alloc_aligned(sqe_size, IO_URING_PAGE_SIZE)
   if sqes == 0 {
     memory.kfree(sq_ring)
     memory.kfree(ctx_raw)
@@ -398,9 +480,9 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
   }
   memory.memset(sqes, 0, sqe_size)
 
-  // Allocate CQ ring with full 72-byte header matching cq_off.cqes
-  var cq_ring_size: u64 = @zext(cq_entries, u64) * @sizeOf(io_uring_cqe) + RING_HEADER_SIZE
-  var cq_ring: u64 = memory.kmalloc(cq_ring_size)
+  // Allocate page-aligned CQ ring with full 72-byte header matching cq_off.cqes
+  var cq_ring_size: u64 = io_uring_round_page(@zext(cq_entries, u64) * @sizeOf(io_uring_cqe) + RING_HEADER_SIZE)
+  var cq_ring: u64 = memory.memory_alloc_aligned(cq_ring_size, IO_URING_PAGE_SIZE)
   if cq_ring == 0 {
     memory.kfree(sqes)
     memory.kfree(sq_ring)
@@ -420,18 +502,22 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
   c.sq_tail = 0
   c.sq_mask = sq_entries - 1
   c.sq_ring_ptr = sq_ring
+  c.sq_ring_size = sq_ring_size
   c.sq_sqes = sqes
+  c.sqe_size = sqe_size
   c.sq_dropped = 0
 
   c.cq_head = 0
   c.cq_tail = 0
   c.cq_mask = cq_entries - 1
   c.cq_ring_ptr = cq_ring
+  c.cq_ring_size = cq_ring_size
   c.cq_overflow = 0
 
   c.refs = 1
   c.sq_thread_id = 0
   c.sq_thread_idle = 1000
+  spinlock.spinlock_init(&c.ring_lock)
 
   c.fixed_files = 0
   c.fixed_files_count = 0
@@ -521,15 +607,11 @@ fn next_power_of_2(n: u32): u32 {
 // =============================================================================
 
 export fn io_uring_enter(ring_id: u32, to_submit: u32, min_complete: u32, flags: u32): i32 {
-  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
-    return -9  // EBADF
-  }
-
-  io_ring_lock()
-  var ctx: u64 = io_rings[ring_id]
+  // Take a reference to the ring context and release the global IRQ-disabled spinlock
+  // BEFORE executing potentially blocking VFS operations.
+  var ctx: u64 = io_uring_ctx_get_by_id(ring_id)
   if ctx == 0 {
-    io_ring_unlock()
-    return -9
+    return -9  // EBADF
   }
 
   let c: *io_uring_ctx = @ptrFromInt(ctx)
@@ -541,12 +623,14 @@ export fn io_uring_enter(ring_id: u32, to_submit: u32, min_complete: u32, flags:
 
   var submitted: u32 = 0
 
-  // Submit pending SQEs
+  // Enqueue SQEs under the per-ring lock, then release before blocking VFS I/O
   if real_to_submit > 0 {
+    spinlock.spinlock_acquire_irq(&c.ring_lock)
     submitted = io_submit(ctx, real_to_submit)
+    spinlock.spinlock_release_irq(&c.ring_lock)
   }
 
-  // Process work
+  // Process work unlocked so VFS I/O can block/sleep safely
   process_pending_work(ctx)
 
   // Wait for completions if requested
@@ -554,7 +638,7 @@ export fn io_uring_enter(ring_id: u32, to_submit: u32, min_complete: u32, flags:
     let _ = wait_for_completions(ctx, min_complete, flags)
   }
 
-  io_ring_unlock()
+  io_uring_ctx_put(ctx)
   return @bitCast(submitted, i32)
 }
 
@@ -621,18 +705,22 @@ fn add_pending_work(ctx: u64, work_raw: u64) {
 
 fn process_pending_work(ctx: u64) {
   let c: *io_uring_ctx = @ptrFromInt(ctx)
+  spinlock.spinlock_acquire_irq(&c.ring_lock)
   var work_raw: u64 = c.pending_work
   c.pending_work = 0
+  spinlock.spinlock_release_irq(&c.ring_lock)
 
   while work_raw != 0 {
     let w: *io_kiocb = @ptrFromInt(work_raw)
     let next: u64 = w.work_list
 
-    // Execute the operation
+    // Execute the operation without holding IRQ-disabled spinlocks
     w.result = execute_sqe(ctx, @intFromPtr(&w.sqe))
 
-    // Post completion
+    // Post completion under per-ring lock
+    spinlock.spinlock_acquire_irq(&c.ring_lock)
     post_cqe(ctx, work_raw)
+    spinlock.spinlock_release_irq(&c.ring_lock)
 
     // Free work item
     memory.kfree(work_raw)
@@ -665,7 +753,7 @@ fn execute_sqe(ctx: u64, sqe_addr: u64): i32 {
   } else if opcode == IORING_OP_CLOSE {
     return io_close(ctx, fd)
   } else if opcode == IORING_OP_OPENAT || opcode == IORING_OP_OPENAT2 {
-    return io_openat(ctx, fd, addr, len)
+    return io_openat(ctx, fd, addr, s.op_flags, len)
   } else if opcode == IORING_OP_READ_FIXED {
     return io_read_fixed(ctx, fd, s.buf_index, len, off)
   } else if opcode == IORING_OP_WRITE_FIXED {
@@ -678,7 +766,7 @@ fn execute_sqe(ctx: u64, sqe_addr: u64): i32 {
 }
 
 fn io_read(ctx: u64, fd: i32, buf: u64, len: u32, off: u64, flags: u8): i32 {
-  if len > 0 and buf == 0 { return -14 }  // EFAULT
+  if len > 0 and io_uring_is_user_range(buf, @zext(len, u64)) == 0 { return -14 }  // EFAULT
   let c: *io_uring_ctx = @ptrFromInt(ctx)
   var real_fd: i32 = fd
   if (flags & IOSQE_FIXED_FILE) != 0 {
@@ -699,7 +787,7 @@ fn io_read(ctx: u64, fd: i32, buf: u64, len: u32, off: u64, flags: u8): i32 {
 }
 
 fn io_write(ctx: u64, fd: i32, buf: u64, len: u32, off: u64, flags: u8): i32 {
-  if len > 0 and buf == 0 { return -14 }  // EFAULT
+  if len > 0 and io_uring_is_user_range(buf, @zext(len, u64)) == 0 { return -14 }  // EFAULT
   let c: *io_uring_ctx = @ptrFromInt(ctx)
   var real_fd: i32 = fd
   if (flags & IOSQE_FIXED_FILE) != 0 {
@@ -738,7 +826,7 @@ fn io_poll_add(ctx: u64, fd: i32, poll_mask: u32): i32 {
 }
 
 fn io_timeout(ctx: u64, ts_addr: u64, count: u32): i32 {
-  if ts_addr == 0 { return -14 }  // EFAULT
+  if io_uring_is_user_range(ts_addr, 16) == 0 { return -14 }  // EFAULT
   let sec: u64 = unsafe { @as(*u64, @ptrFromInt(ts_addr)).* }
   let nsec: u64 = unsafe { @as(*u64, @ptrFromInt(ts_addr + 8)).* }
   if nsec >= 1000000000 { return -22 }  // EINVAL
@@ -747,13 +835,23 @@ fn io_timeout(ctx: u64, ts_addr: u64, count: u32): i32 {
 }
 
 fn io_close(ctx: u64, fd: i32): i32 {
-  if fd < 0 { return -9 }
-  return @bitCast(filesystem.vfs_close(@bitCast(fd, u32)), i32)
+  if fd < 0 { return -9 }  // EBADF
+  let rc: u32 = filesystem.vfs_close(@bitCast(fd, u32))
+  if rc != 0 { return -9 }  // Map VFS close failure to -EBADF
+  return 0
 }
 
-fn io_openat(ctx: u64, dfd: i32, pathname: u64, flags: u32): i32 {
-  if pathname == 0 { return -14 }  // EFAULT
-  return @bitCast(filesystem.vfs_open(pathname, flags), i32)
+fn io_openat(ctx: u64, dfd: i32, pathname: u64, flags: u32, mode: u32): i32 {
+  if io_uring_is_user_range(pathname, 1) == 0 { return -14 }  // EFAULT
+  let first_ch: u8 = unsafe { @as(*u8, @ptrFromInt(pathname)).* }
+  if first_ch == 0 { return -2 }  // ENOENT
+  // Relative paths require AT_FDCWD (-100) or a valid non-negative dirfd
+  if first_ch != '/' and dfd != AT_FDCWD and dfd < 0 { return -9 }  // EBADF
+  let opened: u32 = filesystem.vfs_open(pathname, flags, mode)
+  if opened == 0 or opened == 0xFFFFFFFF {
+    return -2  // ENOENT (never return 0/stdin on open failure)
+  }
+  return @bitCast(opened, i32)
 }
 
 fn io_read_fixed(ctx: u64, fd: i32, buf_index: u16, len: u32, off: u64): i32 {
@@ -880,6 +978,11 @@ export fn io_uring_register_files(ring_id: u32, fds: u64, count: u32): i32 {
     return -22
   }
 
+  var table_size: u64 = @zext(count, u64) * 8
+  if io_uring_is_user_range(fds, table_size) == 0 {
+    return -14  // EFAULT
+  }
+
   io_ring_lock()
   var ctx: u64 = io_rings[ring_id]
   if ctx == 0 {
@@ -887,7 +990,6 @@ export fn io_uring_register_files(ring_id: u32, fds: u64, count: u32): i32 {
     return -9
   }
 
-  var table_size: u64 = @zext(count, u64) * 8
   var table: u64 = memory.kmalloc(table_size)
   if table == 0 {
     io_ring_unlock()
@@ -917,6 +1019,23 @@ export fn io_uring_register_buffers(ring_id: u32, bufs: u64, count: u32): i32 {
     return -22
   }
 
+  var table_size: u64 = @zext(count, u64) * 16
+  if io_uring_is_user_range(bufs, table_size) == 0 {
+    return -14  // EFAULT
+  }
+
+  // Validate every registered buffer points strictly inside user address space
+  var bi: u32 = 0
+  while bi < count {
+    let entry_ptr: u64 = bufs + (@zext(bi, u64) * 16)
+    let b_addr: u64 = unsafe { @as(*u64, @ptrFromInt(entry_ptr)).* }
+    let b_len: u32 = unsafe { @as(*u32, @ptrFromInt(entry_ptr + 8)).* }
+    if b_len == 0 or io_uring_is_user_range(b_addr, @zext(b_len, u64)) == 0 {
+      return -14  // EFAULT
+    }
+    bi = bi + 1
+  }
+
   io_ring_lock()
   var ctx: u64 = io_rings[ring_id]
   if ctx == 0 {
@@ -924,7 +1043,6 @@ export fn io_uring_register_buffers(ring_id: u32, bufs: u64, count: u32): i32 {
     return -9
   }
 
-  var table_size: u64 = @zext(count, u64) * 16
   var table: u64 = memory.kmalloc(table_size)
   if table == 0 {
     io_ring_unlock()
@@ -997,11 +1115,8 @@ export fn io_uring_unregister_buffers(ring_id: u32): i32 {
 // =============================================================================
 
 export fn io_uring_mmap(ring_id: u32, offset: u64, length: u64): u64 {
-  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
-    return 0
-  }
-
-  var ctx: u64 = io_rings[ring_id]
+  if length == 0 { return 0 }
+  var ctx: u64 = io_uring_ctx_get_by_id(ring_id)
   if ctx == 0 {
     return 0
   }
@@ -1011,15 +1126,36 @@ export fn io_uring_mmap(ring_id: u32, offset: u64, length: u64): u64 {
   const IORING_OFF_CQ_RING: u64 = 0x8000000
   const IORING_OFF_SQES: u64 = 0x10000000
 
+  var mapped_ptr: u64 = 0
   if offset == IORING_OFF_SQ_RING {
-    return c.sq_ring_ptr
+    if length <= c.sq_ring_size {
+      mapped_ptr = c.sq_ring_ptr
+    }
   } else if offset == IORING_OFF_CQ_RING {
-    return c.cq_ring_ptr
+    if length <= c.cq_ring_size {
+      mapped_ptr = c.cq_ring_ptr
+    }
   } else if offset == IORING_OFF_SQES {
-    return c.sq_sqes
+    if length <= c.sqe_size {
+      mapped_ptr = c.sq_sqes
+    }
   }
 
-  return 0
+  // Keep the extra reference alive while the mapping exists; drop on invalid request
+  if mapped_ptr == 0 {
+    io_uring_ctx_put(ctx)
+  }
+  return mapped_ptr
+}
+
+export fn io_uring_munmap(ring_id: u32) {
+  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len { return }
+  io_ring_lock()
+  let ctx: u64 = io_rings[ring_id]
+  io_ring_unlock()
+  if ctx != 0 {
+    io_uring_ctx_put(ctx)
+  }
 }
 
 // =============================================================================
@@ -1095,35 +1231,11 @@ export fn io_uring_destroy(ring_id: u32): i32 {
     return -9
   }
 
-  let c: *io_uring_ctx = @ptrFromInt(ctx)
-
-  if c.fixed_files != 0 {
-    memory.kfree(c.fixed_files)
-    c.fixed_files = 0
-  }
-  if c.fixed_bufs != 0 {
-    memory.kfree(c.fixed_bufs)
-    c.fixed_bufs = 0
-  }
-
-  // Free pending work
-  var work_raw: u64 = c.pending_work
-  while work_raw != 0 {
-    let w: *io_kiocb = @ptrFromInt(work_raw)
-    let next: u64 = w.work_list
-    memory.kfree(work_raw)
-    work_raw = next
-  }
-
-  // Free rings
-  if c.sq_ring_ptr != 0 { memory.kfree(c.sq_ring_ptr) }
-  if c.sq_sqes != 0 { memory.kfree(c.sq_sqes) }
-  if c.cq_ring_ptr != 0 { memory.kfree(c.cq_ring_ptr) }
-
+  // Unpublish from table first so new lookups fail immediately, then drop the table's ref.
   io_rings[ring_id] = 0
   io_ring_unlock()
 
-  memory.kfree(ctx)
+  io_uring_ctx_put(ctx)
 
   foundation.serial_write_string("[io_uring] Destroyed ring ")
   foundation.serial_write_hex(@zext(ring_id, u64))
