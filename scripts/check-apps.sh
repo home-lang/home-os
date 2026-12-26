@@ -1,6 +1,7 @@
 #!/bin/bash
 # check-apps.sh — verifies every apps/**/*.home file passes home check --kernel
 # cleanly and enforces the RFC 0002 static verification floor across apps/.
+# Uses bounded 2-worker execution (override with HOMEOS_GATE_JOBS=1).
 #
 # Usage: scripts/check-apps.sh [--list] [--floor N]
 set -uo pipefail
@@ -22,36 +23,74 @@ done
 
 resolve_home_compiler "$REPO_ROOT" || exit $?
 
+JOBS="${HOMEOS_GATE_JOBS:-2}"
+case "$JOBS" in
+    1) JOBS=1 ;;
+    *) JOBS=2 ;;
+esac
+
+tmpdir="$(mktemp -d)"
+worker_pids=()
+cleanup() {
+    for pid in "${worker_pids[@]:-}"; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    done
+    rm -rf "$tmpdir"
+}
+trap cleanup EXIT INT TERM
+
 cd "$REPO_ROOT"
+find apps -name '*.home' | sort > "$tmpdir/files.txt"
+total="$(wc -l < "$tmpdir/files.txt" | tr -d ' ')"
 
-total=0
-checked=0
-verified=0
-failed=""
-
-while IFS= read -r rel; do
-    [ -z "$rel" ] && continue
-    total=$((total + 1))
-    check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1 || true)"
-    if printf '%s\n' "$check_out" | grep -q "Type checking passed"; then
-        checked=$((checked + 1))
-        ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null || true)"
-        if printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
-            verified=$((verified + 1))
-            [ "$LIST" = 1 ] && echo "VERIFIED $rel"
+run_worker() {
+    local shard_file="$1"
+    local out_file="$2"
+    : > "$out_file"
+    while IFS= read -r rel; do
+        [ -z "$rel" ] && continue
+        local check_out ver_out
+        check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1 || true)"
+        if printf '%s\n' "$check_out" | grep -q "Type checking passed"; then
+            ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null || true)"
+            if printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
+                printf 'VERIFIED %s\n' "$rel" >> "$out_file"
+            else
+                printf 'CHECK_OK %s\n' "$rel" >> "$out_file"
+            fi
         else
-            [ "$LIST" = 1 ] && echo "CHECK_OK $rel"
+            printf 'FAIL_CHECK %s\n' "$rel" >> "$out_file"
         fi
-    else
-        failed="${failed}FAIL_CHECK $rel"$'\n'
-        [ "$LIST" = 1 ] && echo "FAIL_CHECK $rel"
-    fi
-done < <(find apps -name '*.home' | sort)
+    done < "$shard_file"
+}
+
+if [ "$JOBS" -eq 1 ] || [ "$total" -lt 4 ]; then
+    run_worker "$tmpdir/files.txt" "$tmpdir/res.all"
+else
+    awk 'NR % 2 == 1' "$tmpdir/files.txt" > "$tmpdir/shard.0"
+    awk 'NR % 2 == 0' "$tmpdir/files.txt" > "$tmpdir/shard.1"
+    run_worker "$tmpdir/shard.0" "$tmpdir/res.0" &
+    worker_pids+=("$!")
+    run_worker "$tmpdir/shard.1" "$tmpdir/res.1" &
+    worker_pids+=("$!")
+    wait "${worker_pids[0]}"
+    wait "${worker_pids[1]}"
+    worker_pids=()
+    sort -k2 "$tmpdir/res.0" "$tmpdir/res.1" > "$tmpdir/res.all"
+fi
+
+if [ "$LIST" = 1 ]; then
+    cat "$tmpdir/res.all"
+fi
+
+verified="$(grep -c '^VERIFIED ' "$tmpdir/res.all" || true)"
+check_only="$(grep -c '^CHECK_OK ' "$tmpdir/res.all" || true)"
+checked=$((verified + check_only))
 
 echo "check-apps: $checked/$total apps/**/*.home typecheck clean; $verified/$total RFC 0002 VERIFIED (floor $FLOOR)"
 
 if [ "$checked" -lt "$total" ] || [ "$verified" -lt "$FLOOR" ]; then
-    printf '%s' "$failed" >&2
+    grep '^FAIL_CHECK ' "$tmpdir/res.all" >&2 || true
     exit 1
 fi
 exit 0

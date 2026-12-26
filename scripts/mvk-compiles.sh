@@ -1,26 +1,18 @@
 #!/bin/bash
 # mvk-compiles.sh — the codegen ratchet (MASTER_PLAN §5 Phase 0.5, issue #38).
 #
-# "Does the tree compile?" is a question that answers "no" for months and tells
-# nobody anything. This asks a better one: how many of the 41 Minimum Viable
-# Kernel files in MASTER_PLAN Appendix A reach codegen today? That number moves
-# every week, and it may never fall.
-#
-# The Appendix A list is parsed out of the plan, so there is one source of truth
-# and adding a file to the MVK means editing the plan.
+# Counts how many Minimum Viable Kernel files in MASTER_PLAN Appendix A reach
+# clean codegen + assembly, and enforces scripts/mvk-floor*.txt.
+# Uses bounded 2-worker execution (override with HOMEOS_GATE_JOBS=1).
 #
 # Usage: scripts/mvk-compiles.sh [--list] [--floor N] [--arch ARCH]
-#   --list     print per-file PASS/FAIL
-#   --floor N  exit 1 if fewer than N files compile (the ratchet; CI passes the
-#              committed floor from scripts/mvk-floor.txt)
-#   --arch A   x86_64 (default) or aarch64. Each architecture keeps its own
-#              floor file, because they advance independently: a file can lower
-#              on one and not the other, and averaging the two would hide it.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PLAN="$REPO_ROOT/docs/MASTER_PLAN.md"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
+
 LIST=0
 FLOOR=""
 ARCH="x86_64"
@@ -39,8 +31,6 @@ case "$ARCH" in
     x86_64|x86-64)
         ARCH="x86_64"
         FLOOR_FILE="$REPO_ROOT/scripts/mvk-floor.txt"
-        # No --target: x86-64 is this path's default, and passing it would
-        # make the invocation differ from the one build.sh uses.
         COMPILER_TARGET_ARGS=""
         ;;
     aarch64|arm64)
@@ -54,30 +44,9 @@ case "$ARCH" in
         ;;
 esac
 
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-        [ -z "$root" ] && continue
-        if [ -x "$root/zig-out/bin/home" ]; then HOME_COMPILER="$root/zig-out/bin/home"; break; fi
-    done
-fi
-[ -x "$HOME_COMPILER" ] || { echo "error: home compiler not found (set HOME_COMPILER)" >&2; exit 2; }
-[ -f "$PLAN" ] || { echo "error: $PLAN not found" >&2; exit 2; }
+resolve_home_compiler "$REPO_ROOT" || exit $?
 
-# Assembler for step 3. Zig is used purely as an assembler here — no kernel
-# logic is written in it (CLAUDE.md). Order: $ZIG, PATH, the Home toolchain.
-ZIG="${ZIG:-}"
-if [ -z "$ZIG" ]; then
-    if command -v zig >/dev/null 2>&1; then
-        ZIG="zig"
-    else
-        for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-            [ -z "$root" ] && continue
-            if [ -x "$root/pantry/.bin/zig" ]; then ZIG="$root/pantry/.bin/zig"; break; fi
-        done
-    fi
-fi
-if [ -n "$ZIG" ] && command -v "$ZIG" >/dev/null 2>&1; then
+if resolve_zig "$REPO_ROOT" >/dev/null 2>&1; then
     ASSEMBLER="$ZIG"
     ASSEMBLER_ARGS="cc -c -x assembler -target ${ARCH}-freestanding"
 elif [ "$ARCH" = "x86_64" ] && [ "$(uname -m)" = "x86_64" ] && command -v cc >/dev/null 2>&1; then
@@ -87,77 +56,91 @@ elif [ "$ARCH" = "x86_64" ] && [ "$(uname -m)" = "x86_64" ] && command -v as >/d
     ASSEMBLER="as"
     ASSEMBLER_ARGS=""
 else
-    # The host assembler only assembles for the host. Cross-assembling needs
-    # zig, so say that rather than failing later with a confusing error.
     echo "error: no assembler for $ARCH found (set ZIG to a zig binary)" >&2
     exit 2
 fi
 
-# Appendix A lists its files as bullets holding a single backticked path.
-# Only .home files are compile targets; boot.s and linker.ld are inputs to the
-# link step, not to codegen.
-mapfile_compat() {
-    awk '
-        /^## Appendix A/ { inapp = 1 }
-        inapp && /^- `kernel\/.*\.home`/ {
-            match($0, /`[^`]+`/)
-            p = substr($0, RSTART + 1, RLENGTH - 2)
-            print p
-        }
-    ' "$PLAN" | sort -u
+JOBS="${HOMEOS_GATE_JOBS:-2}"
+case "$JOBS" in
+    1) JOBS=1 ;;
+    *) JOBS=2 ;;
+esac
+
+tmpdir="$(mktemp -d)"
+worker_pids=()
+cleanup() {
+    for pid in "${worker_pids[@]:-}"; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    done
+    rm -rf "$tmpdir"
+}
+trap cleanup EXIT INT TERM
+
+appendix_a_files "$REPO_ROOT" > "$tmpdir/files.txt" || exit $?
+total="$(wc -l < "$tmpdir/files.txt" | tr -d ' ')"
+[ "$total" -gt 0 ] || { echo "error: no Appendix A .home files parsed from the plan" >&2; exit 2; }
+
+run_worker() {
+    local shard_file="$1"
+    local res_file="$2"
+    local wid="$3"
+    local s_out="$tmpdir/out.$wid.s"
+    local o_out="$tmpdir/out.$wid.o"
+    local as_log="$tmpdir/as.$wid.log"
+    : > "$res_file"
+    while IFS= read -r rel; do
+        [ -z "$rel" ] && continue
+        local abs="$REPO_ROOT/$rel"
+        if [ ! -f "$abs" ]; then
+            printf 'MISSING %s\n' "$rel" >> "$res_file"
+            continue
+        fi
+        rm -f "$s_out" "$o_out" "$as_log"
+        local reason=""
+        if ! "$HOME_COMPILER" build "$abs" --kernel $COMPILER_TARGET_ARGS -o "$s_out" >/dev/null 2>&1; then
+            reason="compiler exited nonzero"
+        elif [ ! -s "$s_out" ]; then
+            reason="no output"
+        elif grep -qE '# (ERROR|unsupported)' "$s_out"; then
+            local n_markers first
+            n_markers="$(grep -cE '# (ERROR|unsupported)' "$s_out")"
+            first="$(grep -oE '# (ERROR|unsupported)[^\n]*' "$s_out" | head -1)"
+            reason="$n_markers unlowered construct(s), first: ${first}"
+        elif ! "$ASSEMBLER" $ASSEMBLER_ARGS "$s_out" -o "$o_out" >"$as_log" 2>&1; then
+            reason="assembler rejected it: $(head -1 "$as_log")"
+        fi
+        if [ -z "$reason" ]; then
+            printf 'PASS %s\n' "$rel" >> "$res_file"
+        else
+            printf 'FAIL %s — %s\n' "$rel" "$reason" >> "$res_file"
+        fi
+    done < "$shard_file"
 }
 
-files="$(mapfile_compat)"
-[ -n "$files" ] || { echo "error: no Appendix A .home files parsed from the plan" >&2; exit 2; }
+if [ "$JOBS" -eq 1 ] || [ "$total" -lt 4 ]; then
+    run_worker "$tmpdir/files.txt" "$tmpdir/res.all" 0
+else
+    awk 'NR % 2 == 1' "$tmpdir/files.txt" > "$tmpdir/shard.0"
+    awk 'NR % 2 == 0' "$tmpdir/files.txt" > "$tmpdir/shard.1"
+    run_worker "$tmpdir/shard.0" "$tmpdir/res.0" 0 &
+    worker_pids+=("$!")
+    run_worker "$tmpdir/shard.1" "$tmpdir/res.1" 1 &
+    worker_pids+=("$!")
+    wait "${worker_pids[0]}"
+    wait "${worker_pids[1]}"
+    worker_pids=()
+    sort -k2 "$tmpdir/res.0" "$tmpdir/res.1" > "$tmpdir/res.all"
+fi
 
-total=0
-ok=0
-failed=""
-tmpdir="$(mktemp -d)"
-trap 'rm -rf "$tmpdir"' EXIT
+if [ "$LIST" = 1 ]; then
+    cat "$tmpdir/res.all"
+fi
 
-while IFS= read -r rel; do
-    [ -z "$rel" ] && continue
-    total=$((total + 1))
-    abs="$REPO_ROOT/$rel"
-    if [ ! -f "$abs" ]; then
-        failed="${failed}MISSING $rel"$'\n'
-        [ "$LIST" = 1 ] && echo "MISSING $rel"
-        continue
-    fi
-    # A file counts as compiling only when all three hold. The compiler
-    # exiting 0 is not enough on its own: the kernel backend emits a marker
-    # comment and carries on when it meets something it cannot lower, so an
-    # exit status of 0 can accompany a file that produced nothing usable.
-    #   1. the compiler exits 0 and writes a non-empty .s
-    #   2. that .s carries no ERROR or unsupported marker
-    #   3. the assembler accepts it
-    reason=""
-    if ! "$HOME_COMPILER" build "$abs" --kernel $COMPILER_TARGET_ARGS -o "$tmpdir/out.s" >/dev/null 2>&1; then
-        reason="compiler exited nonzero"
-    elif [ ! -s "$tmpdir/out.s" ]; then
-        reason="no output"
-    elif grep -qE '# (ERROR|unsupported)' "$tmpdir/out.s"; then
-        n_markers="$(grep -cE '# (ERROR|unsupported)' "$tmpdir/out.s")"
-        first="$(grep -oE '# (ERROR|unsupported)[^\n]*' "$tmpdir/out.s" | head -1)"
-        reason="$n_markers unlowered construct(s), first: ${first}"
-    elif ! "$ASSEMBLER" $ASSEMBLER_ARGS "$tmpdir/out.s" -o "$tmpdir/out.o" >"$tmpdir/as.log" 2>&1; then
-        reason="assembler rejected it: $(head -1 "$tmpdir/as.log")"
-    fi
-
-    if [ -z "$reason" ]; then
-        ok=$((ok + 1))
-        [ "$LIST" = 1 ] && echo "PASS $rel"
-    else
-        failed="${failed}FAIL $rel — $reason"$'\n'
-        [ "$LIST" = 1 ] && echo "FAIL $rel — $reason"
-    fi
-done <<< "$files"
-
+ok="$(grep -c '^PASS ' "$tmpdir/res.all" || true)"
 echo "mvk-compiles ($ARCH): $ok/$total Appendix A files reach codegen"
 
-if [ -z "$FLOOR" ] && [ -f "$FLOOR_FILE" ]; then
-    FLOOR="$(awk '{ sub(/#.*/, ""); gsub(/[^0-9]/, ""); if ($0 != "") { print; exit } }' "$FLOOR_FILE")"
+if [ -z "$FLOOR" ]; then
+    FLOOR="$(read_floor_file "$FLOOR_FILE")"
 fi
 
 if [ -n "$FLOOR" ]; then
@@ -171,7 +154,7 @@ if [ -n "$FLOOR" ]; then
         echo "  2. this script got stricter, so the old number measured less" >&2
         echo "  3. the compiler pin moved backwards deliberately" >&2
         echo "Anything else is a regression. Fix it." >&2
-        [ "$LIST" = 0 ] && printf '%s' "$failed" >&2
+        [ "$LIST" = 0 ] && grep -v '^PASS ' "$tmpdir/res.all" >&2
         exit 1
     fi
     if [ "$ok" -gt "$FLOOR" ]; then

@@ -1,24 +1,17 @@
 #!/bin/bash
 # mvk-links.sh — the link ratchet (MASTER_PLAN Phase 0 exit gate).
 #
-# scripts/mvk-compiles.sh asks whether each Appendix A file reaches codegen
-# *individually*. This asks the question that only appears when they are put
-# together: does the whole set link into one image?
-#
-# Per-file compilation cannot see duplicate symbols, references to functions
-# that were never written, or section-placement conflicts. All three were
-# present the first time this ran.
-#
-# Reports two numbers, each with its own ratchet:
-#   duplicate symbols  — must stay at 0
-#   undefined symbols  — must not rise
+# Compiles and assembles all Appendix A files (bounded 2-worker execution) and
+# links them together with zig build-exe, enforcing 0 duplicate symbols and the
+# undefined-symbol ceiling in scripts/mvk-links-ceiling.txt.
 #
 # Usage: scripts/mvk-links.sh [--list] [--keep]
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PLAN="$REPO_ROOT/docs/MASTER_PLAN.md"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
 FLOOR_FILE="$REPO_ROOT/scripts/mvk-links-ceiling.txt"
 
 LIST=0
@@ -30,61 +23,69 @@ for arg in "$@"; do
     esac
 done
 
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-        [ -z "$root" ] && continue
-        if [ -x "$root/zig-out/bin/home" ]; then HOME_COMPILER="$root/zig-out/bin/home"; break; fi
-    done
-fi
-[ -x "$HOME_COMPILER" ] || { echo "error: home compiler not found (set HOME_COMPILER)" >&2; exit 2; }
+resolve_home_compiler "$REPO_ROOT" || exit $?
+resolve_zig "$REPO_ROOT" || exit $?
 
-ZIG="${ZIG:-}"
-if [ -z "$ZIG" ]; then
-    if command -v zig >/dev/null 2>&1; then
-        ZIG="zig"
-    else
-        for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-            [ -z "$root" ] && continue
-            if [ -x "$root/pantry/.bin/zig" ]; then ZIG="$root/pantry/.bin/zig"; break; fi
-        done
-    fi
-fi
-command -v "$ZIG" >/dev/null 2>&1 || { echo "error: no assembler/linker found (set ZIG)" >&2; exit 2; }
-
-files="$(awk '
-    /^## Appendix A/ { inapp = 1 }
-    inapp && /^- `kernel\/.*\.home`/ {
-        match($0, /`[^`]+`/)
-        print substr($0, RSTART + 1, RLENGTH - 2)
-    }
-' "$PLAN" | sort -u)"
-[ -n "$files" ] || { echo "error: no Appendix A files found in $PLAN" >&2; exit 2; }
+JOBS="${HOMEOS_GATE_JOBS:-2}"
+case "$JOBS" in
+    1) JOBS=1 ;;
+    *) JOBS=2 ;;
+esac
 
 workdir="$(mktemp -d)"
-cleanup() { [ "$KEEP" = 1 ] || rm -rf "$workdir"; }
-trap cleanup EXIT
+worker_pids=()
+cleanup() {
+    for pid in "${worker_pids[@]:-}"; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    done
+    [ "$KEEP" = 1 ] || rm -rf "$workdir"
+}
+trap cleanup EXIT INT TERM
+
+appendix_a_files "$REPO_ROOT" > "$workdir/files.txt" || exit $?
+total="$(wc -l < "$workdir/files.txt" | tr -d ' ')"
+[ "$total" -gt 0 ] || { echo "error: no Appendix A files found" >&2; exit 2; }
 
 shopt -s nullglob
-
 cd "$REPO_ROOT"
-total=0
-compiled=0
-compile_failed=0
-while IFS= read -r rel; do
-    [ -z "$rel" ] && continue
-    total=$((total + 1))
-    base="$(echo "$rel" | sed 's|/|_|g; s|\.home$||')"
-    if "$HOME_COMPILER" build "$rel" --kernel -o "$workdir/$base.s" >/dev/null 2>&1 \
-       && [ -s "$workdir/$base.s" ] \
-       && "$ZIG" cc -c -x assembler -target x86_64-freestanding \
-            "$workdir/$base.s" -o "$workdir/$base.o" >/dev/null 2>&1; then
-        compiled=$((compiled + 1))
-    else
-        echo "error: failed to compile/assemble Appendix A file: $rel" >&2
-        compile_failed=$((compile_failed + 1))
-    fi
-done <<< "$files"
+
+compile_shard() {
+    local shard_file="$1"
+    local res_file="$2"
+    : > "$res_file"
+    while IFS= read -r rel; do
+        [ -z "$rel" ] && continue
+        local base
+        base="$(printf '%s' "$rel" | sed 's|/|_|g; s|\.home$||')"
+        if "$HOME_COMPILER" build "$rel" --kernel -o "$workdir/$base.s" >/dev/null 2>&1 \
+           && [ -s "$workdir/$base.s" ] \
+           && "$ZIG" cc -c -x assembler -target x86_64-freestanding \
+                "$workdir/$base.s" -o "$workdir/$base.o" >/dev/null 2>&1; then
+            printf 'OK %s\n' "$rel" >> "$res_file"
+        else
+            echo "error: failed to compile/assemble Appendix A file: $rel" >&2
+            printf 'FAIL %s\n' "$rel" >> "$res_file"
+        fi
+    done < "$shard_file"
+}
+
+if [ "$JOBS" -eq 1 ] || [ "$total" -lt 4 ]; then
+    compile_shard "$workdir/files.txt" "$workdir/res.all"
+else
+    awk 'NR % 2 == 1' "$workdir/files.txt" > "$workdir/shard.0"
+    awk 'NR % 2 == 0' "$workdir/files.txt" > "$workdir/shard.1"
+    compile_shard "$workdir/shard.0" "$workdir/res.0" &
+    worker_pids+=("$!")
+    compile_shard "$workdir/shard.1" "$workdir/res.1" &
+    worker_pids+=("$!")
+    wait "${worker_pids[0]}"
+    wait "${worker_pids[1]}"
+    worker_pids=()
+    cat "$workdir/res.0" "$workdir/res.1" > "$workdir/res.all"
+fi
+
+compiled="$(grep -c '^OK ' "$workdir/res.all" || true)"
+compile_failed="$(grep -c '^FAIL ' "$workdir/res.all" || true)"
 
 if [ "$compile_failed" -gt 0 ] || [ "$compiled" -lt "$total" ]; then
     echo "RATCHET BROKEN: only $compiled/$total Appendix A files compiled ($compile_failed failed)." >&2
@@ -125,8 +126,7 @@ if [ -f "$workdir/mvk-all.elf" ]; then
     echo "LINKED: the whole Appendix A set produced one image."
 fi
 
-ceiling=""
-[ -f "$FLOOR_FILE" ] && ceiling="$(grep -vE '^\s*#' "$FLOOR_FILE" | tr -dc '0-9')"
+ceiling="$(read_floor_file "$FLOOR_FILE")"
 
 rc=0
 if [ "$dups" -gt 0 ]; then
