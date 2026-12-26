@@ -1,9 +1,11 @@
 // Home OS Kernel - File Integrity Monitoring (FIM)
 // Verifies integrity of critical files and kernel modules
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const audit = @import("audit.zig");
+const crypto = @import("crypto.zig");
 
 // ============================================================================
 // Hash Algorithm (Simple SHA-256-like)
@@ -19,10 +21,7 @@ pub const Hash = struct {
     }
 
     pub fn equal(self: *const Hash, other: *const Hash) bool {
-        for (self.bytes, other.bytes) |a, b| {
-            if (a != b) return false;
-        }
-        return true;
+        return std.crypto.timing_safe.eql([HASH_SIZE]u8, self.bytes, other.bytes);
     }
 
     /// Convert hash to hex string
@@ -39,32 +38,9 @@ pub const Hash = struct {
     }
 };
 
-/// Simplified hash function (not cryptographically secure - use SHA-256 in production)
+/// Cryptographic SHA-256 hash function
 pub fn hashData(data: []const u8) Hash {
-    var hash = Hash.init();
-
-    // Simple mixing (NOT secure - replace with SHA-256)
-    for (data, 0..) |byte, i| {
-        hash.bytes[i % HASH_SIZE] ^= byte;
-        hash.bytes[i % HASH_SIZE] = rotateLeft(hash.bytes[i % HASH_SIZE], 5);
-
-        // Mix with adjacent bytes
-        hash.bytes[(i + 1) % HASH_SIZE] ^= byte;
-        hash.bytes[(i + 2) % HASH_SIZE] ^= rotateLeft(byte, 3);
-    }
-
-    // Final mixing pass
-    var i: usize = 0;
-    while (i < HASH_SIZE) : (i += 1) {
-        hash.bytes[i] ^= hash.bytes[(i + 1) % HASH_SIZE];
-        hash.bytes[i] = rotateLeft(hash.bytes[i], 7);
-    }
-
-    return hash;
-}
-
-fn rotateLeft(byte: u8, count: u3) u8 {
-    return (byte << count) | (byte >> (8 - count));
+    return .{ .bytes = crypto.sha256(data) };
 }
 
 // ============================================================================
@@ -275,33 +251,50 @@ pub fn addMonitoredFile(path: []const u8, data: []const u8) !void {
 // ============================================================================
 
 pub const ModuleSignature = struct {
-    /// Module hash
+    /// Module SHA-256 hash
     hash: Hash,
-    /// Signature (placeholder - use real crypto in production)
-    signature: [256]u8,
-    signature_len: usize,
+    /// Ed25519 signer public key (32 bytes)
+    public_key: [32]u8 = @as([32]u8, @splat(0)),
+    /// Ed25519 signature bytes (first 64 bytes used)
+    signature: [256]u8 = @as([256]u8, @splat(0)),
+    signature_len: usize = 0,
 
     pub fn verify(self: *const ModuleSignature, module_data: []const u8) bool {
+        const Ed25519 = std.crypto.sign.Ed25519;
+
         const computed_hash = hashData(module_data);
-        return computed_hash.equal(&self.hash);
+        if (!computed_hash.equal(&self.hash)) {
+            return false;
+        }
+
+        if (self.signature_len != Ed25519.Signature.encoded_length) {
+            return false;
+        }
+
+        const sig_bytes: [Ed25519.Signature.encoded_length]u8 = self.signature[0..Ed25519.Signature.encoded_length].*;
+        const sig = Ed25519.Signature.fromBytes(sig_bytes);
+        const pk = Ed25519.PublicKey.fromBytes(self.public_key) catch return false;
+
+        sig.verify(&computed_hash.bytes, pk) catch return false;
+        return true;
     }
 };
 
-/// Verify kernel module before loading
+/// Verify kernel module before loading (signatures enforced by default)
 pub fn verifyKernelModule(module_data: []const u8, signature: ?*const ModuleSignature) !void {
-    // Check if signature is required
-    // In production, this would be a compile-time or boot-time setting
-    const require_signatures = false;
+    const require_signatures = true;
 
     if (require_signatures) {
-        const sig = signature orelse return error.MissingSignature;
+        const sig = signature orelse {
+            audit.logSecurityViolation("Unsigned kernel module rejected");
+            return error.MissingSignature;
+        };
 
         if (!sig.verify(module_data)) {
             audit.logSecurityViolation("Kernel module signature verification failed");
             return error.InvalidSignature;
         }
     } else {
-        // Even without signature requirement, verify integrity if we have one
         if (signature) |sig| {
             if (!sig.verify(module_data)) {
                 audit.logSecurityViolation("Kernel module integrity check failed");
@@ -366,17 +359,28 @@ test "hash to hex" {
 }
 
 test "module signature verification" {
+    const Ed25519 = std.crypto.sign.Ed25519;
     const module_data = "module code here";
     const hash = hashData(module_data);
 
+    const kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x42)));
+    const ed_sig = try kp.sign(&hash.bytes, null);
+    const sig_bytes = ed_sig.toBytes();
+
     var sig = ModuleSignature{
         .hash = hash,
-        .signature = undefined,
-        .signature_len = 0,
+        .public_key = kp.public_key.bytes,
+        .signature = @as([256]u8, @splat(0)),
+        .signature_len = sig_bytes.len,
     };
+    @memcpy(sig.signature[0..sig_bytes.len], &sig_bytes);
 
     try Basics.testing.expect(sig.verify(module_data));
 
     const wrong_data = "wrong module code";
     try Basics.testing.expect(!sig.verify(wrong_data));
+
+    // Tampered signature must fail
+    sig.signature[0] ^= 0xFF;
+    try Basics.testing.expect(!sig.verify(module_data));
 }

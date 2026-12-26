@@ -47,6 +47,8 @@ pub const RunQueue = struct {
 
     /// Add thread to tail of run queue
     pub fn enqueue(self: *RunQueue, thread: *Thread) void {
+        if (thread.in_run_queue) return;
+
         thread.sched_next = null;
         thread.sched_prev = self.tail;
 
@@ -56,6 +58,7 @@ pub const RunQueue = struct {
             self.head = thread;
         }
         self.tail = thread;
+        thread.in_run_queue = true;
 
         _ = self.count.fetchAdd(1, .Release);
     }
@@ -73,6 +76,7 @@ pub const RunQueue = struct {
 
         thread.sched_next = null;
         thread.sched_prev = null;
+        thread.in_run_queue = false;
 
         _ = self.count.fetchSub(1, .Release);
         return thread;
@@ -80,6 +84,8 @@ pub const RunQueue = struct {
 
     /// Remove specific thread from queue
     pub fn remove(self: *RunQueue, thread: *Thread) void {
+        if (!thread.in_run_queue) return;
+
         if (thread.sched_prev) |prev| {
             prev.sched_next = thread.sched_next;
         } else {
@@ -94,6 +100,7 @@ pub const RunQueue = struct {
 
         thread.sched_next = null;
         thread.sched_prev = null;
+        thread.in_run_queue = false;
 
         _ = self.count.fetchSub(1, .Release);
     }
@@ -164,26 +171,8 @@ pub const CpuScheduler = struct {
 
     /// Add thread to scheduler
     pub fn addThread(self: *CpuScheduler, thread: *Thread) void {
-        // LOCK-FREE FAST PATH: Same-CPU enqueue
-        // If we're enqueueing to the current CPU from the current CPU,
-        // we can use a lock-free approach since there's no contention
-        const current_cpu = assembly.getCpuId();
-        if (current_cpu == self.cpu_id and !assembly.interruptsEnabled()) {
-            // Fast path: local enqueue without lock
-            thread.markReady();
-            const priority = thread.priority;
-            self.run_queues[priority].enqueue(thread);
-
-            // Set bit in priority bitmap (no lock needed, we're the only writer)
-            const word_idx = priority / 64;
-            const bit_idx: u6 = @intCast(priority % 64);
-            self.priority_bitmap[word_idx] |= @as(u64, 1) << bit_idx;
-            return;
-        }
-
-        // Slow path: cross-CPU or contended enqueue
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
         thread.markReady();
         const priority = thread.priority;
@@ -197,33 +186,10 @@ pub const CpuScheduler = struct {
 
     /// Remove thread from scheduler
     pub fn removeThread(self: *CpuScheduler, thread: *Thread) void {
-        // LOCK-FREE FAST PATH: Same-CPU dequeue
-        // If we're removing from the current CPU on the current CPU,
-        // we can use a lock-free approach since there's no contention
-        const current_cpu = assembly.getCpuId();
-        if (current_cpu == self.cpu_id and !assembly.interruptsEnabled()) {
-            if (thread.state != .Ready and thread.state != .Running) {
-                return;
-            }
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
-            // Fast path: local dequeue without lock
-            const priority = thread.priority;
-            self.run_queues[priority].remove(thread);
-
-            // Clear bit if queue is now empty (no lock needed, we're the only writer)
-            if (self.run_queues[priority].isEmpty()) {
-                const word_idx = priority / 64;
-                const bit_idx: u6 = @intCast(priority % 64);
-                self.priority_bitmap[word_idx] &= ~(@as(u64, 1) << bit_idx);
-            }
-            return;
-        }
-
-        // Slow path: cross-CPU or contended dequeue
-        self.lock.acquire();
-        defer self.lock.release();
-
-        if (thread.state != .Ready and thread.state != .Running) {
+        if (!thread.in_run_queue) {
             return;
         }
 
@@ -272,21 +238,21 @@ pub const CpuScheduler = struct {
 
     /// Pick next thread to run
     pub fn pickNext(self: *CpuScheduler) ?*Thread {
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
         return self.pickNextLocked();
     }
 
     /// Schedule next thread (context switch)
     pub fn schedule(self: *CpuScheduler) void {
-        self.lock.acquire();
+        const saved_irq = self.lock.acquire();
 
         const prev = self.current;
         const next = self.pickNextLocked();
 
         if (next == prev) {
             // Same thread, just continue
-            self.lock.release();
+            self.lock.release(saved_irq);
             return;
         }
 
@@ -312,7 +278,7 @@ pub const CpuScheduler = struct {
             self.current = null;
         }
 
-        self.lock.release();
+        self.lock.release(saved_irq);
 
         // Perform actual context switch
         if (prev != next) {

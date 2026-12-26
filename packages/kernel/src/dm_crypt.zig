@@ -1,6 +1,7 @@
 // Home OS Kernel - Encrypted Filesystem (dm-crypt style)
 // Block-level encryption for secure data storage
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
@@ -68,36 +69,18 @@ pub const EncryptionKey = struct {
         }
     }
 
-    /// Derive key from password using PBKDF2-like scheme
+    /// Derive key from password using PBKDF2-HMAC-SHA256
     pub fn deriveFromPassword(self: *EncryptionKey, password: []const u8, salt: []const u8, iterations: u32) void {
-        // Simple password derivation (production would use actual PBKDF2)
-        var state: u64 = 0x123456789abcdef0;
-
-        var iter: u32 = 0;
-        while (iter < iterations) : (iter += 1) {
-            // Mix password
-            for (password) |byte| {
-                state ^= byte;
-                state = state *% 0x9e3779b97f4a7c15;
-            }
-
-            // Mix salt
-            for (salt) |byte| {
-                state ^= byte;
-                state = state *% 0x9e3779b97f4a7c15;
-            }
-
-            // Mix iteration count
-            state ^= iter;
-            state = state *% 0x9e3779b97f4a7c15;
-        }
-
-        // Generate key material
-        for (self.key_material[0..self.key_size]) |*byte| {
-            state = state *% 0x9e3779b97f4a7c15;
-            state ^= state >> 32;
-            byte.* = @truncate(state & 0xFF);
-        }
+        const rounds: u32 = if (iterations == 0) 1 else iterations;
+        std.crypto.pwhash.pbkdf2(
+            self.key_material[0..self.key_size],
+            password,
+            salt,
+            rounds,
+            std.crypto.auth.hmac.sha2.HmacSha256,
+        ) catch {
+            self.erase();
+        };
     }
 
     /// Securely erase key
@@ -131,53 +114,45 @@ pub const BlockCipher = struct {
         };
     }
 
-    /// Encrypt a block
+    /// Encrypt a block using ChaCha20 with a per-block HMAC-SHA256 derived key and nonce
     pub fn encryptBlock(self: *BlockCipher, plaintext: []const u8, ciphertext: []u8, block_num: u64) !void {
         if (plaintext.len != self.block_size or ciphertext.len != self.block_size) {
             return error.InvalidBlockSize;
         }
 
         _ = self.key.incrementUse();
-
-        // Simple XOR cipher (placeholder for real AES-XTS in production)
-        // Real implementation would use proper AES-XTS with IV derived from block_num
-        var key_stream = self.generateKeyStream(block_num);
-
-        for (plaintext, ciphertext, 0..) |plain_byte, *cipher_byte, i| {
-            cipher_byte.* = plain_byte ^ key_stream[i % self.key.key_size];
-        }
+        self.applyBlockStream(plaintext, ciphertext, block_num);
     }
 
-    /// Decrypt a block
+    /// Decrypt a block using ChaCha20 with a per-block HMAC-SHA256 derived key and nonce
     pub fn decryptBlock(self: *BlockCipher, ciphertext: []const u8, plaintext: []u8, block_num: u64) !void {
         if (ciphertext.len != self.block_size or plaintext.len != self.block_size) {
             return error.InvalidBlockSize;
         }
 
         _ = self.key.incrementUse();
-
-        // XOR is symmetric, same operation for decrypt
-        var key_stream = self.generateKeyStream(block_num);
-
-        for (ciphertext, plaintext, 0..) |cipher_byte, *plain_byte, i| {
-            plain_byte.* = cipher_byte ^ key_stream[i % self.key.key_size];
-        }
+        self.applyBlockStream(ciphertext, plaintext, block_num);
     }
 
-    fn generateKeyStream(self: *BlockCipher, block_num: u64) [64]u8 {
-        var stream: [64]u8 = undefined;
+    fn applyBlockStream(self: *const BlockCipher, input: []const u8, output: []u8, block_num: u64) void {
+        const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+        const ChaCha20IETF = std.crypto.stream.chacha.ChaCha20IETF;
 
-        // Mix key with block number to generate unique keystream per block
-        var state: u64 = block_num;
+        var block_le: [8]u8 = undefined;
+        std.mem.writeInt(u64, &block_le, block_num, .little);
 
-        for (&stream, 0..) |*byte, i| {
-            state ^= self.key.key_material[i % self.key.key_size];
-            state = state *% 0x9e3779b97f4a7c15;
-            state ^= state >> 32;
-            byte.* = @truncate(state & 0xFF);
-        }
+        // Derive an independent 32-byte per-sector key from the full key material + sector index
+        var sector_key: [32]u8 = undefined;
+        var mac = HmacSha256.init(self.key.key_material[0..self.key.key_size]);
+        mac.update("home-dm-crypt-sector-v1");
+        mac.update(&block_le);
+        mac.final(&sector_key);
+        defer std.crypto.secureZero(u8, &sector_key);
 
-        return stream;
+        var nonce: [12]u8 = @as([12]u8, @splat(0));
+        @memcpy(nonce[0..8], &block_le);
+
+        ChaCha20IETF.xor(output, input, 0, sector_key, nonce);
     }
 };
 
@@ -245,16 +220,16 @@ pub const EncryptedDevice = struct {
 
     /// Read encrypted block
     pub fn readBlock(self: *EncryptedDevice, block_num: u64, ciphertext: []const u8, plaintext: []u8) !void {
-        if (!self.opened.load(.Acquire)) {
-            return error.DeviceClosed;
-        }
-
         if (block_num >= self.total_blocks) {
             return error.BlockOutOfRange;
         }
 
         self.lock.acquireRead();
         defer self.lock.releaseRead();
+
+        if (!self.opened.load(.Acquire)) {
+            return error.DeviceClosed;
+        }
 
         try self.cipher.decryptBlock(ciphertext, plaintext, block_num);
         _ = self.read_count.fetchAdd(1, .Release);
@@ -262,16 +237,16 @@ pub const EncryptedDevice = struct {
 
     /// Write encrypted block
     pub fn writeBlock(self: *EncryptedDevice, block_num: u64, plaintext: []const u8, ciphertext: []u8) !void {
-        if (!self.opened.load(.Acquire)) {
-            return error.DeviceClosed;
-        }
-
         if (block_num >= self.total_blocks) {
             return error.BlockOutOfRange;
         }
 
         self.lock.acquireRead();
         defer self.lock.releaseRead();
+
+        if (!self.opened.load(.Acquire)) {
+            return error.DeviceClosed;
+        }
 
         try self.cipher.encryptBlock(plaintext, ciphertext, block_num);
         _ = self.write_count.fetchAdd(1, .Release);
@@ -306,10 +281,16 @@ pub const KeySlot = struct {
     active: bool,
     /// Salt for password derivation
     salt: [32]u8,
+    /// AEAD nonce for master key wrapping
+    nonce: [12]u8,
     /// Iterations for PBKDF2
     iterations: u32,
     /// Encrypted master key
     encrypted_master_key: [64]u8,
+    /// Master key length stored in this slot
+    master_key_size: usize,
+    /// Poly1305 authentication tag over encrypted_master_key
+    auth_tag: [16]u8,
     /// Hash type
     hash: HashType,
 
@@ -318,65 +299,90 @@ pub const KeySlot = struct {
             .slot = slot,
             .active = false,
             .salt = @as([32]u8, @splat(0)),
+            .nonce = @as([12]u8, @splat(0)),
             .iterations = 100000, // Default PBKDF2 iterations
             .encrypted_master_key = @as([64]u8, @splat(0)),
+            .master_key_size = 0,
+            .auth_tag = @as([16]u8, @splat(0)),
             .hash = .SHA256,
         };
     }
 
-    /// Setup key slot with password
+    /// Setup key slot with password using PBKDF2-HMAC-SHA256 + ChaCha20-Poly1305 key wrap
     pub fn setup(self: *KeySlot, password: []const u8, master_key: *const EncryptionKey) !void {
-        // Generate random salt
+        if (master_key.key_size == 0 or master_key.key_size > self.encrypted_master_key.len) {
+            return error.InvalidKeySize;
+        }
+
+        // Generate random salt and AEAD nonce
         for (&self.salt) |*byte| {
             byte.* = @truncate(random.getRandom());
         }
-
-        // Derive key from password
-        var derived_key = EncryptionKey.init(.AES_256_XTS);
-        derived_key.deriveFromPassword(password, &self.salt, self.iterations);
-
-        // Encrypt master key with derived key
-        var temp_cipher = BlockCipher.init(.AES_256_XTS);
-        temp_cipher.key = derived_key;
-
-        // Simple encryption of master key (production would use proper key wrap)
-        for (master_key.key_material[0..master_key.key_size], &self.encrypted_master_key, 0..) |mk_byte, *enc_byte, i| {
-            enc_byte.* = mk_byte ^ derived_key.key_material[i % derived_key.key_size];
+        for (&self.nonce) |*byte| {
+            byte.* = @truncate(random.getRandom());
         }
 
-        // Erase derived key
-        derived_key.erase();
+        // Derive 256-bit KEK from password
+        var kek: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &kek);
+        const rounds: u32 = if (self.iterations == 0) 1 else self.iterations;
+        try std.crypto.pwhash.pbkdf2(&kek, password, &self.salt, rounds, std.crypto.auth.hmac.sha2.HmacSha256);
 
+        // Authenticated encryption of the exact master_key_size slice
+        @memset(&self.encrypted_master_key, 0);
+        const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+        const aad = [_]u8{ self.slot, @intFromEnum(master_key.cipher), @intCast(master_key.key_size) };
+        Aead.encrypt(
+            self.encrypted_master_key[0..master_key.key_size],
+            &self.auth_tag,
+            master_key.key_material[0..master_key.key_size],
+            &aad,
+            self.nonce,
+            kek,
+        );
+
+        self.master_key_size = master_key.key_size;
         self.active = true;
     }
 
-    /// Unlock key slot with password
+    /// Unlock key slot with password and verify authentication tag in constant time
     pub fn unlock(self: *const KeySlot, password: []const u8, master_key: *EncryptionKey) !void {
         if (!self.active) {
             return error.SlotInactive;
         }
-
-        // Derive key from password
-        var derived_key = EncryptionKey.init(.AES_256_XTS);
-        derived_key.deriveFromPassword(password, &self.salt, self.iterations);
-
-        // Decrypt master key
-        for (self.encrypted_master_key[0..master_key.key_size], &master_key.key_material, 0..) |enc_byte, *mk_byte, i| {
-            mk_byte.* = enc_byte ^ derived_key.key_material[i % derived_key.key_size];
+        if (self.master_key_size == 0 or self.master_key_size != master_key.key_size or self.master_key_size > self.encrypted_master_key.len) {
+            return error.InvalidKeySize;
         }
 
-        // Erase derived key
-        derived_key.erase();
+        // Derive 256-bit KEK from password
+        var kek: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &kek);
+        const rounds: u32 = if (self.iterations == 0) 1 else self.iterations;
+        try std.crypto.pwhash.pbkdf2(&kek, password, &self.salt, rounds, std.crypto.auth.hmac.sha2.HmacSha256);
+
+        // Authenticate and decrypt exact master_key.key_size slice
+        const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+        const aad = [_]u8{ self.slot, @intFromEnum(master_key.cipher), @intCast(master_key.key_size) };
+        Aead.decrypt(
+            master_key.key_material[0..master_key.key_size],
+            self.encrypted_master_key[0..master_key.key_size],
+            self.auth_tag,
+            &aad,
+            self.nonce,
+            kek,
+        ) catch {
+            master_key.erase();
+            return error.InvalidPassword;
+        };
     }
 
     /// Erase key slot
     pub fn erase(self: *KeySlot) void {
-        for (&self.salt) |*byte| {
-            @as(*volatile u8, byte).* = 0;
-        }
-        for (&self.encrypted_master_key) |*byte| {
-            @as(*volatile u8, byte).* = 0;
-        }
+        std.crypto.secureZero(u8, &self.salt);
+        std.crypto.secureZero(u8, &self.nonce);
+        std.crypto.secureZero(u8, &self.encrypted_master_key);
+        std.crypto.secureZero(u8, &self.auth_tag);
+        self.master_key_size = 0;
         self.active = false;
     }
 };

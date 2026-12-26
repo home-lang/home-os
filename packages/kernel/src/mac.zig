@@ -120,9 +120,15 @@ pub const SecurityContext = struct {
         return ctx;
     }
 
-    /// Parse context from string (user:role:domain:level)
+    /// Parse context from string (user:role:domain[:sLevel[:cCat]])
     pub fn parse(str: []const u8) !SecurityContext {
-        var ctx = init();
+        var ctx = SecurityContext{
+            .user = @as([32]u8, @splat(0)),
+            .role = @as([32]u8, @splat(0)),
+            .domain = @as([32]u8, @splat(0)),
+            .level = 0,
+            .categories = 0,
+        };
 
         var parts = Basics.mem.split(u8, str, ":");
         var i: usize = 0;
@@ -130,31 +136,49 @@ pub const SecurityContext = struct {
         while (parts.next()) |part| : (i += 1) {
             switch (i) {
                 0 => {
-                    const len = Basics.math.min(part.len, 31);
-                    @memcpy(ctx.user[0..len], part[0..len]);
+                    if (part.len == 0 or part.len > 31) return error.InvalidContext;
+                    @memcpy(ctx.user[0..part.len], part);
                 },
                 1 => {
-                    const len = Basics.math.min(part.len, 31);
-                    @memcpy(ctx.role[0..len], part[0..len]);
+                    if (part.len == 0 or part.len > 31) return error.InvalidContext;
+                    @memcpy(ctx.role[0..part.len], part);
                 },
                 2 => {
-                    const len = Basics.math.min(part.len, 31);
-                    @memcpy(ctx.domain[0..len], part[0..len]);
+                    if (part.len == 0 or part.len > 31) return error.InvalidContext;
+                    @memcpy(ctx.domain[0..part.len], part);
                 },
                 3 => {
-                    // Parse level (simplified)
-                    ctx.level = 0;
+                    // Parse MLS sensitivity level (e.g., "s0".."s255")
+                    if (part.len >= 2 and (part[0] == 's' or part[0] == 'S')) {
+                        ctx.level = Basics.fmt.parseInt(u8, part[1..], 10) catch return error.InvalidContext;
+                    } else if (part.len > 0) {
+                        return error.InvalidContext;
+                    }
                 },
-                else => break,
+                4 => {
+                    // Parse optional MCS category bit (e.g., "c0".."c31")
+                    if (part.len >= 2 and (part[0] == 'c' or part[0] == 'C')) {
+                        const cat = Basics.fmt.parseInt(u5, part[1..], 10) catch return error.InvalidContext;
+                        ctx.categories |= @as(u32, 1) << cat;
+                    } else if (part.len > 0) {
+                        return error.InvalidContext;
+                    }
+                },
+                else => return error.InvalidContext,
             }
         }
 
+        if (i < 3) return error.InvalidContext;
         return ctx;
     }
 
-    /// Check if contexts match
+    /// Check if full security contexts match (user, role, domain, MLS level, and MCS categories)
     pub fn matches(self: *const SecurityContext, other: *const SecurityContext) bool {
-        return Basics.mem.eql(u8, &self.domain, &other.domain);
+        return Basics.mem.eql(u8, &self.user, &other.user) and
+            Basics.mem.eql(u8, &self.role, &other.role) and
+            Basics.mem.eql(u8, &self.domain, &other.domain) and
+            self.level == other.level and
+            self.categories == other.categories;
     }
 };
 
@@ -467,6 +491,10 @@ pub const Profile = struct {
     pub fn checkPathAccess(self: *Profile, path: []const u8, requested: AccessVector) bool {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
+
+        if (self.mode == .DISABLED) {
+            return true;
+        }
 
         for (self.path_rules) |maybe_rule| {
             if (maybe_rule) |rule| {

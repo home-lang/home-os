@@ -1,42 +1,34 @@
 // Home OS Kernel - Information Leakage Prevention
 // Prevents kernel addresses and sensitive data from leaking to userspace
 
+const std = @import("std");
 const Basics = @import("basics");
 const random = @import("random.zig");
+const capabilities = @import("capabilities.zig");
 
 // ============================================================================
-// Pointer Obfuscation
+// Pointer Obfuscation (One-way keyed SipHash-2-4, matching Linux %p)
 // ============================================================================
 
-var pointer_cookie: u64 = 0;
+var pointer_key: [16]u8 = @as([16]u8, @splat(0));
 var cookie_initialized = false;
 
-/// Initialize pointer obfuscation cookie
+/// Initialize pointer obfuscation 128-bit SipHash key
 pub fn initPointerCookie() void {
     if (cookie_initialized) return;
 
-    pointer_cookie = random.getRandom();
+    random.getRandomBytes(&pointer_key);
     cookie_initialized = true;
 }
 
-/// Obfuscate a kernel pointer before exposing to userspace
+/// Obfuscate a kernel pointer using keyed SipHash-2-4 so ptr=0 never leaks the key
 pub fn obfuscatePointer(ptr: usize) usize {
     if (!cookie_initialized) initPointerCookie();
 
-    // XOR with random cookie and rotate
-    const obfuscated = ptr ^ pointer_cookie;
-    // Additional obfuscation: rotate bits
-    return (obfuscated << 13) | (obfuscated >> (64 - 13));
-}
-
-/// Deobfuscate a pointer (for kernel internal use only)
-pub fn deobfuscatePointer(obfuscated: usize) usize {
-    if (!cookie_initialized) return 0;
-
-    // Reverse rotation
-    const rotated_back = (obfuscated >> 13) | (obfuscated << (64 - 13));
-    // XOR with cookie
-    return rotated_back ^ pointer_cookie;
+    var input: [8]u8 = undefined;
+    std.mem.writeInt(u64, &input, @as(u64, ptr), .little);
+    const hash = std.crypto.auth.siphash.SipHash64(2, 4).create(&input, &pointer_key);
+    return @truncate(hash);
 }
 
 // ============================================================================
@@ -83,7 +75,6 @@ pub const ProcFilter = struct {
         if (!self.hide_kallsyms) return true;
 
         // Only root can see kernel symbols
-        const capabilities = @import("capabilities.zig");
         return capabilities.hasCapability(.CAP_SYSLOG);
     }
 
@@ -106,7 +97,10 @@ pub const ProcFilter = struct {
 
 var global_proc_filter = ProcFilter.init();
 
-pub fn setProcFilter(filter: ProcFilter) void {
+pub fn setProcFilter(filter: ProcFilter) !void {
+    if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
     global_proc_filter = filter;
 }
 
@@ -143,7 +137,6 @@ pub fn filterLogMessage(msg: []const u8, level: LogLevel) []const u8 {
 
 /// Check if user can read kernel logs
 pub fn canReadKernelLog() bool {
-    const capabilities = @import("capabilities.zig");
     return capabilities.hasCapability(.CAP_SYSLOG);
 }
 
@@ -167,16 +160,14 @@ pub const StackFrame = struct {
         return frame;
     }
 
-    /// Get sanitized instruction pointer
-    pub fn getSanitizedIp(self: *const StackFrame) []const u8 {
+    /// Get sanitized instruction pointer formatted into caller-owned buffer
+    pub fn getSanitizedIp(self: *const StackFrame, out: []u8) []const u8 {
         if (canReadKernelLog()) {
             // Privileged user can see actual addresses
-            var buf: [32]u8 = undefined;
-            _ = Basics.fmt.bufPrint(&buf, "0x{x}", .{self.ip}) catch "";
-            return &buf;
+            return Basics.fmt.bufPrint(out, "0x{x}", .{self.ip}) catch "<kernel>";
         } else {
             // Unprivileged user sees obfuscated address
-            return "<kernel>";
+            return Basics.fmt.bufPrint(out, "<kernel>") catch "<kernel>";
         }
     }
 
@@ -296,12 +287,10 @@ test "pointer obfuscation" {
     const orig_ptr: usize = 0x12345678;
     const obfuscated = obfuscatePointer(orig_ptr);
 
-    // Obfuscated should be different
+    // Obfuscated should be deterministic for the same input and different from raw address
     try Basics.testing.expect(obfuscated != orig_ptr);
-
-    // Should be able to deobfuscate
-    const deobfuscated = deobfuscatePointer(obfuscated);
-    try Basics.testing.expect(deobfuscated == orig_ptr);
+    try Basics.testing.expect(obfuscated == obfuscatePointer(orig_ptr));
+    try Basics.testing.expect(obfuscatePointer(0) != obfuscated);
 }
 
 test "secure zero" {

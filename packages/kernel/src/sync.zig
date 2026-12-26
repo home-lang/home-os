@@ -50,57 +50,58 @@ pub const Spinlock = struct {
 
 pub const IrqSpinlock = struct {
     locked: atomic.AtomicFlag,
-    irq_state: bool,
 
     pub fn init() IrqSpinlock {
         return .{
             .locked = atomic.AtomicFlag.init(false),
-            .irq_state = false,
         };
     }
 
-    /// Acquire the lock and disable interrupts
-    pub fn acquire(self: *IrqSpinlock) void {
-        self.irq_state = assembly.interruptsEnabled();
+    /// Acquire the lock and disable interrupts; caller must pass returned IRQ state to release().
+    pub fn acquire(self: *IrqSpinlock) bool {
+        const saved_irq = assembly.interruptsEnabled();
         assembly.cli();
 
         while (self.locked.testAndSet(.Acquire)) {
-            assembly.sti(); // Re-enable interrupts while spinning
+            if (saved_irq) {
+                assembly.sti(); // Only re-enable interrupts while spinning if they were previously enabled
+            }
             while (self.locked.isSet(.Relaxed)) {
                 assembly.pause();
             }
             assembly.cli();
         }
+        return saved_irq;
     }
 
-    /// Try to acquire the lock
-    pub fn tryAcquire(self: *IrqSpinlock) bool {
-        self.irq_state = assembly.interruptsEnabled();
+    /// Try to acquire the lock; returns saved IRQ state on success, null on failure.
+    pub fn tryAcquire(self: *IrqSpinlock) ?bool {
+        const saved_irq = assembly.interruptsEnabled();
         assembly.cli();
 
         if (!self.locked.testAndSet(.Acquire)) {
-            return true;
+            return saved_irq;
         }
 
         // Failed to acquire, restore interrupt state
-        if (self.irq_state) {
+        if (saved_irq) {
             assembly.sti();
         }
-        return false;
+        return null;
     }
 
-    /// Release the lock and restore interrupt state
-    pub fn release(self: *IrqSpinlock) void {
+    /// Release the lock and restore the caller's saved interrupt state.
+    pub fn release(self: *IrqSpinlock, saved_irq: bool) void {
         self.locked.clear(.Release);
-        if (self.irq_state) {
+        if (saved_irq) {
             assembly.sti();
         }
     }
 
     /// Execute a function while holding the lock
     pub fn withLock(self: *IrqSpinlock, comptime func: anytype, args: anytype) @TypeOf(@call(.auto, func, args)) {
-        self.acquire();
-        defer self.release();
+        const saved_irq = self.acquire();
+        defer self.release(saved_irq);
         return @call(.auto, func, args);
     }
 };
@@ -214,12 +215,15 @@ pub const Mutex = struct {
     now_serving: atomic.AtomicU64,
     /// Current owner (for priority inheritance) - pointer to Thread
     owner: atomic.AtomicUsize,
+    /// Internal spinlock serializing priority-inheritance owner dereferences with release()
+    pi_lock: Spinlock,
 
     pub fn init() Mutex {
         return .{
             .next_ticket = atomic.AtomicU64.init(0),
             .now_serving = atomic.AtomicU64.init(0),
             .owner = atomic.AtomicUsize.init(0),
+            .pi_lock = Spinlock.init(),
         };
     }
 
@@ -229,16 +233,18 @@ pub const Mutex = struct {
 
         // Check if we need to wait
         if (self.now_serving.load(.Acquire) != ticket) {
-            // We need to wait - implement priority inheritance
+            // We need to wait - implement priority inheritance safely under pi_lock
             const current_thread = @import("thread.zig").getCurrentThread();
             if (current_thread) |waiter| {
+                self.pi_lock.acquire();
                 const owner_addr = self.owner.load(.Acquire);
                 if (owner_addr != 0) {
                     const Thread = @import("thread.zig").Thread;
                     const owner: *Thread = @ptrFromInt(owner_addr);
-                    // Boost owner's priority if ours is higher
+                    // Boost owner's priority if ours is higher while owner cannot exit/release
                     _ = owner.boostPriority(waiter.priority);
                 }
+                self.pi_lock.release();
             }
 
             // Wait for our turn
@@ -247,11 +253,15 @@ pub const Mutex = struct {
             }
         }
 
-        // We now own the mutex - record ownership
+        // We now own the mutex - record ownership under pi_lock
+        self.pi_lock.acquire();
         const current_thread = @import("thread.zig").getCurrentThread();
         if (current_thread) |thread| {
             self.owner.store(@intFromPtr(thread), .Release);
+        } else {
+            self.owner.store(0, .Release);
         }
+        self.pi_lock.release();
     }
 
     /// Try to acquire the mutex
@@ -264,11 +274,15 @@ pub const Mutex = struct {
         }
 
         if (self.next_ticket.compareExchange(ticket, ticket + 1, .Acquire, .Relaxed) == null) {
-            // Successfully acquired - record ownership
+            // Successfully acquired - record ownership under pi_lock
+            self.pi_lock.acquire();
             const current_thread = @import("thread.zig").getCurrentThread();
             if (current_thread) |thread| {
                 self.owner.store(@intFromPtr(thread), .Release);
+            } else {
+                self.owner.store(0, .Release);
             }
+            self.pi_lock.release();
             return true;
         }
 
@@ -277,16 +291,15 @@ pub const Mutex = struct {
 
     /// Release the mutex (restore priority if inherited)
     pub fn release(self: *Mutex) void {
-        // Restore priority if we had boosted it
-        const owner_addr = self.owner.load(.Acquire);
+        // Serialize clearing ownership and restoring priority with waiters in acquire()
+        self.pi_lock.acquire();
+        const owner_addr = self.owner.swap(0, .AcqRel);
         if (owner_addr != 0) {
             const Thread = @import("thread.zig").Thread;
             const owner: *Thread = @ptrFromInt(owner_addr);
             owner.restorePriority();
         }
-
-        // Clear ownership
-        self.owner.store(0, .Release);
+        self.pi_lock.release();
 
         // Release the mutex
         _ = self.now_serving.fetchAdd(1, .Release);

@@ -1,6 +1,7 @@
 // Home OS Kernel - Enhanced Entropy Pool
 // Advanced random number generation with multiple entropy sources
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
@@ -32,6 +33,10 @@ pub const EntropySource = enum(u8) {
 pub const EntropyPool = struct {
     /// Pool data (4096 bytes = 32768 bits)
     pool: [POOL_SIZE]u8,
+    /// DRBG key material (ratcheted on every extraction for forward secrecy)
+    drbg_key: [32]u8,
+    /// Monotonic extraction counter
+    extract_counter: u64,
     /// Pool position for adding entropy
     pool_pos: atomic.AtomicU32,
     /// Estimated entropy bits available
@@ -51,6 +56,8 @@ pub const EntropyPool = struct {
     pub fn init() EntropyPool {
         var pool: EntropyPool = undefined;
         pool.pool = @as([POOL_SIZE]u8, @splat(0));
+        pool.drbg_key = @as([32]u8, @splat(0));
+        pool.extract_counter = 0;
         pool.pool_pos = atomic.AtomicU32.init(0);
         pool.entropy_count = atomic.AtomicU32.init(0);
         pool.lock = sync.Spinlock.init();
@@ -79,14 +86,16 @@ pub const EntropyPool = struct {
 
         self.pool_pos.store(pos, .Release);
 
-        // Update entropy count (credit at most the data size in bits)
-        const credit = Basics.math.min(entropy_bits, @as(u32, @intCast(data.len * 8)));
-        const current = self.entropy_count.fetchAdd(credit, .Release);
+        // Update entropy count (credit at most the data size in bits, saturating safely)
+        const max_bits_usize = data.len *| 8;
+        const max_bits: u32 = if (max_bits_usize > POOL_SIZE * 8) POOL_SIZE * 8 else @intCast(max_bits_usize);
+        const credit = Basics.math.min(entropy_bits, max_bits);
+        const current = self.entropy_count.load(.Acquire);
+        const updated = Basics.math.min(current +| credit, POOL_SIZE * 8);
+        self.entropy_count.store(updated, .Release);
 
-        // Cap at pool size
-        if (current + credit > POOL_SIZE * 8) {
-            self.entropy_count.store(POOL_SIZE * 8, .Release);
-        }
+        // Fold added entropy into DRBG key immediately
+        self.ratchetKey(data);
 
         // Track source contribution
         const source_idx = @intFromEnum(source);
@@ -119,46 +128,62 @@ pub const EntropyPool = struct {
         try self.extractNonBlocking(output);
     }
 
-    /// Extract random bytes (non-blocking, uses available entropy)
+    /// Extract random bytes (non-blocking, uses ChaCha20 DRBG with per-call state ratcheting)
     pub fn extractNonBlocking(self: *EntropyPool, output: []u8) !void {
         self.lock.acquire();
         defer self.lock.release();
 
-        // Check if we need to reseed
+        // Check if we need to reseed (guard against non-monotonic timestamps)
         const now = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
         const last_reseed = self.last_reseed_ns.load(.Acquire);
 
-        if (now - last_reseed > MIN_RESEED_INTERVAL_NS) {
+        if (now >= last_reseed and (now - last_reseed) > MIN_RESEED_INTERVAL_NS) {
             self.reseed();
             self.last_reseed_ns.store(now, .Release);
         }
 
-        // Extract using simple mixing
-        // In production, would use HMAC-DRBG or similar
-        var hash_state: u64 = 0x9e3779b97f4a7c15; // Arbitrary constant
+        // Advance counter and generate keystream via ChaCha20IETF
+        self.extract_counter +%= 1;
+        var nonce: [12]u8 = @as([12]u8, @splat(0));
+        std.mem.writeInt(u64, nonce[0..8], self.extract_counter, .little);
+        std.mem.writeInt(u32, nonce[8..12], self.pool_pos.load(.Acquire), .little);
 
-        for (output, 0..) |*out_byte, i| {
-            const pool_idx = (i * 7) % POOL_SIZE;
-            hash_state ^= @as(u64, self.pool[pool_idx]);
-            hash_state = hash_state *% 0x9e3779b97f4a7c15;
-            hash_state ^= hash_state >> 32;
-            out_byte.* = @truncate(hash_state & 0xFF);
-        }
+        @memset(output, 0);
+        const ChaCha20IETF = std.crypto.stream.chacha.ChaCha20IETF;
+        ChaCha20IETF.xor(output, output, 0, self.drbg_key, nonce);
 
-        // Debit entropy (1 byte = 8 bits)
-        const bits_needed = @as(u32, @intCast(output.len * 8));
+        // Ratchet DRBG key and mix pool so consecutive calls never repeat output
+        var counter_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &counter_bytes, self.extract_counter, .little);
+        self.ratchetKey(&counter_bytes);
+
+        // Debit entropy (1 byte = 8 bits) without overflow
+        const bits_needed_usize = output.len *| 8;
         const current = self.entropy_count.load(.Acquire);
-
-        if (bits_needed < current) {
-            _ = self.entropy_count.fetchSub(bits_needed, .Release);
+        if (bits_needed_usize < current) {
+            self.entropy_count.store(current - @as(u32, @intCast(bits_needed_usize)), .Release);
         } else {
             self.entropy_count.store(0, .Release);
         }
     }
 
+    fn hasHwRng() bool {
+        return random.hasRdrand() or random.hasRdseed();
+    }
+
+    fn ratchetKey(self: *EntropyPool, extra: []const u8) void {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(&self.drbg_key);
+        hasher.update(extra);
+        const pos = self.pool_pos.load(.Acquire) % POOL_SIZE;
+        const end = @min(pos + 64, POOL_SIZE);
+        hasher.update(self.pool[pos..end]);
+        hasher.final(&self.drbg_key);
+    }
+
     fn reseed(self: *EntropyPool) void {
         // Add fresh hardware entropy
-        if (random.hasHardwareRng()) {
+        if (hasHwRng()) {
             var hw_entropy: [32]u8 = undefined;
             for (&hw_entropy) |*byte| {
                 byte.* = @truncate(random.getRandom());
@@ -166,7 +191,7 @@ pub const EntropyPool = struct {
             self.addEntropyInternal(EntropySource.HARDWARE_RNG, &hw_entropy, 256);
         }
 
-        // Mix pool thoroughly
+        // Mix pool thoroughly via SHA-256 chaining
         self.mixPool();
     }
 
@@ -180,18 +205,28 @@ pub const EntropyPool = struct {
         }
 
         self.pool_pos.store(pos, .Release);
-        _ = self.entropy_count.fetchAdd(bits, .Release);
+        const current = self.entropy_count.load(.Acquire);
+        self.entropy_count.store(Basics.math.min(current +| bits, POOL_SIZE * 8), .Release);
+        self.ratchetKey(data);
     }
 
     fn mixPool(self: *EntropyPool) void {
-        // Simple pool mixing - in production would use ChaCha20 or similar
-        var state: u64 = 0x123456789abcdef0;
-
-        for (&self.pool) |*byte| {
-            state = state *% 0x9e3779b97f4a7c15;
-            state ^= state >> 32;
-            byte.* ^= @truncate(state & 0xFF);
+        // Non-canceling SHA-256 feedback chain across the entire pool
+        var digest: [32]u8 = self.drbg_key;
+        var offset: usize = 0;
+        while (offset < POOL_SIZE) : (offset += 32) {
+            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+            hasher.update(&digest);
+            hasher.update(self.pool[offset .. offset + 32]);
+            var off_bytes: [8]u8 = undefined;
+            std.mem.writeInt(u64, &off_bytes, offset, .little);
+            hasher.update(&off_bytes);
+            hasher.final(&digest);
+            for (self.pool[offset .. offset + 32], digest) |*dst, b| {
+                dst.* ^= b;
+            }
         }
+        self.drbg_key = digest;
     }
 
     /// Get entropy source statistics
@@ -387,7 +422,7 @@ pub fn init() void {
 
     // Add initial boot entropy
     var boot_entropy: [32]u8 = undefined;
-    if (random.hasHardwareRng()) {
+    if (random.hasRdrand() or random.hasRdseed()) {
         for (&boot_entropy) |*byte| {
             byte.* = @truncate(random.getRandom());
         }

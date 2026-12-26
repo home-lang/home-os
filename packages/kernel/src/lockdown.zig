@@ -101,7 +101,7 @@ pub fn isAllowed(operation: LockedOperation) bool {
         .NONE => true, // All operations allowed
 
         .INTEGRITY => switch (operation) {
-            // Integrity mode blocks operations that modify kernel
+            // Integrity mode blocks operations that modify kernel (including raw I/O ports)
             .KERNEL_MEM_ACCESS,
             .KERNEL_MEM_IO,
             .UNSIGNED_MODULE,
@@ -109,12 +109,12 @@ pub fn isAllowed(operation: LockedOperation) bool {
             .ACPI_TABLES,
             .DEVICE_TREE,
             .MSR_ACCESS,
+            .IOPORT_ACCESS,
             .PCI_ACCESS,
             .KEXEC,
             => false,
 
             // These are allowed in integrity mode
-            .IOPORT_ACCESS,
             .KGDB,
             .HIBERNATION,
             .BPF_SYSCALL,
@@ -133,6 +133,7 @@ pub fn isAllowed(operation: LockedOperation) bool {
             .ACPI_TABLES,
             .DEVICE_TREE,
             .MSR_ACCESS,
+            .IOPORT_ACCESS,
             .PCI_ACCESS,
             .KEXEC,
             .HIBERNATION, // Could dump kernel memory to disk
@@ -142,8 +143,7 @@ pub fn isAllowed(operation: LockedOperation) bool {
             .KGDB,        // Debugger access
             => false,
 
-            // Only basic I/O allowed
-            .IOPORT_ACCESS,
+            // Only disk encryption management remains allowed
             .DISK_ENCRYPTION,
             => true,
         },
@@ -270,15 +270,13 @@ pub fn getInfo() LockdownInfo {
 // Capability Integration
 // ============================================================================
 
-/// Check if current process can bypass lockdown (requires CAP_SYS_RAWIO)
+/// Check if current process can bypass lockdown.
+/// Lockdown cannot be bypassed by capabilities once enabled in INTEGRITY or CONFIDENTIALITY mode.
 pub fn canBypass() bool {
-    // Even with CAP_SYS_RAWIO, cannot bypass confidentiality lockdown
-    if (current_level == .CONFIDENTIALITY) {
-        return false;
-    }
+    lockdown_lock.acquire();
+    defer lockdown_lock.release();
 
-    // For integrity mode, CAP_SYS_RAWIO can bypass some restrictions
-    return capabilities.hasCapability(.CAP_SYS_RAWIO);
+    return current_level == .NONE;
 }
 
 /// Check operation with capability bypass

@@ -74,10 +74,12 @@ pub const Capability = enum(u6) {
     CAP_SYS_NICE = 30,
     /// Perform system administration tasks
     CAP_SYS_ADMIN = 31,
+    /// Change file/IPC ownership
+    CAP_CHOWN = 32,
 };
 
 /// Total number of capabilities
-pub const MAX_CAPS = 32;
+pub const MAX_CAPS = 33;
 
 // ============================================================================
 // Capability Sets
@@ -117,7 +119,8 @@ pub const CapabilitySet = packed struct(u64) {
     sys_boot: bool = false,
     sys_nice: bool = false,
     sys_admin: bool = false,
-    _reserved: u32 = 0,
+    chown: bool = false,
+    _reserved: u31 = 0,
 
     /// Empty capability set (no capabilities)
     pub fn none() CapabilitySet {
@@ -126,7 +129,7 @@ pub const CapabilitySet = packed struct(u64) {
 
     /// Full capability set (all capabilities - for root)
     pub fn all() CapabilitySet {
-        return @bitCast(@as(u64, 0xFFFFFFFF)); // Lower 32 bits are capabilities
+        return @bitCast(@as(u64, 0x1_FFFF_FFFF)); // Lower 33 bits are capabilities
     }
 
     /// Check if a capability is set
@@ -176,10 +179,8 @@ pub const CapabilitySet = packed struct(u64) {
 pub fn hasCapability(cap: Capability) bool {
     const current = process.getCurrentProcess() orelse return false;
 
-    // Root always has all capabilities
-    if (current.euid == 0) return true;
-
-    // Check capability set
+    // Rely strictly on the process capability bitmap so dropped capabilities
+    // remain enforced even for sandboxed UID-0 processes.
     const caps: CapabilitySet = @bitCast(current.capabilities);
     return caps.has(cap);
 }

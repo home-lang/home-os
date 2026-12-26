@@ -83,38 +83,32 @@ extern const __data_end: u8;
 extern const __bss_start: u8;
 extern const __bss_end: u8;
 
-/// Get kernel section definitions
-/// Note: These symbols come from the linker script
-/// For now, we use placeholder values since linker script may not define these
+/// Get kernel section definitions from real linker script symbols
 pub fn getKernelSections() [4]KernelSection {
-    // In a real implementation, these would come from linker script symbols
-    // For now, we use safe placeholder values
-    const KERNEL_BASE = 0xFFFF_8000_0000_0000;
-
     return [4]KernelSection{
         .{
             .name = ".text",
             .section_type = .TEXT,
-            .start_addr = KERNEL_BASE,
-            .end_addr = KERNEL_BASE + 0x100000, // 1MB placeholder
+            .start_addr = @intFromPtr(&__text_start),
+            .end_addr = @intFromPtr(&__text_end),
         },
         .{
             .name = ".rodata",
             .section_type = .RODATA,
-            .start_addr = KERNEL_BASE + 0x100000,
-            .end_addr = KERNEL_BASE + 0x150000,
+            .start_addr = @intFromPtr(&__rodata_start),
+            .end_addr = @intFromPtr(&__rodata_end),
         },
         .{
             .name = ".data",
             .section_type = .DATA,
-            .start_addr = KERNEL_BASE + 0x150000,
-            .end_addr = KERNEL_BASE + 0x180000,
+            .start_addr = @intFromPtr(&__data_start),
+            .end_addr = @intFromPtr(&__data_end),
         },
         .{
             .name = ".bss",
             .section_type = .BSS,
-            .start_addr = KERNEL_BASE + 0x180000,
-            .end_addr = KERNEL_BASE + 0x200000,
+            .start_addr = @intFromPtr(&__bss_start),
+            .end_addr = @intFromPtr(&__bss_end),
         },
     };
 }
@@ -310,37 +304,39 @@ pub fn protectKernelMemory() !void {
 
 /// Protect a specific kernel section
 fn protectSection(section: *const KernelSection) !void {
+    if (section.end_addr < section.start_addr) {
+        return error.InvalidSectionRange;
+    }
+    if (section.end_addr == section.start_addr) {
+        return;
+    }
+
     const perms = SectionPermissions.fromSectionType(section.section_type);
     const page_flags = perms.toPageFlags();
 
     // Calculate page range
-    const PAGE_SIZE = 4096;
+    const PAGE_SIZE: u64 = 4096;
     const start_page = section.start_addr / PAGE_SIZE;
-    const page_count = section.pageCount();
+    const end_page = (section.end_addr + PAGE_SIZE - 1) / PAGE_SIZE;
+    const page_count = end_page - start_page;
 
-    // Apply protection to each page in the section
-    const paging = @import("paging.zig");
+    const page_table = paging.getKernelPageTable() orelse return error.NoKernelPageTable;
 
+    const paging_flags = paging.PageFlags{
+        .writable = (page_flags & (1 << 1)) != 0, // Bit 1 = writable
+        .user = (page_flags & (1 << 2)) != 0, // Bit 2 = user accessible
+        .no_execute = (page_flags & (1 << 63)) != 0, // Bit 63 = NX bit
+    };
+
+    // Apply protection to each page in the section and propagate any mapping error
     var i: u64 = 0;
     while (i < page_count) : (i += 1) {
         const page_addr = (start_page + i) * PAGE_SIZE;
-
-        // Update page table entry flags for this page
-        // Convert our page_flags to paging module's PageFlags format
-        const paging_flags = paging.PageFlags{
-            .writable = (page_flags & (1 << 1)) != 0, // Bit 1 = writable
-            .user = (page_flags & (1 << 2)) != 0, // Bit 2 = user accessible
-            .no_execute = (page_flags & (1 << 63)) != 0, // Bit 63 = NX bit
-        };
-
-        // Get current page table and update flags
-        if (paging.getKernelPageTable()) |page_table| {
-            paging.updatePageFlags(page_table, page_addr, paging_flags) catch {
-                // Page may not be mapped yet, continue with next page
-                continue;
-            };
-        }
+        try paging.updatePageFlags(page_table, page_addr, paging_flags);
     }
+
+    // Flush TLB across all CPUs so updated W^X/NX permissions take effect immediately
+    paging.tlbShootdownRange(start_page * PAGE_SIZE, page_count * PAGE_SIZE);
 }
 
 // ============================================================================

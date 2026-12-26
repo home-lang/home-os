@@ -1,12 +1,14 @@
 // Home Programming Language - System Call Interface
 // Fast system call mechanism using SYSCALL/SYSRET
 
+const std = @import("std");
 const Basics = @import("basics");
 const asm_mod = @import("asm.zig");
 const paging = @import("paging.zig");
 const sched = @import("sched.zig");
 const timer = @import("timer.zig");
 const vfs_sync = @import("vfs_sync.zig");
+const vmm = @import("vmm.zig");
 
 // ============================================================================
 // MSR Constants for SYSCALL
@@ -414,7 +416,7 @@ pub const SyscallTable = struct {
 var syscall_table: SyscallTable = undefined;
 var syscall_table_initialized: bool = false;
 
-export fn syscallDispatcher(args: SyscallArgs) callconv(.C) u64 {
+export fn syscallDispatcher(args: *const SyscallArgs) callconv(.C) u64 {
     if (!syscall_table_initialized) {
         // Syscall table not initialized
         return @as(u64, @bitCast(@as(i64, -38))); // ENOSYS
@@ -425,7 +427,7 @@ export fn syscallDispatcher(args: SyscallArgs) callconv(.C) u64 {
         return @as(u64, @bitCast(@as(i64, -38))); // ENOSYS
     };
 
-    return handler(args);
+    return handler(args.*);
 }
 
 /// Get mutable reference to syscall table for registration
@@ -440,14 +442,16 @@ pub fn getSyscallTable() *SyscallTable {
 /// Assembly stub for SYSCALL entry
 /// This is called when userspace executes SYSCALL instruction
 export fn syscallEntry() callconv(.Naked) noreturn {
-    // Save userspace registers
+    // Save userspace registers and switch to kernel GS base before touching per-CPU state
     asm volatile (
+        \\// Switch GS base to kernel per-CPU area
+        \\swapgs
         \\// Save userspace stack pointer
         \\movq %%rsp, %%gs:user_rsp
         \\// Load kernel stack
         \\movq %%gs:kernel_rsp, %%rsp
         \\
-        \\// Build SyscallArgs on stack
+        \\// Build SyscallArgs on stack (56 bytes)
         \\pushq %%r9     // arg6
         \\pushq %%r8     // arg5
         \\pushq %%r10    // arg4
@@ -456,7 +460,7 @@ export fn syscallEntry() callconv(.Naked) noreturn {
         \\pushq %%rdi    // arg1
         \\pushq %%rax    // number
         \\
-        \\// Save other registers that might be clobbered
+        \\// Save other registers that might be clobbered (64 bytes)
         \\pushq %%r11    // RFLAGS (saved by SYSCALL)
         \\pushq %%rcx    // Return RIP (saved by SYSCALL)
         \\pushq %%rbx
@@ -466,8 +470,8 @@ export fn syscallEntry() callconv(.Naked) noreturn {
         \\pushq %%r14
         \\pushq %%r15
         \\
-        \\// Call dispatcher
-        \\movq %%rsp, %%rdi
+        \\// Pass *const SyscallArgs (located 64 bytes above current RSP)
+        \\leaq 64(%%rsp), %%rdi
         \\call syscallDispatcher
         \\
         \\// Restore registers
@@ -483,11 +487,27 @@ export fn syscallEntry() callconv(.Naked) noreturn {
         \\// Clean up syscall args
         \\addq $56, %%rsp
         \\
-        \\// Restore userspace stack
-        \\movq %%gs:user_rsp, %%rsp
+        \\// CVE-2012-0217 mitigation: verify %rcx is a canonical user-space address (< 0x0000800000000000)
+        \\movq %%rcx, %%rdx
+        \\shrq $47, %%rdx
+        \\testq %%rdx, %%rdx
+        \\jnz 1f
         \\
-        \\// Return to userspace
+        \\// Restore userspace stack and GS base, then return via sysretq
+        \\movq %%gs:user_rsp, %%rsp
+        \\swapgs
         \\sysretq
+        \\
+        \\1:
+        \\// Non-canonical or non-user %rcx: safely return via iretq so fault occurs in ring 3
+        \\movq %%gs:user_rsp, %%rdx
+        \\pushq $0x1b          // User SS (RPL=3)
+        \\pushq %%rdx          // User RSP
+        \\pushq %%r11          // User RFLAGS
+        \\pushq $0x23          // User CS (RPL=3)
+        \\pushq %%rcx          // User RIP
+        \\swapgs
+        \\iretq
     );
     unreachable;
 }
@@ -516,8 +536,8 @@ pub fn initSyscalls(kernel_cs: u16, user_cs: u16) void {
     asm_mod.wrmsr(IA32_LSTAR, entry_addr);
 
     // Setup FMASK (flags to clear on SYSCALL)
-    // Clear interrupt flag and other flags for security
-    const fmask: u64 = 0x200; // Clear IF (interrupt flag)
+    // Clear TF (0x100), IF (0x200), DF (0x400), NT (0x4000), AC (0x40000)
+    const fmask: u64 = 0x44700;
     asm_mod.wrmsr(IA32_FMASK, fmask);
 }
 
@@ -530,7 +550,7 @@ pub inline fn syscall0(number: SyscallNumber) u64 {
     return asm volatile ("syscall"
         : [ret] "={rax}" (-> u64),
         : [number] "{rax}" (@intFromEnum(number)),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -539,7 +559,7 @@ pub inline fn syscall1(number: SyscallNumber, arg1: u64) u64 {
         : [ret] "={rax}" (-> u64),
         : [number] "{rax}" (@intFromEnum(number)),
           [arg1] "{rdi}" (arg1),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -549,7 +569,7 @@ pub inline fn syscall2(number: SyscallNumber, arg1: u64, arg2: u64) u64 {
         : [number] "{rax}" (@intFromEnum(number)),
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -560,7 +580,7 @@ pub inline fn syscall3(number: SyscallNumber, arg1: u64, arg2: u64, arg3: u64) u
           [arg1] "{rdi}" (arg1),
           [arg2] "{rsi}" (arg2),
           [arg3] "{rdx}" (arg3),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -572,7 +592,7 @@ pub inline fn syscall4(number: SyscallNumber, arg1: u64, arg2: u64, arg3: u64, a
           [arg2] "{rsi}" (arg2),
           [arg3] "{rdx}" (arg3),
           [arg4] "{r10}" (arg4),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -585,7 +605,7 @@ pub inline fn syscall5(number: SyscallNumber, arg1: u64, arg2: u64, arg3: u64, a
           [arg3] "{rdx}" (arg3),
           [arg4] "{r10}" (arg4),
           [arg5] "{r8}" (arg5),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -607,7 +627,7 @@ pub inline fn syscall6(
           [arg4] "{r10}" (arg4),
           [arg5] "{r8}" (arg5),
           [arg6] "{r9}" (arg6),
-        : "rcx", "r11", "memory"
+        : .{ .rcx = true, .r11 = true, .memory = true }
     );
 }
 
@@ -669,56 +689,62 @@ fn errorToErrno(err: anyerror) u32 {
 
 // File operations
 fn sysRead(args: SyscallArgs) callconv(.C) u64 {
-    const fd = args.arg1;
+    const fd = std.math.cast(i32, args.arg1) orelse return toSyscallResult(error.InvalidArgument);
+    const count = std.math.cast(usize, args.arg3) orelse return toSyscallResult(error.InvalidArgument);
+    if (count > 0) {
+        vmm.validateUserPointer(args.arg2, count, true) catch |err| return toSyscallResult(err);
+    }
     const buf = @as([*]u8, @ptrFromInt(args.arg2));
-    const count = args.arg3;
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
-    const file = proc.getFile(@intCast(fd)) orelse return toSyscallResult(error.InvalidArgument);
+    const file = proc.getFile(fd) orelse return toSyscallResult(error.InvalidArgument);
 
     const result = file.read(buf[0..count]);
     return toSyscallResult(result);
 }
 
 fn sysWrite(args: SyscallArgs) callconv(.C) u64 {
-    const fd = args.arg1;
+    const fd = std.math.cast(i32, args.arg1) orelse return toSyscallResult(error.InvalidArgument);
+    const count = std.math.cast(usize, args.arg3) orelse return toSyscallResult(error.InvalidArgument);
+    if (count > 0) {
+        vmm.validateUserPointer(args.arg2, count, false) catch |err| return toSyscallResult(err);
+    }
     const buf = @as([*]const u8, @ptrFromInt(args.arg2));
-    const count = args.arg3;
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
-    const file = proc.getFile(@intCast(fd)) orelse return toSyscallResult(error.InvalidArgument);
+    const file = proc.getFile(fd) orelse return toSyscallResult(error.InvalidArgument);
 
     const result = file.write(buf[0..count]);
     return toSyscallResult(result);
 }
 
 fn sysOpen(args: SyscallArgs) callconv(.C) u64 {
-    const path_ptr = @as([*:0]const u8, @ptrFromInt(args.arg1));
-    const flags = @as(u32, @intCast(args.arg2));
-    const mode = @as(u16, @intCast(args.arg3));
+    const flags = std.math.cast(u32, args.arg2) orelse return toSyscallResult(error.InvalidArgument);
+    const mode: u16 = @truncate(args.arg3 & 0o7777);
 
+    vmm.validateUserPointer(args.arg1, 1, false) catch |err| return toSyscallResult(err);
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
 
-    // Convert null-terminated path to slice
+    // Safely validate and measure user NUL-terminated path up to 4096 bytes
     var path_len: usize = 0;
-    while (path_ptr[path_len] != 0 and path_len < 4096) : (path_len += 1) {}
-    const path = path_ptr[0..path_len];
+    var found_nul = false;
+    while (path_len < 4096) : (path_len += 1) {
+        const byte_addr = std.math.add(usize, args.arg1, path_len) catch return toSyscallResult(error.InvalidArgument);
+        vmm.validateUserPointer(byte_addr, 1, false) catch |err| return toSyscallResult(err);
+        const ch = @as(*const u8, @ptrFromInt(byte_addr)).*;
+        if (ch == 0) {
+            found_nul = true;
+            break;
+        }
+    }
+    if (!found_nul) return toSyscallResult(error.InvalidArgument);
+    const path = @as([*]const u8, @ptrFromInt(args.arg1))[0..path_len];
 
     // Open file flags
-    const O_RDONLY: u32 = 0x0000;
-    const O_WRONLY: u32 = 0x0001;
-    const O_RDWR: u32 = 0x0002;
     const O_CREAT: u32 = 0x0040;
     const O_EXCL: u32 = 0x0080;
     const O_TRUNC: u32 = 0x0200;
     const O_APPEND: u32 = 0x0400;
-
-    _ = O_RDONLY;
-    _ = O_WRONLY;
-    _ = O_RDWR;
-    _ = O_EXCL;
-    _ = O_TRUNC;
-    _ = O_APPEND;
 
     // Determine access mode
     const access_flags = flags & 0x03;
@@ -729,6 +755,7 @@ fn sysOpen(args: SyscallArgs) callconv(.C) u64 {
         .read = (access_flags == 0x00 or access_flags == 0x02),
         .write = (access_flags == 0x01 or access_flags == 0x02),
         .create = (create_flags != 0),
+        .exclusive = (flags & O_EXCL) != 0,
         .truncate = (flags & O_TRUNC) != 0,
         .append = (flags & O_APPEND) != 0,
     };
@@ -747,7 +774,7 @@ fn sysOpen(args: SyscallArgs) callconv(.C) u64 {
 }
 
 fn sysClose(args: SyscallArgs) callconv(.C) u64 {
-    const fd = @as(i32, @intCast(args.arg1));
+    const fd = std.math.cast(i32, args.arg1) orelse return toSyscallResult(error.InvalidArgument);
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
     proc.removeFile(fd);
@@ -756,7 +783,7 @@ fn sysClose(args: SyscallArgs) callconv(.C) u64 {
 
 // Process operations
 fn sysExit(args: SyscallArgs) callconv(.C) u64 {
-    const exit_code = @as(i32, @intCast(args.arg1));
+    const exit_code: i32 = @truncate(@as(i64, @bitCast(args.arg1)));
     const proc = process.current() orelse return 0;
 
     proc.exit_code = exit_code;
@@ -817,32 +844,45 @@ fn sysGetgid(args: SyscallArgs) callconv(.C) u64 {
 
 // Signal operations
 fn sysKill(args: SyscallArgs) callconv(.C) u64 {
-    const pid = @as(i32, @intCast(args.arg1));
-    const sig = @as(i32, @intCast(args.arg2));
+    const pid = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
+    const sig = std.math.cast(i32, @as(i64, @bitCast(args.arg2))) orelse return toSyscallResult(error.InvalidArgument);
 
     const result = signal.sysKill(pid, sig);
     return toSyscallResult(result);
 }
 
 fn sysRtSigaction(args: SyscallArgs) callconv(.C) u64 {
-    const sig = @as(i32, @intCast(args.arg1));
-    const act = @as(?*const signal.SigAction, @ptrFromInt(args.arg2));
-    const oldact = @as(?*signal.SigAction, @ptrFromInt(args.arg3));
+    const sig = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
+    if (args.arg2 != 0) {
+        vmm.validateUserPointer(args.arg2, @sizeOf(signal.SigAction), false) catch |err| return toSyscallResult(err);
+    }
+    if (args.arg3 != 0) {
+        vmm.validateUserPointer(args.arg3, @sizeOf(signal.SigAction), true) catch |err| return toSyscallResult(err);
+    }
+    const act = if (args.arg2 != 0) @as(?*const signal.SigAction, @ptrFromInt(args.arg2)) else null;
+    const oldact = if (args.arg3 != 0) @as(?*signal.SigAction, @ptrFromInt(args.arg3)) else null;
 
     const result = signal.sysSigaction(sig, act, oldact);
     return toSyscallResult(result);
 }
 
 fn sysRtSigprocmask(args: SyscallArgs) callconv(.C) u64 {
-    const how = @as(i32, @intCast(args.arg1));
-    const set = @as(?*const signal.SignalSet, @ptrFromInt(args.arg2));
-    const oldset = @as(?*signal.SignalSet, @ptrFromInt(args.arg3));
+    const how = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
+    if (args.arg2 != 0) {
+        vmm.validateUserPointer(args.arg2, @sizeOf(signal.SignalSet), false) catch |err| return toSyscallResult(err);
+    }
+    if (args.arg3 != 0) {
+        vmm.validateUserPointer(args.arg3, @sizeOf(signal.SignalSet), true) catch |err| return toSyscallResult(err);
+    }
+    const set = if (args.arg2 != 0) @as(?*const signal.SignalSet, @ptrFromInt(args.arg2)) else null;
+    const oldset = if (args.arg3 != 0) @as(?*signal.SignalSet, @ptrFromInt(args.arg3)) else null;
 
     const result = signal.sysSigprocmask(how, set, oldset);
     return toSyscallResult(result);
 }
 
 fn sysRtSigpending(args: SyscallArgs) callconv(.C) u64 {
+    vmm.validateUserPointer(args.arg1, @sizeOf(signal.SignalSet), true) catch |err| return toSyscallResult(err);
     const set = @as(*signal.SignalSet, @ptrFromInt(args.arg1));
 
     const result = signal.sysSigpending(set);
@@ -851,6 +891,7 @@ fn sysRtSigpending(args: SyscallArgs) callconv(.C) u64 {
 
 // Pipe operations
 fn sysPipe(args: SyscallArgs) callconv(.C) u64 {
+    vmm.validateUserPointer(args.arg1, @sizeOf([2]i32), true) catch |err| return toSyscallResult(err);
     const pipefd = @as(*[2]i32, @ptrFromInt(args.arg1));
 
     const result = pipe.sysPipe(pipefd);
@@ -858,8 +899,9 @@ fn sysPipe(args: SyscallArgs) callconv(.C) u64 {
 }
 
 fn sysPipe2(args: SyscallArgs) callconv(.C) u64 {
+    vmm.validateUserPointer(args.arg1, @sizeOf([2]i32), true) catch |err| return toSyscallResult(err);
     const pipefd = @as(*[2]i32, @ptrFromInt(args.arg1));
-    const flags = @as(u32, @intCast(args.arg2));
+    const flags = std.math.cast(u32, args.arg2) orelse return toSyscallResult(error.InvalidArgument);
 
     const result = pipe.sysPipe2(pipefd, flags);
     return toSyscallResult(result);
@@ -867,18 +909,18 @@ fn sysPipe2(args: SyscallArgs) callconv(.C) u64 {
 
 // Shared memory operations
 fn sysShmget(args: SyscallArgs) callconv(.C) u64 {
-    const key = @as(i32, @intCast(args.arg1));
+    const key = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
     const size = args.arg2;
-    const flags = @as(i32, @intCast(args.arg3));
+    const flags = std.math.cast(i32, @as(i64, @bitCast(args.arg3))) orelse return toSyscallResult(error.InvalidArgument);
 
     const result = shm.sysShmget(key, size, flags);
     return toSyscallResult(result);
 }
 
 fn sysShmat(args: SyscallArgs) callconv(.C) u64 {
-    const shmid = @as(i32, @intCast(args.arg1));
+    const shmid = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
     const addr = if (args.arg2 == 0) null else @as(usize, args.arg2);
-    const flags = @as(i32, @intCast(args.arg3));
+    const flags = std.math.cast(i32, @as(i64, @bitCast(args.arg3))) orelse return toSyscallResult(error.InvalidArgument);
 
     const result = shm.sysShmat(shmid, addr, flags);
     return toSyscallResult(result);
@@ -892,9 +934,9 @@ fn sysShmdt(args: SyscallArgs) callconv(.C) u64 {
 }
 
 fn sysShmctl(args: SyscallArgs) callconv(.C) u64 {
-    const shmid = @as(i32, @intCast(args.arg1));
-    const cmd = @as(i32, @intCast(args.arg2));
-    const buf = @as(?*anyopaque, @ptrFromInt(args.arg3));
+    const shmid = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
+    const cmd = std.math.cast(i32, @as(i64, @bitCast(args.arg2))) orelse return toSyscallResult(error.InvalidArgument);
+    const buf = if (args.arg3 != 0) @as(?*anyopaque, @ptrFromInt(args.arg3)) else null;
 
     const result = shm.sysShmctl(shmid, cmd, buf);
     return toSyscallResult(result);
@@ -1006,9 +1048,9 @@ fn sysBrk(args: SyscallArgs) callconv(.C) u64 {
 fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
     const addr = args.arg1;
     const length = args.arg2;
-    const prot = @as(u32, @intCast(args.arg3));
-    const flags = @as(u32, @intCast(args.arg4));
-    const fd = @as(i32, @intCast(args.arg5));
+    const prot = std.math.cast(u32, args.arg3) orelse return toSyscallResult(error.InvalidArgument);
+    const flags = std.math.cast(u32, args.arg4) orelse return toSyscallResult(error.InvalidArgument);
+    const fd = std.math.cast(i32, @as(i64, @bitCast(args.arg5))) orelse return toSyscallResult(error.InvalidArgument);
     const offset = args.arg6;
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
@@ -1026,6 +1068,7 @@ fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
     const PROT_EXEC: u32 = 0x4;
+    _ = PROT_READ;
 
     // Mapping flags
     const MAP_SHARED: u32 = 0x01;
@@ -1183,13 +1226,17 @@ fn sysNanosleep(args: SyscallArgs) callconv(.C) u64 {
         tv_nsec: i64,
     };
 
+    vmm.validateUserPointer(args.arg1, @sizeOf(Timespec), false) catch |err| return toSyscallResult(err);
+    if (args.arg2 != 0) {
+        vmm.validateUserPointer(args.arg2, @sizeOf(Timespec), true) catch |err| return toSyscallResult(err);
+    }
     const req = @as(*const Timespec, @ptrFromInt(args.arg1));
     const rem = if (args.arg2 != 0) @as(*Timespec, @ptrFromInt(args.arg2)) else null;
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
 
     // Validate timespec
-    if (req.tv_nsec < 0 or req.tv_nsec >= 1_000_000_000) {
+    if (req.tv_sec < 0 or req.tv_nsec < 0 or req.tv_nsec >= 1_000_000_000) {
         return toSyscallResult(error.InvalidArgument);
     }
 
@@ -1259,8 +1306,8 @@ inline fn readTSC() u64 {
     var hi: u32 = undefined;
 
     asm volatile ("rdtsc"
-        : "={eax}" (lo),
-          "={edx}" (hi),
+        : [lo] "={eax}" (lo),
+          [hi] "={edx}" (hi),
     );
 
     return (@as(u64, hi) << 32) | lo;
@@ -1278,6 +1325,12 @@ fn sysGettimeofday(args: SyscallArgs) callconv(.C) u64 {
         tz_dsttime: i32,
     };
 
+    if (args.arg1 != 0) {
+        vmm.validateUserPointer(args.arg1, @sizeOf(Timeval), true) catch |err| return toSyscallResult(err);
+    }
+    if (args.arg2 != 0) {
+        vmm.validateUserPointer(args.arg2, @sizeOf(Timezone), true) catch |err| return toSyscallResult(err);
+    }
     const tv = if (args.arg1 != 0) @as(*Timeval, @ptrFromInt(args.arg1)) else null;
     const tz = if (args.arg2 != 0) @as(*Timezone, @ptrFromInt(args.arg2)) else null;
 

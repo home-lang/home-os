@@ -12,31 +12,31 @@ const capabilities = @import("capabilities.zig");
 // ============================================================================
 
 pub const IpcPermission = packed struct(u32) {
-    /// Owner read permission
-    owner_read: bool = false,
-    /// Owner write permission
-    owner_write: bool = false,
-    /// Owner execute/access permission
-    owner_exec: bool = false,
-    /// Group read permission
-    group_read: bool = false,
-    /// Group write permission
-    group_write: bool = false,
-    /// Group execute/access permission
-    group_exec: bool = false,
-    /// Other read permission
-    other_read: bool = false,
-    /// Other write permission
-    other_write: bool = false,
-    /// Other execute/access permission
+    /// Other execute/access permission (bit 0, 0o001)
     other_exec: bool = false,
+    /// Other write permission (bit 1, 0o002)
+    other_write: bool = false,
+    /// Other read permission (bit 2, 0o004)
+    other_read: bool = false,
+    /// Group execute/access permission (bit 3, 0o010)
+    group_exec: bool = false,
+    /// Group write permission (bit 4, 0o020)
+    group_write: bool = false,
+    /// Group read permission (bit 5, 0o040)
+    group_read: bool = false,
+    /// Owner execute/access permission (bit 6, 0o100)
+    owner_exec: bool = false,
+    /// Owner write permission (bit 7, 0o200)
+    owner_write: bool = false,
+    /// Owner read permission (bit 8, 0o400)
+    owner_read: bool = false,
 
     _padding: u23 = 0,
 
-    pub const OWNER_RWX: u32 = 0b111;
-    pub const GROUP_RWX: u32 = 0b111000;
-    pub const OTHER_RWX: u32 = 0b111000000;
-    pub const ALL_RWX: u32 = 0b111111111;
+    pub const OWNER_RWX: u32 = 0o700;
+    pub const GROUP_RWX: u32 = 0o070;
+    pub const OTHER_RWX: u32 = 0o007;
+    pub const ALL_RWX: u32 = 0o777;
 
     pub fn init(mode: u32) IpcPermission {
         return @bitCast(mode & ALL_RWX);
@@ -284,8 +284,21 @@ pub const MessageQueue = struct {
         // Check read permission
         try self.base.checkAccess(uid, gid, .Read);
 
-        _ = self.message_count.fetchSub(1, .Release);
-        _ = self.total_bytes.fetchSub(msg_size, .Release);
+        while (true) {
+            const current = self.message_count.load(.Acquire);
+            if (current == 0) return error.QueueEmpty;
+            if (self.message_count.compareExchange(current, current - 1, .AcqRel, .Acquire) == null) {
+                break;
+            }
+        }
+
+        while (true) {
+            const bytes = self.total_bytes.load(.Acquire);
+            const next_bytes = if (bytes >= msg_size) bytes - msg_size else 0;
+            if (self.total_bytes.compareExchange(bytes, next_bytes, .AcqRel, .Acquire) == null) {
+                break;
+            }
+        }
     }
 
     /// Get queue statistics
@@ -332,13 +345,18 @@ pub const Semaphore = struct {
     pub fn increment(self: *Semaphore, uid: u32, gid: u32, amount: i32) !void {
         // Check write permission
         try self.base.checkAccess(uid, gid, .Write);
+        if (amount <= 0) return error.InvalidArgument;
 
-        const current = self.value.load(.Acquire);
-        if (current + amount > self.max_value) {
-            return error.SemaphoreOverflow;
+        while (true) {
+            const current = self.value.load(.Acquire);
+            const next = @as(i64, current) + @as(i64, amount);
+            if (next > @as(i64, self.max_value)) {
+                return error.SemaphoreOverflow;
+            }
+            if (self.value.compareExchange(current, @intCast(next), .AcqRel, .Acquire) == null) {
+                break;
+            }
         }
-
-        _ = self.value.fetchAdd(amount, .Release);
         _ = self.op_count.fetchAdd(1, .Release);
     }
 
@@ -346,13 +364,18 @@ pub const Semaphore = struct {
     pub fn decrement(self: *Semaphore, uid: u32, gid: u32, amount: i32) !void {
         // Check write permission
         try self.base.checkAccess(uid, gid, .Write);
+        if (amount <= 0) return error.InvalidArgument;
 
-        const current = self.value.load(.Acquire);
-        if (current - amount < 0) {
-            return error.WouldBlock;
+        while (true) {
+            const current = self.value.load(.Acquire);
+            const next = @as(i64, current) - @as(i64, amount);
+            if (next < 0) {
+                return error.WouldBlock;
+            }
+            if (self.value.compareExchange(current, @intCast(next), .AcqRel, .Acquire) == null) {
+                break;
+            }
         }
-
-        _ = self.value.fetchSub(amount, .Release);
         _ = self.op_count.fetchAdd(1, .Release);
     }
 

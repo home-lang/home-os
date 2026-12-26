@@ -1,12 +1,14 @@
 // Home OS Kernel - Encrypted Core Dumps
 // Prevents sensitive data leakage through core dumps
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
 const audit = @import("audit.zig");
 const random = @import("random.zig");
 const dm_crypt = @import("dm_crypt.zig");
+const capabilities = @import("capabilities.zig");
 
 pub const CoredumpPolicy = enum(u8) {
     DISABLED = 0,
@@ -15,8 +17,12 @@ pub const CoredumpPolicy = enum(u8) {
 };
 
 pub const EncryptedCoredump = struct {
-    /// Encryption key
+    /// Encryption key (256-bit ChaCha20-Poly1305 key in key_material[0..32])
     key: dm_crypt.EncryptionKey,
+    /// AEAD nonce
+    nonce: [12]u8,
+    /// Poly1305 authentication tag
+    tag: [16]u8,
     /// Encrypted data
     encrypted_data: []u8,
     /// Process info
@@ -29,7 +35,9 @@ pub const EncryptedCoredump = struct {
 
     pub fn init(policy: CoredumpPolicy) EncryptedCoredump {
         return .{
-            .key = dm_crypt.EncryptionKey.init(.AES_256_XTS),
+            .key = dm_crypt.EncryptionKey.init(.CHACHA20),
+            .nonce = @as([12]u8, @splat(0)),
+            .tag = @as([16]u8, @splat(0)),
             .encrypted_data = &[_]u8{},
             .pid = 0,
             .uid = 0,
@@ -38,29 +46,73 @@ pub const EncryptedCoredump = struct {
         };
     }
 
+    /// Release encrypted payload and zero all key material
+    pub fn deinit(self: *EncryptedCoredump) void {
+        if (self.encrypted_data.len > 0) {
+            std.crypto.secureZero(u8, self.encrypted_data);
+            Basics.heap.page_allocator.free(self.encrypted_data);
+            self.encrypted_data = &[_]u8{};
+        }
+        self.key.erase();
+        std.crypto.secureZero(u8, &self.nonce);
+        std.crypto.secureZero(u8, &self.tag);
+    }
+
     pub fn encrypt(self: *EncryptedCoredump, plaintext: []const u8) !void {
-        self.key.generate();
-
-        var cipher = dm_crypt.BlockCipher.init(.AES_256_XTS);
-        cipher.key = self.key;
-
-        // Simplified encryption (real would encrypt in blocks)
-        self.encrypted_data = try Basics.heap.page_allocator.alloc(u8, plaintext.len);
-        _ = cipher;
-
-        for (plaintext, self.encrypted_data) |plain, *enc| {
-            enc.* = plain ^ self.key.key_material[0];
+        // Free any previously allocated coredump payload to prevent leaks
+        if (self.encrypted_data.len > 0) {
+            std.crypto.secureZero(u8, self.encrypted_data);
+            Basics.heap.page_allocator.free(self.encrypted_data);
+            self.encrypted_data = &[_]u8{};
         }
 
+        self.key.generate();
+        for (&self.nonce) |*byte| {
+            byte.* = @truncate(random.getRandom());
+        }
+
+        const out = try Basics.heap.page_allocator.alloc(u8, plaintext.len);
+        errdefer {
+            std.crypto.secureZero(u8, out);
+            Basics.heap.page_allocator.free(out);
+        }
+
+        var aad: [8]u8 = undefined;
+        std.mem.writeInt(u32, aad[0..4], self.pid, .little);
+        std.mem.writeInt(u32, aad[4..8], self.uid, .little);
+
+        const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+        Aead.encrypt(out, &self.tag, plaintext, &aad, self.nonce, self.key.key_material[0..32].*);
+
+        self.encrypted_data = out;
         self.timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
         audit.logSecurityViolation("Core dump encrypted");
+    }
+
+    pub fn decrypt(self: *const EncryptedCoredump, out_plaintext: []u8) !void {
+        if (out_plaintext.len != self.encrypted_data.len) {
+            return error.InvalidBufferLength;
+        }
+        var aad: [8]u8 = undefined;
+        std.mem.writeInt(u32, aad[0..4], self.pid, .little);
+        std.mem.writeInt(u32, aad[4..8], self.uid, .little);
+
+        const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
+        Aead.decrypt(out_plaintext, self.encrypted_data, self.tag, &aad, self.nonce, self.key.key_material[0..32].*) catch {
+            std.crypto.secureZero(u8, out_plaintext);
+            return error.AuthenticationFailed;
+        };
     }
 };
 
 var global_policy: atomic.AtomicU8 = atomic.AtomicU8.init(@intFromEnum(CoredumpPolicy.ENCRYPTED));
 
-pub fn setPolicy(policy: CoredumpPolicy) void {
+pub fn setPolicy(policy: CoredumpPolicy) !void {
+    if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
     global_policy.store(@intFromEnum(policy), .Release);
+    audit.logSecurityViolation("Coredump policy changed");
 }
 
 pub fn getPolicy() CoredumpPolicy {

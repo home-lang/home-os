@@ -1,8 +1,10 @@
 // Home OS Kernel - Password Hashing
 // Secure password storage using bcrypt-style hashing
 
+const std = @import("std");
 const Basics = @import("basics");
 const random = @import("random.zig");
+const self_mod = @This();
 
 // ============================================================================
 // Password Hashing Constants
@@ -24,11 +26,11 @@ pub const PasswordHash = struct {
     /// Cost factor (iterations = 2^cost)
     cost: u8,
 
-    /// Format: $2b$[cost]$[salt][hash] (base64-like encoding)
+    /// Format: $2b$[cost]$[salt_hex][hash_hex] (full 16-byte salt + 32-byte hash)
     pub fn toString(self: *const PasswordHash, buffer: []u8) ![]const u8 {
-        if (buffer.len < 60) return error.BufferTooSmall;
+        const required_len = 4 + 2 + 1 + (SALT_LENGTH * 2) + (HASH_LENGTH * 2);
+        if (buffer.len < required_len) return error.BufferTooSmall;
 
-        // Simple hex encoding for now (in production, use base64)
         var pos: usize = 0;
 
         // Prefix
@@ -43,17 +45,17 @@ pub const PasswordHash = struct {
         buffer[pos] = '$';
         pos += 1;
 
+        const hex_chars = "0123456789abcdef";
+
         // Salt (hex encoded)
         for (self.salt) |byte| {
-            const hex_chars = "0123456789abcdef";
             buffer[pos] = hex_chars[byte >> 4];
             buffer[pos + 1] = hex_chars[byte & 0xF];
             pos += 2;
         }
 
-        // Hash (hex encoded) - abbreviated for space
-        for (self.hash[0..8]) |byte| {
-            const hex_chars = "0123456789abcdef";
+        // Full 32-byte hash (hex encoded)
+        for (self.hash) |byte| {
             buffer[pos] = hex_chars[byte >> 4];
             buffer[pos + 1] = hex_chars[byte & 0xF];
             pos += 2;
@@ -74,40 +76,10 @@ fn generateSalt() [SALT_LENGTH]u8 {
     return salt;
 }
 
-/// Simple PBKDF2-like key derivation (simplified for demonstration)
-/// In production, use bcrypt, Argon2id, or scrypt
-fn deriveKey(password: []const u8, salt: []const u8, iterations: u32, output: []u8) void {
-    // Initialize output with salt
-    var state: [HASH_LENGTH]u8 = undefined;
-    @memset(&state, 0);
-
-    // Copy salt into state
-    const copy_len = Basics.math.min(salt.len, HASH_LENGTH);
-    @memcpy(state[0..copy_len], salt[0..copy_len]);
-
-    // Iterate (simplified mixing - not cryptographically secure)
-    var i: u32 = 0;
-    while (i < iterations) : (i += 1) {
-        // Mix password into state
-        for (password, 0..) |byte, j| {
-            state[j % HASH_LENGTH] ^= byte;
-            state[j % HASH_LENGTH] = rotateLeft(state[j % HASH_LENGTH], 3);
-        }
-
-        // Self-mixing
-        var j: usize = 0;
-        while (j < HASH_LENGTH) : (j += 1) {
-            state[j] ^= state[(j + 1) % HASH_LENGTH];
-            state[j] = rotateLeft(state[j], 5);
-        }
-    }
-
-    // Copy to output
-    @memcpy(output, &state);
-}
-
-fn rotateLeft(byte: u8, count: u3) u8 {
-    return (byte << count) | (byte >> (8 - count));
+/// Key derivation using PBKDF2-HMAC-SHA256
+fn deriveKey(password: []const u8, salt: []const u8, iterations: u32, output: []u8) !void {
+    const rounds: u32 = if (iterations == 0) 1 else iterations;
+    try std.crypto.pwhash.pbkdf2(output, password, salt, rounds, std.crypto.auth.hmac.sha2.HmacSha256);
 }
 
 /// Hash a password with automatic salt generation
@@ -120,7 +92,7 @@ pub fn hashPassword(password: []const u8, cost: u8) !PasswordHash {
     const iterations = @as(u32, 1) << @intCast(cost);
 
     var hash: [HASH_LENGTH]u8 = undefined;
-    deriveKey(password, &salt, iterations, &hash);
+    try deriveKey(password, &salt, iterations, &hash);
 
     return PasswordHash{
         .salt = salt,
@@ -132,6 +104,8 @@ pub fn hashPassword(password: []const u8, cost: u8) !PasswordHash {
 /// Hash a password with a specific salt (for verification)
 pub fn hashPasswordWithSalt(password: []const u8, salt: []const u8, cost: u8) !PasswordHash {
     if (password.len == 0) return error.EmptyPassword;
+    if (password.len > 128) return error.PasswordTooLong;
+    if (cost > 20) return error.CostTooHigh;
     if (salt.len != SALT_LENGTH) return error.InvalidSalt;
 
     var salt_copy: [SALT_LENGTH]u8 = undefined;
@@ -140,7 +114,7 @@ pub fn hashPasswordWithSalt(password: []const u8, salt: []const u8, cost: u8) !P
     const iterations = @as(u32, 1) << @intCast(cost);
 
     var hash: [HASH_LENGTH]u8 = undefined;
-    deriveKey(password, salt, iterations, &hash);
+    try deriveKey(password, salt, iterations, &hash);
 
     return PasswordHash{
         .salt = salt_copy,
@@ -206,8 +180,8 @@ pub const UserEntry = struct {
         return self.username[0..self.username_len];
     }
 
-    pub fn verifyPassword(self: *const UserEntry, password: []const u8) !bool {
-        return password.verifyPassword(password, &self.password_hash);
+    pub fn verifyPassword(self: *const UserEntry, candidate_password: []const u8) !bool {
+        return self_mod.verifyPassword(candidate_password, &self.password_hash);
     }
 };
 

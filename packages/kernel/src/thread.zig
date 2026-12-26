@@ -138,6 +138,8 @@ pub const Thread = struct {
     /// Next/previous in scheduler queue
     sched_next: ?*Thread,
     sched_prev: ?*Thread,
+    /// Whether this thread is currently linked into a scheduler RunQueue
+    in_run_queue: bool,
 
     /// Thread lock
     lock: sync.Spinlock,
@@ -186,6 +188,7 @@ pub const Thread = struct {
             .wait_queue = null,
             .sched_next = null,
             .sched_prev = null,
+            .in_run_queue = false,
             .lock = sync.Spinlock.init(),
             .allocator = allocator,
         };
