@@ -223,12 +223,13 @@ export function runAudit(repoRoot: string): AuditReport {
   const userlandHomePaths = walkHomeFiles(path.join(repoRoot, "userland"), ".home");
   const appsHomePaths = walkHomeFiles(path.join(repoRoot, "apps"), ".home");
   const libcHomePaths = walkHomeFiles(path.join(repoRoot, "libs", "libc"), ".home");
+  const allLibsHomePaths = walkHomeFiles(path.join(repoRoot, "libs"), ".home");
   const installerHomePaths = walkHomeFiles(path.join(repoRoot, "installer"), ".home");
   const toolsHomePaths = walkHomeFiles(path.join(repoRoot, "tools"), ".home");
   const staticChecksHomePaths = walkHomeFiles(path.join(repoRoot, "static-checks"), ".home");
 
   const allHomePaths: string[] = [];
-  for (const group of [kernelHomePaths, userlandHomePaths, appsHomePaths, libcHomePaths, installerHomePaths, toolsHomePaths, staticChecksHomePaths]) {
+  for (const group of [kernelHomePaths, userlandHomePaths, appsHomePaths, allLibsHomePaths, installerHomePaths, toolsHomePaths, staticChecksHomePaths]) {
     for (const p of group) {
       allHomePaths.push(p);
     }
@@ -316,6 +317,12 @@ export function runAudit(repoRoot: string): AuditReport {
         issues.push({
           code: "INT_FROM_PTR_ZERO",
           message: `Invalid '@intFromPtr(0)' (use '@ptrFromInt(0)' or literal 0) in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
+        });
+      }
+      if (!trimmed.startsWith("//") && /@ptrFromInt\(\s*(?:"|&)/.test(trimmed)) {
+        issues.push({
+          code: "INVERTED_PTR_FROM_INT",
+          message: `Inverted '@ptrFromInt(...)' on string literal or address-of (use '@intFromPtr(...)') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
       const codeOnly = trimmed.replace(/"(?:\\.|[^"\\])*"/g, "\"\"");
