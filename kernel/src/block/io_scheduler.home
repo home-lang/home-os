@@ -2,17 +2,26 @@
 // Optimized for flash storage (SD cards, NVMe) without external dependencies
 // Provides deadline-like scheduling with flash-aware optimizations
 
+import "../core/foundation.home" as foundation
 import "../drivers/serial.home" as serial
+import "../drivers/ata.home" as ata
 import "../sync/spinlock.home" as spinlock
 import "request_merge.home" as request_merge
 
 var io_sched_lock: spinlock.Spinlock = undefined
-var io_sched_lock_ready: u32 = 0
+// 0 = uninitialized, 1 = initializing, 2 = ready (CAS-guarded against SMP init race)
+var io_sched_lock_state: u32 = 0
 
 fn io_sched_lock_acquire() {
-    if (io_sched_lock_ready == 0) {
-        spinlock.spinlock_init(&io_sched_lock)
-        io_sched_lock_ready = 1
+    if (foundation.atomic_load_u32(@intFromPtr(&io_sched_lock_state)) != 2) {
+        if (foundation.atomic_cas_u32(@intFromPtr(&io_sched_lock_state), 0, 1) == 1) {
+            spinlock.spinlock_init(&io_sched_lock)
+            foundation.atomic_store_u32(@intFromPtr(&io_sched_lock_state), 2)
+        } else {
+            while (foundation.atomic_load_u32(@intFromPtr(&io_sched_lock_state)) != 2) {
+                foundation.cpu_pause()
+            }
+        }
     }
     spinlock.spinlock_acquire_irq(&io_sched_lock)
 }
@@ -211,6 +220,7 @@ const ATA_CMD_READ: u8 = 0x20
 const ATA_CMD_WRITE: u8 = 0x30
 
 const ATA_STATUS_BSY: u8 = 0x80
+const ATA_STATUS_DF: u8 = 0x20
 const ATA_STATUS_DRQ: u8 = 0x08
 const ATA_STATUS_ERR: u8 = 0x01
 
@@ -306,98 +316,40 @@ fn wait_ata_drq() u32 {
 
 fn dispatch_to_block_layer(device_id: u32, req_type: u32, block_start: u64, block_count: u32, buffer: u64) u32 {
     if (buffer == 0 or block_count == 0) { return 1 }
-    if (device_id > 1) { return 1 }
+    if (device_id > 3) { return 1 }
     if (block_start >= 0x10000000 or @as(u64, block_count) > 0x10000000 - block_start) { return 1 }
 
-    let drive_select: u8 = if ((device_id & 1) != 0) { 0xF0 } else { 0xE0 }
-
-    // Chunk into <= 255-sector transfers because ATA PIO28 sector count is 8-bit.
-    var done: u32 = 0
-    while (done < block_count) {
-        var chunk: u32 = block_count - done
-        if (chunk > 255) { chunk = 255 }
-        let cur_lba: u64 = block_start + @as(u64, done)
-        let cur_buf: u64 = buffer + @as(u64, done) * 512
-
-        if (wait_ata_ready() != 0) { return 1 }
-
-        // Select master/slave drive by device_id and set LBA mode
-        outb(ATA_DRIVE_HEAD, drive_select | @truncate((cur_lba >> 24) & 0x0F, u8))
-
-        // Set sector count and LBA
-        outb(ATA_SECTOR_COUNT, @truncate(chunk, u8))
-        outb(ATA_LBA_LOW, @truncate(cur_lba & 0xFF, u8))
-        outb(ATA_LBA_MID, @truncate((cur_lba >> 8) & 0xFF, u8))
-        outb(ATA_LBA_HIGH, @truncate((cur_lba >> 16) & 0xFF, u8))
-
-        if (req_type == request_merge.REQ_TYPE_READ) {
-            // Issue read command
-            outb(ATA_COMMAND, ATA_CMD_READ)
-
-            var sector: u32 = 0
-            while (sector < chunk) {
-                if (wait_ata_drq() != 0) {
-                    serial.write_string("[IO Scheduler] Read error\n")
-                    return 1
-                }
-
-                // Read 256 16-bit words (512 bytes) via 16-bit ATA DATA port
-                var word: u32 = 0
-                while (word < 256) {
-                    let word_offset: u64 = (@as(u64, sector) * 256 + @as(u64, word)) * 2
-                    let data: u16 = inw(ATA_DATA)
-                    unsafe { @as(*u16, @ptrFromInt(cur_buf + word_offset)).* = data }
-                    word += 1
-                }
-
-                sector += 1
-            }
-        } else {
-            // Issue write command
-            outb(ATA_COMMAND, ATA_CMD_WRITE)
-
-            var sector: u32 = 0
-            while (sector < chunk) {
-                if (wait_ata_drq() != 0) {
-                    serial.write_string("[IO Scheduler] Write error\n")
-                    return 1
-                }
-
-                // Write 256 16-bit words (512 bytes) via 16-bit ATA DATA port
-                var word: u32 = 0
-                while (word < 256) {
-                    let word_offset: u64 = (@as(u64, sector) * 256 + @as(u64, word)) * 2
-                    let data: u16 = unsafe { @as(*u16, @ptrFromInt(cur_buf + word_offset)).* }
-                    outw(ATA_DATA, data)
-                    word += 1
-                }
-
-                sector += 1
-            }
-
-            if (wait_ata_ready() != 0) { return 1 }
-        }
-
-        done += chunk
+    // Delegate disk I/O to drivers/ata.home which holds ata_bus_lock and checks
+    // ATA_STATUS_ERR | ATA_STATUS_DF on both reads and writes.
+    if (req_type == request_merge.REQ_TYPE_READ) {
+        return ata.ata_read_sectors(device_id, block_start, block_count, buffer)
     }
-
+    let wrc: u32 = ata.ata_write_sectors(device_id, block_start, block_count, buffer)
+    if (wrc != 0) { return 1 }
+    // Verify post-write controller status has neither ERR nor DF set on x86_64 PIO
+    if @targetIs("x86_64") {
+        let st: u8 = inb(ATA_STATUS)
+        if ((st & (ATA_STATUS_ERR | ATA_STATUS_DF)) != 0) { return 1 }
+    }
     return 0
 }
 
-// Dispatch completed request to block layer
+// Dispatch completed request to block layer (perform disk I/O outside io_sched_lock,
+// then acquire io_sched_lock to return the slot to request_pool_bitmap safely).
 export fn io_scheduler_dispatch_request(req: *ScheduledRequest) u32 {
     if (req == null) { return 1 }
 
-    var result: u32 = dispatch_to_block_layer(
-        req.device_id,
-        req.base.type,
-        req.base.block_start,
-        req.base.block_count,
-        req.base.buffer
-    )
+    let dev: u32 = req.device_id
+    let rtype: u32 = req.base.type
+    let bstart: u64 = req.base.block_start
+    let bcnt: u32 = req.base.block_count
+    let buf: u64 = req.base.buffer
 
-    // Free the request back to pool
+    var result: u32 = dispatch_to_block_layer(dev, rtype, bstart, bcnt, buf)
+
+    io_sched_lock_acquire()
     free_scheduled_request(req)
+    io_sched_lock_release()
 
     return result
 }
@@ -414,8 +366,10 @@ export fn io_scheduler_init() void {
 }
 
 export fn io_scheduler_create(device_id: u32, algorithm: u32, is_flash: u32) u32 {
+    io_sched_lock_acquire()
     let slot: u32 = scheduler_count
     if (slot >= MAX_SCHEDULERS or slot >= schedulers.len) {
+        io_sched_lock_release()
         serial.write_string("[IO Scheduler] Maximum schedulers reached\n")
         return 0xFFFFFFFF
     }
@@ -475,6 +429,7 @@ export fn io_scheduler_create(device_id: u32, algorithm: u32, is_flash: u32) u32
 
     var id: u32 = scheduler_count
     scheduler_count += 1
+    io_sched_lock_release()
 
     serial.write_string("[IO Scheduler] Created scheduler ")
     serial.write_u32(id)
@@ -572,13 +527,13 @@ export fn io_scheduler_submit(
     io_sched_lock_acquire()
     var ctx: *SchedulerContext = &schedulers[sched_id]
 
-    // For NOOP scheduler, just pass through to request merge layer
+    // For NOOP scheduler, capture device_id and drop io_sched_lock BEFORE
+    // executing synchronous disk I/O so we never hold an IRQ-disabled spinlock across ATA PIO.
     if (ctx.algorithm == SCHED_NOOP) {
-        // Direct dispatch to block layer - submit immediately
-        var result: u32 = dispatch_to_block_layer(ctx.device_id, req_type, block_start, block_count, buffer)
+        let dev_id: u32 = ctx.device_id
         ctx.total_requests += 1
         io_sched_lock_release()
-        return result
+        return dispatch_to_block_layer(dev_id, req_type, block_start, block_count, buffer)
     }
 
     // Allocate scheduled request from pool
@@ -629,7 +584,7 @@ export fn io_scheduler_submit(
         // Check if batch should be flushed
         if (ctx.pending_batch_blocks >= ctx.batch_size or
             (current_jiffies - ctx.last_batch_time) >= ctx.batch_timeout_jiffies) {
-            io_scheduler_flush_batch(sched_id)
+            io_scheduler_flush_batch_locked(sched_id)
         }
     }
 
@@ -664,16 +619,12 @@ fn is_random_write(ctx: *SchedulerContext, block_start: u64) u32 {
 // Batch Management
 // ============================================================================
 
-export fn io_scheduler_flush_batch(sched_id: u32) void {
+fn io_scheduler_flush_batch_locked(sched_id: u32) void {
     if (sched_id >= scheduler_count or sched_id >= schedulers.len) { return }
 
     var ctx: *SchedulerContext = &schedulers[sched_id]
 
     if (ctx.pending_batch_blocks == 0) { return }
-
-    serial.write_string("[IO Scheduler] Flushing batch: ")
-    serial.write_u32(ctx.pending_batch_blocks)
-    serial.write_string(" blocks\n")
 
     // Increment batch ID
     ctx.current_batch_id += 1
@@ -681,23 +632,35 @@ export fn io_scheduler_flush_batch(sched_id: u32) void {
     ctx.last_batch_time = current_jiffies
 }
 
+export fn io_scheduler_flush_batch(sched_id: u32) void {
+    io_sched_lock_acquire()
+    io_scheduler_flush_batch_locked(sched_id)
+    io_sched_lock_release()
+}
+
 // ============================================================================
 // Request Dispatch
 // ============================================================================
 
 export fn io_scheduler_dispatch(sched_id: u32) *ScheduledRequest {
-    if (sched_id >= scheduler_count or sched_id >= schedulers.len) { return null }
+    io_sched_lock_acquire()
+    if (sched_id >= scheduler_count or sched_id >= schedulers.len) {
+        io_sched_lock_release()
+        return null
+    }
 
     var ctx: *SchedulerContext = &schedulers[sched_id]
+    var req: *ScheduledRequest = null
 
     if (ctx.algorithm == SCHED_NOOP) {
-        // NOOP: return next request from FIFO
-        return dispatch_fifo(ctx)
+        req = dispatch_fifo(ctx)
     } else if (ctx.algorithm == SCHED_DEADLINE) {
-        return dispatch_deadline(ctx)
+        req = dispatch_deadline(ctx)
     } else {
-        return dispatch_bfq(ctx)
+        req = dispatch_bfq(ctx)
     }
+    io_sched_lock_release()
+    return req
 }
 
 fn dispatch_fifo(ctx: *SchedulerContext) *ScheduledRequest {
@@ -869,6 +832,7 @@ fn dequeue_fifo(queue: *PriorityQueue) *ScheduledRequest {
 // ============================================================================
 
 export fn io_scheduler_tick() void {
+    io_sched_lock_acquire()
     current_jiffies += 1
 
     // Check batch timeouts
@@ -881,12 +845,13 @@ export fn io_scheduler_tick() void {
             if (ctx.pending_batch_blocks > 0 and
                 current_jiffies >= ctx.last_batch_time and
                 (current_jiffies - ctx.last_batch_time) >= ctx.batch_timeout_jiffies) {
-                io_scheduler_flush_batch(idx)
+                io_scheduler_flush_batch_locked(idx)
             }
         }
 
         i += 1
     }
+    io_sched_lock_release()
 }
 
 // ============================================================================
@@ -894,9 +859,13 @@ export fn io_scheduler_tick() void {
 // ============================================================================
 
 export fn io_scheduler_set_algorithm(sched_id: u32, algorithm: u32) void {
-    if (sched_id >= scheduler_count or sched_id >= schedulers.len) { return }
-
+    io_sched_lock_acquire()
+    if (sched_id >= scheduler_count or sched_id >= schedulers.len) {
+        io_sched_lock_release()
+        return
+    }
     schedulers[sched_id].algorithm = algorithm
+    io_sched_lock_release()
 
     serial.write_string("[IO Scheduler] Scheduler ")
     serial.write_u32(sched_id)
@@ -911,16 +880,20 @@ export fn io_scheduler_set_algorithm(sched_id: u32, algorithm: u32) void {
 }
 
 export fn io_scheduler_set_deadlines(sched_id: u32, read_ms: u32, write_ms: u32) void {
-    if (sched_id >= scheduler_count or sched_id >= schedulers.len) { return }
-
-    schedulers[sched_id].read_deadline = read_ms * JIFFIES_PER_MS
-    schedulers[sched_id].write_deadline = write_ms * JIFFIES_PER_MS
+    io_sched_lock_acquire()
+    if (sched_id < scheduler_count and sched_id < schedulers.len) {
+        schedulers[sched_id].read_deadline = read_ms * JIFFIES_PER_MS
+        schedulers[sched_id].write_deadline = write_ms * JIFFIES_PER_MS
+    }
+    io_sched_lock_release()
 }
 
 export fn io_scheduler_set_flash_opts(sched_id: u32, opts: u32) void {
-    if (sched_id >= scheduler_count or sched_id >= schedulers.len) { return }
-
-    schedulers[sched_id].flash_opts = opts
+    io_sched_lock_acquire()
+    if (sched_id < scheduler_count and sched_id < schedulers.len) {
+        schedulers[sched_id].flash_opts = opts
+    }
+    io_sched_lock_release()
 }
 
 // ============================================================================

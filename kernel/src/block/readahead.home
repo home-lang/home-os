@@ -28,6 +28,7 @@ struct CacheEntry {
   data: u64                  // Cached data address
   size: u32                  // Entry size
   state: u32                 // Cache state
+  ref_count: u32             // Active pin count (prevents eviction/free while read is copying)
   last_access: u64           // Last access time
   access_count: u32          // Number of accesses
   next: *CacheEntry          // LRU list next
@@ -66,8 +67,9 @@ var evictions: u64 = 0
 // Global time counter
 var current_time: u64 = 0
 
-// Initialize read-ahead cache (frees any previously allocated cache buffers on re-init)
+// Initialize read-ahead cache (frees any previously allocated cache buffers safely under IRQ lock)
 export fn readahead_init() {
+  let irq_flags: u64 = readahead_lock_irq()
   var i: u32 = 0
   while i < cache_entry_count and i < cache_entries.len {
     let idx: u32 = i
@@ -77,6 +79,7 @@ export fn readahead_init() {
         cache_entries[idx].data = 0
       }
       cache_entries[idx].state = CACHE_STATE_FREE
+      cache_entries[idx].ref_count = 0
       cache_entries[idx].prev = 0
       cache_entries[idx].next = 0
     } else {
@@ -96,6 +99,7 @@ export fn readahead_init() {
   readahead_triggers = 0
   bytes_prefetched = 0
   evictions = 0
+  readahead_unlock_irq(irq_flags)
 
   foundation.serial_write_string("[Read-Ahead] Cache initialized\n")
 }
@@ -264,25 +268,23 @@ fn lru_touch(entry: *CacheEntry) {
   }
 }
 
-// Evict LRU entry
+// Evict oldest unpinned LRU entry
 fn evict_lru_entry(): *CacheEntry {
-  if lru_tail == 0 { return 0 }
-
-  let entry: *CacheEntry = lru_tail
-
-  // Remove from LRU list
-  lru_remove(entry)
-
-  // Free cached data
-  if entry.data != 0 {
-    memory.kfree(entry.data)
-    entry.data = 0
+  var entry: *CacheEntry = lru_tail
+  while entry != 0 {
+    if entry.ref_count == 0 {
+      lru_remove(entry)
+      if entry.data != 0 {
+        memory.kfree(entry.data)
+        entry.data = 0
+      }
+      entry.state = CACHE_STATE_FREE
+      evictions = evictions + 1
+      return entry
+    }
+    entry = entry.prev
   }
-
-  entry.state = CACHE_STATE_FREE
-  evictions = evictions + 1
-
-  return entry
+  return 0
 }
 
 // Allocate cache entry
@@ -313,8 +315,8 @@ fn allocate_cache_entry(): *CacheEntry {
   return evict_lru_entry()
 }
 
-// Read a page from the backing VFS descriptor (`file_id` as open fd).
-// Returns bytes read (0 on error/EOF) and always zeroes unread tail bytes.
+// Read a page from the backing VFS descriptor using positional vfs_pread so
+// the shared FD seek offset is never mutated. Always zeroes unread tail bytes.
 fn read_backing_page(file_id: u64, page_offset: u64, dst: u64): u32 {
   if dst == 0 or file_id == 0 or file_id > 0xFFFFFFFE { return 0 }
   let fd: u32 = @truncate(file_id, u32)
@@ -324,20 +326,8 @@ fn read_backing_page(file_id: u64, page_offset: u64, dst: u64): u32 {
     unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, z))).* = 0 }
     z = z + 1
   }
-  // Preserve caller's open FD offset around backing-page read
-  let saved_pos: u64 = filesystem.vfs_lseek(fd, 0, 1)
-  let seek_res: u64 = filesystem.vfs_lseek(fd, page_offset, 0)
-  if seek_res != page_offset {
-    if saved_pos != 0xFFFFFFFFFFFFFFFF {
-      let _ = filesystem.vfs_lseek(fd, saved_pos, 0)
-    }
-    return 0
-  }
-  let got: u64 = filesystem.vfs_read(fd, dst, @as(u64, PAGE_SIZE))
-  if saved_pos != 0xFFFFFFFFFFFFFFFF {
-    let _ = filesystem.vfs_lseek(fd, saved_pos, 0)
-  }
-  if got == 0 { return 0 }
+  let got: u64 = filesystem.vfs_pread(fd, dst, @as(u64, PAGE_SIZE), page_offset)
+  if got == 0 or got == 0xFFFFFFFFFFFFFFFF { return 0 }
   if got > @as(u64, PAGE_SIZE) { return PAGE_SIZE }
   return @truncate(got, u32)
 }
@@ -418,21 +408,26 @@ fn trigger_readahead(window: *ReadAheadWindow, offset: u64) {
 
 var readahead_lock_flag: u32 = 0
 
-fn readahead_lock() {
-  while foundation.atomic_cas_u32(@intFromPtr(&readahead_lock_flag), 0, 1) == 0 {}
+fn readahead_lock_irq(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&readahead_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  return flags
 }
 
-fn readahead_unlock() {
+fn readahead_unlock_irq(flags: u64) {
   foundation.memory_barrier()
   foundation.atomic_store_u32(@intFromPtr(&readahead_lock_flag), 0)
+  foundation.irq_restore(flags)
 }
 
 // Public read interface with read-ahead (handles cross-page reads and real backing I/O)
 export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32 {
   if buffer == 0 or size == 0 { return 1 }
-  readahead_lock()
+  let irq_flags: u64 = readahead_lock_irq()
   let res: u32 = readahead_read_locked(file_id, offset, size, buffer)
-  readahead_unlock()
+  readahead_unlock_irq(irq_flags)
   return res
 }
 
@@ -487,15 +482,16 @@ fn readahead_read_locked(file_id: u64, offset: u64, size: u32, buffer: u64): u32
   return 0
 }
 
-// Invalidate cache entries for a file
+// Invalidate cache entries for a file under IRQ-safe readahead lock
 export fn readahead_invalidate(file_id: u64) {
+  let irq_flags: u64 = readahead_lock_irq()
   var i: u32 = 0
   while i < cache_entry_count and i < cache_entries.len {
     let idx: u32 = i
     if idx < cache_entries.len {
       let entry: *CacheEntry = &cache_entries[idx]
 
-      if entry.file_id == file_id && entry.state != CACHE_STATE_FREE {
+      if entry.file_id == file_id && entry.state != CACHE_STATE_FREE && entry.ref_count == 0 {
         lru_remove(entry)
         if entry.data != 0 {
           memory.kfree(entry.data)
@@ -517,6 +513,7 @@ export fn readahead_invalidate(file_id: u64) {
     }
     i = i + 1
   }
+  readahead_unlock_irq(irq_flags)
 }
 
 // Print statistics

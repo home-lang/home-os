@@ -5,6 +5,7 @@ import "foundation.home" as foundation
 import "memory.home" as memory
 import "filesystem.home" as filesystem
 import "../sched/scheduler.home" as scheduler
+import "../sync/spinlock.home" as spinlock
 
 // ============================================================================
 // CONSTANTS
@@ -61,6 +62,26 @@ var file_locks: [FileLock; 512] = undefined
 var lock_count: u32 = 0
 var lock_stats: LockStats = undefined
 var locks_initialized: u32 = 0
+var vfs_lock_guard: spinlock.Spinlock = undefined
+var vfs_lock_guard_state: u32 = 0
+
+fn vfs_lock_acquire() {
+  if foundation.atomic_load_u32(@intFromPtr(&vfs_lock_guard_state)) != 2 {
+    if foundation.atomic_cas_u32(@intFromPtr(&vfs_lock_guard_state), 0, 1) == 1 {
+      spinlock.spinlock_init(&vfs_lock_guard)
+      foundation.atomic_store_u32(@intFromPtr(&vfs_lock_guard_state), 2)
+    } else {
+      while foundation.atomic_load_u32(@intFromPtr(&vfs_lock_guard_state)) != 2 {
+        foundation.cpu_pause()
+      }
+    }
+  }
+  spinlock.spinlock_acquire_irq(&vfs_lock_guard)
+}
+
+fn vfs_lock_release() {
+  spinlock.spinlock_release_irq(&vfs_lock_guard)
+}
 
 // ============================================================================
 // LOCK CHECKING
@@ -154,21 +175,15 @@ export fn vfs_flock(fd: u32, operation: u32): u32 {
     return 22  // EINVAL
   }
 
+  vfs_lock_acquire()
+
   // Check for conflicts
   var conflict: u32 = check_lock_conflict(ino, lock_type, 0, 0)
   if conflict == 1 {
-    if nonblock == 1 {
-      return 11  // EWOULDBLOCK/EAGAIN
-    }
-
-    // Add to wait queue; return EAGAIN (11) rather than 0 (success) since the
-    // caller does NOT hold the lock yet and must retry after wakeup.
-    var wait_result: u32 = add_to_wait_queue(ino, current_pid, lock_type, 0, 0)
-    if wait_result != 0 {
-      lock_stats.lock_timeouts = lock_stats.lock_timeouts + 1
-      return 28  // ENOSPC — wait queue full
-    }
-    return 11  // EAGAIN — lock not acquired yet
+    vfs_lock_release()
+    // Do not leak a waiter slot when returning EAGAIN without actually sleeping;
+    // callers retry non-blockingly or use a blocking wait path that cleans up on wakeup.
+    return 11  // EWOULDBLOCK/EAGAIN
   }
 
   // Find free lock slot
@@ -193,6 +208,7 @@ export fn vfs_flock(fd: u32, operation: u32): u32 {
           lock_stats.exclusive_locks = lock_stats.exclusive_locks + 1
         }
 
+        vfs_lock_release()
         foundation.serial_write_string("[VFS] File locked (type: ")
         foundation.serial_write_u64(lock_type)
         foundation.serial_write_string(")\n")
@@ -203,6 +219,7 @@ export fn vfs_flock(fd: u32, operation: u32): u32 {
     i = i + 1
   }
 
+  vfs_lock_release()
   return 28  // ENOSPC — no free lock slots. Use a distinct code so callers
              // can distinguish "out of resources" from EAGAIN (11).
 }
@@ -240,12 +257,15 @@ fn add_to_wait_queue(ino: u32, pid: u32, lock_type: u32, start: u64, length: u64
 }
 
 fn wake_up_waiters(ino: u32) {
+  var wake_pids: [u32; 64] = [0; 64]
+  var wake_cnt: u32 = 0
+
+  vfs_lock_acquire()
   var i: u32 = 0
   while i < 64 {
     let idx: u32 = i
     if idx < lock_waiters.len {
       if lock_waiters[idx].waiting == 1 and lock_waiters[idx].ino == ino {
-        // Check if this waiter can now acquire the lock
         var conflict: u32 = check_lock_conflict(ino, lock_waiters[idx].lock_type,
                                                  lock_waiters[idx].start,
                                                  lock_waiters[idx].length)
@@ -253,20 +273,24 @@ fn wake_up_waiters(ino: u32) {
           var waking_pid: u32 = lock_waiters[idx].pid
           lock_waiters[idx].waiting = 0
           if waiter_count > 0 { waiter_count = waiter_count - 1 }
-
-          foundation.serial_write_string("[VFS Lock] Waking up process ")
-          foundation.serial_write_u64(waking_pid)
-          foundation.serial_write_string("\n")
-
-          // Actually wake the blocked process so the scheduler picks it
-          // up again. Without this call the waiter stays "not waiting"
-          // in our table but still blocked in the scheduler, producing
-          // an invisible deadlock.
-          scheduler.scheduler_wake(waking_pid)
+          if wake_cnt < wake_pids.len {
+            wake_pids[wake_cnt] = waking_pid
+            wake_cnt = wake_cnt + 1
+          }
         }
       }
     }
     i = i + 1
+  }
+  vfs_lock_release()
+
+  var w: u32 = 0
+  while w < wake_cnt {
+    let wi: u32 = w
+    if wi < wake_pids.len {
+      scheduler.scheduler_wake(wake_pids[wi])
+    }
+    w = w + 1
   }
 }
 
@@ -313,9 +337,11 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
     return 22  // EINVAL
   }
 
+  vfs_lock_acquire()
   // Check for conflicts
   var conflict: u32 = check_lock_conflict(ino, internal_type, start, length)
   if conflict == 1 {
+    vfs_lock_release()
     return 11  // EAGAIN
   }
 
@@ -341,6 +367,7 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
           lock_stats.exclusive_locks = lock_stats.exclusive_locks + 1
         }
 
+        vfs_lock_release()
         foundation.serial_write_string("[VFS] Range locked (")
         foundation.serial_write_u64(start)
         foundation.serial_write_string(" + ")
@@ -353,6 +380,7 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
     i = i + 1
   }
 
+  vfs_lock_release()
   return 28  // ENOSPC — no free lock slots
 }
 
@@ -406,6 +434,7 @@ export fn vfs_get_lock_info(fd: u32, start: u64, length: u64, holder_pid: *u32, 
 export fn vfs_unlock_file(ino: u32, pid: u32): u32 {
   var unlocked: u32 = 0
 
+  vfs_lock_acquire()
   var i: u32 = 0
   while i < MAX_LOCKS {
     let idx: u32 = i
@@ -421,6 +450,7 @@ export fn vfs_unlock_file(ino: u32, pid: u32): u32 {
     }
     i = i + 1
   }
+  vfs_lock_release()
 
   if unlocked > 0 {
     foundation.serial_write_string("[VFS] Unlocked ")
@@ -543,16 +573,39 @@ export fn vfs_get_lock_type(ino: u32): u32 {
 // ============================================================================
 
 export fn vfs_unlock_all_for_process(pid: u32) {
+  var wake_inos: [u32; 64] = [0; 64]
+  var wake_ino_cnt: u32 = 0
+
+  vfs_lock_acquire()
+  // Purge exiting PID from lock_waiters[] so stale slots never leak
+  remove_from_wait_queue(pid)
+
   var i: u32 = 0
   while i < MAX_LOCKS {
     let idx: u32 = i
     if idx < file_locks.len {
       if file_locks[idx].active == 1 and file_locks[idx].pid == pid {
+        let unlocked_ino: u32 = file_locks[idx].ino
         file_locks[idx].active = 0
         if lock_count > 0 { lock_count = lock_count - 1 }
+        if wake_ino_cnt < wake_inos.len {
+          wake_inos[wake_ino_cnt] = unlocked_ino
+          wake_ino_cnt = wake_ino_cnt + 1
+        }
       }
     }
     i = i + 1
+  }
+  vfs_lock_release()
+
+  // Wake any waiters blocked on the released inodes
+  var w: u32 = 0
+  while w < wake_ino_cnt {
+    let wi: u32 = w
+    if wi < wake_inos.len {
+      wake_up_waiters(wake_inos[wi])
+    }
+    w = w + 1
   }
 }
 

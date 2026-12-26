@@ -123,8 +123,8 @@ fn can_coalesce_buffers(queue: *RequestQueue, req1: *BlockRequest, req2: *BlockR
 }
 
 // Forward merge: absorb unqueued `new_req` onto the tail of queued `existing`.
-// Leaves `existing.next` and `queue.count` untouched.
-fn merge_forward(queue: *RequestQueue, existing: *BlockRequest, new_req: *BlockRequest): u32 {
+// Returns the redundant BlockRequest to kfree() outside rm_lock (or 0 if unmerged).
+fn merge_forward(queue: *RequestQueue, existing: *BlockRequest, new_req: *BlockRequest): *BlockRequest {
   if can_coalesce_buffers(queue, existing, new_req) == 0 {
     return 0
   }
@@ -132,16 +132,14 @@ fn merge_forward(queue: *RequestQueue, existing: *BlockRequest, new_req: *BlockR
   existing.block_count = existing.block_count + new_req.block_count
   existing.merged_count = existing.merged_count + 1 + new_req.merged_count
 
-  memory.kfree(new_req)
-
   merged_requests = merged_requests + 1
   merge_operations = merge_operations + 1
-  return 1
+  return new_req
 }
 
 // Backward merge: prepend unqueued `new_req` before queued `existing`, replacing
-// `existing` 1-for-1 in the list (leaving `queue.count` unchanged).
-fn merge_backward(queue: *RequestQueue, prev: *BlockRequest, existing: *BlockRequest, new_req: *BlockRequest): u32 {
+// `existing` 1-for-1 in the list. Returns replaced `existing` to kfree() outside rm_lock.
+fn merge_backward(queue: *RequestQueue, prev: *BlockRequest, existing: *BlockRequest, new_req: *BlockRequest): *BlockRequest {
   if can_coalesce_buffers(queue, new_req, existing) == 0 {
     return 0
   }
@@ -159,15 +157,13 @@ fn merge_backward(queue: *RequestQueue, prev: *BlockRequest, existing: *BlockReq
     queue.tail = new_req
   }
 
-  memory.kfree(existing)
-
   merged_requests = merged_requests + 1
   merge_operations = merge_operations + 1
-  return 1
+  return existing
 }
 
-// Try to merge request with existing ones in queue
-fn try_merge_with_queue(queue: *RequestQueue, new_req: *BlockRequest): u32 {
+// Try to merge request with existing ones in queue; returns merged-away node to free outside lock.
+fn try_merge_with_queue(queue: *RequestQueue, new_req: *BlockRequest): *BlockRequest {
   if queue.head == 0 { return 0 }
 
   var current: *BlockRequest = queue.head
@@ -178,15 +174,17 @@ fn try_merge_with_queue(queue: *RequestQueue, new_req: *BlockRequest): u32 {
 
     // Try forward merge (current + new_req)
     if can_merge_requests(current, new_req) == 1 {
-      if merge_forward(queue, current, new_req) == 1 {
-        return 1  // Successfully merged
+      let retired: *BlockRequest = merge_forward(queue, current, new_req)
+      if retired != 0 {
+        return retired
       }
     }
 
     // Try backward merge (new_req + current)
     if can_merge_requests(new_req, current) == 1 {
-      if merge_backward(queue, prev, current, new_req) == 1 {
-        return 1
+      let retired: *BlockRequest = merge_backward(queue, prev, current, new_req)
+      if retired != 0 {
+        return retired
       }
     }
 
@@ -208,7 +206,7 @@ fn rm_unlock() {
   foundation.atomic_store_u32(@intFromPtr(&rm_lock_flag), 0)
 }
 
-// Submit a block request
+// Submit a block request (pre-allocates BlockRequest and frees merged-away nodes OUTSIDE IRQ-disabled rm_lock)
 export fn block_submit_request(
   queue_id: u32,
   type: u32,
@@ -225,14 +223,8 @@ export fn block_submit_request(
     return 1
   }
 
-  let irq_flags: u64 = foundation.irq_save()
-  rm_lock()
-  let queue: *RequestQueue = &queues[queue_id]
-
   let req: *BlockRequest = memory.kmalloc(@sizeOf(BlockRequest))
   if req == 0 {
-    rm_unlock()
-    foundation.irq_restore(irq_flags)
     foundation.serial_write_string("[Block Merge] Failed to allocate request\n")
     return 1
   }
@@ -245,13 +237,26 @@ export fn block_submit_request(
   req.next = 0
   req.merged_count = 0
 
+  let irq_flags: u64 = foundation.irq_save()
+  rm_lock()
+  if queue_id >= queue_count or queue_id >= queues.len {
+    rm_unlock()
+    foundation.irq_restore(irq_flags)
+    memory.kfree(req)
+    return 1
+  }
+  let queue: *RequestQueue = &queues[queue_id]
+
   total_requests = total_requests + 1
 
   // Try to merge with existing requests
+  var retired: *BlockRequest = 0
   if (flags & REQ_FLAG_BARRIER) == 0 && (flags & REQ_FLAG_MERGEABLE) != 0 {
-    if try_merge_with_queue(queue, req) == 1 {
+    retired = try_merge_with_queue(queue, req)
+    if retired != 0 {
       rm_unlock()
       foundation.irq_restore(irq_flags)
+      memory.kfree(retired)
       return 0  // Successfully merged
     }
   } else if (flags & REQ_FLAG_BARRIER) != 0 {
@@ -364,22 +369,32 @@ export fn block_merge_print_stats() {
   }
 }
 
-// Flush all requests in queue
+// Flush all requests in queue: detach atomically under IRQ-safe rm_lock, then free outside lock.
 export fn block_flush_queue(queue_id: u32): u32 {
-  if queue_id >= queue_count or queue_id >= queues.len { return 1 }
+  let irq_flags: u64 = foundation.irq_save()
+  rm_lock()
+  if queue_id >= queue_count or queue_id >= queues.len {
+    rm_unlock()
+    foundation.irq_restore(irq_flags)
+    return 1
+  }
 
   let queue: *RequestQueue = &queues[queue_id]
+  let detached_head: *BlockRequest = queue.head
+  let detached_count: u32 = queue.count
+  queue.head = 0
+  queue.tail = 0
+  queue.count = 0
+  rm_unlock()
+  foundation.irq_restore(irq_flags)
 
   foundation.serial_write_string("[Block Merge] Flushing queue ")
   foundation.serial_write_u64(queue_id)
   foundation.serial_write_string(" (")
-  foundation.serial_write_u64(queue.count)
+  foundation.serial_write_u64(detached_count)
   foundation.serial_write_string(" requests)\n")
 
-  // In real implementation, would process all requests
-  // For now, just clear the queue
-
-  var req: *BlockRequest = queue.head
+  var req: *BlockRequest = detached_head
   loop {
     if req == 0 { break }
 
@@ -387,10 +402,6 @@ export fn block_flush_queue(queue_id: u32): u32 {
     memory.kfree(req)
     req = next
   }
-
-  queue.head = 0
-  queue.tail = 0
-  queue.count = 0
 
   return 0
 }

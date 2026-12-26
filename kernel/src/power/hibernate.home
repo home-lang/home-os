@@ -5,6 +5,7 @@ const basics = @import("basics")
 import "cpu_state.home" as cpu_state
 import "device_pm.home" as device_pm
 import "suspend.home" as suspend
+import "../crypto/sha256.home" as sha256
 const kernel = @import("kernel")
 
 const ARCH_X86_64: u32 = 0
@@ -68,12 +69,13 @@ struct HibernateHeader {
     uncompressed_size: u64
     compressed_size: u64
 
-    // Integrity
-    checksum: u64          // CRC64 of image data
+    // Integrity & cryptographic authentication (keyed SHA-256 over header + pfn_map + image pages)
+    checksum: u64          // Rolling checksum of image data
+    auth_tag: [32]u8       // Keyed SHA-256 MAC authenticating header & pages
 
     // Timestamps
     hibernate_time: u64
-    _reserved: [3944]u8    // Pad to 4096 bytes
+    _reserved: [3912]u8    // Pad to 4096 bytes
 }
 
 // Page entry for hibernate image
@@ -120,9 +122,45 @@ export fn hibernate_init(): void {
 //
 const HIBERNATE_METADATA_HEADROOM: u64 = 256 * 1024 * 1024
 
-// Set swap device for hibernate.
+// Boot-sealed hibernate authentication key (must be provisioned before resume is trusted)
+var hib_auth_key: [32]u8 = [0; 32]
+var hib_auth_key_set: u32 = 0
+
+export fn hibernate_set_auth_key(key: *u8): void {
+    if key == null { return }
+    basics.memcpy(&hib_auth_key, key, 32)
+    hib_auth_key_set = 1
+}
+
+// Compute keyed SHA-256 authentication tag over the critical header metadata
+// (resume_entry, resume_cr3, resume_stack, pfn_map bounds, total_pages) and
+// the rolling page-image digest.
+fn compute_hibernate_auth_tag(hdr: *HibernateHeader, page_digest: u64, out_tag: *u8): void {
+    var ctx: sha256.Sha256Context = undefined
+    sha256.sha256_init(&ctx)
+    sha256.sha256_update(&ctx, @intFromPtr(&hib_auth_key[0]), 32)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.magic[0]), 8)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.version), 4)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.arch), 4)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.total_pages), 8)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.kernel_start), 8)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.kernel_end), 8)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.resume_entry), 8)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.resume_cr3), 8)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.resume_stack), 8)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.pfn_map_offset), 8)
+    sha256.sha256_update(&ctx, @intFromPtr(&hdr.pfn_map_entries), 8)
+    var d: u64 = page_digest
+    sha256.sha256_update(&ctx, @intFromPtr(&d), 8)
+    sha256.sha256_final(&ctx, @intFromPtr(out_tag))
+}
+
+// Set swap device for hibernate (overflow-checked).
 export fn hibernate_set_swap(device: u32, offset: u64, size: u64): bool {
     let total_mem: u64 = kernel.get_total_memory() as u64
+    if total_mem > 0xFFFFFFFFFFFFFFFF - HIBERNATE_METADATA_HEADROOM {
+        return false
+    }
     let required: u64 = total_mem + HIBERNATE_METADATA_HEADROOM
     if size < required {
         return false
@@ -329,10 +367,11 @@ fn write_hibernate_image(): bool {
 
     basics.print("\n")
 
-    // Calculate checksum
+    // Calculate checksum and cryptographic authentication tag
     hib_ctx.header.uncompressed_size = page_data_pos
     hib_ctx.header.compressed_size = page_data_pos  // No compression for now
     hib_ctx.header.checksum = calculate_image_checksum()
+    compute_hibernate_auth_tag(&hib_ctx.header, hib_ctx.header.checksum, &hib_ctx.header.auth_tag[0])
 
     // Rewrite header with final values
     if !write_to_swap(0, &hib_ctx.header as *void, 4096) {
@@ -472,7 +511,7 @@ export fn pm_hibernate(): i32 {
     hib_ctx.state = HIB_POWEROFF
     basics.print("hibernate: Powering off...\n")
 
-    if cpu_state.get_current_arch() == ARCH_X86_64 {
+    if @targetIs("x86_64") {
         // ACPI S5 (soft off) or S4 (hibernate)
         kernel.acpi_enter_sleep(4)
     } else {
@@ -597,7 +636,30 @@ export fn hibernate_resume(): bool {
         return false
     }
 
-    // Read CPU states (only after image integrity verified)
+    // Cryptographically authenticate header (including resume_entry/cr3/stack) + page digest
+    // BEFORE trusting or overwriting any RAM. Fail closed if no auth key is provisioned.
+    if hib_auth_key_set == 0 {
+        basics.print("hibernate: No sealed authentication key; refusing untrusted image\n")
+        return false
+    }
+    var expected_tag: [32]u8 = [0; 32]
+    compute_hibernate_auth_tag(&hib_ctx.header, actual_checksum, &expected_tag[0])
+    if sha256.sha256_compare(@intFromPtr(&expected_tag[0]), @intFromPtr(&hib_ctx.header.auth_tag[0])) == 0 {
+        basics.print("hibernate: Image authentication tag mismatch; aborting resume\n")
+        return false
+    }
+
+    // Validate resume_entry, resume_cr3, and resume_stack before restoring pages.
+    if hib_ctx.header.resume_entry == 0 or hib_ctx.header.resume_cr3 == 0 or hib_ctx.header.resume_stack == 0 {
+        basics.print("hibernate: Invalid resume vector/CR3/stack\n")
+        return false
+    }
+    if (hib_ctx.header.resume_cr3 & 0xFFF) != 0 {
+        basics.print("hibernate: Unaligned resume CR3\n")
+        return false
+    }
+
+    // Read CPU states (only after cryptographic image authentication succeeds)
     var cpu_offset = hib_ctx.header.cpu_state_offset
     var cpu_id: u32 = 0
     while cpu_id < hib_ctx.header.num_cpus {
@@ -611,16 +673,28 @@ export fn hibernate_resume(): bool {
         cpu_id = cpu_id + 1
     }
 
-    // Pass 2: Restore verified pages into physical RAM
+    // Snapshot resume parameters into local registers/excluded state and compute
+    // excluded live pages (hib_ctx, active stack, and hib_io_page) so Pass 2
+    // cannot clobber the active resume loop or stack in-place.
+    let saved_resume_cr3: u64 = hib_ctx.header.resume_cr3
+    let saved_resume_stack: u64 = hib_ctx.header.resume_stack
+    let saved_resume_entry: u64 = hib_ctx.header.resume_entry
+    let hib_ctx_lo: u64 = @intFromPtr(&hib_ctx) & ~@as(u64, 4095)
+    let hib_ctx_hi: u64 = ((@intFromPtr(&hib_ctx) + @sizeOf(HibernateContext) + 4095) & ~@as(u64, 4095))
+    let cur_stack_page: u64 = (kernel.get_current_stack() as u64) & ~@as(u64, 4095)
+    let io_page_addr: u64 = @intFromPtr(&hib_io_page) & ~@as(u64, 4095)
+
+    // Pass 2: Restore verified pages into physical RAM (skipping live trampoline/stack/ctx pages)
     basics.print("hibernate: Restoring ")
     basics.print_int(hib_ctx.header.pfn_map_entries as i32)
     basics.print(" pages...\n")
 
     var pfn_map_pos = hib_ctx.header.pfn_map_offset
     var page_data_pos = page_data_start
+    let total_entries: u64 = hib_ctx.header.pfn_map_entries
 
     var i: u64 = 0
-    while i < hib_ctx.header.pfn_map_entries {
+    while i < total_entries {
         var entry: PageEntry
 
         if !read_from_swap(pfn_map_pos, &entry as *void, entry_sz) {
@@ -632,8 +706,14 @@ export fn hibernate_resume(): bool {
         pfn_map_pos = pfn_map_pos + entry_sz
 
         let page_addr: u64 = kernel.pfn_to_virt(entry.pfn) as u64
-        if !read_from_swap(page_data_pos, page_addr as *void, 4096) {
-            return false
+        let is_live_self: bool = (page_addr >= hib_ctx_lo and page_addr < hib_ctx_hi) or
+                                 page_addr == cur_stack_page or
+                                 page_addr == (cur_stack_page - 4096) or
+                                 page_addr == io_page_addr
+        if !is_live_self {
+            if !read_from_swap(page_data_pos, page_addr as *void, 4096) {
+                return false
+            }
         }
         page_data_pos = page_data_pos + 4096
 
@@ -651,33 +731,35 @@ export fn hibernate_resume(): bool {
     // trust a half-invalidated image.
     invalidate_hibernate_image()
 
-    // Restore CPU state and jump to resume entry.
+    // Restore CPU state, CR3/TTBR1, and resume_stack, then transfer to resume_entry.
     basics.print("hibernate: Jumping to resume entry...\n")
 
-    // Restore CPU register state (including GP regs) and
-    // only AFTER every page has been written to its final frame do
-    // we swap page tables. Swapping CR3 before memory restore was
-    // the classic cause of triple-faults on wake.
     cpu_state.restore_all_cpu_states()
 
     if @targetIs("x86_64") {
         asm volatile (
-            "mov %0, %%cr3\n"
+            "mov %[cr3], %%cr3\n"
+            "mov %[stk], %%rsp\n"
+            "jmp *%[ent]\n"
             :
-            : "r" (hib_ctx.header.resume_cr3)
+            : [cr3] "r" (saved_resume_cr3),
+              [stk] "r" (saved_resume_stack),
+              [ent] "r" (saved_resume_entry)
+            : "memory"
         )
     } else {
         asm volatile (
-            "msr ttbr1_el1, %0\n"
+            "msr ttbr1_el1, %[ttbr]\n"
             "isb\n"
+            "mov sp, %[stk]\n"
+            "br %[ent]\n"
             :
-            : "r" (hib_ctx.header.resume_cr3)
+            : [ttbr] "r" (saved_resume_cr3),
+              [stk] "r" (saved_resume_stack),
+              [ent] "r" (saved_resume_entry)
+            : "memory"
         )
     }
-
-    // Jump to resume entry
-    let resume_fn = hib_ctx.header.resume_entry as fn() -> void
-    resume_fn()
 
     // Should not reach here
     return true
