@@ -29,7 +29,21 @@ pub const DmaMapping = struct {
     }
 
     pub fn contains(self: *const DmaMapping, addr: usize) bool {
-        return addr >= self.device_addr and addr < self.device_addr + self.size;
+        const end = Basics.math.add(usize, self.device_addr, self.size) catch return false;
+        return addr >= self.device_addr and addr < end;
+    }
+
+    pub fn containsRange(self: *const DmaMapping, addr: usize, size: usize) bool {
+        if (size == 0) return false;
+        const map_end = Basics.math.add(usize, self.device_addr, self.size) catch return false;
+        const req_end = Basics.math.add(usize, addr, size) catch return false;
+        return addr >= self.device_addr and req_end <= map_end;
+    }
+
+    pub fn overlaps(self: *const DmaMapping, other: *const DmaMapping) bool {
+        const self_end = Basics.math.add(usize, self.device_addr, self.size) catch return true;
+        const other_end = Basics.math.add(usize, other.device_addr, other.size) catch return true;
+        return self.device_addr < other_end and other.device_addr < self_end;
     }
 };
 
@@ -56,12 +70,25 @@ pub const IommuDomain = struct {
     }
 
     pub fn map(self: *IommuDomain, mapping: DmaMapping) !void {
+        if (mapping.size == 0) return error.InvalidMappingSize;
+        _ = Basics.math.add(usize, mapping.device_addr, mapping.size) catch return error.AddressOverflow;
+        _ = Basics.math.add(usize, mapping.phys_addr, mapping.size) catch return error.AddressOverflow;
+
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
         const count = self.mapping_count.load(.Acquire);
         if (count >= 256) {
             return error.TooManyMappings;
+        }
+
+        // Reject overlapping IOVA mappings
+        for (self.mappings[0..count]) |maybe_existing| {
+            if (maybe_existing) |existing| {
+                if (existing.overlaps(&mapping)) {
+                    return error.OverlappingMapping;
+                }
+            }
         }
 
         self.mappings[count] = mapping;
@@ -99,13 +126,17 @@ pub const IommuDomain = struct {
         }
     }
 
-    pub fn checkAccess(self: *IommuDomain, device_addr: usize, is_write: bool) !void {
+    pub fn checkAccess(self: *IommuDomain, device_addr: usize, size: usize, is_write: bool) !void {
+        if (size == 0) return error.InvalidAccessSize;
+        _ = Basics.math.add(usize, device_addr, size) catch return error.AddressOverflow;
+
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        for (self.mappings) |maybe_mapping| {
+        const count = self.mapping_count.load(.Acquire);
+        for (self.mappings[0..count]) |maybe_mapping| {
             if (maybe_mapping) |mapping| {
-                if (mapping.contains(device_addr)) {
+                if (mapping.containsRange(device_addr, size)) {
                     if (is_write and !mapping.writable) {
                         audit.logSecurityViolation("IOMMU: Write to read-only mapping");
                         return error.WriteNotAllowed;
@@ -183,17 +214,18 @@ pub const Iommu = struct {
 };
 
 var global_iommu: Iommu = undefined;
-var iommu_initialized = false;
+var iommu_init_once = sync.Once.init();
+
+fn initGlobalIommu() void {
+    global_iommu = Iommu.init();
+}
 
 pub fn init() void {
-    if (!iommu_initialized) {
-        global_iommu = Iommu.init();
-        iommu_initialized = true;
-    }
+    iommu_init_once.call(initGlobalIommu, .{});
 }
 
 pub fn getIommu() *Iommu {
-    if (!iommu_initialized) init();
+    init();
     return &global_iommu;
 }
 
@@ -203,16 +235,20 @@ test "iommu domain mapping" {
     const mapping = DmaMapping.init(0x1000, 0x2000, 4096, true, false);
     try domain.map(mapping);
 
-    try domain.checkAccess(0x2000, false); // Read allowed
+    try domain.checkAccess(0x2000, 4096, false); // Read allowed
 
-    const result = domain.checkAccess(0x2000, true); // Write not allowed
+    const result = domain.checkAccess(0x2000, 4096, true); // Write not allowed
     try Basics.testing.expect(result == error.WriteNotAllowed);
+
+    // Out-of-bounds DMA access past mapping end must fail
+    const oob = domain.checkAccess(0x2800, 4096, false);
+    try Basics.testing.expect(oob == error.UnmappedAccess);
 }
 
 test "iommu unmapped access" {
     var domain = IommuDomain.init(0);
 
-    const result = domain.checkAccess(0x9999, false);
+    const result = domain.checkAccess(0x9999, 64, false);
     try Basics.testing.expect(result == error.UnmappedAccess);
 }
 

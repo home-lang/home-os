@@ -90,7 +90,7 @@ pub const AuditEvent = struct {
             .timestamp = timer.getTicks(), // Milliseconds since boot
             .pid = if (current) |p| p.pid else 0,
             .uid = if (current) |p| p.uid else 0,
-            .data = undefined,
+            .data = @splat(0),
             .data_len = 0,
         };
     }
@@ -134,6 +134,8 @@ pub fn init() void {
 
 /// Log an audit event
 pub fn logEvent(event: AuditEvent) void {
+    if (!shouldLog(event.event_type, event.severity)) return;
+
     audit_log_lock.acquire();
     defer audit_log_lock.release();
 
@@ -148,13 +150,9 @@ pub fn logEvent(event: AuditEvent) void {
         audit_log_tail = (audit_log_tail + 1) % AUDIT_LOG_SIZE;
     }
 
-    // Write to serial console for persistence (in production, would write to disk)
+    // Write to serial console for persistence
     const serial = @import("serial.zig");
-    serial.writeString("[AUDIT] ");
-    serial.writeString(@tagName(event.event_type));
-    serial.writeString(" pid=");
-    serial.writeU64(event.pid);
-    serial.writeString("\n");
+    serial.print("[AUDIT] {s} pid={d}\n", .{ @tagName(event.event_type), event.pid });
 }
 
 /// Get audit log events (for reading)
@@ -306,29 +304,36 @@ pub const AuditConfig = struct {
 };
 
 var audit_config = AuditConfig{};
+var audit_config_lock = sync.Spinlock.init();
 
 pub fn setConfig(config: AuditConfig) void {
+    audit_config_lock.acquire();
+    defer audit_config_lock.release();
     audit_config = config;
 }
 
 pub fn getConfig() AuditConfig {
+    audit_config_lock.acquire();
+    defer audit_config_lock.release();
     return audit_config;
 }
 
 /// Check if event should be logged based on configuration
 pub fn shouldLog(event_type: AuditEventType, severity: AuditSeverity) bool {
+    const cfg = getConfig();
+
     // Check minimum severity
-    if (@intFromEnum(severity) < @intFromEnum(audit_config.min_severity)) {
+    if (@intFromEnum(severity) < @intFromEnum(cfg.min_severity)) {
         return false;
     }
 
     // Check specific event types
     return switch (event_type) {
-        .AUDIT_FILE_OPEN, .AUDIT_FILE_CREATE, .AUDIT_FILE_DELETE => audit_config.log_file_access,
-        .AUDIT_PROCESS_CREATE, .AUDIT_PROCESS_EXIT => audit_config.log_process_create,
-        .AUDIT_AUTH_SUCCESS, .AUDIT_AUTH_FAILURE => audit_config.log_auth,
-        .AUDIT_SETUID, .AUDIT_SETGID, .AUDIT_SETEUID, .AUDIT_SETEGID => audit_config.log_privilege_changes,
-        .AUDIT_ACCESS_DENIED, .AUDIT_FILE_PERMISSION_DENIED => audit_config.log_access_denied,
+        .AUDIT_FILE_OPEN, .AUDIT_FILE_CREATE, .AUDIT_FILE_DELETE => cfg.log_file_access,
+        .AUDIT_PROCESS_CREATE, .AUDIT_PROCESS_EXIT => cfg.log_process_create,
+        .AUDIT_AUTH_SUCCESS, .AUDIT_AUTH_FAILURE => cfg.log_auth,
+        .AUDIT_SETUID, .AUDIT_SETGID, .AUDIT_SETEUID, .AUDIT_SETEGID => cfg.log_privilege_changes,
+        .AUDIT_ACCESS_DENIED, .AUDIT_FILE_PERMISSION_DENIED => cfg.log_access_denied,
         else => true, // Log everything else by default
     };
 }

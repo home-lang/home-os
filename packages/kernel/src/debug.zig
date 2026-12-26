@@ -60,13 +60,17 @@ pub fn captureStackTrace(frames: []StackFrame) usize {
     );
 
     while (count < frames.len) {
-        // Validate frame pointer
-        if (rbp == 0 or rbp < 0x1000 or !isKernelAddress(rbp)) {
+        // Validate frame pointer alignment, overflow, and kernel range before dereferencing [rbp..rbp+16)
+        if (rbp == 0 or rbp < 0x1000 or (rbp & 0x7) != 0 or !isKernelAddress(rbp)) {
+            break;
+        }
+        const frame_end = Basics.math.add(u64, rbp, 16) catch break;
+        if (!isKernelAddress(frame_end - 1)) {
             break;
         }
 
         // Read return address
-        rip = @as(*u64, @ptrFromInt(rbp + 8)).*;
+        rip = @as(*const u64, @ptrFromInt(rbp + 8)).*;
         if (rip == 0 or !isKernelAddress(rip)) {
             break;
         }
@@ -76,7 +80,7 @@ pub fn captureStackTrace(frames: []StackFrame) usize {
 
         frames[count] = .{
             .rip = rip,
-            .rsp = rbp + 16,
+            .rsp = frame_end,
             .rbp = rbp,
             .function_name = symbol.name,
             .file_name = symbol.file,
@@ -86,7 +90,7 @@ pub fn captureStackTrace(frames: []StackFrame) usize {
         count += 1;
 
         // Move to previous frame
-        const next_rbp = @as(*u64, @ptrFromInt(rbp)).*;
+        const next_rbp = @as(*const u64, @ptrFromInt(rbp)).*;
         if (next_rbp <= rbp) {
             break;
         }
@@ -145,6 +149,14 @@ pub const SymbolTable = struct {
     }
 
     pub fn deinit(self: *SymbolTable) void {
+        for (self.symbols.items) |symbol| {
+            if (symbol.name) |name| {
+                self.allocator.free(name);
+            }
+            if (symbol.file) |file| {
+                self.allocator.free(file);
+            }
+        }
         self.symbols.deinit();
     }
 
@@ -153,7 +165,9 @@ pub const SymbolTable = struct {
         defer self.lock.releaseWrite();
 
         var symbol = Symbol.init(address);
-        symbol.name = try self.allocator.dupe(u8, name);
+        const duped_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(duped_name);
+        symbol.name = duped_name;
 
         try self.symbols.append(symbol);
     }
@@ -255,6 +269,9 @@ pub const BreakpointManager = struct {
             }
         }
 
+        // Reserve list capacity BEFORE patching memory so OOM never leaves an orphaned INT3
+        try self.breakpoints.ensureUnusedCapacity(1);
+
         var bp = Breakpoint.init(address);
 
         // Save original byte
@@ -265,7 +282,7 @@ pub const BreakpointManager = struct {
         ptr.* = 0xCC;
         bp.enabled = true;
 
-        try self.breakpoints.append(bp);
+        self.breakpoints.appendAssumeCapacity(bp);
     }
 
     pub fn removeBreakpoint(self: *BreakpointManager, address: u64) !void {
@@ -407,38 +424,55 @@ pub const GdbStub = struct {
         }
 
         // Send packet: $<data>#<checksum>
-        self.port.write("$");
-        self.port.write(data);
+        self.port.writeString("$");
+        self.port.writeString(data);
         var buf: [3]u8 = undefined;
         _ = Basics.fmt.bufPrint(&buf, "#{x:0>2}", .{checksum}) catch unreachable;
-        self.port.write(&buf);
+        self.port.writeString(&buf);
     }
 
     fn receivePacket(self: *GdbStub, buffer: []u8) !usize {
-        var index: usize = 0;
-
-        // Wait for start character
         while (true) {
-            const byte = try self.port.read();
-            if (byte == '$') break;
+            var index: usize = 0;
+            var computed_checksum: u8 = 0;
+
+            // Wait for start character
+            while (true) {
+                const byte = self.port.readByte();
+                if (byte == '$') break;
+            }
+
+            // Read until '#'
+            var overflowed = false;
+            while (true) {
+                const byte = self.port.readByte();
+                if (byte == '#') break;
+                computed_checksum +%= byte;
+                if (index < buffer.len) {
+                    buffer[index] = byte;
+                    index += 1;
+                } else {
+                    overflowed = true;
+                }
+            }
+
+            // Read and verify 2-hex-digit checksum
+            const hi = hexDigit(self.port.readByte());
+            const lo = hexDigit(self.port.readByte());
+            if (overflowed or hi == null or lo == null) {
+                self.port.writeString("-");
+                continue;
+            }
+            const received_checksum: u8 = (hi.? << 4) | lo.?;
+            if (received_checksum != computed_checksum) {
+                self.port.writeString("-");
+                continue;
+            }
+
+            // Valid packet: send acknowledgment
+            self.port.writeString("+");
+            return index;
         }
-
-        // Read until '#'
-        while (index < buffer.len) {
-            const byte = try self.port.read();
-            if (byte == '#') break;
-            buffer[index] = byte;
-            index += 1;
-        }
-
-        // Read checksum (2 hex digits)
-        _ = try self.port.read();
-        _ = try self.port.read();
-
-        // Send acknowledgment
-        self.port.write("+");
-
-        return index;
     }
 
     pub fn handleException(self: *GdbStub, exception: u64, context: *anyopaque) void {
@@ -473,44 +507,56 @@ pub const GdbStub = struct {
     }
 
     fn sendRegisters(self: *GdbStub) void {
-        // Send all x86_64 general purpose registers in GDB order:
-        // RAX, RBX, RCX, RDX, RSI, RDI, RBP, RSP, R8-R15, RIP, RFLAGS, CS, SS, DS, ES, FS, GS
+        // Send all x86_64 general purpose registers in GDB order (little-endian byte order per RSP)
         var buf: [512]u8 = undefined;
         var offset: usize = 0;
 
-        // Get current thread context if available
         const context = if (@import("process.zig").getCurrentProcess()) |proc|
             if (proc.main_thread) |thread| &thread.context else null
         else
             null;
 
         if (context) |ctx| {
-            // Format each 64-bit register as 16 hex chars (little-endian)
             const regs = [_]u64{
                 ctx.rax, ctx.rbx, ctx.rcx, ctx.rdx, ctx.rsi, ctx.rdi, ctx.rbp, ctx.rsp,
                 ctx.r8,  ctx.r9,  ctx.r10, ctx.r11, ctx.r12, ctx.r13, ctx.r14, ctx.r15,
-                ctx.rip, ctx.rflags, ctx.cs, ctx.ss, 0, 0, 0, 0, // DS, ES, FS, GS
+                ctx.rip, ctx.rflags, ctx.cs, ctx.ss, 0, 0, 0, 0,
             };
             for (regs) |reg| {
-                _ = Basics.fmt.bufPrint(buf[offset..], "{x:0>16}", .{reg}) catch break;
-                offset += 16;
+                // Encode 64-bit register in little-endian byte order
+                const bytes: [8]u8 = @bitCast(reg);
+                for (bytes) |b| {
+                    _ = Basics.fmt.bufPrint(buf[offset..], "{x:0>2}", .{b}) catch break;
+                    offset += 2;
+                }
             }
         }
 
         self.sendPacket(buf[0..offset]);
     }
 
+    fn parseRegLe(hex: []const u8) ?u64 {
+        if (hex.len < 16) return null;
+        var bytes: [8]u8 = undefined;
+        for (0..8) |i| {
+            const hi = hexDigit(hex[i * 2]) orelse return null;
+            const lo = hexDigit(hex[i * 2 + 1]) orelse return null;
+            bytes[i] = (hi << 4) | lo;
+        }
+        return @bitCast(bytes);
+    }
+
     fn setRegisters(self: *GdbStub, data: []const u8) void {
-        // Parse hex register values and set them
         if (@import("process.zig").getCurrentProcess()) |proc| {
             if (proc.main_thread) |thread| {
                 var ctx = &thread.context;
                 var offset: usize = 0;
 
-                // Parse each 64-bit register (16 hex chars)
                 inline for (&[_]*u64{ &ctx.rax, &ctx.rbx, &ctx.rcx, &ctx.rdx, &ctx.rsi, &ctx.rdi, &ctx.rbp, &ctx.rsp }) |reg_ptr| {
                     if (offset + 16 <= data.len) {
-                        reg_ptr.* = Basics.fmt.parseInt(u64, data[offset..][0..16], 16) catch 0;
+                        if (parseRegLe(data[offset..][0..16])) |val| {
+                            reg_ptr.* = val;
+                        }
                         offset += 16;
                     }
                 }
@@ -519,38 +565,67 @@ pub const GdbStub = struct {
         self.sendPacket("OK");
     }
 
+    fn isSafeDebugAddressRange(addr: u64, length: usize) bool {
+        if (length == 0) return true;
+        if (addr < 0x1000 or !isKernelAddress(addr)) return false;
+        const end = Basics.math.add(u64, addr, @as(u64, @intCast(length))) catch return false;
+        return isKernelAddress(end - 1);
+    }
+
     fn readMemory(self: *GdbStub, data: []const u8) void {
-        // Parse "addr,length" format
+        // Parse "addr,length" format with overflow checks
         var addr: u64 = 0;
         var length: usize = 0;
-        var parsing_addr = true;
+        var seen_comma = false;
+        var seen_addr = false;
+        var seen_len = false;
 
         for (data) |c| {
             if (c == ',') {
-                parsing_addr = false;
+                if (seen_comma) {
+                    self.sendPacket("E22");
+                    return;
+                }
+                seen_comma = true;
                 continue;
             }
-            const digit = if (c >= '0' and c <= '9')
-                c - '0'
-            else if (c >= 'a' and c <= 'f')
-                c - 'a' + 10
-            else if (c >= 'A' and c <= 'F')
-                c - 'A' + 10
-            else
-                break;
+            const digit = hexDigit(c) orelse {
+                self.sendPacket("E22");
+                return;
+            };
 
-            if (parsing_addr) {
-                addr = addr * 16 + digit;
+            if (!seen_comma) {
+                addr = (Basics.math.mul(u64, addr, 16) catch {
+                    self.sendPacket("E22");
+                    return;
+                }) + digit;
+                seen_addr = true;
             } else {
-                length = length * 16 + digit;
+                length = (Basics.math.mul(usize, length, 16) catch {
+                    self.sendPacket("E22");
+                    return;
+                }) + digit;
+                seen_len = true;
             }
         }
 
-        // Read memory and send as hex
+        if (!seen_comma or !seen_addr or !seen_len) {
+            self.sendPacket("E22");
+            return;
+        }
+        if (length == 0) {
+            self.sendPacket("");
+            return;
+        }
+
         var buf: [512]u8 = undefined;
         const max_len = @min(length, buf.len / 2);
-        var offset: usize = 0;
+        if (!isSafeDebugAddressRange(addr, max_len)) {
+            self.sendPacket("E14");
+            return;
+        }
 
+        var offset: usize = 0;
         const mem_ptr: [*]const u8 = @ptrFromInt(addr);
         for (0..max_len) |i| {
             _ = Basics.fmt.bufPrint(buf[offset..], "{x:0>2}", .{mem_ptr[i]}) catch break;
@@ -561,11 +636,13 @@ pub const GdbStub = struct {
     }
 
     fn writeMemory(self: *GdbStub, data: []const u8) void {
-        // Parse "addr,length:data" format
+        // Parse "addr,length:data" format with overflow checks
         var addr: u64 = 0;
         var length: usize = 0;
         var data_start: usize = 0;
         var state: enum { addr, len, data_bytes } = .addr;
+        var seen_addr = false;
+        var seen_len = false;
 
         for (data, 0..) |c, i| {
             switch (state) {
@@ -574,8 +651,15 @@ pub const GdbStub = struct {
                         state = .len;
                         continue;
                     }
-                    const digit = hexDigit(c) orelse break;
-                    addr = addr * 16 + digit;
+                    const digit = hexDigit(c) orelse {
+                        self.sendPacket("E22");
+                        return;
+                    };
+                    addr = (Basics.math.mul(u64, addr, 16) catch {
+                        self.sendPacket("E22");
+                        return;
+                    }) + digit;
+                    seen_addr = true;
                 },
                 .len => {
                     if (c == ':') {
@@ -583,21 +667,51 @@ pub const GdbStub = struct {
                         data_start = i + 1;
                         break;
                     }
-                    const digit = hexDigit(c) orelse break;
-                    length = length * 16 + digit;
+                    const digit = hexDigit(c) orelse {
+                        self.sendPacket("E22");
+                        return;
+                    };
+                    length = (Basics.math.mul(usize, length, 16) catch {
+                        self.sendPacket("E22");
+                        return;
+                    }) + digit;
+                    seen_len = true;
                 },
                 .data_bytes => break,
             }
         }
 
-        // Write hex data to memory
-        const mem_ptr: [*]u8 = @ptrFromInt(addr);
+        if (state != .data_bytes or !seen_addr or !seen_len) {
+            self.sendPacket("E22");
+            return;
+        }
+        if (length == 0) {
+            self.sendPacket("OK");
+            return;
+        }
+        if (!isSafeDebugAddressRange(addr, length)) {
+            self.sendPacket("E14");
+            return;
+        }
+
         const hex_data = data[data_start..];
+        if (hex_data.len < length * 2) {
+            self.sendPacket("E22");
+            return;
+        }
+
+        const mem_ptr: [*]u8 = @ptrFromInt(addr);
         var i: usize = 0;
-        while (i < length and i * 2 + 1 < hex_data.len) : (i += 1) {
-            const high = hexDigit(hex_data[i * 2]) orelse break;
-            const low = hexDigit(hex_data[i * 2 + 1]) orelse break;
-            mem_ptr[i] = @intCast(high * 16 + low);
+        while (i < length) : (i += 1) {
+            const high = hexDigit(hex_data[i * 2]) orelse {
+                self.sendPacket("E22");
+                return;
+            };
+            const low = hexDigit(hex_data[i * 2 + 1]) orelse {
+                self.sendPacket("E22");
+                return;
+            };
+            mem_ptr[i] = @intCast((high << 4) | low);
         }
 
         self.sendPacket("OK");

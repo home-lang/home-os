@@ -65,9 +65,10 @@ pub const DEFAULT_LIMITS = struct {
 // Per-UID Process Tracking (for RLIMIT_NPROC)
 // ============================================================================
 
-const MAX_UIDS = 1024;
+const MAX_FAST_UIDS = 1024;
 
-var uid_process_counts: [MAX_UIDS]atomic.AtomicU32 = undefined;
+var uid_process_counts: [MAX_FAST_UIDS]atomic.AtomicU32 = @splat(atomic.AtomicU32.init(0));
+var high_uid_counts: ?Basics.AutoHashMap(u32, u32) = null;
 var uid_tracking_initialized = false;
 var uid_tracking_lock = sync.Spinlock.init();
 
@@ -81,26 +82,72 @@ pub fn initUidTracking() void {
     for (&uid_process_counts) |*count| {
         count.* = atomic.AtomicU32.init(0);
     }
+    if (high_uid_counts == null) {
+        high_uid_counts = Basics.AutoHashMap(u32, u32).init(Basics.heap.page_allocator);
+    }
 
     uid_tracking_initialized = true;
 }
 
-/// Increment process count for UID
+/// Increment process count for UID (supports all 32-bit UIDs)
 pub fn incrementUidProcessCount(uid: u32) void {
-    if (uid >= MAX_UIDS) return; // UID too high, skip tracking
-    _ = uid_process_counts[uid].fetchAdd(1, .Monotonic);
+    if (uid < MAX_FAST_UIDS) {
+        _ = uid_process_counts[uid].fetchAdd(1, .Relaxed);
+        return;
+    }
+
+    uid_tracking_lock.acquire();
+    defer uid_tracking_lock.release();
+
+    if (high_uid_counts == null) {
+        high_uid_counts = Basics.AutoHashMap(u32, u32).init(Basics.heap.page_allocator);
+    }
+    const map = &high_uid_counts.?;
+    const current = map.get(uid) orelse 0;
+    map.put(uid, current +| 1) catch {};
 }
 
-/// Decrement process count for UID
+/// Decrement process count for UID (saturating, never underflows)
 pub fn decrementUidProcessCount(uid: u32) void {
-    if (uid >= MAX_UIDS) return;
-    _ = uid_process_counts[uid].fetchSub(1, .Monotonic);
+    if (uid < MAX_FAST_UIDS) {
+        var cur = uid_process_counts[uid].load(.Relaxed);
+        while (cur > 0) {
+            if (uid_process_counts[uid].compareExchange(cur, cur - 1, .Relaxed, .Relaxed)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
+        return;
+    }
+
+    uid_tracking_lock.acquire();
+    defer uid_tracking_lock.release();
+
+    if (high_uid_counts) |*map| {
+        if (map.get(uid)) |cur| {
+            if (cur <= 1) {
+                _ = map.remove(uid);
+            } else {
+                map.put(uid, cur - 1) catch {};
+            }
+        }
+    }
 }
 
 /// Get current process count for UID
 pub fn getUidProcessCount(uid: u32) u32 {
-    if (uid >= MAX_UIDS) return 0;
-    return uid_process_counts[uid].load(.Monotonic);
+    if (uid < MAX_FAST_UIDS) {
+        return uid_process_counts[uid].load(.Relaxed);
+    }
+
+    uid_tracking_lock.acquire();
+    defer uid_tracking_lock.release();
+
+    if (high_uid_counts) |*map| {
+        return map.get(uid) orelse 0;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -212,23 +259,23 @@ pub const RateLimiter = struct {
         // Get current timestamp in milliseconds from timer
         const now: u64 = timer.getTicks();
 
-        const window_start = self.window_start.load(.Monotonic);
+        const window_start = self.window_start.load(.Relaxed);
         const elapsed = now -% window_start;
 
         // Reset window if expired
         if (elapsed >= self.window_ms) {
-            self.count.store(0, .Monotonic);
-            self.window_start.store(now, .Monotonic);
+            self.count.store(0, .Relaxed);
+            self.window_start.store(now, .Relaxed);
         }
 
         // Check if we're over the limit
-        const current = self.count.load(.Monotonic);
+        const current = self.count.load(.Relaxed);
         if (current >= self.max_ops) {
             return error.RateLimitExceeded;
         }
 
         // Increment counter
-        _ = self.count.fetchAdd(1, .Monotonic);
+        _ = self.count.fetchAdd(1, .Relaxed);
     }
 };
 
@@ -295,24 +342,36 @@ pub const MemoryStats = struct {
 
     /// Add pages to RSS
     pub fn addRss(self: *MemoryStats, pages: u64) void {
-        const new_rss = self.rss_pages.fetchAdd(pages, .Monotonic) + pages;
+        const prev = self.rss_pages.fetchAdd(pages, .Relaxed);
+        const new_rss = prev +| pages;
 
         // Update peak if needed
-        var peak = self.rss_peak.load(.Monotonic);
+        var peak = self.rss_peak.load(.Relaxed);
         while (new_rss > peak) {
-            _ = self.rss_peak.compareAndSwap(peak, new_rss, .Monotonic, .Monotonic) orelse break;
-            peak = self.rss_peak.load(.Monotonic);
+            if (self.rss_peak.compareExchange(peak, new_rss, .Relaxed, .Relaxed)) |actual| {
+                peak = actual;
+            } else {
+                break;
+            }
         }
     }
 
-    /// Remove pages from RSS
+    /// Remove pages from RSS (saturating, never underflows)
     pub fn removeRss(self: *MemoryStats, pages: u64) void {
-        _ = self.rss_pages.fetchSub(pages, .Monotonic);
+        var cur = self.rss_pages.load(.Relaxed);
+        while (cur > 0) {
+            const next = cur -| pages;
+            if (self.rss_pages.compareExchange(cur, next, .Relaxed, .Relaxed)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
     }
 
     /// Get current RSS in bytes
     pub fn getRssBytes(self: *const MemoryStats) u64 {
-        return self.rss_pages.load(.Monotonic) * 4096; // Assuming 4KB pages
+        return self.rss_pages.load(.Relaxed) *| 4096; // Assuming 4KB pages
     }
 
     /// Check if RSS exceeds limit
@@ -344,33 +403,43 @@ pub const GlobalMemoryStats = struct {
         };
     }
 
-    /// Allocate memory
+    /// Allocate memory atomically via CAS (no TOCTOU underflow)
     pub fn allocate(self: *GlobalMemoryStats, bytes: u64) !void {
-        const current = self.available_mem.load(.Monotonic);
-
-        if (current < bytes) {
-            return error.OutOfMemory;
-        }
-
-        _ = self.available_mem.fetchSub(bytes, .Monotonic);
-
-        // Check if we're below OOM threshold
-        const new_available = self.available_mem.load(.Monotonic);
-        if (new_available < self.oom_threshold) {
-            // Trigger OOM killer
-            return error.OomThreshold;
+        var current = self.available_mem.load(.Acquire);
+        while (true) {
+            if (current < bytes) {
+                return error.OutOfMemory;
+            }
+            const next = current - bytes;
+            if (self.available_mem.compareExchange(current, next, .AcqRel, .Acquire)) |actual| {
+                current = actual;
+            } else {
+                if (next < self.oom_threshold) {
+                    return error.OomThreshold;
+                }
+                return;
+            }
         }
     }
 
-    /// Free memory
+    /// Free memory (clamped to total_mem)
     pub fn free(self: *GlobalMemoryStats, bytes: u64) void {
-        _ = self.available_mem.fetchAdd(bytes, .Monotonic);
+        var current = self.available_mem.load(.Acquire);
+        while (true) {
+            const next = @min(current +| bytes, self.total_mem);
+            if (self.available_mem.compareExchange(current, next, .AcqRel, .Acquire)) |actual| {
+                current = actual;
+            } else {
+                return;
+            }
+        }
     }
 
     /// Get available memory percentage
     pub fn getAvailablePercent(self: *const GlobalMemoryStats) u64 {
-        const available = self.available_mem.load(.Monotonic);
-        return (available * 100) / self.total_mem;
+        if (self.total_mem == 0) return 0;
+        const available: u128 = self.available_mem.load(.Relaxed);
+        return @intCast((available * 100) / @as(u128, self.total_mem));
     }
 };
 
@@ -457,25 +526,19 @@ pub fn invokeOomKiller() !void {
     audit.logSecurityViolation(msg);
 
     // Send SIGKILL to victim process
-    // SIGKILL cannot be caught or ignored, so the process will be terminated
+    // SIGKILL cannot be caught or ignored; RSS is freed during process teardown
+    // (avoid double-accounting by NOT calling stats.free here).
     const siginfo = signal.SigInfo.init(.SIGKILL);
     signal.sendSignal(victim, .SIGKILL, siginfo) catch {
         // If signal delivery fails, forcibly mark as zombie
         victim.state = .ZOMBIE;
     };
-
-    // The actual memory will be freed when the process is reaped
-    // For immediate relief, we can mark it as zombie and free memory here
-    const freed_bytes = victim.memory_stats.getRssBytes();
-    if (getGlobalMemoryStats()) |stats| {
-        stats.free(freed_bytes);
-    }
 }
 
 /// Check memory limits before allocation
 pub fn checkMemoryAllocation(proc: *process.Process, bytes: u64) !void {
-    // Check per-process RSS limit
-    const new_rss = proc.memory_stats.getRssBytes() + bytes;
+    // Check per-process RSS limit with overflow-safe addition
+    const new_rss = Basics.math.add(u64, proc.memory_stats.getRssBytes(), bytes) catch return error.ProcessMemoryLimitExceeded;
     if (new_rss >= DEFAULT_LIMITS.RSS.soft) {
         return error.ProcessMemoryLimitExceeded;
     }
@@ -494,13 +557,13 @@ pub fn checkMemoryAllocation(proc: *process.Process, bytes: u64) !void {
 
 /// Account for memory allocation
 pub fn accountMemoryAllocation(proc: *process.Process, bytes: u64) void {
-    const pages = (bytes + 4095) / 4096; // Round up to pages
+    const pages = (bytes +| 4095) / 4096; // Round up to pages without overflow
     proc.memory_stats.addRss(pages);
 }
 
 /// Account for memory deallocation
 pub fn accountMemoryDeallocation(proc: *process.Process, bytes: u64) void {
-    const pages = (bytes + 4095) / 4096;
+    const pages = (bytes +| 4095) / 4096;
     proc.memory_stats.removeRss(pages);
 
     // Free global memory
@@ -551,9 +614,9 @@ test "rate limiter" {
 
 test "memory stats initialization" {
     const stats = MemoryStats.init();
-    try Basics.testing.expect(stats.rss_pages.load(.Monotonic) == 0);
-    try Basics.testing.expect(stats.vm_size.load(.Monotonic) == 0);
-    try Basics.testing.expect(stats.rss_peak.load(.Monotonic) == 0);
+    try Basics.testing.expect(stats.rss_pages.load(.Relaxed) == 0);
+    try Basics.testing.expect(stats.vm_size.load(.Relaxed) == 0);
+    try Basics.testing.expect(stats.rss_peak.load(.Relaxed) == 0);
 }
 
 test "memory stats add and remove RSS" {
@@ -561,26 +624,26 @@ test "memory stats add and remove RSS" {
 
     // Add 10 pages (40KB)
     stats.addRss(10);
-    try Basics.testing.expect(stats.rss_pages.load(.Monotonic) == 10);
+    try Basics.testing.expect(stats.rss_pages.load(.Relaxed) == 10);
     try Basics.testing.expect(stats.getRssBytes() == 10 * 4096);
 
     // Remove 5 pages
     stats.removeRss(5);
-    try Basics.testing.expect(stats.rss_pages.load(.Monotonic) == 5);
+    try Basics.testing.expect(stats.rss_pages.load(.Relaxed) == 5);
 }
 
 test "memory stats peak tracking" {
     var stats = MemoryStats.init();
 
     stats.addRss(10);
-    try Basics.testing.expect(stats.rss_peak.load(.Monotonic) == 10);
+    try Basics.testing.expect(stats.rss_peak.load(.Relaxed) == 10);
 
     stats.addRss(5);
-    try Basics.testing.expect(stats.rss_peak.load(.Monotonic) == 15);
+    try Basics.testing.expect(stats.rss_peak.load(.Relaxed) == 15);
 
     stats.removeRss(10);
     // Peak should still be 15
-    try Basics.testing.expect(stats.rss_peak.load(.Monotonic) == 15);
+    try Basics.testing.expect(stats.rss_peak.load(.Relaxed) == 15);
 }
 
 test "global memory stats initialization" {
@@ -588,7 +651,7 @@ test "global memory stats initialization" {
     const stats = GlobalMemoryStats.init(total);
 
     try Basics.testing.expect(stats.total_mem == total);
-    try Basics.testing.expect(stats.available_mem.load(.Monotonic) == total);
+    try Basics.testing.expect(stats.available_mem.load(.Relaxed) == total);
     try Basics.testing.expect(stats.oom_threshold == total / 20); // 5%
 }
 
@@ -597,12 +660,12 @@ test "global memory allocation and free" {
 
     // Allocate 100MB
     try stats.allocate(100 * 1024 * 1024);
-    const available_after = stats.available_mem.load(.Monotonic);
+    const available_after = stats.available_mem.load(.Relaxed);
     try Basics.testing.expect(available_after < 1024 * 1024 * 1024);
 
     // Free 50MB
     stats.free(50 * 1024 * 1024);
-    const available_after_free = stats.available_mem.load(.Monotonic);
+    const available_after_free = stats.available_mem.load(.Relaxed);
     try Basics.testing.expect(available_after_free > available_after);
 }
 

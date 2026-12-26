@@ -3,9 +3,15 @@
 
 const Basics = @import("basics");
 const sync = @import("sync.zig");
+const atomic = @import("atomic.zig");
 const timer = @import("timer.zig");
 const process = @import("process.zig");
 const thread = @import("thread.zig");
+const debug = @import("debug.zig");
+
+fn nowNs() u64 {
+    return timer.getTicks() *| 1_000_000;
+}
 
 // ============================================================================
 // Profiling Configuration
@@ -40,7 +46,7 @@ pub const CpuSample = struct {
             .cpu_id = cpu,
             .process_id = 0,
             .thread_id = 0,
-            .timestamp = timer.getTimeNs(),
+            .timestamp = nowNs(),
         };
     }
 };
@@ -91,6 +97,13 @@ pub const CpuProfile = struct {
     }
 
     pub fn getHotFunctions(self: *CpuProfile, allocator: Basics.Allocator, top_n: usize) ![]HotFunction {
+        self.lock.acquireRead();
+        defer self.lock.releaseRead();
+
+        if (self.sample_count == 0 or self.samples.items.len == 0 or top_n == 0) {
+            return allocator.alloc(HotFunction, 0);
+        }
+
         var function_counts = Basics.AutoHashMap(u64, u64).init(allocator);
         defer function_counts.deinit();
 
@@ -102,12 +115,15 @@ pub const CpuProfile = struct {
 
         // Convert to array and sort
         var hot_functions = Basics.ArrayList(HotFunction).init(allocator);
+        defer hot_functions.deinit();
+
+        const total_samples: f64 = @floatFromInt(self.sample_count);
         var it = function_counts.iterator();
         while (it.next()) |entry| {
             try hot_functions.append(.{
                 .address = entry.key_ptr.*,
                 .sample_count = entry.value_ptr.*,
-                .percentage = @as(f64, @floatFromInt(entry.value_ptr.*)) / @as(f64, @floatFromInt(self.sample_count)) * 100.0,
+                .percentage = (@as(f64, @floatFromInt(entry.value_ptr.*)) / total_samples) * 100.0,
             });
         }
 
@@ -148,7 +164,7 @@ pub const MemoryAllocation = struct {
         return .{
             .address = addr,
             .size = size,
-            .timestamp = timer.getTimeNs(),
+            .timestamp = nowNs(),
             .stack_trace = @as([8]u64, @splat(0)),
             .stack_depth = 0,
         };
@@ -189,10 +205,13 @@ pub const MemoryProfile = struct {
         defer self.lock.releaseWrite();
 
         const alloc = MemoryAllocation.init(address, size);
-        try self.allocations.put(address, alloc);
+        // Handle duplicate keys without inflating current_usage
+        if (try self.allocations.fetchPut(address, alloc)) |prev| {
+            self.current_usage -|= prev.value.size;
+        }
 
-        self.total_allocated += size;
-        self.current_usage += size;
+        self.total_allocated +|= size;
+        self.current_usage +|= size;
         self.allocation_count += 1;
 
         if (self.current_usage > self.peak_usage) {
@@ -343,11 +362,18 @@ pub const LockProfile = struct {
 // Global Profiler
 // ============================================================================
 
+const IRQ_RING_SIZE: usize = 1024;
+
 pub const Profiler = struct {
     config: ProfilerConfig,
     cpu_profile: CpuProfile,
     memory_profile: MemoryProfile,
     lock_profile: LockProfile,
+    /// Pre-allocated lock-free ring buffer for IRQ-context sampling (no locks or heap allocs in IRQ)
+    irq_ring: [IRQ_RING_SIZE]CpuSample,
+    irq_write_idx: atomic.AtomicU32,
+    irq_read_idx: atomic.AtomicU32,
+    irq_dropped: atomic.AtomicU64,
     allocator: Basics.Allocator,
 
     pub fn init(allocator: Basics.Allocator, config: ProfilerConfig) Profiler {
@@ -356,6 +382,10 @@ pub const Profiler = struct {
             .cpu_profile = CpuProfile.init(allocator),
             .memory_profile = MemoryProfile.init(allocator),
             .lock_profile = LockProfile.init(allocator),
+            .irq_ring = @splat(CpuSample.init(0, 0)),
+            .irq_write_idx = atomic.AtomicU32.init(0),
+            .irq_read_idx = atomic.AtomicU32.init(0),
+            .irq_dropped = atomic.AtomicU64.init(0),
             .allocator = allocator,
         };
     }
@@ -371,40 +401,77 @@ pub const Profiler = struct {
         // Setup timer interrupt for sampling using Local APIC timer
         const apic = @import("apic.zig");
         if (apic.getLocalApic()) |local_apic| {
-            // Configure APIC timer for periodic sampling at sampling_interval
-            local_apic.setupPeriodicTimer(self.config.sampling_interval, 0xF0);
+            const hz = if (self.config.sample_frequency_hz > 0) self.config.sample_frequency_hz else 100;
+            const initial_count: u32 = @intCast(@max(@as(u64, 1000), @as(u64, 1_000_000) / hz));
+            local_apic.setupTimer(0xF0, .Div16, initial_count, true);
         }
     }
 
     pub fn stop(self: *Profiler) void {
         self.config.enabled = false;
-        // Disable timer interrupt by stopping the Local APIC timer
         const apic = @import("apic.zig");
         if (apic.getLocalApic()) |local_apic| {
             local_apic.stopTimer();
         }
     }
 
+    /// Lock-free, allocation-free timer IRQ handler (safe inside interrupt context)
     pub fn handleTimerInterrupt(self: *Profiler, ip: u64, cpu: u8) !void {
         if (!self.config.enabled) return;
 
-        var sample = CpuSample.init(ip, cpu);
-
-        if (process.current()) |proc| {
-            sample.process_id = proc.pid;
+        // Reserve a ring slot without blocking or allocating
+        var write_idx = self.irq_write_idx.load(.Acquire);
+        while (true) {
+            const read_idx = self.irq_read_idx.load(.Acquire);
+            if (write_idx -% read_idx >= IRQ_RING_SIZE) {
+                _ = self.irq_dropped.fetchAdd(1, .Relaxed);
+                return;
+            }
+            if (self.irq_write_idx.compareExchange(write_idx, write_idx +% 1, .AcqRel, .Acquire)) |actual| {
+                write_idx = actual;
+            } else {
+                break;
+            }
         }
 
+        var sample = CpuSample.init(ip, cpu);
+
+        if (process.getCurrentProcess()) |proc| {
+            sample.process_id = proc.pid;
+        }
         if (thread.current()) |thr| {
             sample.thread_id = thr.tid;
         }
 
-        // Capture stack trace by walking frame pointers
-        // Stack frames: [rbp] -> [prev rbp, return addr, ...]
-        // Limited to 8 frames for sample storage
-        const stack = @import("stack_trace.zig");
-        sample.stack_depth = stack.captureStackTrace(&sample.stack_trace, 8);
+        var frames: [8]debug.StackFrame = undefined;
+        const captured = debug.captureStackTrace(&frames);
+        const depth = @min(captured, sample.stack_trace.len);
+        for (0..depth) |i| {
+            sample.stack_trace[i] = frames[i].rip;
+        }
+        sample.stack_depth = @intCast(depth);
 
-        try self.cpu_profile.addSample(sample);
+        self.irq_ring[write_idx % IRQ_RING_SIZE] = sample;
+    }
+
+    /// Drain IRQ ring buffer into heap-backed CpuProfile from safe non-IRQ context
+    pub fn drainIrqSamples(self: *Profiler) !void {
+        while (true) {
+            const read_idx = self.irq_read_idx.load(.Acquire);
+            const write_idx = self.irq_write_idx.load(.Acquire);
+            if (read_idx == write_idx) break;
+
+            const sample = self.irq_ring[read_idx % IRQ_RING_SIZE];
+            self.irq_read_idx.store(read_idx +% 1, .Release);
+            try self.cpu_profile.addSample(sample);
+        }
+
+        const dropped = self.irq_dropped.swap(0, .AcqRel);
+        if (dropped > 0) {
+            self.cpu_profile.lock.acquireWrite();
+            defer self.cpu_profile.lock.releaseWrite();
+            self.cpu_profile.lost_samples += dropped;
+        }
     }
 
     pub fn printReport(self: *Profiler) !void {
@@ -501,7 +568,7 @@ test "cpu profiling" {
     var profile = CpuProfile.init(allocator);
     defer profile.deinit();
 
-    var sample = CpuSample.init(0x1000, 0);
+    const sample = CpuSample.init(0x1000, 0);
     try profile.addSample(sample);
 
     try Basics.testing.expectEqual(@as(u64, 1), profile.sample_count);

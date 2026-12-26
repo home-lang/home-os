@@ -79,16 +79,30 @@ pub const InputGenerator = struct {
     fn validInt(self: *InputGenerator, comptime T: type) T {
         // Generate small valid values
         const max_valid: u64 = switch (@typeInfo(T)) {
-            .Int => |int_info| if (int_info.bits <= 8) 255 else 1000,
+            .int => |int_info| if (int_info.bits <= 8) 255 else 1000,
             else => 1000,
         };
         return @truncate(self.nextRandom() % max_valid);
     }
 
     fn invalidInt(self: *InputGenerator, comptime T: type) T {
-        const edge_cases = [_]i64{ 0, -1, -2147483648, 2147483647, -9223372036854775808, 9223372036854775807 };
+        const edge_cases = [_]u64{
+            0,
+            0xFFFF_FFFF_FFFF_FFFF,
+            0x0000_0000_8000_0000,
+            0x0000_0000_7FFF_FFFF,
+            0x8000_0000_0000_0000,
+            0x7FFF_FFFF_FFFF_FFFF,
+        };
         const idx = self.nextRandom() % edge_cases.len;
-        return @bitCast(@as(i64, @truncate(edge_cases[idx])));
+        const val = edge_cases[idx];
+        return switch (@typeInfo(T)) {
+            .int => |info| if (info.signedness == .signed)
+                @truncate(@as(i64, @bitCast(val)))
+            else
+                @truncate(val),
+            else => @truncate(val),
+        };
     }
 
     fn edgeCaseInt(self: *InputGenerator, comptime T: type) T {
@@ -279,7 +293,10 @@ pub const SyscallFuzzer = struct {
     pub fn fuzzRandom(self: *SyscallFuzzer, count: u32) void {
         var i: u32 = 0;
         while (i < count) : (i += 1) {
+            self.lock.acquire();
             const syscall_num = self.generator.nextRandom() % 12; // Limited syscall set
+            self.lock.release();
+
             const syscall: SyscallId = @enumFromInt(@as(u32, @truncate(syscall_num)));
             _ = self.fuzzSyscall(syscall);
         }

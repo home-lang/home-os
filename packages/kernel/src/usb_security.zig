@@ -104,6 +104,15 @@ pub const UsbAuthority = struct {
     }
 
     pub fn authorizeDevice(self: *UsbAuthority, device: *UsbDevice) !void {
+        // BadUSB protection: check HID policy BEFORE authorizing to eliminate TOCTOU window
+        if (device.device_class == @intFromEnum(UsbDeviceClass.HID)) {
+            if (self.block_hid.load(.Acquire) and !device.trusted) {
+                device.deauthorize();
+                audit.logSecurityViolation("BadUSB: HID device blocked");
+                return error.HidBlocked;
+            }
+        }
+
         const current_policy: AuthorizationPolicy = @enumFromInt(self.policy.load(.Acquire));
 
         switch (current_policy) {
@@ -117,18 +126,13 @@ pub const UsbAuthority = struct {
             },
             .DENY_ALL => return error.DeviceDenied,
         }
-
-        // BadUSB protection - block unauthorized HID
-        if (device.device_class == @intFromEnum(UsbDeviceClass.HID)) {
-            if (self.block_hid.load(.Acquire) and !device.trusted) {
-                device.deauthorize();
-                audit.logSecurityViolation("BadUSB: HID device blocked");
-                return error.HidBlocked;
-            }
-        }
     }
 
     pub fn addTrustedDevice(self: *UsbAuthority, device: UsbDevice) !void {
+        if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+            return error.PermissionDenied;
+        }
+
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
@@ -137,7 +141,9 @@ pub const UsbAuthority = struct {
             return error.TooManyDevices;
         }
 
-        self.allowed_devices[count] = device;
+        var trusted_dev = device;
+        trusted_dev.trusted = true;
+        self.allowed_devices[count] = trusted_dev;
         _ = self.device_count.fetchAdd(1, .Release);
     }
 
@@ -148,7 +154,10 @@ pub const UsbAuthority = struct {
         for (self.allowed_devices) |maybe_dev| {
             if (maybe_dev) |known| {
                 if (known.vendor_id == device.vendor_id and
-                    known.product_id == device.product_id)
+                    known.product_id == device.product_id and
+                    known.device_class == device.device_class and
+                    known.serial_len == device.serial_len and
+                    Basics.mem.eql(u8, known.serial[0..known.serial_len], device.serial[0..device.serial_len]))
                 {
                     return true;
                 }
@@ -158,24 +167,31 @@ pub const UsbAuthority = struct {
         return false;
     }
 
-    pub fn enableHidProtection(self: *UsbAuthority) void {
+    pub fn enableHidProtection(self: *UsbAuthority) !void {
+        if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+            return error.PermissionDenied;
+        }
+
         self.block_hid.store(true, .Release);
         audit.logSecurityViolation("BadUSB protection enabled");
     }
 };
 
 var global_authority: UsbAuthority = undefined;
-var usb_initialized = false;
+var usb_init_once = sync.Once.init();
+var init_policy: AuthorizationPolicy = .ALLOW_KNOWN;
+
+fn initGlobalAuthority() void {
+    global_authority = UsbAuthority.init(init_policy);
+}
 
 pub fn init(policy: AuthorizationPolicy) void {
-    if (!usb_initialized) {
-        global_authority = UsbAuthority.init(policy);
-        usb_initialized = true;
-    }
+    init_policy = policy;
+    usb_init_once.call(initGlobalAuthority, .{});
 }
 
 pub fn getAuthority() *UsbAuthority {
-    if (!usb_initialized) init(.ALLOW_KNOWN);
+    init(.ALLOW_KNOWN);
     return &global_authority;
 }
 
@@ -198,10 +214,15 @@ test "usb authority policy" {
 
 test "usb badusb protection" {
     var authority = UsbAuthority.init(.ALLOW_ALL);
-    authority.enableHidProtection();
+    authority.enableHidProtection() catch |err| {
+        if (err == error.PermissionDenied) {
+            authority.block_hid.store(true, .Release);
+        } else return err;
+    };
 
     var hid_device = UsbDevice.init(0x1234, 0x5678, @intFromEnum(UsbDeviceClass.HID));
 
     const result = authority.authorizeDevice(&hid_device);
     try Basics.testing.expect(result == error.HidBlocked);
+    try Basics.testing.expect(!hid_device.isAuthorized());
 }

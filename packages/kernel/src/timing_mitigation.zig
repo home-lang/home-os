@@ -2,6 +2,7 @@
 // Prevents side-channel attacks via timing analysis
 
 const Basics = @import("basics");
+const builtin = @import("builtin");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
 const random = @import("random.zig");
@@ -28,17 +29,20 @@ pub fn constantTimeEq(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
-/// Constant-time select (branchless)
+/// Constant-time select (branchless arithmetic mask)
 pub fn constantTimeSelect(condition: bool, if_true: u64, if_false: u64) u64 {
-    const mask: u64 = if (condition) @as(u64, @bitCast(@as(i64, -1))) else 0;
+    const bit: u64 = @intFromBool(condition);
+    const mask: u64 = @as(u64, 0) -% bit;
     return (mask & if_true) | (~mask & if_false);
 }
 
-/// Constant-time conditional copy
+/// Constant-time conditional copy (branchless arithmetic mask)
 pub fn constantTimeCopy(condition: bool, dest: []u8, src: []const u8) void {
-    const mask: u8 = if (condition) 0xFF else 0x00;
+    const len = @min(dest.len, src.len);
+    const bit: u8 = @intFromBool(condition);
+    const mask: u8 = @as(u8, 0) -% bit;
 
-    for (dest, src) |*d, s| {
+    for (dest[0..len], src[0..len]) |*d, s| {
         d.* = (d.* & ~mask) | (s & mask);
     }
 }
@@ -51,26 +55,56 @@ pub const CacheLineSize = 64;
 
 /// Prefetch data to prevent cache timing
 pub fn prefetch(addr: usize) void {
-    // Would use actual prefetch instruction in production
-    _ = addr;
-    // asm volatile ("prefetcht0 (%[addr])" : : [addr] "r" (addr));
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile ("prefetcht0 (%[addr])"
+            :
+            : [addr] "r" (addr),
+            : .{ .memory = true }
+        );
+    } else if (builtin.cpu.arch == .aarch64) {
+        asm volatile ("prfm pldl1keep, [%[addr]]"
+            :
+            : [addr] "r" (addr),
+            : .{ .memory = true }
+        );
+    }
 }
 
 /// Flush cache line to prevent timing leaks
 pub fn clflush(addr: usize) void {
-    // Would use CLFLUSH instruction in production
-    _ = addr;
-    // asm volatile ("clflush (%[addr])" : : [addr] "r" (addr));
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile ("clflush (%[addr])"
+            :
+            : [addr] "r" (addr),
+            : .{ .memory = true }
+        );
+    } else if (builtin.cpu.arch == .aarch64) {
+        asm volatile ("dc civac, %[addr]\n dsb sy"
+            :
+            : [addr] "r" (addr),
+            : .{ .memory = true }
+        );
+    }
 }
 
 /// Execute memory fence (prevent speculation)
 pub fn mfence() void {
-    atomic.fence(.SeqCst);
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile ("mfence" ::: .{ .memory = true });
+    } else {
+        atomic.Barrier.full();
+    }
 }
 
-/// Serialize execution (prevent out-of-order)
+/// Serialize execution (prevent speculative loads past bounds checks)
 pub fn lfence() void {
-    atomic.fence(.Acquire);
+    if (builtin.cpu.arch == .x86_64) {
+        asm volatile ("lfence" ::: .{ .memory = true });
+    } else if (builtin.cpu.arch == .aarch64) {
+        asm volatile ("dsb sy\n isb" ::: .{ .memory = true });
+    } else {
+        atomic.Barrier.acquire();
+    }
 }
 
 // ============================================================================
@@ -97,12 +131,13 @@ pub const TimingNoise = struct {
         }
 
         const max_delay = self.noise_level_us.load(.Acquire);
+        if (max_delay == 0) return;
+
         const delay = random.getRandom() % max_delay;
 
-        // Busy wait (production would use actual delay)
         var i: u64 = 0;
         while (i < delay * 100) : (i += 1) {
-            atomic.fence(.SeqCst);
+            lfence();
         }
     }
 
@@ -132,18 +167,18 @@ pub const ExecutionTimer = struct {
         };
     }
 
-    /// Wait until target time is reached
+    /// Wait until target time is reached (guards backward clock jumps)
     pub fn normalize(self: *const ExecutionTimer) void {
         const now = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
+        if (now < self.start_time_ns) return;
         const elapsed = now - self.start_time_ns;
 
         if (elapsed < self.target_time_ns) {
             const remaining = self.target_time_ns - elapsed;
 
-            // Busy wait
             var i: u64 = 0;
             while (i < remaining / 10) : (i += 1) {
-                atomic.fence(.SeqCst);
+                lfence();
             }
         }
     }
@@ -159,24 +194,36 @@ pub const SpectreClass = enum {
     V4_STORE_BYPASS,  // Spectre v4
 };
 
-/// Array index masking (Spectre v1 mitigation)
+/// Array index masking (branchless Spectre v1 mitigation with speculation barrier)
 pub fn arrayIndexMask(index: usize, array_len: usize) usize {
-    // Branchless bounds check
-    const mask = if (index < array_len) @as(usize, @bitCast(@as(isize, -1))) else 0;
+    // Sub-with-overflow borrow is 1 iff index < array_len (no branch)
+    const sub_res = @subWithOverflow(index, array_len);
+    const borrow: usize = sub_res[1];
+    const mask: usize = @as(usize, 0) -% borrow;
+    lfence();
     return index & mask;
 }
 
-/// Retpoline stub (Spectre v2 mitigation)
+/// Speculation barrier for indirect branches (Spectre v2 mitigation)
 pub fn retpoline() void {
-    // Would use actual retpoline in production
-    // Prevents speculative execution of indirect branches
-    atomic.fence(.SeqCst);
+    lfence();
 }
 
-/// Store buffer flush (Spectre v4 mitigation)
+/// Store buffer / MDS microarchitectural buffer flush (Spectre v4 / MDS mitigation)
 pub fn storeBufferFlush() void {
-    // Would use SSBD or VERW instruction
-    atomic.fence(.SeqCst);
+    if (builtin.cpu.arch == .x86_64) {
+        var ds_sel: u16 = 0;
+        asm volatile (
+            \\mov %%ds, %[sel]
+            \\verw %[sel]
+            : [sel] "+m" (ds_sel),
+            :
+            : .{ .cc = true, .memory = true }
+        );
+        lfence();
+    } else {
+        atomic.Barrier.full();
+    }
 }
 
 // ============================================================================
@@ -184,12 +231,10 @@ pub fn storeBufferFlush() void {
 // ============================================================================
 
 pub fn unlikelyBranch(condition: bool) bool {
-    // Compiler hint for unlikely branches
     return condition;
 }
 
 pub fn likelyBranch(condition: bool) bool {
-    // Compiler hint for likely branches
     return condition;
 }
 
@@ -229,23 +274,24 @@ pub const TransientProtection = struct {
 
 var global_noise: TimingNoise = undefined;
 var global_transient: TransientProtection = undefined;
-var timing_initialized = false;
+var timing_init_once = sync.Once.init();
+
+fn initGlobalTiming() void {
+    global_noise = TimingNoise.init();
+    global_transient = TransientProtection.init();
+}
 
 pub fn init() void {
-    if (!timing_initialized) {
-        global_noise = TimingNoise.init();
-        global_transient = TransientProtection.init();
-        timing_initialized = true;
-    }
+    timing_init_once.call(initGlobalTiming, .{});
 }
 
 pub fn getNoise() *TimingNoise {
-    if (!timing_initialized) init();
+    init();
     return &global_noise;
 }
 
 pub fn getTransient() *TransientProtection {
-    if (!timing_initialized) init();
+    init();
     return &global_transient;
 }
 

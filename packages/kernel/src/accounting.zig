@@ -47,54 +47,57 @@ pub const ResourceUsage = struct {
 
     /// Add CPU time (user mode)
     pub fn addUserTime(self: *ResourceUsage, micros: u64) void {
-        _ = self.utime.fetchAdd(micros, .Monotonic);
+        _ = self.utime.fetchAdd(micros, .Relaxed);
     }
 
     /// Add CPU time (kernel mode)
     pub fn addSystemTime(self: *ResourceUsage, micros: u64) void {
-        _ = self.stime.fetchAdd(micros, .Monotonic);
+        _ = self.stime.fetchAdd(micros, .Relaxed);
     }
 
     /// Update maximum RSS if current is higher
     pub fn updateMaxRss(self: *ResourceUsage, current_rss: u64) void {
-        var max = self.maxrss.load(.Monotonic);
+        var max = self.maxrss.load(.Relaxed);
         while (current_rss > max) {
-            _ = self.maxrss.compareAndSwap(max, current_rss, .Monotonic, .Monotonic) orelse break;
-            max = self.maxrss.load(.Monotonic);
+            if (self.maxrss.compareExchange(max, current_rss, .Relaxed, .Relaxed)) |actual| {
+                max = actual;
+            } else {
+                break;
+            }
         }
     }
 
     /// Record page fault (minor)
     pub fn recordMinorFault(self: *ResourceUsage) void {
-        _ = self.minflt.fetchAdd(1, .Monotonic);
+        _ = self.minflt.fetchAdd(1, .Relaxed);
     }
 
     /// Record page fault (major)
     pub fn recordMajorFault(self: *ResourceUsage) void {
-        _ = self.majflt.fetchAdd(1, .Monotonic);
+        _ = self.majflt.fetchAdd(1, .Relaxed);
     }
 
     /// Record block I/O
     pub fn recordBlockRead(self: *ResourceUsage) void {
-        _ = self.inblock.fetchAdd(1, .Monotonic);
+        _ = self.inblock.fetchAdd(1, .Relaxed);
     }
 
     pub fn recordBlockWrite(self: *ResourceUsage) void {
-        _ = self.outblock.fetchAdd(1, .Monotonic);
+        _ = self.outblock.fetchAdd(1, .Relaxed);
     }
 
     /// Record context switch
     pub fn recordVoluntarySwitch(self: *ResourceUsage) void {
-        _ = self.nvcsw.fetchAdd(1, .Monotonic);
+        _ = self.nvcsw.fetchAdd(1, .Relaxed);
     }
 
     pub fn recordInvoluntarySwitch(self: *ResourceUsage) void {
-        _ = self.nivcsw.fetchAdd(1, .Monotonic);
+        _ = self.nivcsw.fetchAdd(1, .Relaxed);
     }
 
     /// Get total CPU time (user + system)
     pub fn getTotalCpuTime(self: *const ResourceUsage) u64 {
-        return self.utime.load(.Monotonic) + self.stime.load(.Monotonic);
+        return self.utime.load(.Relaxed) +| self.stime.load(.Relaxed);
     }
 };
 
@@ -134,6 +137,7 @@ pub const AccountingRecord = struct {
         record.end_time = 0;
         record.exit_code = proc.exit_code;
         record.usage = ResourceUsage.init();
+        record.command = @splat(0);
 
         // Copy command name
         const name = proc.getName();
@@ -224,31 +228,32 @@ pub const AccountingLog = struct {
 };
 
 var global_accounting_log: AccountingLog = undefined;
-var accounting_initialized = false;
+var accounting_init_once = sync.Once.init();
+
+fn initGlobalAccounting() void {
+    global_accounting_log = AccountingLog.init();
+}
 
 /// Initialize process accounting
 pub fn init() void {
-    if (accounting_initialized) return;
-
-    global_accounting_log = AccountingLog.init();
-    accounting_initialized = true;
+    accounting_init_once.call(initGlobalAccounting, .{});
 }
 
 /// Enable process accounting
 pub fn enableAccounting() void {
-    if (!accounting_initialized) init();
+    init();
     global_accounting_log.enable();
 }
 
 /// Disable process accounting
 pub fn disableAccounting() void {
-    if (!accounting_initialized) return;
+    if (!accounting_init_once.isCalled()) return;
     global_accounting_log.disable();
 }
 
 /// Log process exit for accounting
 pub fn logProcessExit(proc: *const process.Process) void {
-    if (!accounting_initialized) return;
+    if (!accounting_init_once.isCalled()) return;
 
     var record = AccountingRecord.init(proc);
     record.end_time = timer.getTicks(); // Current time in ms since boot
@@ -289,57 +294,95 @@ pub const ResourceQuota = struct {
         };
     }
 
-    /// Check if CPU quota would be exceeded
-    pub fn checkCpuQuota(self: *ResourceQuota, additional: u64) bool {
-        const current = self.used_cpu_time.load(.Monotonic);
-        return (current + additional) <= self.max_cpu_time;
+    /// Check if CPU quota would be exceeded (overflow-safe)
+    pub fn checkCpuQuota(self: *const ResourceQuota, additional: u64) bool {
+        const current = self.used_cpu_time.load(.Relaxed);
+        const total = Basics.math.add(u64, current, additional) catch return false;
+        return total <= self.max_cpu_time;
     }
 
-    /// Check if memory quota would be exceeded
-    pub fn checkMemoryQuota(self: *ResourceQuota, additional: u64) bool {
-        const current = self.used_memory.load(.Monotonic);
-        return (current + additional) <= self.max_memory;
+    /// Check if memory quota would be exceeded (overflow-safe)
+    pub fn checkMemoryQuota(self: *const ResourceQuota, additional: u64) bool {
+        const current = self.used_memory.load(.Relaxed);
+        const total = Basics.math.add(u64, current, additional) catch return false;
+        return total <= self.max_memory;
     }
 
-    /// Add CPU usage
+    /// Add CPU usage (saturating)
     pub fn addCpuUsage(self: *ResourceQuota, micros: u64) void {
-        _ = self.used_cpu_time.fetchAdd(micros, .Monotonic);
+        var cur = self.used_cpu_time.load(.Relaxed);
+        while (true) {
+            const next = cur +| micros;
+            if (self.used_cpu_time.compareExchange(cur, next, .Relaxed, .Relaxed)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
     }
 
-    /// Add memory usage
+    /// Add memory usage (saturating)
     pub fn addMemoryUsage(self: *ResourceQuota, bytes: u64) void {
-        _ = self.used_memory.fetchAdd(bytes, .Monotonic);
+        var cur = self.used_memory.load(.Relaxed);
+        while (true) {
+            const next = cur +| bytes;
+            if (self.used_memory.compareExchange(cur, next, .Relaxed, .Relaxed)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
     }
 
-    /// Remove memory usage
+    /// Remove memory usage (saturating, never underflows)
     pub fn removeMemoryUsage(self: *ResourceQuota, bytes: u64) void {
-        _ = self.used_memory.fetchSub(bytes, .Monotonic);
+        var cur = self.used_memory.load(.Relaxed);
+        while (cur > 0) {
+            const next = cur -| bytes;
+            if (self.used_memory.compareExchange(cur, next, .Relaxed, .Relaxed)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
     }
 };
 
-const MAX_UIDS = 1024;
+const MAX_FAST_UIDS = 1024;
 
-var uid_quotas: [MAX_UIDS]?ResourceQuota = @as([MAX_UIDS]?ResourceQuota, @splat(null));
+var uid_quotas: [MAX_FAST_UIDS]?ResourceQuota = @as([MAX_FAST_UIDS]?ResourceQuota, @splat(null));
+var high_uid_quotas: ?Basics.AutoHashMap(u32, ResourceQuota) = null;
 var quota_lock = sync.RwLock.init();
 
-/// Set quota for UID
+/// Set quota for any 32-bit UID
 pub fn setQuota(uid: u32, quota: ResourceQuota) !void {
-    if (uid >= MAX_UIDS) return error.UidTooHigh;
-
     quota_lock.acquireWrite();
     defer quota_lock.releaseWrite();
 
-    uid_quotas[uid] = quota;
+    if (uid < MAX_FAST_UIDS) {
+        uid_quotas[uid] = quota;
+        return;
+    }
+
+    if (high_uid_quotas == null) {
+        high_uid_quotas = Basics.AutoHashMap(u32, ResourceQuota).init(Basics.heap.page_allocator);
+    }
+    try high_uid_quotas.?.put(uid, quota);
 }
 
-/// Check if operation would exceed quota
+/// Check if operation would exceed quota for any 32-bit UID
 pub fn checkQuota(uid: u32, cpu: u64, memory: u64) !void {
-    if (uid >= MAX_UIDS) return;
-
     quota_lock.acquireRead();
     defer quota_lock.releaseRead();
 
-    if (uid_quotas[uid]) |*quota| {
+    const maybe_quota: ?*const ResourceQuota = if (uid < MAX_FAST_UIDS)
+        if (uid_quotas[uid]) |*q| q else null
+    else if (high_uid_quotas) |*map|
+        map.getPtr(uid)
+    else
+        null;
+
+    if (maybe_quota) |quota| {
         if (!quota.checkCpuQuota(cpu)) {
             return error.CpuQuotaExceeded;
         }
@@ -357,8 +400,8 @@ pub fn checkQuota(uid: u32, cpu: u64, memory: u64) !void {
 test "resource usage initialization" {
     const usage = ResourceUsage.init();
 
-    try Basics.testing.expect(usage.utime.load(.Monotonic) == 0);
-    try Basics.testing.expect(usage.stime.load(.Monotonic) == 0);
+    try Basics.testing.expect(usage.utime.load(.Relaxed) == 0);
+    try Basics.testing.expect(usage.stime.load(.Relaxed) == 0);
 }
 
 test "resource usage tracking" {
@@ -367,8 +410,8 @@ test "resource usage tracking" {
     usage.addUserTime(1000);
     usage.addSystemTime(500);
 
-    try Basics.testing.expect(usage.utime.load(.Monotonic) == 1000);
-    try Basics.testing.expect(usage.stime.load(.Monotonic) == 500);
+    try Basics.testing.expect(usage.utime.load(.Relaxed) == 1000);
+    try Basics.testing.expect(usage.stime.load(.Relaxed) == 500);
     try Basics.testing.expect(usage.getTotalCpuTime() == 1500);
 }
 
@@ -376,13 +419,13 @@ test "max RSS tracking" {
     var usage = ResourceUsage.init();
 
     usage.updateMaxRss(1024);
-    try Basics.testing.expect(usage.maxrss.load(.Monotonic) == 1024);
+    try Basics.testing.expect(usage.maxrss.load(.Relaxed) == 1024);
 
     usage.updateMaxRss(512); // Should not update (smaller)
-    try Basics.testing.expect(usage.maxrss.load(.Monotonic) == 1024);
+    try Basics.testing.expect(usage.maxrss.load(.Relaxed) == 1024);
 
     usage.updateMaxRss(2048); // Should update (larger)
-    try Basics.testing.expect(usage.maxrss.load(.Monotonic) == 2048);
+    try Basics.testing.expect(usage.maxrss.load(.Relaxed) == 2048);
 }
 
 test "accounting log" {

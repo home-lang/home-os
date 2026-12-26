@@ -91,30 +91,47 @@ pub const ResourceGroup = struct {
         self.memory_limit.store(limit, .Release);
     }
 
-    /// Try to charge memory
+    /// Try to charge memory atomically via CAS (overflow-safe, no transient over-charge)
     pub fn chargeMemory(self: *ResourceGroup, amount: u64) !void {
         const limit = self.memory_limit.load(.Acquire);
-        const current = self.memory_usage.fetchAdd(amount, .Acquire);
-
-        if (current + amount > limit) {
-            // Rollback
-            _ = self.memory_usage.fetchSub(amount, .Release);
-            return error.MemoryLimitExceeded;
+        var current = self.memory_usage.load(.Acquire);
+        while (true) {
+            const next = Basics.math.add(u64, current, amount) catch return error.MemoryLimitExceeded;
+            if (next > limit) {
+                return error.MemoryLimitExceeded;
+            }
+            if (self.memory_usage.compareExchange(current, next, .AcqRel, .Acquire)) |actual| {
+                current = actual;
+            } else {
+                break;
+            }
         }
 
         // Also check parent limits
         if (self.parent) |parent| {
             parent.chargeMemory(amount) catch |err| {
-                // Rollback
-                _ = self.memory_usage.fetchSub(amount, .Release);
+                // Rollback self atomically
+                self.unchargeSelf(amount);
                 return err;
             };
         }
     }
 
+    fn unchargeSelf(self: *ResourceGroup, amount: u64) void {
+        var current = self.memory_usage.load(.Acquire);
+        while (current > 0) {
+            const next = current -| amount;
+            if (self.memory_usage.compareExchange(current, next, .AcqRel, .Acquire)) |actual| {
+                current = actual;
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Uncharge memory
     pub fn unchargeMemory(self: *ResourceGroup, amount: u64) void {
-        _ = self.memory_usage.fetchSub(amount, .Release);
+        self.unchargeSelf(amount);
 
         if (self.parent) |parent| {
             parent.unchargeMemory(amount);
@@ -158,6 +175,8 @@ pub const IoThrottle = struct {
     write_ops_period: atomic.AtomicU32,
     /// Period length (nanoseconds)
     period_ns: u64,
+    /// Spinlock serializing period reset and counter checks
+    lock: sync.Spinlock,
 
     pub fn init() IoThrottle {
         return .{
@@ -171,12 +190,16 @@ pub const IoThrottle = struct {
             .read_ops_period = atomic.AtomicU32.init(0),
             .write_ops_period = atomic.AtomicU32.init(0),
             .period_ns = 1_000_000_000, // 1 second periods
+            .lock = sync.Spinlock.init(),
         };
     }
 
     /// Check if read is allowed
     pub fn allowRead(self: *IoThrottle, bytes: u64, current_time_ns: u64) bool {
-        self.resetPeriodIfNeeded(current_time_ns);
+        self.lock.acquire();
+        defer self.lock.release();
+
+        self.resetPeriodIfNeededLocked(current_time_ns);
 
         const limit_bytes = self.read_bps_limit.load(.Acquire);
         const limit_ops = self.read_ops_limit.load(.Acquire);
@@ -184,19 +207,24 @@ pub const IoThrottle = struct {
         const current_bytes = self.read_bytes_period.load(.Acquire);
         const current_ops = self.read_ops_period.load(.Acquire);
 
-        if (current_bytes + bytes > limit_bytes) return false;
-        if (current_ops + 1 > limit_ops) return false;
+        const next_bytes = Basics.math.add(u64, current_bytes, bytes) catch return false;
+        const next_ops = Basics.math.add(u32, current_ops, 1) catch return false;
 
-        // Allowed, increment counters
-        _ = self.read_bytes_period.fetchAdd(bytes, .Release);
-        _ = self.read_ops_period.fetchAdd(1, .Release);
+        if (next_bytes > limit_bytes) return false;
+        if (next_ops > limit_ops) return false;
+
+        self.read_bytes_period.store(next_bytes, .Release);
+        self.read_ops_period.store(next_ops, .Release);
 
         return true;
     }
 
     /// Check if write is allowed
     pub fn allowWrite(self: *IoThrottle, bytes: u64, current_time_ns: u64) bool {
-        self.resetPeriodIfNeeded(current_time_ns);
+        self.lock.acquire();
+        defer self.lock.release();
+
+        self.resetPeriodIfNeededLocked(current_time_ns);
 
         const limit_bytes = self.write_bps_limit.load(.Acquire);
         const limit_ops = self.write_ops_limit.load(.Acquire);
@@ -204,21 +232,22 @@ pub const IoThrottle = struct {
         const current_bytes = self.write_bytes_period.load(.Acquire);
         const current_ops = self.write_ops_period.load(.Acquire);
 
-        if (current_bytes + bytes > limit_bytes) return false;
-        if (current_ops + 1 > limit_ops) return false;
+        const next_bytes = Basics.math.add(u64, current_bytes, bytes) catch return false;
+        const next_ops = Basics.math.add(u32, current_ops, 1) catch return false;
 
-        // Allowed, increment counters
-        _ = self.write_bytes_period.fetchAdd(bytes, .Release);
-        _ = self.write_ops_period.fetchAdd(1, .Release);
+        if (next_bytes > limit_bytes) return false;
+        if (next_ops > limit_ops) return false;
+
+        self.write_bytes_period.store(next_bytes, .Release);
+        self.write_ops_period.store(next_ops, .Release);
 
         return true;
     }
 
-    fn resetPeriodIfNeeded(self: *IoThrottle, current_time_ns: u64) void {
+    fn resetPeriodIfNeededLocked(self: *IoThrottle, current_time_ns: u64) void {
         const period_start = self.period_start_ns.load(.Acquire);
 
-        if (current_time_ns - period_start >= self.period_ns) {
-            // New period
+        if (current_time_ns >= period_start and (current_time_ns - period_start) >= self.period_ns) {
             self.period_start_ns.store(current_time_ns, .Release);
             self.read_bytes_period.store(0, .Release);
             self.write_bytes_period.store(0, .Release);
@@ -253,6 +282,8 @@ pub const NetworkThrottle = struct {
     tx_bytes_period: atomic.AtomicU64,
     /// Period length
     period_ns: u64,
+    /// Spinlock serializing period reset and counter checks
+    lock: sync.Spinlock,
 
     pub fn init() NetworkThrottle {
         return .{
@@ -262,39 +293,48 @@ pub const NetworkThrottle = struct {
             .rx_bytes_period = atomic.AtomicU64.init(0),
             .tx_bytes_period = atomic.AtomicU64.init(0),
             .period_ns = 1_000_000_000,
+            .lock = sync.Spinlock.init(),
         };
     }
 
     /// Check if receive is allowed
     pub fn allowReceive(self: *NetworkThrottle, bytes: u64, current_time_ns: u64) bool {
-        self.resetPeriodIfNeeded(current_time_ns);
+        self.lock.acquire();
+        defer self.lock.release();
+
+        self.resetPeriodIfNeededLocked(current_time_ns);
 
         const limit = self.rx_bps_limit.load(.Acquire);
         const current = self.rx_bytes_period.load(.Acquire);
+        const next = Basics.math.add(u64, current, bytes) catch return false;
 
-        if (current + bytes > limit) return false;
+        if (next > limit) return false;
 
-        _ = self.rx_bytes_period.fetchAdd(bytes, .Release);
+        self.rx_bytes_period.store(next, .Release);
         return true;
     }
 
     /// Check if transmit is allowed
     pub fn allowTransmit(self: *NetworkThrottle, bytes: u64, current_time_ns: u64) bool {
-        self.resetPeriodIfNeeded(current_time_ns);
+        self.lock.acquire();
+        defer self.lock.release();
+
+        self.resetPeriodIfNeededLocked(current_time_ns);
 
         const limit = self.tx_bps_limit.load(.Acquire);
         const current = self.tx_bytes_period.load(.Acquire);
+        const next = Basics.math.add(u64, current, bytes) catch return false;
 
-        if (current + bytes > limit) return false;
+        if (next > limit) return false;
 
-        _ = self.tx_bytes_period.fetchAdd(bytes, .Release);
+        self.tx_bytes_period.store(next, .Release);
         return true;
     }
 
-    fn resetPeriodIfNeeded(self: *NetworkThrottle, current_time_ns: u64) void {
+    fn resetPeriodIfNeededLocked(self: *NetworkThrottle, current_time_ns: u64) void {
         const period_start = self.period_start_ns.load(.Acquire);
 
-        if (current_time_ns - period_start >= self.period_ns) {
+        if (current_time_ns >= period_start and (current_time_ns - period_start) >= self.period_ns) {
             self.period_start_ns.store(current_time_ns, .Release);
             self.rx_bytes_period.store(0, .Release);
             self.tx_bytes_period.store(0, .Release);
@@ -330,12 +370,11 @@ pub const ThreadLimit = struct {
         };
     }
 
-    /// Check if thread creation is allowed
+    /// Check if thread creation is allowed (atomic CAS, no TOCTOU)
     pub fn allowThreadCreate(self: *ThreadLimit, process_threads: u32, uid_threads: u32) !void {
         const max_process = self.max_threads_per_process.load(.Acquire);
         const max_uid = self.max_threads_per_uid.load(.Acquire);
         const max_global = self.max_threads_global.load(.Acquire);
-        const global_count = self.global_thread_count.load(.Acquire);
 
         if (process_threads >= max_process) {
             return error.ProcessThreadLimitExceeded;
@@ -345,16 +384,30 @@ pub const ThreadLimit = struct {
             return error.UidThreadLimitExceeded;
         }
 
-        if (global_count >= max_global) {
-            return error.GlobalThreadLimitExceeded;
+        var global_count = self.global_thread_count.load(.Acquire);
+        while (true) {
+            if (global_count >= max_global) {
+                return error.GlobalThreadLimitExceeded;
+            }
+            const next = Basics.math.add(u32, global_count, 1) catch return error.GlobalThreadLimitExceeded;
+            if (self.global_thread_count.compareExchange(global_count, next, .AcqRel, .Acquire)) |actual| {
+                global_count = actual;
+            } else {
+                return;
+            }
         }
-
-        _ = self.global_thread_count.fetchAdd(1, .Release);
     }
 
-    /// Thread destroyed
+    /// Thread destroyed (saturating, never underflows)
     pub fn threadDestroyed(self: *ThreadLimit) void {
-        _ = self.global_thread_count.fetchSub(1, .Release);
+        var cur = self.global_thread_count.load(.Acquire);
+        while (cur > 0) {
+            if (self.global_thread_count.compareExchange(cur, cur - 1, .AcqRel, .Acquire)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
     }
 };
 
@@ -378,28 +431,42 @@ pub const MemlockLimit = struct {
         };
     }
 
-    /// Try to lock memory
+    /// Try to lock memory (overflow-safe, atomic CAS)
     pub fn lock(self: *MemlockLimit, amount: u64, process_locked: u64) !void {
         if (!capabilities.hasCapability(.CAP_IPC_LOCK)) {
             const max_process = self.max_per_process.load(.Acquire);
-            if (process_locked + amount > max_process) {
+            const proc_next = Basics.math.add(u64, process_locked, amount) catch return error.MemlockLimitExceeded;
+            if (proc_next > max_process) {
                 return error.MemlockLimitExceeded;
             }
         }
 
         const max_global = self.max_global.load(.Acquire);
-        const global = self.global_locked.fetchAdd(amount, .Acquire);
-
-        if (global + amount > max_global) {
-            // Rollback
-            _ = self.global_locked.fetchSub(amount, .Release);
-            return error.GlobalMemlockLimitExceeded;
+        var global = self.global_locked.load(.Acquire);
+        while (true) {
+            const next = Basics.math.add(u64, global, amount) catch return error.GlobalMemlockLimitExceeded;
+            if (next > max_global) {
+                return error.GlobalMemlockLimitExceeded;
+            }
+            if (self.global_locked.compareExchange(global, next, .AcqRel, .Acquire)) |actual| {
+                global = actual;
+            } else {
+                return;
+            }
         }
     }
 
-    /// Unlock memory
+    /// Unlock memory (saturating, never underflows)
     pub fn unlock(self: *MemlockLimit, amount: u64) void {
-        _ = self.global_locked.fetchSub(amount, .Release);
+        var cur = self.global_locked.load(.Acquire);
+        while (cur > 0) {
+            const next = cur -| amount;
+            if (self.global_locked.compareExchange(cur, next, .AcqRel, .Acquire)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
     }
 };
 

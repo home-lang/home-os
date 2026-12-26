@@ -4,6 +4,8 @@
 const Basics = @import("basics");
 const process = @import("process.zig");
 const memory = @import("memory.zig");
+const vmm = @import("vmm.zig");
+const limits = @import("limits.zig");
 const atomic = @import("atomic.zig");
 
 // ============================================================================
@@ -137,30 +139,34 @@ pub const ResourceUsage = struct {
     }
 
     pub fn addCpuTime(self: *ResourceUsage, user_us: u64, system_us: u64) void {
-        _ = @atomicRmw(u64, &self.user_time_us, .Add, user_us, .Monotonic);
-        _ = @atomicRmw(u64, &self.system_time_us, .Add, system_us, .Monotonic);
+        _ = @atomicRmw(u64, &self.user_time_us, .Add, user_us, .monotonic);
+        _ = @atomicRmw(u64, &self.system_time_us, .Add, system_us, .monotonic);
     }
 
     pub fn updateRss(self: *ResourceUsage, rss_bytes: u64) void {
-        const current = @atomicLoad(u64, &self.max_rss, .Monotonic);
-        if (rss_bytes > current) {
-            _ = @cmpxchgStrong(u64, &self.max_rss, current, rss_bytes, .Monotonic, .Monotonic);
+        var current = @atomicLoad(u64, &self.max_rss, .monotonic);
+        while (rss_bytes > current) {
+            if (@cmpxchgWeak(u64, &self.max_rss, current, rss_bytes, .monotonic, .monotonic)) |actual| {
+                current = actual;
+            } else {
+                break;
+            }
         }
     }
 
     pub fn recordFault(self: *ResourceUsage, major: bool) void {
         if (major) {
-            _ = @atomicRmw(u64, &self.major_faults, .Add, 1, .Monotonic);
+            _ = @atomicRmw(u64, &self.major_faults, .Add, 1, .monotonic);
         } else {
-            _ = @atomicRmw(u64, &self.minor_faults, .Add, 1, .Monotonic);
+            _ = @atomicRmw(u64, &self.minor_faults, .Add, 1, .monotonic);
         }
     }
 
     pub fn recordContextSwitch(self: *ResourceUsage, voluntary: bool) void {
         if (voluntary) {
-            _ = @atomicRmw(u64, &self.vol_ctx_switches, .Add, 1, .Monotonic);
+            _ = @atomicRmw(u64, &self.vol_ctx_switches, .Add, 1, .monotonic);
         } else {
-            _ = @atomicRmw(u64, &self.invol_ctx_switches, .Add, 1, .Monotonic);
+            _ = @atomicRmw(u64, &self.invol_ctx_switches, .Add, 1, .monotonic);
         }
     }
 };
@@ -234,28 +240,32 @@ fn countProcesses(uid: u32) u64 {
 // System Calls
 // ============================================================================
 
-/// Get resource limit (getrlimit syscall)
-pub fn sysGetrlimit(resource: u32, rlim: *RLimit) !void {
+/// Get resource limit (getrlimit syscall) — safe user-pointer copy
+pub fn sysGetrlimit(resource: u32, user_rlim_addr: usize) !void {
     const current = process.getCurrent() orelse return error.NoCurrentProcess;
 
     if (resource >= current.limits.len) {
         return error.InvalidResource;
     }
 
-    rlim.* = current.limits[resource];
+    const lim = current.limits[resource];
+    try vmm.copyToUser(user_rlim_addr, Basics.mem.asBytes(&lim));
 }
 
-/// Set resource limit (setrlimit syscall)
-pub fn sysSetrlimit(resource: u32, rlim: *const RLimit) !void {
+/// Set resource limit (setrlimit syscall) — safe user-pointer copy
+pub fn sysSetrlimit(resource: u32, user_rlim_addr: usize) !void {
     const current = process.getCurrent() orelse return error.NoCurrentProcess;
 
     if (resource >= current.limits.len) {
         return error.InvalidResource;
     }
+
+    var new_limit: RLimit = undefined;
+    try vmm.copyFromUser(Basics.mem.asBytes(&new_limit), user_rlim_addr, @sizeOf(RLimit));
 
     // Check if user has permission to increase hard limit
     const old_limit = current.limits[resource];
-    if (rlim.hard > old_limit.hard) {
+    if (new_limit.hard > old_limit.hard) {
         // Requires CAP_SYS_RESOURCE capability
         if (!current.hasCapability(.CAP_SYS_RESOURCE)) {
             return error.PermissionDenied;
@@ -263,15 +273,15 @@ pub fn sysSetrlimit(resource: u32, rlim: *const RLimit) !void {
     }
 
     // Soft limit cannot exceed hard limit
-    if (rlim.soft > rlim.hard) {
+    if (new_limit.soft > new_limit.hard) {
         return error.InvalidValue;
     }
 
-    current.limits[resource] = rlim.*;
+    current.limits[resource] = new_limit;
 }
 
-/// Get resource usage (getrusage syscall)
-pub fn sysGetrusage(who: i32, rusage: *ResourceUsage) !void {
+/// Get resource usage (getrusage syscall) — safe user-pointer copy
+pub fn sysGetrusage(who: i32, user_rusage_addr: usize) !void {
     const current = process.getCurrent() orelse return error.NoCurrentProcess;
 
     const target_rusage = switch (who) {
@@ -280,7 +290,8 @@ pub fn sysGetrusage(who: i32, rusage: *ResourceUsage) !void {
         else => return error.InvalidWho,
     };
 
-    rusage.* = target_rusage.*;
+    const snapshot = target_rusage.*;
+    try vmm.copyToUser(user_rusage_addr, Basics.mem.asBytes(&snapshot));
 }
 
 // ============================================================================
@@ -290,17 +301,29 @@ pub fn sysGetrusage(who: i32, rusage: *ResourceUsage) !void {
 const OOM_SCORE_ADJ_MIN: i16 = -1000;
 const OOM_SCORE_ADJ_MAX: i16 = 1000;
 
+fn getSystemTotalMemory() u64 {
+    if (limits.getGlobalMemoryStats()) |stats| {
+        if (stats.total_mem > 0) return stats.total_mem;
+    }
+    return 0;
+}
+
 /// Calculate OOM score for a process (higher score = more likely to be killed)
 pub fn calculateOomScore(proc: *process.Process) i32 {
-    // Base score: percentage of total RAM used
-    const total_ram = memory.getTotalMemory();
-    const proc_rss = proc.rusage.max_rss;
-    var score: i32 = @intCast((proc_rss * 1000) / total_ram);
+    const total_ram = getSystemTotalMemory();
+    const proc_rss: u128 = @atomicLoad(u64, &proc.rusage.max_rss, .monotonic);
 
-    // Adjust by user preference (oom_score_adj)
-    score += proc.oom_score_adj;
+    var base_score: i32 = 0;
+    if (total_ram > 0) {
+        const scaled: u128 = (proc_rss * 1000) / @as(u128, total_ram);
+        base_score = @intCast(@min(scaled, 1000));
+    }
 
-    // Clamp to valid range
+    // Adjust by user preference (oom_score_adj) without overflow
+    const adj: i32 = @as(i32, proc.oom_score_adj);
+    var score: i32 = base_score + adj;
+
+    // Clamp to valid range [0, 1000]
     if (score < 0) score = 0;
     if (score > 1000) score = 1000;
 
@@ -419,7 +442,8 @@ test "oom score calculation" {
     defer proc.deinit();
 
     // Set RSS to 10% of total memory
-    const total_mem = memory.getTotalMemory();
+    limits.initGlobalMemory(1024 * 1024 * 1024);
+    const total_mem = getSystemTotalMemory();
     proc.rusage.max_rss = total_mem / 10;
 
     // Score should be around 100 (10% * 1000)

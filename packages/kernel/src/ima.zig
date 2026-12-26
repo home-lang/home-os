@@ -2,111 +2,181 @@
 // File integrity checking and measurement for secure boot
 
 const Basics = @import("basics");
+const std = @import("std");
 const crypto = @import("crypto.zig");
+const sync = @import("sync.zig");
 
 /// IMA measurement list entry
 pub const ImaEntry = struct {
-    /// Template name (e.g., "ima-ng")
+    /// Template name (e.g., "ima-ng-sha256")
     template: []const u8,
-    /// File path
-    path: []const u8,
-    /// File hash (SHA256)
+    /// Owned file path (freed in deinit)
+    path: []u8,
+    /// File hash (SHA-256)
     hash: [32]u8,
-    /// Template hash
-    template_hash: [20]u8,
+    /// Length-prefixed SHA-256 template hash
+    template_hash: [32]u8,
 };
 
-/// Global measurement list
+/// Signed/trusted reference digest entry for IMA verification
+pub const ReferenceDigest = struct {
+    path: []u8,
+    expected_hash: [32]u8,
+};
+
+/// Global measurement list & reference digest policy
 var measurement_list: Basics.ArrayList(ImaEntry) = undefined;
+var reference_digests: Basics.ArrayList(ReferenceDigest) = undefined;
+var ima_allocator: Basics.Allocator = undefined;
 var measurement_list_initialized: bool = false;
-var measurement_lock: Basics.SpinLock = .{};
+var measurement_lock = sync.Spinlock.init();
+
+fn computeTemplateHash(path: []const u8, file_hash: [32]u8) [32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var len_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_buf, @intCast(path.len), .little);
+    hasher.update(&len_buf);
+    hasher.update(path);
+    std.mem.writeInt(u32, &len_buf, 32, .little);
+    hasher.update(&len_buf);
+    hasher.update(&file_hash);
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
 
 /// Initialize IMA subsystem
 pub fn init(allocator: Basics.Allocator) !void {
-    measurement_lock.lock();
-    defer measurement_lock.unlock();
+    measurement_lock.acquire();
+    defer measurement_lock.release();
 
     if (!measurement_list_initialized) {
+        ima_allocator = allocator;
         measurement_list = Basics.ArrayList(ImaEntry).init(allocator);
+        reference_digests = Basics.ArrayList(ReferenceDigest).init(allocator);
         measurement_list_initialized = true;
     }
 }
 
-/// Measure a file and add to IMA log
-pub fn measureFile(path: []const u8, data: []const u8) !void {
+/// Release all IMA measurement & reference memory
+pub fn deinit() void {
+    measurement_lock.acquire();
+    defer measurement_lock.release();
+
+    if (!measurement_list_initialized) return;
+
+    for (measurement_list.items) |entry| {
+        ima_allocator.free(entry.path);
+    }
+    measurement_list.deinit();
+
+    for (reference_digests.items) |ref| {
+        ima_allocator.free(ref.path);
+    }
+    reference_digests.deinit();
+
+    measurement_list_initialized = false;
+}
+
+/// Register a trusted reference SHA-256 digest for a file path
+pub fn registerReferenceDigest(path: []const u8, expected_hash: [32]u8) !void {
+    measurement_lock.acquire();
+    defer measurement_lock.release();
+
     if (!measurement_list_initialized) {
         return error.ImaNotInitialized;
     }
 
-    // Calculate file hash (SHA-256)
+    for (reference_digests.items) |*ref| {
+        if (Basics.mem.eql(u8, ref.path, path)) {
+            ref.expected_hash = expected_hash;
+            return;
+        }
+    }
+
+    const owned_path = try ima_allocator.dupe(u8, path);
+    errdefer ima_allocator.free(owned_path);
+
+    try reference_digests.append(.{
+        .path = owned_path,
+        .expected_hash = expected_hash,
+    });
+}
+
+/// Measure a file and add to IMA log
+pub fn measureFile(path: []const u8, data: []const u8) !void {
+    if (path.len == 0 or path.len > 4096) return error.PathTooLong;
+
+    // Calculate file hash (SHA-256) and length-prefixed SHA-256 template hash
     const file_hash = crypto.sha256(data);
+    const template_hash = computeTemplateHash(path, file_hash);
 
-    // Create template data (ima-ng format: path + hash)
-    var template_data: [256]u8 = undefined;
-    var template_len: usize = 0;
+    measurement_lock.acquire();
+    defer measurement_lock.release();
 
-    // Add path to template
-    if (path.len > 200) return error.PathTooLong;
-    @memcpy(template_data[template_len .. template_len + path.len], path);
-    template_len += path.len;
+    if (!measurement_list_initialized) {
+        return error.ImaNotInitialized;
+    }
 
-    // Add hash to template
-    @memcpy(template_data[template_len .. template_len + 32], &file_hash);
-    template_len += 32;
+    // Duplicate path so the measurement list never holds a dangling caller slice
+    const owned_path = try ima_allocator.dupe(u8, path);
+    errdefer ima_allocator.free(owned_path);
 
-    // Calculate template hash (SHA-1 for compatibility with Linux IMA)
-    const template_hash = crypto.sha1(template_data[0..template_len]);
-
-    // Create entry
     const entry = ImaEntry{
-        .template = "ima-ng",
-        .path = path,
+        .template = "ima-ng-sha256",
+        .path = owned_path,
         .hash = file_hash,
         .template_hash = template_hash,
     };
 
-    // Add to measurement list
-    measurement_lock.lock();
-    defer measurement_lock.unlock();
-
     try measurement_list.append(entry);
 
-    Basics.debug.print("IMA: Measured {} (hash: {x:0>2}...)\n", .{ path, file_hash[0..4] });
+    Basics.debug.print("IMA: Measured {s} (hash: {x:0>2}...)\n", .{ owned_path, file_hash[0..4] });
 }
 
 /// Get measurement count
 pub fn getMeasurementCount() usize {
+    measurement_lock.acquire();
+    defer measurement_lock.release();
+
     if (!measurement_list_initialized) return 0;
-
-    measurement_lock.lock();
-    defer measurement_lock.unlock();
-
     return measurement_list.items.len;
 }
 
-/// Verify IMA measurements against policy
+/// Verify IMA measurements against template integrity and registered reference digests
 pub fn verifyMeasurements() !bool {
+    measurement_lock.acquire();
+    defer measurement_lock.release();
+
     if (!measurement_list_initialized) {
         return error.ImaNotInitialized;
     }
 
-    measurement_lock.lock();
-    defer measurement_lock.unlock();
+    const zero_hash: [32]u8 = @splat(0);
 
-    // Basic verification: ensure all measurements have valid hashes
     for (measurement_list.items) |entry| {
-        // Check that hash is not all zeros
-        var all_zero = true;
-        for (entry.hash) |byte| {
-            if (byte != 0) {
-                all_zero = false;
-                break;
-            }
+        // Reject all-zero file hash
+        if (std.crypto.timing_safe.eql([32]u8, entry.hash, zero_hash)) {
+            Basics.debug.print("IMA: Invalid all-zero measurement for {s}\n", .{entry.path});
+            return false;
         }
 
-        if (all_zero) {
-            Basics.debug.print("IMA: Invalid measurement for {}\n", .{entry.path});
+        // Recompute and verify length-prefixed SHA-256 template hash
+        const expected_template = computeTemplateHash(entry.path, entry.hash);
+        if (!std.crypto.timing_safe.eql([32]u8, entry.template_hash, expected_template)) {
+            Basics.debug.print("IMA: Template hash mismatch for {s}\n", .{entry.path});
             return false;
+        }
+
+        // Enforce registered reference digest if policy defines one for this path
+        for (reference_digests.items) |ref| {
+            if (Basics.mem.eql(u8, ref.path, entry.path)) {
+                if (!std.crypto.timing_safe.eql([32]u8, entry.hash, ref.expected_hash)) {
+                    Basics.debug.print("IMA: Reference digest mismatch for {s}\n", .{entry.path});
+                    return false;
+                }
+                break;
+            }
         }
     }
 
@@ -118,17 +188,14 @@ test "ima - basic test" {
     const testing = Basics.testing;
     const allocator = testing.allocator;
 
-    // Initialize IMA
     try init(allocator);
+    defer deinit();
 
-    // Measure a test file
     const test_data = "Hello, IMA!";
+    try registerReferenceDigest("/test/file.txt", crypto.sha256(test_data));
     try measureFile("/test/file.txt", test_data);
 
-    // Verify measurements
     try testing.expect(try verifyMeasurements());
-
-    // Check measurement count
     try testing.expectEqual(@as(usize, 1), getMeasurementCount());
 }
 
@@ -136,17 +203,13 @@ test "ima - multiple measurements" {
     const testing = Basics.testing;
     const allocator = testing.allocator;
 
-    // Initialize IMA
     try init(allocator);
+    defer deinit();
 
-    // Measure multiple files
     try measureFile("/bin/init", "init binary");
     try measureFile("/bin/sh", "shell binary");
     try measureFile("/etc/config", "config file");
 
-    // Verify all measurements
     try testing.expect(try verifyMeasurements());
-
-    // Check we have at least 3 measurements (could have more from previous test)
-    try testing.expect(getMeasurementCount() >= 3);
+    try testing.expectEqual(@as(usize, 3), getMeasurementCount());
 }
