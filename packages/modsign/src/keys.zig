@@ -119,7 +119,7 @@ pub const PrivateKey = struct {
         };
     }
 
-    /// Save private key to file (PEM format)
+    /// Save private key to file (PEM format with explicit Algorithm header and dynamic sizing)
     pub fn savePem(self: *const PrivateKey, file_path: []const u8) !void {
         const io = compat.io();
         const private_permissions: std.Io.File.Permissions = if (@bitSizeOf(std.Io.File.Permissions) == 0)
@@ -130,11 +130,19 @@ pub const PrivateKey = struct {
         defer file.close(io);
 
         try file.writeStreamingAll(io, "-----BEGIN PRIVATE KEY-----\n");
+        try file.writeStreamingAll(io, "Algorithm: ");
+        try file.writeStreamingAll(io, @tagName(self.algorithm));
+        try file.writeStreamingAll(io, "\n");
 
-        // Base64 encode key data
+        // Dynamically size base64 buffer and securely zero after write
         const encoder = std.base64.standard.Encoder;
-        var buf: [1024]u8 = undefined;
-        const encoded = encoder.encode(&buf, self.key_data);
+        const b64_len = encoder.calcSize(self.key_data.len);
+        const buf = try self.allocator.alloc(u8, b64_len);
+        defer {
+            std.crypto.secureZero(u8, buf);
+            self.allocator.free(buf);
+        }
+        const encoded = encoder.encode(buf, self.key_data);
 
         // Write in 64-character lines
         var i: usize = 0;
@@ -148,23 +156,47 @@ pub const PrivateKey = struct {
         try file.writeStreamingAll(io, "-----END PRIVATE KEY-----\n");
     }
 
-    /// Load private key from PEM file
+    fn parseAlgorithmTag(tag: []const u8) ?modsign.SignatureAlgorithm {
+        inline for (@typeInfo(modsign.SignatureAlgorithm).@"enum".fields) |field| {
+            if (std.mem.eql(u8, tag, field.name)) {
+                return @enumFromInt(field.value);
+            }
+        }
+        return null;
+    }
+
+    /// Load private key from PEM file (securely zeroes all temporary secret buffers)
     pub fn loadPem(allocator: std.mem.Allocator, file_path: []const u8) !PrivateKey {
         const content = try std.Io.Dir.cwd().readFileAlloc(compat.io(), file_path, allocator, .limited(1024 * 1024));
-        defer allocator.free(content);
+        defer {
+            std.crypto.secureZero(u8, content);
+            allocator.free(content);
+        }
 
-        // Extract base64 content between markers
+        // Extract content between markers
         const begin = "-----BEGIN PRIVATE KEY-----\n";
         const end = "-----END PRIVATE KEY-----";
 
         const start_idx = std.mem.indexOf(u8, content, begin) orelse return error.InvalidPemFormat;
         const payload_start = start_idx + begin.len;
         const payload_end = std.mem.indexOf(u8, content[payload_start..], end) orelse return error.InvalidPemFormat;
-        const b64_data = content[payload_start .. payload_start + payload_end];
+        var b64_data = content[payload_start .. payload_start + payload_end];
+
+        // Parse optional explicit "Algorithm: <name>\n" header to preserve Ed25519 vs ECDSA P-256
+        var explicit_algorithm: ?modsign.SignatureAlgorithm = null;
+        if (std.mem.startsWith(u8, b64_data, "Algorithm:")) {
+            const nl = std.mem.indexOfScalar(u8, b64_data, '\n') orelse return error.InvalidPemFormat;
+            const alg_name = std.mem.trim(u8, b64_data["Algorithm:".len..nl], " \t\r");
+            explicit_algorithm = parseAlgorithmTag(alg_name) orelse return error.InvalidAlgorithm;
+            b64_data = b64_data[nl + 1 ..];
+        }
 
         // Remove newlines
         var clean_data = std.ArrayList(u8).empty;
-        defer clean_data.deinit(allocator);
+        defer {
+            std.crypto.secureZero(u8, clean_data.items);
+            clean_data.deinit(allocator);
+        }
 
         for (b64_data) |c| {
             if (c != '\n' and c != '\r' and c != ' ') {
@@ -175,13 +207,19 @@ pub const PrivateKey = struct {
         // Decode base64
         const decoder = std.base64.standard.Decoder;
         const key_data = try allocator.alloc(u8, try decoder.calcSizeForSlice(clean_data.items));
-        errdefer allocator.free(key_data);
+        errdefer {
+            std.crypto.secureZero(u8, key_data);
+            allocator.free(key_data);
+        }
 
         try decoder.decode(key_data, clean_data.items);
 
-        const algorithm = modsign.SignatureAlgorithm.fromKeySize(key_data.len) orelse return error.InvalidKeySize;
+        const algorithm = explicit_algorithm orelse
+            (modsign.SignatureAlgorithm.fromKeySize(key_data.len) orelse return error.InvalidKeySize);
+        if (key_data.len != algorithm.keySize()) {
+            return error.InvalidKeySize;
+        }
 
-        // Create key (description would be in metadata)
         const desc = try allocator.dupe(u8, "loaded_key");
         errdefer allocator.free(desc);
 
@@ -212,17 +250,22 @@ pub const PublicKey = struct {
         self.allocator.free(self.description);
     }
 
-    /// Save public key to file
+    /// Save public key to file (dynamically sized base64 buffer + explicit Algorithm header)
     pub fn savePem(self: *const PublicKey, file_path: []const u8) !void {
         const io = compat.io();
         const file = try std.Io.Dir.cwd().createFile(io, file_path, .{});
         defer file.close(io);
 
         try file.writeStreamingAll(io, "-----BEGIN PUBLIC KEY-----\n");
+        try file.writeStreamingAll(io, "Algorithm: ");
+        try file.writeStreamingAll(io, @tagName(self.algorithm));
+        try file.writeStreamingAll(io, "\n");
 
         const encoder = std.base64.standard.Encoder;
-        var buf: [1024]u8 = undefined;
-        const encoded = encoder.encode(&buf, self.key_data);
+        const b64_len = encoder.calcSize(self.key_data.len);
+        const buf = try self.allocator.alloc(u8, b64_len);
+        defer self.allocator.free(buf);
+        const encoded = encoder.encode(buf, self.key_data);
 
         var i: usize = 0;
         while (i < encoded.len) {

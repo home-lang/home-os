@@ -73,9 +73,11 @@ pub const BootMenu = struct {
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator, config: *bootloader.BootConfig) BootMenu {
+        const count = config.getEntryCount();
+        const clamped_default = if (count == 0) 0 else @min(config.default_entry, count - 1);
         return .{
             .config = config,
-            .selected_index = config.default_entry,
+            .selected_index = clamped_default,
             .timeout_remaining = config.timeout_seconds,
             .allocator = allocator,
         };
@@ -185,14 +187,20 @@ pub const BootMenu = struct {
         // Stop timeout on any input
         self.timeout_remaining = 0;
 
+        const count = self.config.getEntryCount();
+        if (count == 0) {
+            self.selected_index = 0;
+            return;
+        }
+
         if (event.isUp()) {
             if (self.selected_index > 0) {
                 self.selected_index -= 1;
             } else {
-                self.selected_index = self.config.getEntryCount() - 1;
+                self.selected_index = count - 1;
             }
         } else if (event.isDown()) {
-            self.selected_index = (self.selected_index + 1) % self.config.getEntryCount();
+            self.selected_index = (self.selected_index + 1) % count;
         }
     }
 
@@ -227,16 +235,26 @@ pub const BootMenu = struct {
 
     /// Move selection up
     pub fn selectPrevious(self: *BootMenu) void {
+        const count = self.config.getEntryCount();
+        if (count == 0) {
+            self.selected_index = 0;
+            return;
+        }
         if (self.selected_index > 0) {
             self.selected_index -= 1;
         } else {
-            self.selected_index = self.config.getEntryCount() - 1;
+            self.selected_index = count - 1;
         }
     }
 
     /// Move selection down
     pub fn selectNext(self: *BootMenu) void {
-        self.selected_index = (self.selected_index + 1) % self.config.getEntryCount();
+        const count = self.config.getEntryCount();
+        if (count == 0) {
+            self.selected_index = 0;
+            return;
+        }
+        self.selected_index = (self.selected_index + 1) % count;
     }
 
     /// Get currently selected entry

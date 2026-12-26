@@ -251,6 +251,9 @@ pub const Lexer = struct {
             }
             if (self.peek() == '\\') {
                 _ = self.advance(); // Skip escape char
+                if (self.isAtEnd()) {
+                    return self.makeToken(.invalid);
+                }
             }
             _ = self.advance();
         }
@@ -298,6 +301,13 @@ pub const Compiler = struct {
     }
 
     pub fn compile(self: *Compiler) !*dtb.Node {
+        // Free any prior root if compile() is called again
+        if (self.root) |old_root| {
+            old_root.deinit();
+            self.allocator.destroy(old_root);
+            self.root = null;
+        }
+
         // Parse /dts-v1/ directive
         if (self.current_token.type == .dts_v1) {
             self.advance();
@@ -330,10 +340,15 @@ pub const Compiler = struct {
 
     fn parseNode(self: *Compiler, parent: ?*dtb.Node, name: []const u8) !*dtb.Node {
         const node = try dtb.Node.init(self.allocator, name);
-        errdefer node.deinit();
+        var attached = false;
+        errdefer if (!attached) {
+            node.deinit();
+            self.allocator.destroy(node);
+        };
 
         if (parent) |p| {
             try p.addChild(node);
+            attached = true;
         }
 
         // Expect opening brace
@@ -352,6 +367,7 @@ pub const Compiler = struct {
                     // Property
                     self.advance();
                     const value = try self.parsePropertyValue();
+                    defer self.allocator.free(value);
                     try node.addProperty(prop_name, value);
                     try self.consume(.semicolon, "Expected ';' after property");
                 } else if (self.current_token.type == .semicolon) {
@@ -373,43 +389,62 @@ pub const Compiler = struct {
         return node;
     }
 
-    fn parsePropertyValue(self: *Compiler) ![]const u8 {
-        return switch (self.current_token.type) {
-            .string => blk: {
-                const str = self.current_token.lexeme;
-                self.advance();
-                // Remove quotes
-                break :blk str[1 .. str.len - 1];
+    fn parsePropertyValue(self: *Compiler) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(self.allocator);
+
+        switch (self.current_token.type) {
+            .string => {
+                // Support comma-separated stringlists, each NUL-terminated per Devicetree Spec
+                while (true) {
+                    const str = self.current_token.lexeme;
+                    if (str.len < 2) return error.ParseError;
+                    try out.appendSlice(self.allocator, str[1 .. str.len - 1]);
+                    try out.append(self.allocator, 0);
+                    self.advance();
+                    if (self.current_token.type == .comma) {
+                        self.advance();
+                        if (self.current_token.type != .string) return error.ParseError;
+                    } else {
+                        break;
+                    }
+                }
             },
-            .number => blk: {
+            .number => {
                 const num_str = self.current_token.lexeme;
                 self.advance();
-                break :blk num_str;
+                const val = std.fmt.parseInt(u32, num_str, 0) catch return error.ParseError;
+                try appendBeU32(self.allocator, &out, val);
             },
-            .langle => blk: {
-                // Cell array <...>
+            .langle => {
+                // Cell array <...>: encode each numeric cell as big-endian u32
                 self.advance();
-                const start = self.current_token.lexeme.ptr;
                 while (self.current_token.type != .rangle and self.current_token.type != .eof) {
+                    if (self.current_token.type == .number) {
+                        const val = std.fmt.parseInt(u32, self.current_token.lexeme, 0) catch return error.ParseError;
+                        try appendBeU32(self.allocator, &out, val);
+                    }
                     self.advance();
                 }
-                const end = self.current_token.lexeme.ptr;
                 try self.consume(.rangle, "Expected '>' to close cell array");
-                break :blk start[0..@intFromPtr(end) - @intFromPtr(start)];
             },
-            .lbracket => blk: {
-                // Byte array [...]
+            .lbracket => {
+                // Byte array [xx yy ...]: parse hex byte tokens
                 self.advance();
-                const start = self.current_token.lexeme.ptr;
                 while (self.current_token.type != .rbracket and self.current_token.type != .eof) {
+                    const lex = self.current_token.lexeme;
+                    if (lex.len == 2) {
+                        const b = std.fmt.parseInt(u8, lex, 16) catch return error.ParseError;
+                        try out.append(self.allocator, b);
+                    }
                     self.advance();
                 }
-                const end = self.current_token.lexeme.ptr;
                 try self.consume(.rbracket, "Expected ']' to close byte array");
-                break :blk start[0..@intFromPtr(end) - @intFromPtr(start)];
             },
-            else => "",
-        };
+            else => {},
+        }
+
+        return out.toOwnedSlice(self.allocator);
     }
 };
 
@@ -429,12 +464,12 @@ fn internString(
     while (pos < strings.items.len) {
         const end = std.mem.indexOfScalarPos(u8, strings.items, pos, 0) orelse strings.items.len;
         if (std.mem.eql(u8, strings.items[pos..end], name)) {
-            return @intCast(pos);
+            return std.math.cast(u32, pos) orelse return error.DtbTooLarge;
         }
         pos = end + 1;
     }
 
-    const offset: u32 = @intCast(strings.items.len);
+    const offset = std.math.cast(u32, strings.items.len) orelse return error.DtbTooLarge;
     try strings.appendSlice(allocator, name);
     try strings.append(allocator, 0);
     return offset;
@@ -466,10 +501,10 @@ pub fn compileToDTB(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
     const off_mem_rsvmap: u32 = std.mem.alignForward(u32, header_size, 8);
     const mem_rsvmap_size: u32 = @sizeOf(dtb.MemReserveEntry);
     const off_dt_struct: u32 = off_mem_rsvmap + mem_rsvmap_size;
-    const size_dt_struct: u32 = @intCast(struct_block.items.len);
-    const off_dt_strings: u32 = off_dt_struct + size_dt_struct;
-    const size_dt_strings: u32 = @intCast(strings_block.items.len);
-    const totalsize: u32 = off_dt_strings + size_dt_strings;
+    const size_dt_struct = std.math.cast(u32, struct_block.items.len) orelse return error.DtbTooLarge;
+    const off_dt_strings = std.math.add(u32, off_dt_struct, size_dt_struct) catch return error.DtbTooLarge;
+    const size_dt_strings = std.math.cast(u32, strings_block.items.len) orelse return error.DtbTooLarge;
+    const totalsize = std.math.add(u32, off_dt_strings, size_dt_strings) catch return error.DtbTooLarge;
 
     var output = std.ArrayList(u8).empty;
     errdefer output.deinit(allocator);
@@ -531,8 +566,9 @@ fn serializeNode(
         const prop = entry.value_ptr.*;
         const nameoff = try internString(allocator, strings_block, prop.name);
 
+        const prop_len = std.math.cast(u32, prop.value.len) orelse return error.DtbTooLarge;
         try appendBeU32(allocator, struct_block, @intFromEnum(dtb.Token.prop));
-        try appendBeU32(allocator, struct_block, @intCast(prop.value.len));
+        try appendBeU32(allocator, struct_block, prop_len);
         try appendBeU32(allocator, struct_block, nameoff);
 
         try struct_block.appendSlice(allocator, prop.value);

@@ -148,6 +148,10 @@ pub const KernelLoader = struct {
             return error.InvalidELF;
         }
 
+        var min_paddr: ?u64 = null;
+        var min_vaddr: ?u64 = null;
+        var max_vend: u64 = 0;
+
         var i: usize = 0;
         while (i < ph_count) : (i += 1) {
             const entry_off = std.math.mul(u64, @as(u64, i), @as(u64, ph_size)) catch return error.InvalidELF;
@@ -172,7 +176,6 @@ pub const KernelLoader = struct {
                 }
                 const seg_end = std.math.add(u64, ph.vaddr, ph.memsz) catch return error.InvalidELF;
                 const seg_size = std.math.cast(usize, ph.memsz) orelse return error.InvalidELF;
-                const seg_end_usize = std.math.cast(usize, seg_end) orelse return error.InvalidELF;
 
                 const segment = LoadedKernel.Segment{
                     .virtual_addr = ph.vaddr,
@@ -183,11 +186,17 @@ pub const KernelLoader = struct {
 
                 try loaded.addSegment(segment);
 
-                // Track total size
-                if (seg_end_usize > loaded.size) {
-                    loaded.size = seg_end_usize;
+                min_paddr = if (min_paddr) |cur| @min(cur, ph.paddr) else ph.paddr;
+                min_vaddr = if (min_vaddr) |cur| @min(cur, ph.vaddr) else ph.vaddr;
+                if (seg_end > max_vend) {
+                    max_vend = seg_end;
                 }
             }
+        }
+
+        if (min_vaddr) |vbase| {
+            loaded.load_address = min_paddr.?;
+            loaded.size = std.math.cast(usize, max_vend - vbase) orelse return error.InvalidELF;
         }
 
         return loaded;
@@ -207,29 +216,51 @@ pub const KernelLoader = struct {
 
 /// Boot protocol handoff
 pub const BootProtocol = struct {
-    /// Linux boot protocol parameters
+    /// Linux x86 boot_params structure (offsets aligned to Linux x86 boot protocol)
     pub const LinuxBootParams = extern struct {
-        // Video parameters
+        // 0x000: screen_info (64 bytes)
         screen_info: [64]u8,
-
-        // APM BIOS info
+        // 0x040: apm_bios_info (20 bytes)
         apm_bios_info: [20]u8,
-
-        // Drive info
+        _pad2: [4]u8,
+        // 0x058: tboot_addr
+        tboot_addr: u64,
+        // 0x060: ist_info (16 bytes)
+        ist_info: [16]u8,
+        // 0x070: acpi_rsdp_addr
+        acpi_rsdp_addr: u64,
+        _pad3: [8]u8,
+        // 0x080: hd0_info / hd1_info (32 bytes)
         drive_info: [32]u8,
-
-        // System description table
+        // 0x0A0: sys_desc_table (16 bytes)
         sys_desc_table: [16]u8,
-
-        // Memory map
+        // 0x0B0..0x1E8: olpc/ext/edid/efi/alt_mem_k/scratch/padding (312 bytes)
+        _reserved_mid: [0x1E8 - 0x0B0]u8,
+        // 0x1E8: e820_entries
         e820_entries: u8,
+        eddbuf_entries: u8,
+        edd_mbr_sig_buf_entries: u8,
+        kbd_status: u8,
+        secure_boot: u8,
+        _pad4: [2]u8,
+        sentinel: u8,
+        _pad5: [1]u8,
+        // 0x1F1..0x2D0: setup_header + edd_mbr_sig_buffer (223 bytes)
+        _setup_header_and_pad: [0x2D0 - 0x1F1]u8,
+        // 0x2D0: e820_table (128 * 20 bytes = 2560 bytes)
         e820_map: [128]E820Entry,
 
         pub const E820Entry = extern struct {
-            addr: u64,
-            size: u64,
-            type: u32,
+            addr: u64 align(1),
+            size: u64 align(1),
+            type: u32 align(1),
         };
+
+        comptime {
+            if (@sizeOf(E820Entry) != 20) @compileError("E820Entry must be 20 bytes");
+            if (@offsetOf(LinuxBootParams, "e820_entries") != 0x1E8) @compileError("e820_entries must be at 0x1E8");
+            if (@offsetOf(LinuxBootParams, "e820_map") != 0x2D0) @compileError("e820_map must be at 0x2D0");
+        }
     };
 
     /// Multiboot information structure

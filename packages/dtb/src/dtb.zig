@@ -176,6 +176,7 @@ pub const Node = struct {
 
     pub fn init(allocator: std.mem.Allocator, name: []const u8) !*Node {
         const node = try allocator.create(Node);
+        errdefer allocator.destroy(node);
 
         // Parse unit address if present (name@address)
         const actual_name = if (std.mem.indexOfScalar(u8, name, '@')) |at_pos|
@@ -187,9 +188,12 @@ pub const Node = struct {
             try allocator.dupe(u8, name[at_pos + 1 ..])
         else
             null;
+        errdefer if (unit_addr) |addr| allocator.free(addr);
+
+        const owned_name = try allocator.dupe(u8, actual_name);
 
         node.* = .{
-            .name = try allocator.dupe(u8, actual_name),
+            .name = owned_name,
             .unit_address = unit_addr,
             .properties = std.StringHashMap(Property).init(allocator),
             .children = std.ArrayList(*Node).empty,
@@ -209,6 +213,7 @@ pub const Node = struct {
         var it = self.properties.iterator();
         while (it.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
+            self.allocator.free(entry.value_ptr.value);
         }
         self.properties.deinit();
 
@@ -220,11 +225,24 @@ pub const Node = struct {
     }
 
     pub fn addProperty(self: *Node, name: []const u8, value: []const u8) !void {
-        const name_copy = try self.allocator.dupe(u8, name);
-        try self.properties.put(name_copy, Property{
-            .name = name_copy,
-            .value = value,
-        });
+        const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
+
+        const gop = try self.properties.getOrPut(name);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.value);
+            gop.value_ptr.value = value_copy;
+        } else {
+            const name_copy = self.allocator.dupe(u8, name) catch |err| {
+                _ = self.properties.remove(name);
+                return err;
+            };
+            gop.key_ptr.* = name_copy;
+            gop.value_ptr.* = Property{
+                .name = name_copy,
+                .value = value_copy,
+            };
+        }
     }
 
     pub fn getProperty(self: *const Node, name: []const u8) ?Property {
@@ -246,22 +264,23 @@ pub const Node = struct {
     }
 
     pub fn getFullPath(self: *const Node, allocator: std.mem.Allocator) ![]u8 {
-        var path = std.ArrayList(u8).init(allocator);
+        var path = std.ArrayList(u8).empty;
+        errdefer path.deinit(allocator);
 
         var current: ?*const Node = self;
         while (current) |node| {
             if (node.parent != null) {
-                try path.insertSlice(0, node.name);
-                try path.insert(0, '/');
+                try path.insertSlice(allocator, 0, node.name);
+                try path.insert(allocator, 0, '/');
             }
             current = node.parent;
         }
 
         if (path.items.len == 0) {
-            try path.append('/');
+            try path.append(allocator, '/');
         }
 
-        return path.toOwnedSlice();
+        return path.toOwnedSlice(allocator);
     }
 
     /// Get compatible property
@@ -440,17 +459,22 @@ pub const DeviceTree = struct {
         }
     }
 
-    /// Get memory reservations
+    /// Get memory reservations (bounded by totalsize and data.len without u32 overflow)
     pub fn getMemoryReservations(self: *DeviceTree, allocator: std.mem.Allocator) ![]MemReserveEntry {
         var reservations = std.ArrayList(MemReserveEntry).empty;
+        errdefer reservations.deinit(allocator);
 
-        var offset = self.header.off_mem_rsvmap;
-        while (offset + @sizeOf(MemReserveEntry) <= self.data.len) {
-            const entry = MemReserveEntry.fromBytes(self.data[offset..]);
+        const limit: usize = @min(@as(usize, self.header.totalsize), self.data.len);
+        var offset: usize = self.header.off_mem_rsvmap;
+        while (true) {
+            const next_off = std.math.add(usize, offset, @sizeOf(MemReserveEntry)) catch break;
+            if (next_off > limit) break;
+
+            const entry = MemReserveEntry.fromBytes(self.data[offset..next_off]);
             if (entry.isEmpty()) break;
 
             try reservations.append(allocator, entry);
-            offset += @sizeOf(MemReserveEntry);
+            offset = next_off;
         }
 
         return reservations.toOwnedSlice(allocator);

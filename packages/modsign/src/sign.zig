@@ -108,14 +108,17 @@ pub fn signModuleFile(
     const magic = "~Module signature appended~\n";
     try out_file.writeStreamingAll(io, magic);
 
+    const sig_bytes_len_u32 = std.math.cast(u32, sig_bytes.len) orelse return error.InvalidSignatureLength;
     var sig_len_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &sig_len_buf, @truncate(sig_bytes.len), .little);
+    std.mem.writeInt(u32, &sig_len_buf, sig_bytes_len_u32, .little);
     try out_file.writeStreamingAll(io, &sig_len_buf);
 }
 
 /// Serialize signature to binary format
 pub fn serializeSignature(allocator: std.mem.Allocator, sig: *const modsign.ModuleSignature) ![]u8 {
     // Format: algorithm(1) | key_id(32) | hash_len(1) | hash(N) | sig_len(2) | signature(M)
+    const hash_len_u8 = std.math.cast(u8, sig.hash_len) orelse return error.InvalidHashLength;
+    const sig_len_u16 = std.math.cast(u16, sig.signature.len) orelse return error.InvalidSignatureLength;
     const total_len = 1 + 32 + 1 + sig.hash_len + 2 + sig.signature.len;
     const bytes = try allocator.alloc(u8, total_len);
     errdefer allocator.free(bytes);
@@ -131,7 +134,7 @@ pub fn serializeSignature(allocator: std.mem.Allocator, sig: *const modsign.Modu
     offset += 32;
 
     // Hash length
-    bytes[offset] = @truncate(sig.hash_len);
+    bytes[offset] = hash_len_u8;
     offset += 1;
 
     // Hash
@@ -139,7 +142,7 @@ pub fn serializeSignature(allocator: std.mem.Allocator, sig: *const modsign.Modu
     offset += sig.hash_len;
 
     // Signature length
-    std.mem.writeInt(u16, bytes[offset..][0..2], @truncate(sig.signature.len), .little);
+    std.mem.writeInt(u16, bytes[offset..][0..2], sig_len_u16, .little);
     offset += 2;
 
     // Signature
@@ -238,8 +241,8 @@ pub fn deserializeSignature(allocator: std.mem.Allocator, bytes: []const u8) !mo
         return error.InvalidSignatureLength;
     }
 
-    // Signature
-    if (offset + sig_len > bytes.len) {
+    // Signature (reject both truncated AND trailing unauthenticated bytes)
+    if (offset + sig_len != bytes.len) {
         return error.InvalidSignatureData;
     }
 

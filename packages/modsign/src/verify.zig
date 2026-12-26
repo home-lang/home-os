@@ -84,8 +84,12 @@ fn verifySignatureData(
         },
         .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
             const Ed25519 = std.crypto.sign.Ed25519;
-            // Trailing envelope padding (if any) must be strictly zero
+            // Trailing envelope padding in BOTH signature and public key must be strictly zero
+            // to prevent key-ID / signature malleability
             for (signature[64..]) |b| {
+                if (b != 0) return false;
+            }
+            for (pub_key[32..]) |b| {
                 if (b != 0) return false;
             }
             const pk = Ed25519.PublicKey.fromBytes(pub_key[0..32].*) catch return false;
@@ -185,7 +189,20 @@ pub const KeyRing = struct {
             if (std.mem.indexOf(u8, key_data, begin)) |start| {
                 const payload_start = start + begin.len;
                 if (std.mem.indexOf(u8, key_data[payload_start..], end)) |payload_len| {
-                    const pem_content = key_data[payload_start .. payload_start + payload_len];
+                    var pem_content = std.mem.trimStart(u8, key_data[payload_start .. payload_start + payload_len], "\r\n");
+
+                    var explicit_algorithm: ?modsign.SignatureAlgorithm = null;
+                    if (std.mem.startsWith(u8, pem_content, "Algorithm:")) {
+                        const nl = std.mem.indexOfScalar(u8, pem_content, '\n') orelse return error.InvalidPemFormat;
+                        const alg_name = std.mem.trim(u8, pem_content["Algorithm:".len..nl], " \t\r");
+                        inline for (@typeInfo(modsign.SignatureAlgorithm).@"enum".fields) |field| {
+                            if (std.mem.eql(u8, alg_name, field.name)) {
+                                explicit_algorithm = @enumFromInt(field.value);
+                            }
+                        }
+                        if (explicit_algorithm == null) return error.InvalidAlgorithm;
+                        pem_content = pem_content[nl + 1 ..];
+                    }
 
                     // Remove newlines and decode base64
                     var encoded = std.ArrayList(u8).empty;
@@ -202,11 +219,16 @@ pub const KeyRing = struct {
                     const key_copy = try self.allocator.alloc(u8, try decoder.calcSizeForSlice(encoded.items));
                     errdefer self.allocator.free(key_copy);
                     try decoder.decode(key_copy, encoded.items);
+
+                    const algorithm = explicit_algorithm orelse
+                        (modsign.SignatureAlgorithm.fromPublicKeySize(key_copy.len) orelse return error.InvalidKeySize);
+                    if (key_copy.len != algorithm.publicKeySize()) return error.InvalidKeySize;
+
                     const desc = try self.allocator.dupe(u8, entry.name);
                     errdefer self.allocator.free(desc);
 
                     var pub_key = keys.PublicKey{
-                        .algorithm = modsign.SignatureAlgorithm.fromPublicKeySize(key_copy.len) orelse return error.InvalidKeySize,
+                        .algorithm = algorithm,
                         .key_data = key_copy,
                         .key_id = undefined,
                         .description = desc,

@@ -121,17 +121,21 @@ pub const SecureBootDB = struct {
         try self.forbidden_hashes.append(self.allocator, hash);
     }
 
-    pub fn isCertificateAllowed(self: *SecureBootDB, cert: *const Certificate) bool {
+    pub fn findAllowedCertificate(self: *SecureBootDB, cert: *const Certificate) ?Certificate {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        for (self.allowed_certificates.items) |*allowed| {
+        for (self.allowed_certificates.items) |allowed| {
             if (std.mem.eql(u8, allowed.data, cert.data)) {
-                return true;
+                return allowed;
             }
         }
 
-        return false;
+        return null;
+    }
+
+    pub fn isCertificateAllowed(self: *SecureBootDB, cert: *const Certificate) bool {
+        return self.findAllowedCertificate(cert) != null;
     }
 
     pub fn isHashForbidden(self: *SecureBootDB, hash: [32]u8) bool {
@@ -210,17 +214,18 @@ pub const SecureBootVerifier = struct {
             return true; // Secure boot disabled, allow everything
         }
 
-        // Check certificate
-        const cert = signature.certificate orelse return error.NoCertificate;
-        if (!self.database.isCertificateAllowed(cert)) {
+        // Look up the authoritative trusted certificate record from DB;
+        // never trust caller-supplied expiry or algorithm metadata!
+        const untrusted_cert = signature.certificate orelse return error.NoCertificate;
+        const trusted_cert = self.database.findAllowedCertificate(untrusted_cert) orelse {
             return error.CertificateNotTrusted;
-        }
+        };
 
-        if (!cert.isValid(current_time)) {
+        if (!trusted_cert.isValid(current_time)) {
             return error.CertificateExpired;
         }
 
-        if (signature.algorithm != cert.algorithm) {
+        if (signature.algorithm != trusted_cert.algorithm) {
             return error.AlgorithmMismatch;
         }
 
@@ -233,18 +238,18 @@ pub const SecureBootVerifier = struct {
             return error.BinaryForbidden;
         }
 
-        // Cryptographically verify signature against certificate public key (fail closed)
+        // Cryptographically verify signature against trusted DB certificate public key (fail closed)
         if (signature.data.len == 0) {
             return error.InvalidSignature;
         }
 
-        switch (signature.algorithm) {
+        switch (trusted_cert.algorithm) {
             .ecdsa_p256_sha256 => {
                 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
                 if (signature.data.len != Ecdsa.Signature.encoded_length) {
                     return error.InvalidSignature;
                 }
-                const pk = Ecdsa.PublicKey.fromSec1(cert.data) catch return error.InvalidSignature;
+                const pk = Ecdsa.PublicKey.fromSec1(trusted_cert.data) catch return error.InvalidSignature;
                 const sig = Ecdsa.Signature.fromBytes(signature.data[0..Ecdsa.Signature.encoded_length].*);
                 sig.verify(binary, pk) catch return error.InvalidSignature;
                 return true;
@@ -254,19 +259,19 @@ pub const SecureBootVerifier = struct {
                 if (signature.data.len != Ecdsa.Signature.encoded_length) {
                     return error.InvalidSignature;
                 }
-                const pk = Ecdsa.PublicKey.fromSec1(cert.data) catch return error.InvalidSignature;
+                const pk = Ecdsa.PublicKey.fromSec1(trusted_cert.data) catch return error.InvalidSignature;
                 const sig = Ecdsa.Signature.fromBytes(signature.data[0..Ecdsa.Signature.encoded_length].*);
                 sig.verify(binary, pk) catch return error.InvalidSignature;
                 return true;
             },
             .ed25519 => {
                 const Ed25519 = std.crypto.sign.Ed25519;
-                if (cert.data.len != Ed25519.PublicKey.encoded_length or
+                if (trusted_cert.data.len != Ed25519.PublicKey.encoded_length or
                     signature.data.len != Ed25519.Signature.encoded_length)
                 {
                     return error.InvalidSignature;
                 }
-                const pk = Ed25519.PublicKey.fromBytes(cert.data[0..Ed25519.PublicKey.encoded_length].*) catch return error.InvalidSignature;
+                const pk = Ed25519.PublicKey.fromBytes(trusted_cert.data[0..Ed25519.PublicKey.encoded_length].*) catch return error.InvalidSignature;
                 const sig = Ed25519.Signature.fromBytes(signature.data[0..Ed25519.Signature.encoded_length].*);
                 sig.verify(binary, pk) catch return error.InvalidSignature;
                 return true;
@@ -422,8 +427,16 @@ test "signature verification" {
         verifier.verifyBinaryAt(2001, binary, &signature),
     );
 
+    // Caller mutating its own cert copy cannot bypass DB-stored expiry
     cert.not_before = 0;
     cert.not_after = std.math.maxInt(i64);
+    try testing.expectError(
+        error.CertificateExpired,
+        verifier.verifyBinaryAt(2001, binary, &signature),
+    );
+    // Update the trusted DB record to verify wall-clock path
+    verifier.database.allowed_certificates.items[0].not_before = 0;
+    verifier.database.allowed_certificates.items[0].not_after = std.math.maxInt(i64);
     try testing.expect(try verifier.verifyBinaryWithIo(testing.io, binary, &signature));
 
     var hash: [32]u8 = undefined;

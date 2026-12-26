@@ -80,24 +80,46 @@ pub const MemoryDescriptor = extern struct {
     attribute: u64,
 };
 
-/// UEFI Boot Services (simplified)
+/// UEFI Boot Services (UEFI v2.10 Section 4.4 ABI-exact table layout)
 pub const BootServices = extern struct {
     hdr: TableHeader,
 
-    // Memory allocation
+    // Task Priority Services (offsets 0x18, 0x20)
+    raise_tpl: *const fn (usize) callconv(std.os.uefi.cc) usize,
+    restore_tpl: *const fn (usize) callconv(std.os.uefi.cc) void,
+
+    // Memory Services (offsets 0x28..0x48)
     allocate_pages: *const fn (AllocateType, MemoryType, usize, *u64) callconv(std.os.uefi.cc) Status,
     free_pages: *const fn (u64, usize) callconv(std.os.uefi.cc) Status,
     get_memory_map: *const fn (*usize, *MemoryDescriptor, *usize, *usize, *u32) callconv(std.os.uefi.cc) Status,
     allocate_pool: *const fn (MemoryType, usize, **anyopaque) callconv(std.os.uefi.cc) Status,
     free_pool: *const fn (*anyopaque) callconv(std.os.uefi.cc) Status,
 
-    // Protocol handler services (placeholder)
-    _reserved: [32]*anyopaque,
+    // Event & Timer Services (6 slots: offsets 0x50..0x78)
+    create_event: *const anyopaque,
+    set_timer: *const anyopaque,
+    wait_for_event: *const anyopaque,
+    signal_event: *const anyopaque,
+    close_event: *const anyopaque,
+    check_event: *const anyopaque,
 
-    // Image services
+    // Protocol Handler Services (9 slots: offsets 0x80..0xC0)
+    install_protocol_interface: *const anyopaque,
+    reinstall_protocol_interface: *const anyopaque,
+    uninstall_protocol_interface: *const anyopaque,
+    handle_protocol: *const anyopaque,
+    _reserved: ?*anyopaque,
+    register_protocol_notify: *const anyopaque,
+    locate_handle: *const anyopaque,
+    locate_device_path: *const anyopaque,
+    install_configuration_table: *const anyopaque,
+
+    // Image Services (offsets 0xC8..0xE8)
     load_image: *const fn (bool, Handle, ?*anyopaque, ?*anyopaque, usize, *Handle) callconv(std.os.uefi.cc) Status,
     start_image: *const fn (Handle, ?*usize, ?**u16) callconv(std.os.uefi.cc) Status,
-    exit: *const fn (Handle, Status, usize, ?*u16) callconv(std.os.uefi.cc) noreturn,
+    exit: *const fn (Handle, Status, usize, ?*u16) callconv(std.os.uefi.cc) Status,
+    unload_image: *const fn (Handle) callconv(std.os.uefi.cc) Status,
+    exit_boot_services: *const fn (Handle, usize) callconv(std.os.uefi.cc) Status,
 
     pub const AllocateType = enum(u32) {
         any_pages = 0,
@@ -106,20 +128,27 @@ pub const BootServices = extern struct {
     };
 };
 
-/// UEFI Runtime Services (simplified)
+/// UEFI Runtime Services (UEFI v2.10 Section 4.5 ABI-exact table layout)
 pub const RuntimeServices = extern struct {
     hdr: TableHeader,
 
-    // Time services
+    // Time Services (offsets 0x18..0x30)
     get_time: *const fn (*Time, ?*TimeCapabilities) callconv(std.os.uefi.cc) Status,
     set_time: *const fn (*Time) callconv(std.os.uefi.cc) Status,
+    get_wakeup_time: *const fn (*bool, *bool, *Time) callconv(std.os.uefi.cc) Status,
+    set_wakeup_time: *const fn (bool, ?*Time) callconv(std.os.uefi.cc) Status,
 
-    // Variable services
+    // Virtual Memory Services (offsets 0x38..0x40)
+    set_virtual_address_map: *const fn (usize, usize, u32, *MemoryDescriptor) callconv(std.os.uefi.cc) Status,
+    convert_pointer: *const fn (usize, **anyopaque) callconv(std.os.uefi.cc) Status,
+
+    // Variable Services (offsets 0x48..0x58)
     get_variable: *const fn (*u16, *Guid, ?*u32, *usize, *anyopaque) callconv(std.os.uefi.cc) Status,
     get_next_variable_name: *const fn (*usize, *u16, *Guid) callconv(std.os.uefi.cc) Status,
     set_variable: *const fn (*u16, *Guid, u32, usize, *anyopaque) callconv(std.os.uefi.cc) Status,
 
-    // Reset services
+    // Miscellaneous Services (offsets 0x60..0x68)
+    get_next_high_monotonic_count: *const fn (*u32) callconv(std.os.uefi.cc) Status,
     reset_system: *const fn (ResetType, Status, usize, ?*anyopaque) callconv(std.os.uefi.cc) noreturn,
 
     pub const ResetType = enum(u32) {
@@ -209,22 +238,23 @@ pub const ConfigurationTable = extern struct {
 
 /// UEFI helper functions
 pub const UEFIHelper = struct {
-    /// Convert ASCII string to UEFI UTF-16 string
-    pub fn asciiToUTF16(allocator: std.mem.Allocator, ascii: []const u8) ![]u16 {
-        const utf16 = try allocator.alloc(u16, ascii.len + 1);
-        for (ascii, 0..) |byte, i| {
-            utf16[i] = byte;
-        }
-        utf16[ascii.len] = 0; // Null terminator
-        return utf16;
+    /// Convert UTF-8 (including ASCII and box-drawing/arrow glyphs) to NUL-terminated UTF-16LE
+    pub fn asciiToUTF16(allocator: std.mem.Allocator, utf8: []const u8) ![]u16 {
+        const z = try std.unicode.utf8ToUtf16LeAllocZ(allocator, utf8);
+        defer allocator.free(z);
+
+        const out = try allocator.alloc(u16, z.len + 1);
+        @memcpy(out[0..z.len], z);
+        out[z.len] = 0;
+        return out;
     }
 
-    /// Print string to UEFI console
+    /// Print UTF-8 string to UEFI console (properly encoded as UTF-16LE)
     pub fn print(con_out: *SimpleTextOutput, str: []const u8, allocator: std.mem.Allocator) !void {
-        const utf16 = try asciiToUTF16(allocator, str);
+        const utf16 = try std.unicode.utf8ToUtf16LeAllocZ(allocator, str);
         defer allocator.free(utf16);
 
-        _ = con_out.output_string(con_out, @ptrCast(utf16.ptr));
+        _ = con_out.output_string(con_out, utf16.ptr);
     }
 
     /// Clear screen

@@ -56,9 +56,10 @@ pub const ConfigParser = struct {
                 const default_str = std.mem.trim(u8, trimmed[7..], " \t=");
                 config.default_entry = try std.fmt.parseInt(usize, default_str, 10);
             } else if (std.mem.startsWith(u8, trimmed, "entry")) {
-                // Save previous entry
+                // Save previous entry and reset before parsing so malformed quotes never duplicate
                 if (current_entry) |entry| {
                     try config.addEntry(entry);
+                    current_entry = null;
                 }
 
                 // Start new entry
@@ -95,7 +96,17 @@ pub const ConfigParser = struct {
         return config;
     }
 
-    /// Parse GRUB2 configuration (simplified)
+    fn matchGrubDirective(line: []const u8, directive: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, line, directive)) return null;
+        if (line.len == directive.len) return "";
+        const next = line[directive.len];
+        if (next == ' ' or next == '\t') {
+            return line[directive.len..];
+        }
+        return null;
+    }
+
+    /// Parse GRUB2 configuration
     fn parseGrub2(self: *ConfigParser, content: []const u8) !bootloader.BootConfig {
         var config = bootloader.BootConfig.init(self.allocator);
         errdefer config.deinit();
@@ -117,11 +128,13 @@ pub const ConfigParser = struct {
                 config.timeout_seconds = try std.fmt.parseInt(u32, timeout_str, 10);
             }
             // Parse menu entry
-            else if (std.mem.startsWith(u8, trimmed, "menuentry")) {
-                // Save previous entry
+            else if (matchGrubDirective(trimmed, "menuentry") != null) {
+                // Save previous entry and reset BEFORE parsing quotes so malformed lines never duplicate
                 if (current_entry) |entry| {
                     try config.addEntry(entry);
+                    current_entry = null;
                 }
+                in_menuentry = false;
 
                 // Extract entry name
                 const name_start = std.mem.indexOf(u8, trimmed, "'") orelse
@@ -133,29 +146,36 @@ pub const ConfigParser = struct {
                 current_entry = try bootloader.BootEntry.init(name);
                 in_menuentry = true;
             }
-            // Parse linux kernel
-            else if (in_menuentry and std.mem.indexOf(u8, trimmed, "linux") != null) {
-                const linux_pos = std.mem.indexOf(u8, trimmed, "linux").?;
+            // Parse linux / linuxefi / linux16 directive (start-of-line only!)
+            else if (in_menuentry and (matchGrubDirective(trimmed, "linux") != null or
+                matchGrubDirective(trimmed, "linuxefi") != null or
+                matchGrubDirective(trimmed, "linux16") != null))
+            {
+                const rest = matchGrubDirective(trimmed, "linux") orelse
+                    matchGrubDirective(trimmed, "linuxefi") orelse
+                    matchGrubDirective(trimmed, "linux16").?;
+
                 if (current_entry) |*entry| {
-                    // Find kernel path
-                    var parts = std.mem.tokenizeAny(u8, trimmed[linux_pos + 5 ..], " \t");
+                    var parts = std.mem.tokenizeAny(u8, rest, " \t");
 
                     if (parts.next()) |kernel_path| {
                         try entry.setKernelPath(kernel_path);
 
-                        // Collect remaining as command line options
+                        // Collect remaining as command line options; error instead of silent truncation
                         var cmdline_buf: [512]u8 = undefined;
                         var cmdline_len: usize = 0;
 
                         while (parts.next()) |arg| {
-                            if (cmdline_len + arg.len + 1 < cmdline_buf.len) {
-                                if (cmdline_len > 0) {
-                                    cmdline_buf[cmdline_len] = ' ';
-                                    cmdline_len += 1;
-                                }
-                                @memcpy(cmdline_buf[cmdline_len .. cmdline_len + arg.len], arg);
-                                cmdline_len += arg.len;
+                            const sep_len: usize = if (cmdline_len > 0) 1 else 0;
+                            if (cmdline_len + sep_len + arg.len > cmdline_buf.len) {
+                                return error.CmdlineTooLong;
                             }
+                            if (sep_len > 0) {
+                                cmdline_buf[cmdline_len] = ' ';
+                                cmdline_len += 1;
+                            }
+                            @memcpy(cmdline_buf[cmdline_len .. cmdline_len + arg.len], arg);
+                            cmdline_len += arg.len;
                         }
 
                         if (cmdline_len > 0) {
@@ -164,11 +184,17 @@ pub const ConfigParser = struct {
                     }
                 }
             }
-            // Parse initrd
-            else if (in_menuentry and std.mem.indexOf(u8, trimmed, "initrd") != null) {
-                const initrd_pos = std.mem.indexOf(u8, trimmed, "initrd").?;
+            // Parse initrd / initrdefi / initrd16 directive (start-of-line only!)
+            else if (in_menuentry and (matchGrubDirective(trimmed, "initrd") != null or
+                matchGrubDirective(trimmed, "initrdefi") != null or
+                matchGrubDirective(trimmed, "initrd16") != null))
+            {
+                const rest = matchGrubDirective(trimmed, "initrd") orelse
+                    matchGrubDirective(trimmed, "initrdefi") orelse
+                    matchGrubDirective(trimmed, "initrd16").?;
+
                 if (current_entry) |*entry| {
-                    var parts = std.mem.tokenizeAny(u8, trimmed[initrd_pos + 6 ..], " \t");
+                    var parts = std.mem.tokenizeAny(u8, rest, " \t");
                     if (parts.next()) |initrd_path| {
                         try entry.setInitrdPath(initrd_path);
                     }
