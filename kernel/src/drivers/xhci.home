@@ -204,20 +204,21 @@ fn xhci_port_write32(port: u32, value: u32) {
 fn xhci_enqueue_command(trb: *XhciTrb) {
   var ptr: u64 = xhci.command_ring + xhci.cmd_enqueue as u64 * 16
 
-  // Copy TRB and set cycle bit
-  var dest: *XhciTrb = @ptrFromInt(ptr)
-  dest.param = trb.param
-  dest.status = trb.status
-  dest.control = (trb.control & ~1) | (xhci.cmd_cycle as u32)
+  // Write param/status first, emit store barrier, then write control (which flips cycle bit)
+  @as(*volatile u64, @ptrFromInt(ptr)).* = trb.param
+  @as(*volatile u32, @ptrFromInt(ptr + 8)).* = trb.status
+  foundation.memory_barrier()
+  @as(*volatile u32, @ptrFromInt(ptr + 12)).* = (trb.control & ~@as(u32, 1)) | (xhci.cmd_cycle as u32)
 
   // Advance enqueue pointer
   xhci.cmd_enqueue = xhci.cmd_enqueue + 1
   if xhci.cmd_enqueue >= 64 {
     // Link TRB at end of ring — set Toggle Cycle (TC, bit 1), NOT IOC (bit 5)
-    var link: *XhciTrb = @ptrFromInt(xhci.command_ring + 64 * 16)
-    link.param = xhci.command_ring
-    link.status = 0
-    link.control = (TRB_TYPE_LINK << 10) | (xhci.cmd_cycle as u32) | (1 << 1)  // Toggle cycle
+    let link_ptr: u64 = xhci.command_ring + 64 * 16
+    @as(*volatile u64, @ptrFromInt(link_ptr)).* = xhci.command_ring
+    @as(*volatile u32, @ptrFromInt(link_ptr + 8)).* = 0
+    foundation.memory_barrier()
+    @as(*volatile u32, @ptrFromInt(link_ptr + 12)).* = (TRB_TYPE_LINK << 10) | (xhci.cmd_cycle as u32) | (1 << 1)
 
     xhci.cmd_enqueue = 0
     xhci.cmd_cycle = xhci.cmd_cycle ^ 1
@@ -233,12 +234,15 @@ fn xhci_wait_completion(): u32 {
 
   while timeout > 0 {
     var ptr: u64 = xhci.event_ring + xhci.event_dequeue as u64 * 16
-    var trb: *XhciTrb = @ptrFromInt(ptr)
 
-    var cycle: u8 = (trb.control & 1) as u8
+    // Volatile reads from DMA event ring so the compiler cannot cache stale TRB words
+    var control: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ptr + 12)).* }
+    var cycle: u8 = (control & 1) as u8
     if cycle == xhci.event_cycle {
-      var trb_type: u32 = (trb.control >> 10) & 0x3F
-      var completion_code: u32 = (trb.status >> 24) & 0xFF
+      foundation.memory_barrier()
+      var status_word: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ptr + 8)).* }
+      var trb_type: u32 = (control >> 10) & 0x3F
+      var completion_code: u32 = (status_word >> 24) & 0xFF
 
       // Always advance dequeue pointer and ERDP on every valid event TRB so
       // unrelated events (e.g. PORT_CHANGE) never deadlock the event ring.
@@ -279,10 +283,10 @@ fn xhci_enable_slot(): u8 {
     return 0
   }
 
-  // Get slot ID from event TRB
+  // Get slot ID from event TRB (volatile read)
   var ptr: u64 = xhci.event_ring + ((xhci.event_dequeue + 63) % 64) as u64 * 16
-  var event: *XhciTrb = @ptrFromInt(ptr)
-  return ((event.control >> 24) & 0xFF) as u8
+  let ev_ctrl: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ptr + 12)).* }
+  return ((ev_ctrl >> 24) & 0xFF) as u8
 }
 
 fn xhci_address_device(slot_id: u8, port: u8, speed: u8): u32 {
@@ -416,6 +420,16 @@ export fn xhci_init() {
           i = i + 1
           continue
         }
+        // Map initial 64 KiB of xHCI BAR0 uncacheable (Present | Writable | PCD = 0x13)
+        let bar0_page: u64 = bar0 & ~@as(u64, 0xFFF)
+        var mo: u64 = 0
+        while mo < 65536 {
+          if memory.vmm_map_page(bar0_page + mo, bar0_page + mo, 0x13) != 0 {
+            foundation.serial_write_string("[XHCI] Failed to map BAR0 MMIO\n")
+            return
+          }
+          mo = mo + 4096
+        }
         xhci.mmio_base = bar0
 
         // Enable bus mastering and memory space
@@ -437,12 +451,12 @@ export fn xhci_init() {
     return
   }
 
-  // Read capability registers
+  // Read capability registers (mask reserved low bits per xHCI spec §5.3.7 & §5.3.8)
   var caplength: u8 = xhci_cap_read32(XHCI_CAPLENGTH) & 0xFF
   var hcsparams1: u32 = xhci_cap_read32(XHCI_HCSPARAMS1)
   var hccparams1: u32 = xhci_cap_read32(XHCI_HCCPARAMS1)
-  var dboff: u32 = xhci_cap_read32(XHCI_DBOFF)
-  var rtsoff: u32 = xhci_cap_read32(XHCI_RTSOFF)
+  var dboff: u32 = xhci_cap_read32(XHCI_DBOFF) & ~@as(u32, 0x3)
+  var rtsoff: u32 = xhci_cap_read32(XHCI_RTSOFF) & ~@as(u32, 0x1F)
 
   xhci.max_slots = (hcsparams1 & 0xFF) as u8
   xhci.max_ports = ((hcsparams1 >> 24) & 0xFF) as u8
@@ -451,6 +465,15 @@ export fn xhci_init() {
   xhci.op_base = xhci.mmio_base + caplength as u64
   xhci.doorbell_base = xhci.mmio_base + dboff as u64
   xhci.runtime_base = xhci.mmio_base + rtsoff as u64
+
+  // Ensure doorbell and runtime register pages beyond 64 KiB are mapped uncacheable too
+  let db_page: u64 = xhci.doorbell_base & ~@as(u64, 0xFFF)
+  let rt_page: u64 = xhci.runtime_base & ~@as(u64, 0xFFF)
+  if memory.vmm_map_page(db_page, db_page, 0x13) != 0 or
+     memory.vmm_map_page(rt_page, rt_page, 0x13) != 0 {
+    foundation.serial_write_string("[XHCI] Failed to map doorbell/runtime pages\n")
+    return
+  }
 
   foundation.serial_write_string("[XHCI] Max slots: ")
   foundation.serial_write_u64(xhci.max_slots as u32)
@@ -463,29 +486,41 @@ export fn xhci_init() {
   xhci_op_write32(XHCI_USBCMD, usbcmd & ~XHCI_CMD_RUN)
 
   // Wait for halt
-  var timeout: u32 = 1000
+  var timeout: u32 = 10000
   while timeout > 0 {
     var usbsts: u32 = xhci_op_read32(XHCI_USBSTS)
     if (usbsts & XHCI_STS_HCH) != 0 { break }
     timeout = timeout - 1
   }
+  if timeout == 0 {
+    foundation.serial_write_string("[XHCI] Timeout waiting for controller halt\n")
+    return
+  }
 
   // Reset controller
   xhci_op_write32(XHCI_USBCMD, XHCI_CMD_HCRST)
 
-  timeout = 1000
+  timeout = 10000
   while timeout > 0 {
-    var usbcmd: u32 = xhci_op_read32(XHCI_USBCMD)
-    if (usbcmd & XHCI_CMD_HCRST) == 0 { break }
+    var usbcmd_r: u32 = xhci_op_read32(XHCI_USBCMD)
+    if (usbcmd_r & XHCI_CMD_HCRST) == 0 { break }
     timeout = timeout - 1
+  }
+  if timeout == 0 {
+    foundation.serial_write_string("[XHCI] Timeout waiting for HCRST clear\n")
+    return
   }
 
   // Wait for CNR to clear
-  timeout = 1000
+  timeout = 10000
   while timeout > 0 {
     var usbsts: u32 = xhci_op_read32(XHCI_USBSTS)
     if (usbsts & XHCI_STS_CNR) == 0 { break }
     timeout = timeout - 1
+  }
+  if timeout == 0 {
+    foundation.serial_write_string("[XHCI] Timeout waiting for CNR clear\n")
+    return
   }
 
   // Allocate DCBAA (64-byte aligned)
@@ -567,11 +602,15 @@ export fn xhci_init() {
   xhci_op_write32(XHCI_USBCMD, XHCI_CMD_RUN | XHCI_CMD_INTE)
 
   // Wait for running
-  timeout = 1000
+  timeout = 10000
   while timeout > 0 {
     var usbsts: u32 = xhci_op_read32(XHCI_USBSTS)
     if (usbsts & XHCI_STS_HCH) == 0 { break }
     timeout = timeout - 1
+  }
+  if timeout == 0 {
+    foundation.serial_write_string("[XHCI] Timeout waiting for controller start\n")
+    return
   }
 
   foundation.serial_write_string("[XHCI] Controller started\n")
@@ -619,25 +658,28 @@ fn xhci_enqueue_transfer_trb(slot_id: u8, ep_idx: u32, param: u64, status: u32, 
 
   // Reserve slot 255 for the Link TRB (4096 bytes / 16 bytes = 256 TRBs per page)
   if enq >= 255 {
-    var link: *XhciTrb = @ptrFromInt(ring + 255 * 16)
-    link.param = ring
-    link.status = 0
-    link.control = (TRB_TYPE_LINK << 10) | (cycle as u32) | (1 << 1)  // Toggle Cycle (TC)
+    let link_ptr: u64 = ring + 255 * 16
+    @as(*volatile u64, @ptrFromInt(link_ptr)).* = ring
+    @as(*volatile u32, @ptrFromInt(link_ptr + 8)).* = 0
+    foundation.memory_barrier()
+    @as(*volatile u32, @ptrFromInt(link_ptr + 12)).* = (TRB_TYPE_LINK << 10) | (cycle as u32) | (1 << 1)
     enq = 0
     cycle = cycle ^ 1
   }
 
-  var trb: *XhciTrb = @ptrFromInt(ring + @as(u64, enq) * 16)
-  trb.param = param
-  trb.status = status
-  trb.control = (control_flags & ~@as(u32, 1)) | (cycle as u32)
+  let trb_ptr: u64 = ring + @as(u64, enq) * 16
+  @as(*volatile u64, @ptrFromInt(trb_ptr)).* = param
+  @as(*volatile u32, @ptrFromInt(trb_ptr + 8)).* = status
+  foundation.memory_barrier()
+  @as(*volatile u32, @ptrFromInt(trb_ptr + 12)).* = (control_flags & ~@as(u32, 1)) | (cycle as u32)
 
   enq = enq + 1
   if enq >= 255 {
-    var link2: *XhciTrb = @ptrFromInt(ring + 255 * 16)
-    link2.param = ring
-    link2.status = 0
-    link2.control = (TRB_TYPE_LINK << 10) | (cycle as u32) | (1 << 1)
+    let link2_ptr: u64 = ring + 255 * 16
+    @as(*volatile u64, @ptrFromInt(link2_ptr)).* = ring
+    @as(*volatile u32, @ptrFromInt(link2_ptr + 8)).* = 0
+    foundation.memory_barrier()
+    @as(*volatile u32, @ptrFromInt(link2_ptr + 12)).* = (TRB_TYPE_LINK << 10) | (cycle as u32) | (1 << 1)
     enq = 0
     cycle = cycle ^ 1
   }
@@ -754,7 +796,9 @@ export fn xhci_bulk_transfer(slot_id: u8, endpoint: u8, data: u64, length: u32, 
   // Ring doorbell with DCI
   xhci_ring_doorbell(slot_id as u32, dci)
 
-  return xhci_wait_completion()
+  // Standardize return code: 0 = success, non-zero = error (matching xhci_control_transfer)
+  let result: u32 = xhci_wait_completion()
+  return if result == 1 { 0 } else { result }
 }
 
 export fn xhci_is_initialized(): u32 {

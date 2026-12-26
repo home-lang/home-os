@@ -284,13 +284,27 @@ fn nvme_probe_controller(dev: *PCIDevice): void {
     ctrl.num_io_queues = 0
     ctrl.num_namespaces = 0
 
-    // Get BAR0
-    let raw_bar: u64 = pci.pci_read_bar(dev, 0) as u64
-    ctrl.bar0 = raw_bar & ~@as(u64, 0xFFF)
+    // Get full 64-bit BAR0 (check memory BAR type bits [2:1] == 0b10 for 64-bit BAR)
+    let raw_bar0: u32 = pci.pci_read_bar(dev, 0) as u32
+    var bar_phys: u64 = (raw_bar0 & ~@as(u32, 0xF)) as u64
+    if ((raw_bar0 >> 1) & 0x3) == 0x2 {
+        let raw_bar1: u32 = pci.pci_read_bar(dev, 1) as u32
+        bar_phys = bar_phys | ((raw_bar1 as u64) << 32)
+    }
 
-    if ctrl.bar0 == 0 {
+    if bar_phys == 0 {
         return
     }
+
+    // Map BAR0 MMIO register pages (16 KiB) uncacheable (Present | Writable | PCD)
+    var map_off: u64 = 0
+    while map_off < 16384 {
+        if basics.vmm_map_page(bar_phys + map_off, bar_phys + map_off, 0x13) != 0 {
+            return
+        }
+        map_off = map_off + 4096
+    }
+    ctrl.bar0 = bar_phys
 
     // Enable bus mastering and memory space
     pci.pci_enable_bus_master(dev)
@@ -300,6 +314,16 @@ fn nvme_probe_controller(dev: *PCIDevice): void {
     let cap = nvme_read64(ctrl, NVME_CAP)
     ctrl.doorbell_stride = 4 << ((cap >> 32) & 0xF)
     ctrl.max_transfer_shift = 0
+
+    // Ensure extended doorbell pages are also mapped uncacheable
+    let max_db_end: u64 = 0x1000 + (4 as u64) * (ctrl.doorbell_stride as u64) + 4
+    var extra_off: u64 = 16384
+    while extra_off < max_db_end {
+        if basics.vmm_map_page(bar_phys + extra_off, bar_phys + extra_off, 0x13) != 0 {
+            return
+        }
+        extra_off = extra_off + 4096
+    }
 
     // Disable controller
     nvme_write32(ctrl, NVME_CC, 0)
@@ -427,6 +451,9 @@ fn nvme_submit_command(ctrl: *NVMeController, queue: *NVMeQueue, cmd: *NVMeComma
     let next_tail: u32 = queue.sq_tail + 1
     queue.sq_tail = if next_tail >= queue.depth { 0 } else { next_tail }
 
+    // Ensure SQE writes are globally visible before ringing the SQ doorbell
+    basics.memory_barrier()
+
     // Ring doorbell
     let doorbell = NVME_SQ0TDBL + (queue.qid as u32) * 2 * ctrl.doorbell_stride
     nvme_write32(ctrl, doorbell, queue.sq_tail)
@@ -434,9 +461,9 @@ fn nvme_submit_command(ctrl: *NVMeController, queue: *NVMeQueue, cmd: *NVMeComma
     return cid
 }
 
-fn nvme_poll_completion(ctrl: *NVMeController, queue: *NVMeQueue, cid: u16): *NVMeCompletion {
-    if queue.depth == 0 or queue.cq == null {
-        return null
+fn nvme_poll_completion(ctrl: *NVMeController, queue: *NVMeQueue, cid: u16, out_cqe: *NVMeCompletion): bool {
+    if queue.depth == 0 or queue.cq == null or out_cqe == null {
+        return false
     }
     var timeout: u32 = 5000
 
@@ -445,12 +472,21 @@ fn nvme_poll_completion(ctrl: *NVMeController, queue: *NVMeQueue, cid: u16): *NV
             queue.cq_head = 0
         }
         let cqe_addr: u64 = (queue.cq as u64) + (queue.cq_head as u64) * (basics.sizeof(NVMeCompletion) as u64)
-        let cqe = cqe_addr as *NVMeCompletion
-        let phase = ((cqe.status & 1) != 0)
+        // Volatile reads from DMA memory so the compiler never caches stale status/fields
+        let status: u16 = unsafe { *( (cqe_addr + 14) as *volatile u16 ) }
+        let phase = ((status & 1) != 0)
 
         if phase == queue.cq_phase {
+            basics.memory_barrier()
+            // Copy CQE by value BEFORE ringing CQ head doorbell so hardware cannot
+            // overwrite this slot before the caller inspects it.
+            let entry_result: u32 = unsafe { *(cqe_addr as *volatile u32) }
+            let entry_reserved: u32 = unsafe { *((cqe_addr + 4) as *volatile u32) }
+            let entry_sq_head: u16 = unsafe { *((cqe_addr + 8) as *volatile u16) }
+            let entry_sq_id: u16 = unsafe { *((cqe_addr + 10) as *volatile u16) }
+            let entry_cid: u16 = unsafe { *((cqe_addr + 12) as *volatile u16) }
+
             // Always advance CQ head and ring doorbell when consuming a valid-phase CQE
-            // so a mismatched CID never permanently deadlocks the completion queue.
             queue.cq_head = queue.cq_head + 1
             if queue.cq_head >= queue.depth {
                 queue.cq_head = 0
@@ -460,8 +496,14 @@ fn nvme_poll_completion(ctrl: *NVMeController, queue: *NVMeQueue, cid: u16): *NV
             let doorbell = NVME_SQ0TDBL + ((queue.qid as u32) * 2 + 1) * ctrl.doorbell_stride
             nvme_write32(ctrl, doorbell, queue.cq_head)
 
-            if cqe.cid == cid {
-                return cqe
+            if entry_cid == cid {
+                out_cqe.result = entry_result
+                out_cqe.reserved = entry_reserved
+                out_cqe.sq_head = entry_sq_head
+                out_cqe.sq_id = entry_sq_id
+                out_cqe.cid = entry_cid
+                out_cqe.status = status
+                return true
             }
             continue
         }
@@ -470,7 +512,7 @@ fn nvme_poll_completion(ctrl: *NVMeController, queue: *NVMeQueue, cid: u16): *NV
         timeout = timeout - 1
     }
 
-    return null
+    return false
 }
 
 // ============================================
@@ -494,9 +536,8 @@ fn nvme_identify_controller(ctrl: *NVMeController): bool {
     cmd.cdw10 = NVME_ID_CNS_CTRL as u32
 
     let cid = nvme_submit_command(ctrl, &ctrl.admin_queue, &cmd)
-    let cqe = nvme_poll_completion(ctrl, &ctrl.admin_queue, cid)
-
-    if cqe == null or (cqe.status >> 1) != 0 {
+    var cqe: NVMeCompletion = undefined
+    if not nvme_poll_completion(ctrl, &ctrl.admin_queue, cid, &cqe) or (cqe.status >> 1) != 0 {
         basics.aligned_free(identify)
         return false
     }
@@ -555,9 +596,12 @@ fn nvme_create_io_queues(ctrl: *NVMeController): void {
     cmd.cdw11 = 1  // Physically Contiguous
 
     let cid = nvme_submit_command(ctrl, &ctrl.admin_queue, &cmd)
-    let cqe = nvme_poll_completion(ctrl, &ctrl.admin_queue, cid)
-
-    if cqe == null or (cqe.status >> 1) != 0 {
+    var cqe: NVMeCompletion = undefined
+    if not nvme_poll_completion(ctrl, &ctrl.admin_queue, cid, &cqe) or (cqe.status >> 1) != 0 {
+        basics.aligned_free(io_queue.sq)
+        basics.aligned_free(io_queue.cq)
+        io_queue.sq = null
+        io_queue.cq = null
         return
     }
 
@@ -569,9 +613,19 @@ fn nvme_create_io_queues(ctrl: *NVMeController): void {
     cmd.cdw11 = (1 << 16) | 1  // CQID | Physically Contiguous
 
     let cid2 = nvme_submit_command(ctrl, &ctrl.admin_queue, &cmd)
-    let cqe2 = nvme_poll_completion(ctrl, &ctrl.admin_queue, cid2)
-
-    if cqe2 == null or (cqe2.status >> 1) != 0 {
+    var cqe2: NVMeCompletion = undefined
+    if not nvme_poll_completion(ctrl, &ctrl.admin_queue, cid2, &cqe2) or (cqe2.status >> 1) != 0 {
+        // Delete previously created I/O CQ before freeing its DMA backing memory
+        basics.memset(&cmd, 0, basics.sizeof(NVMeCommand))
+        cmd.opcode = NVME_ADMIN_DELETE_CQ
+        cmd.cdw10 = 1
+        let del_cid = nvme_submit_command(ctrl, &ctrl.admin_queue, &cmd)
+        var del_cqe: NVMeCompletion = undefined
+        let _ = nvme_poll_completion(ctrl, &ctrl.admin_queue, del_cid, &del_cqe)
+        basics.aligned_free(io_queue.sq)
+        basics.aligned_free(io_queue.cq)
+        io_queue.sq = null
+        io_queue.cq = null
         return
     }
 
@@ -601,9 +655,9 @@ fn nvme_identify_namespaces(ctrl: *NVMeController): void {
         cmd.cdw10 = NVME_ID_CNS_NS as u32
 
         let cid = nvme_submit_command(ctrl, &ctrl.admin_queue, &cmd)
-        let cqe = nvme_poll_completion(ctrl, &ctrl.admin_queue, cid)
+        var cqe: NVMeCompletion = undefined
 
-        if cqe != null and (cqe.status >> 1) == 0 and identify.nsze > 0 {
+        if nvme_poll_completion(ctrl, &ctrl.admin_queue, cid, &cqe) and (cqe.status >> 1) == 0 and identify.nsze > 0 {
             let ns_slot: u32 = ctrl.num_namespaces
             if ns_slot < ctrl.namespaces.len {
                 let ns = &ctrl.namespaces[ns_slot]
@@ -667,11 +721,13 @@ fn nvme_register_block_device(ctrl: *NVMeController, ns: *NVMeNamespace): void {
     block.block_device_register(dev)
 }
 
-// Issue an NVMe Read or Write in PRP1+PRP2-safe chunks (<= 4 KiB per chunk,
-// populating PRP2 whenever the buffer crosses a 4 KiB page boundary so the
-// controller never DMAs to physical address 0 on >1-page or unaligned I/O).
+// Issue an NVMe Read or Write with LBA range validation and full PRP list support
+// (handles arbitrary page counts up to 513 pages including >4 KiB LBA formats).
 fn nvme_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_write: bool): i32 {
     if dev == null or dev.private_data == null or buffer == null or count == 0 or count > 65536 or dev.sector_size == 0 {
+        return -1
+    }
+    if lba >= dev.sector_count or (count as u64) > (dev.sector_count - lba) {
         return -1
     }
     let priv_addr: u64 = dev.private_data as u64
@@ -684,10 +740,12 @@ fn nvme_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
 
     let io_queue = &ctrl.io_queues[0]
     let sec_size: u64 = dev.sector_size as u64
-    if sec_size == 0 {
+    if sec_size == 0 or sec_size > 65536 {
         return -1
     }
-    let max_chunk_sectors: u32 = if sec_size >= 4096 { 1 } else { (4096 / sec_size) as u32 }
+    // Single PRP list page holds 512 entries (+ PRP1 = 513 pages, safely cap at 512 pages = 2 MiB)
+    let max_chunk_bytes: u64 = 512 * 4096
+    let max_chunk_sectors: u32 = if sec_size >= max_chunk_bytes { 1 } else { (max_chunk_bytes / sec_size) as u32 }
 
     var done: u32 = 0
     while done < count {
@@ -698,11 +756,30 @@ fn nvme_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
         let chunk_bytes: u64 = (chunk as u64) * sec_size
         let vaddr: u64 = (buffer as u64) + (done as u64) * sec_size
         let page_off: u64 = vaddr & 0xFFF
+        let base_page_va: u64 = vaddr & ~@as(u64, 0xFFF)
+        let num_pages: u64 = (page_off + chunk_bytes + 4095) / 4096
+        if num_pages == 0 or num_pages > 513 {
+            return -1
+        }
+
         let prp1: u64 = basics.virt_to_phys(vaddr) as u64
         var prp2: u64 = 0
-        if page_off + chunk_bytes > 4096 {
-            let next_page_va: u64 = (vaddr & ~@as(u64, 0xFFF)) + 4096
-            prp2 = basics.virt_to_phys(next_page_va) as u64
+        var prp_list: *u64 = null
+        if num_pages > 2 {
+            prp_list = basics.aligned_alloc(4096, 4096) as *u64
+            if prp_list == null {
+                return -1
+            }
+            basics.memset(prp_list, 0, 4096)
+            var pi: u64 = 1
+            while pi < num_pages {
+                let page_pa: u64 = (basics.virt_to_phys(base_page_va + pi * 4096) as u64) & ~@as(u64, 0xFFF)
+                unsafe { *((prp_list as u64 + (pi - 1) * 8) as *u64) = page_pa }
+                pi = pi + 1
+            }
+            prp2 = basics.virt_to_phys(prp_list as u64) as u64
+        } else if num_pages == 2 {
+            prp2 = (basics.virt_to_phys(base_page_va + 4096) as u64) & ~@as(u64, 0xFFF)
         }
 
         let cur_lba: u64 = lba + (done as u64)
@@ -717,9 +794,14 @@ fn nvme_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
         cmd.cdw12 = chunk - 1  // 0-based count
 
         let cid = nvme_submit_command(ctrl, io_queue, &cmd)
-        let cqe = nvme_poll_completion(ctrl, io_queue, cid)
+        var cqe: NVMeCompletion = undefined
+        let ok = nvme_poll_completion(ctrl, io_queue, cid, &cqe)
 
-        if cqe == null or (cqe.status >> 1) != 0 {
+        if prp_list != null {
+            basics.aligned_free(prp_list)
+        }
+
+        if not ok or (cqe.status >> 1) != 0 {
             ctrl.errors = ctrl.errors + 1
             return -1
         }
@@ -763,9 +845,9 @@ fn nvme_block_flush(dev: *BlockDevice): i32 {
     cmd.nsid = nsid
 
     let cid = nvme_submit_command(ctrl, io_queue, &cmd)
-    let cqe = nvme_poll_completion(ctrl, io_queue, cid)
+    var cqe: NVMeCompletion = undefined
 
-    if cqe == null or (cqe.status >> 1) != 0 {
+    if not nvme_poll_completion(ctrl, io_queue, cid, &cqe) or (cqe.status >> 1) != 0 {
         return -1
     }
 

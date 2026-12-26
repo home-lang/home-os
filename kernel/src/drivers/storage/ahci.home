@@ -282,13 +282,18 @@ fn ahci_probe_controller(dev: *PCIDevice): void {
     let ctrl = &controllers[slot]
     ctrl.pci_dev = dev
 
-    // Get ABAR (BAR5)
+    // Get ABAR (BAR5) and map MMIO pages uncacheable (PCD = 0x13)
     let raw_bar: u64 = pci.pci_read_bar(dev, 5) as u64
-    ctrl.abar = raw_bar & ~@as(u64, 0xFFF)
+    let abar_phys: u64 = raw_bar & ~@as(u64, 0xFFF)
 
-    if ctrl.abar == 0 {
+    if abar_phys == 0 {
         return
     }
+    if basics.vmm_map_page(abar_phys, abar_phys, 0x13) != 0 or
+       basics.vmm_map_page(abar_phys + 4096, abar_phys + 4096, 0x13) != 0 {
+        return
+    }
+    ctrl.abar = abar_phys
 
     // Enable bus mastering and memory space
     pci.pci_enable_bus_master(dev)
@@ -297,8 +302,10 @@ fn ahci_probe_controller(dev: *PCIDevice): void {
     // Take ownership from BIOS
     ahci_bios_handoff(ctrl)
 
-    // Reset controller
-    ahci_reset(ctrl)
+    // Reset controller (abort if HBA reset times out)
+    if not ahci_reset(ctrl) {
+        return
+    }
 
     // Enable AHCI mode
     let ghc = ahci_read32(ctrl, AHCI_GHC)
@@ -356,18 +363,19 @@ fn ahci_bios_handoff(ctrl: *AHCIController): void {
     ahci_write32(ctrl, AHCI_BOHC, ahci_read32(ctrl, AHCI_BOHC) & ~(1 << 4))
 }
 
-fn ahci_reset(ctrl: *AHCIController): void {
+fn ahci_reset(ctrl: *AHCIController): bool {
     ahci_write32(ctrl, AHCI_GHC, GHC_HR)
 
     // Wait for reset to complete
     var timeout: u32 = 1000
     while timeout > 0 {
         if (ahci_read32(ctrl, AHCI_GHC) & GHC_HR) == 0 {
-            break
+            return true
         }
         basics.sleep_ms(1)
         timeout = timeout - 1
     }
+    return false
 }
 
 // ============================================
@@ -386,12 +394,28 @@ fn ahci_init_port(ctrl: *AHCIController, port_num: u32): void {
     port.writes = 0
     port.errors = 0
 
-    // Stop port
-    ahci_port_stop(port)
+    // Probe PORT_SSTS before allocating 34 DMA buffers so empty ports never leak memory or start DMA
+    let ssts = port_read32(port, PORT_SSTS)
+    let det = ssts & 0x0F
+    let ipm = (ssts >> 8) & 0x0F
+    if det != 3 or ipm != 1 {
+        return
+    }
+
+    // Stop port (abort if port command engine fails to halt)
+    if not ahci_port_stop(port) {
+        return
+    }
 
     // Allocate command list (1KB aligned)
     port.cmd_list = basics.aligned_alloc(1024, 1024) as *HBA_CMD_HEADER
     if port.cmd_list == null {
+        return
+    }
+    let clb_phys: u64 = basics.virt_to_phys(port.cmd_list as u64) as u64
+    if not ctrl.supports_64bit and (clb_phys >> 32) != 0 {
+        basics.aligned_free(port.cmd_list)
+        port.cmd_list = null
         return
     }
     basics.memset(port.cmd_list, 0, 1024)
@@ -400,16 +424,30 @@ fn ahci_init_port(ctrl: *AHCIController, port_num: u32): void {
     port.fis = basics.aligned_alloc(256, 256) as *HBA_FIS
     if port.fis == null {
         basics.aligned_free(port.cmd_list)
+        port.cmd_list = null
+        return
+    }
+    let fb_phys: u64 = basics.virt_to_phys(port.fis as u64) as u64
+    if not ctrl.supports_64bit and (fb_phys >> 32) != 0 {
+        basics.aligned_free(port.fis)
+        basics.aligned_free(port.cmd_list)
+        port.fis = null
+        port.cmd_list = null
         return
     }
     basics.memset(port.fis, 0, 256)
 
-    // Allocate command tables (abort and free everything on OOM so ctba is never 0)
+    // Allocate command tables (abort and free everything on OOM or >4 GiB on 32-bit HBA)
     var i: u32 = 0
     while i < ctrl.num_cmd_slots and i < COMMAND_SLOTS {
         let tbl_size = basics.sizeof(HBA_CMD_TBL)
         port.cmd_tables[i] = basics.aligned_alloc(128, tbl_size) as *HBA_CMD_TBL
-        if port.cmd_tables[i] == null {
+        let tbl_ok: bool = port.cmd_tables[i] != null and (ctrl.supports_64bit or ((basics.virt_to_phys(port.cmd_tables[i] as u64) as u64) >> 32) == 0)
+        if not tbl_ok {
+            if port.cmd_tables[i] != null {
+                basics.aligned_free(port.cmd_tables[i])
+                port.cmd_tables[i] = null
+            }
             var k: u32 = 0
             while k < i {
                 if port.cmd_tables[k] != null {
@@ -428,22 +466,19 @@ fn ahci_init_port(ctrl: *AHCIController, port_num: u32): void {
         i = i + 1
     }
 
-    // Set up port registers
-    let clb_phys: u64 = basics.virt_to_phys(port.cmd_list as u64) as u64
-    let fb_phys: u64 = basics.virt_to_phys(port.fis as u64) as u64
-
+    // Set up port registers (only write upper 32-bit registers when HBA supports 64-bit DMA)
     port_write32(port, PORT_CLB, clb_phys as u32)
-    port_write32(port, PORT_CLBU, (clb_phys >> 32) as u32)
+    port_write32(port, PORT_CLBU, if ctrl.supports_64bit { (clb_phys >> 32) as u32 } else { 0 })
     port_write32(port, PORT_FB, fb_phys as u32)
-    port_write32(port, PORT_FBU, (fb_phys >> 32) as u32)
+    port_write32(port, PORT_FBU, if ctrl.supports_64bit { (fb_phys >> 32) as u32 } else { 0 })
 
     // Set up command headers to point to command tables
     i = 0
-    while i < ctrl.num_cmd_slots {
+    while i < ctrl.num_cmd_slots and i < COMMAND_SLOTS {
         let hdr = &port.cmd_list[i]
         let tbl_phys: u64 = basics.virt_to_phys(port.cmd_tables[i] as u64) as u64
         hdr.ctba = tbl_phys as u32
-        hdr.ctbau = (tbl_phys >> 32) as u32
+        hdr.ctbau = if ctrl.supports_64bit { (tbl_phys >> 32) as u32 } else { 0 }
         i = i + 1
     }
 
@@ -456,24 +491,17 @@ fn ahci_init_port(ctrl: *AHCIController, port_num: u32): void {
     // Start port
     ahci_port_start(port)
 
-    // Check for device
-    let ssts = port_read32(port, PORT_SSTS)
-    let det = ssts & 0x0F
-    let ipm = (ssts >> 8) & 0x0F
+    port.present = true
+    port.device_type = port_read32(port, PORT_SIG)
 
-    if det == 3 and ipm == 1 {
-        port.present = true
-        port.device_type = port_read32(port, PORT_SIG)
-
-        // Identify device
-        if port.device_type == SATA_SIG_ATA {
-            ahci_identify_device(port)
-            ahci_register_block_device(port)
-        }
+    // Identify device
+    if port.device_type == SATA_SIG_ATA {
+        ahci_identify_device(port)
+        ahci_register_block_device(port)
     }
 }
 
-fn ahci_port_stop(port: *AHCIPort): void {
+fn ahci_port_stop(port: *AHCIPort): bool {
     let cmd = port_read32(port, PORT_CMD)
 
     // Clear ST and FRE
@@ -484,11 +512,12 @@ fn ahci_port_stop(port: *AHCIPort): void {
     while timeout > 0 {
         let new_cmd = port_read32(port, PORT_CMD)
         if (new_cmd & (PORT_CMD_FR | PORT_CMD_CR)) == 0 {
-            break
+            return true
         }
         basics.sleep_ms(1)
         timeout = timeout - 1
     }
+    return false
 }
 
 fn ahci_port_start(port: *AHCIPort): void {
@@ -561,8 +590,12 @@ fn ahci_identify_device(port: *AHCIPort): bool {
     let prdt = &tbl.prdt[0]
     let data_base: u64 = identify_buf as u64
     let data_phys: u64 = basics.virt_to_phys(data_base) as u64
+    if not port.controller.supports_64bit and (data_phys >> 32) != 0 {
+        basics.aligned_free(identify_buf)
+        return false
+    }
     prdt.dba = data_phys as u32
-    prdt.dbau = (data_phys >> 32) as u32
+    prdt.dbau = if port.controller.supports_64bit { (data_phys >> 32) as u32 } else { 0 }
     prdt.dbc = 511  // 512 bytes - 1
 
     basics.memory_barrier()
@@ -728,8 +761,11 @@ fn ahci_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
             var seg_len: u64 = 4096 - page_off
             if seg_len > rem { seg_len = rem }
             let seg_phys: u64 = basics.virt_to_phys(cur_va) as u64
+            if not port.controller.supports_64bit and (seg_phys >> 32) != 0 {
+                return -1
+            }
             tbl.prdt[prdt_idx].dba = seg_phys as u32
-            tbl.prdt[prdt_idx].dbau = (seg_phys >> 32) as u32
+            tbl.prdt[prdt_idx].dbau = if port.controller.supports_64bit { (seg_phys >> 32) as u32 } else { 0 }
             tbl.prdt[prdt_idx].dbc = (seg_len - 1) as u32
             cur_va = cur_va + seg_len
             rem = rem - seg_len
