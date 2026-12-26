@@ -157,15 +157,29 @@ enable_a20:
     ret
 
 .wait_8042_input:
+    push %cx
+    mov $0xFFFF, %cx
+.wait_8042_input_loop:
     in $0x64, %al
     test $0x02, %al
-    jnz .wait_8042_input
+    jz .wait_8042_input_done
+    dec %cx
+    jnz .wait_8042_input_loop
+.wait_8042_input_done:
+    pop %cx
     ret
 
 .wait_8042_output:
+    push %cx
+    mov $0xFFFF, %cx
+.wait_8042_output_loop:
     in $0x64, %al
     test $0x01, %al
-    jz .wait_8042_output
+    jnz .wait_8042_output_done
+    dec %cx
+    jnz .wait_8042_output_loop
+.wait_8042_output_done:
+    pop %cx
     ret
 
 /* Check if A20 is enabled by comparing memory wrap-around */
@@ -256,7 +270,8 @@ get_memory_map:
     jl .e820_loop
 
 .e820_done:
-    /* Store entry count at start of buffer */
+    /* Store full 32-bit zero-extended entry count at start of buffer */
+    movl $0, (E820_BUFFER)
     mov %bp, (E820_BUFFER)
 
     pop %edx

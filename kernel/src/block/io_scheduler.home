@@ -3,7 +3,23 @@
 // Provides deadline-like scheduling with flash-aware optimizations
 
 import "../drivers/serial.home" as serial
+import "../sync/spinlock.home" as spinlock
 import "request_merge.home" as request_merge
+
+var io_sched_lock: spinlock.Spinlock = undefined
+var io_sched_lock_ready: u32 = 0
+
+fn io_sched_lock_acquire() {
+    if (io_sched_lock_ready == 0) {
+        spinlock.spinlock_init(&io_sched_lock)
+        io_sched_lock_ready = 1
+    }
+    spinlock.spinlock_acquire_irq(&io_sched_lock)
+}
+
+fn io_sched_lock_release() {
+    spinlock.spinlock_release_irq(&io_sched_lock)
+}
 
 // ============================================================================
 // Scheduler Types
@@ -267,9 +283,20 @@ fn wait_ata_ready() u32 {
 }
 
 fn wait_ata_drq() u32 {
+    // 400ns settle delay (4 status reads per ATA spec)
+    var d: u32 = 0
+    while (d < 4) {
+        let _ = inb(ATA_STATUS)
+        d += 1
+    }
     var timeout: u32 = 0
     while (timeout < 100000) {
         var status: u8 = inb(ATA_STATUS)
+        // Must wait for BSY to clear before interpreting ERR or DRQ
+        if ((status & ATA_STATUS_BSY) != 0) {
+            timeout += 1
+            continue
+        }
         if ((status & ATA_STATUS_ERR) != 0) { return 1 }
         if ((status & ATA_STATUS_DRQ) != 0) { return 0 }
         timeout += 1
@@ -279,7 +306,10 @@ fn wait_ata_drq() u32 {
 
 fn dispatch_to_block_layer(device_id: u32, req_type: u32, block_start: u64, block_count: u32, buffer: u64) u32 {
     if (buffer == 0 or block_count == 0) { return 1 }
+    if (device_id > 1) { return 1 }
     if (block_start >= 0x10000000 or @as(u64, block_count) > 0x10000000 - block_start) { return 1 }
+
+    let drive_select: u8 = if ((device_id & 1) != 0) { 0xF0 } else { 0xE0 }
 
     // Chunk into <= 255-sector transfers because ATA PIO28 sector count is 8-bit.
     var done: u32 = 0
@@ -291,8 +321,8 @@ fn dispatch_to_block_layer(device_id: u32, req_type: u32, block_start: u64, bloc
 
         if (wait_ata_ready() != 0) { return 1 }
 
-        // Select drive and set LBA mode
-        outb(ATA_DRIVE_HEAD, 0xE0 | @truncate((cur_lba >> 24) & 0x0F, u8))
+        // Select master/slave drive by device_id and set LBA mode
+        outb(ATA_DRIVE_HEAD, drive_select | @truncate((cur_lba >> 24) & 0x0F, u8))
 
         // Set sector count and LBA
         outb(ATA_SECTOR_COUNT, @truncate(chunk, u8))
@@ -539,6 +569,7 @@ export fn io_scheduler_submit(
         return 1
     }
 
+    io_sched_lock_acquire()
     var ctx: *SchedulerContext = &schedulers[sched_id]
 
     // For NOOP scheduler, just pass through to request merge layer
@@ -546,12 +577,14 @@ export fn io_scheduler_submit(
         // Direct dispatch to block layer - submit immediately
         var result: u32 = dispatch_to_block_layer(ctx.device_id, req_type, block_start, block_count, buffer)
         ctx.total_requests += 1
+        io_sched_lock_release()
         return result
     }
 
     // Allocate scheduled request from pool
     var req: *ScheduledRequest = alloc_scheduled_request()
     if (req == null) {
+        io_sched_lock_release()
         serial.write_string("[IO Scheduler] Request allocation failed\n")
         return 1
     }
@@ -568,6 +601,15 @@ export fn io_scheduler_submit(
     req.batch_id = 0
     req.next_prio = null
     req.next_fifo = null
+
+    // Evaluate random write avoidance BEFORE inserting req into ctx.write_queue
+    // so we don't trivially match req against itself (diff == 0).
+    var random_write_detected: u32 = 0
+    if (req_type == request_merge.REQ_TYPE_WRITE and (ctx.flash_opts & FLASH_OPT_AVOID_RANDOM) != 0) {
+        if (is_random_write(ctx, block_start) != 0) {
+            random_write_detected = 1
+        }
+    }
 
     // Insert into appropriate queue
     if (req_type == request_merge.REQ_TYPE_READ) {
@@ -591,16 +633,12 @@ export fn io_scheduler_submit(
         }
     }
 
-    // Random write avoidance for flash
-    if (req_type == request_merge.REQ_TYPE_WRITE and (ctx.flash_opts & FLASH_OPT_AVOID_RANDOM) != 0) {
-        // Check if this is a random write (not adjacent to existing queued writes)
-        if (is_random_write(ctx, block_start)) {
-            // Defer or reorder this write
-            ctx.random_write_avoids += 1
-        }
+    if (random_write_detected != 0) {
+        ctx.random_write_avoids += 1
     }
 
     ctx.total_requests += 1
+    io_sched_lock_release()
     return 0
 }
 
