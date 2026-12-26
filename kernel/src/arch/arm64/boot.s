@@ -46,6 +46,13 @@ _start:
     mov     x4, #(1 << 31)
     msr     hcr_el2, x4
 
+    /* Allow EL1 access to physical counter and physical timer, and clear
+       virtual counter offset so EL1 timer reads do not trap to EL2. */
+    mrs     x4, cnthctl_el2
+    orr     x4, x4, #3
+    msr     cnthctl_el2, x4
+    msr     cntvoff_el2, xzr
+
     /* A sane EL1 system control register: MMU off, caches off, alignment
        checking off, little-endian. Bits 11, 20, 22, 23, 28 and 29 are RES1 on
        ARMv8, and leaving them clear is architecturally unpredictable. */
@@ -62,6 +69,11 @@ _start:
     eret
 
 at_el1:
+    /* Enable FP/ASIMD instructions at EL1 (CPACR_EL1.FPEN = 0b11) so compiler-
+       emitted SIMD/FP instructions do not trap. */
+    mov     x4, #(3 << 20)
+    msr     cpacr_el1, x4
+    isb
     /* One stack, growing down from the symbol the linker script places after
        the image. It is 16-byte aligned there, which the architecture requires
        of sp at every instruction, not merely at call boundaries. */
@@ -104,8 +116,65 @@ park_secondary:
     wfe
     b       park_secondary
 
+/* Secondary CPU assembly trampoline for ARM64 SMP bring-up.
+ * Firmware releases secondary cores with SP == 0 and possibly at EL2;
+ * this sets up EL1, FPEN, and a dedicated 16 KB per-CPU stack before
+ * branching into Home's arm64_secondary_entry(). */
+.global arm64_secondary_trampoline
+arm64_secondary_trampoline:
+    msr     daifset, #0xf
+
+    mrs     x4, CurrentEL
+    lsr     x4, x4, #2
+    and     x4, x4, #3
+    cmp     x4, #2
+    b.ne    secondary_at_el1
+
+    mov     x4, #(1 << 31)
+    msr     hcr_el2, x4
+
+    mrs     x4, cnthctl_el2
+    orr     x4, x4, #3
+    msr     cnthctl_el2, x4
+    msr     cntvoff_el2, xzr
+
+    mov     x4, #0x0800
+    movk    x4, #0x30d0, lsl #16
+    msr     sctlr_el1, x4
+
+    mov     x4, #0x3c5
+    msr     spsr_el2, x4
+    adr     x4, secondary_at_el1
+    msr     elr_el2, x4
+    eret
+
+secondary_at_el1:
+    mov     x4, #(3 << 20)
+    msr     cpacr_el1, x4
+    isb
+
+    /* Select 16 KB stack slot for cpu_id = MPIDR_EL1 & 0xFF (bounds-checked < 4) */
+    mrs     x4, mpidr_el1
+    and     x4, x4, #0xff
+    cmp     x4, #4
+    b.hs    halt_forever
+
+    add     x4, x4, #1
+    lsl     x4, x4, #14             /* (cpu_id + 1) * 16384 */
+    adrp    x5, secondary_cpu_stacks
+    add     x5, x5, :lo12:secondary_cpu_stacks
+    add     x5, x5, x4
+    mov     sp, x5
+
+    bl      arm64_secondary_entry
+    b       halt_forever
+
 .section .bss
 .balign 8
 .global dtb_address
 dtb_address:
     .skip 8
+
+.balign 16
+secondary_cpu_stacks:
+    .skip 65536                     /* 4 CPUs * 16 KB each */

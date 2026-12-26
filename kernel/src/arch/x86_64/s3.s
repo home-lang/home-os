@@ -31,6 +31,16 @@
 .set SAVE_R15,  S3_SAVE + 64
 .set SAVE_GDTR, S3_SAVE + 72
 .set SAVE_IDTR, S3_SAVE + 88
+.set SAVE_CR4,  S3_SAVE + 104
+.set SAVE_EFER, S3_SAVE + 112
+.set SAVE_TR,   S3_SAVE + 120
+.set SAVE_STAR, S3_SAVE + 128
+.set SAVE_LSTAR, S3_SAVE + 136
+.set SAVE_CSTAR, S3_SAVE + 144
+.set SAVE_SFMASK, S3_SAVE + 152
+.set SAVE_FS_BASE, S3_SAVE + 160
+.set SAVE_GS_BASE, S3_SAVE + 168
+.set SAVE_KERNEL_GS_BASE, S3_SAVE + 176
 
 .section .text
 .code64
@@ -60,6 +70,8 @@ asm_s3_suspend:
     /* The state the trampoline restores. */
     movq %cr3, %rax
     movq %rax, SAVE_CR3
+    movq %cr4, %rax
+    movq %rax, SAVE_CR4
     movq %rsp, SAVE_RSP
     movq %rbx, SAVE_RBX
     movq %rbp, SAVE_RBP
@@ -69,16 +81,60 @@ asm_s3_suspend:
     movq %r15, SAVE_R15
     sgdt SAVE_GDTR
     sidt SAVE_IDTR
-    leaq .Ls3_resumed(%rip), %rax
-    movq %rax, SAVE_RIP
+    xorl %eax, %eax
+    strw %ax
+    movq %rax, SAVE_TR
 
-    /* Write PM1a_CNT, and PM1b_CNT when there is one. Arguments arrive in
-     * rdi/rsi/rdx/rcx; `out` wants the port in dx and the value in ax. */
+    /* Save EFER (including NXE/SCE) and SYSCALL/GS MSRs. */
     movq %rdi, %r10          /* pm1a port  */
     movq %rsi, %r11          /* pm1a value */
     movq %rdx, %r8           /* pm1b port  */
     movq %rcx, %r9           /* pm1b value */
 
+    movl $0xC0000080, %ecx   /* IA32_EFER */
+    rdmsr
+    movl %eax, SAVE_EFER
+    movl %edx, SAVE_EFER + 4
+
+    movl $0xC0000081, %ecx   /* IA32_STAR */
+    rdmsr
+    movl %eax, SAVE_STAR
+    movl %edx, SAVE_STAR + 4
+
+    movl $0xC0000082, %ecx   /* IA32_LSTAR */
+    rdmsr
+    movl %eax, SAVE_LSTAR
+    movl %edx, SAVE_LSTAR + 4
+
+    movl $0xC0000083, %ecx   /* IA32_CSTAR */
+    rdmsr
+    movl %eax, SAVE_CSTAR
+    movl %edx, SAVE_CSTAR + 4
+
+    movl $0xC0000084, %ecx   /* IA32_FMASK */
+    rdmsr
+    movl %eax, SAVE_SFMASK
+    movl %edx, SAVE_SFMASK + 4
+
+    movl $0xC0000100, %ecx   /* IA32_FS_BASE */
+    rdmsr
+    movl %eax, SAVE_FS_BASE
+    movl %edx, SAVE_FS_BASE + 4
+
+    movl $0xC0000101, %ecx   /* IA32_GS_BASE */
+    rdmsr
+    movl %eax, SAVE_GS_BASE
+    movl %edx, SAVE_GS_BASE + 4
+
+    movl $0xC0000102, %ecx   /* IA32_KERNEL_GS_BASE */
+    rdmsr
+    movl %eax, SAVE_KERNEL_GS_BASE
+    movl %edx, SAVE_KERNEL_GS_BASE + 4
+
+    leaq .Ls3_resumed(%rip), %rax
+    movq %rax, SAVE_RIP
+
+    /* Write PM1a_CNT, and PM1b_CNT when there is one. */
     movq %r10, %rdx
     movq %r11, %rax
     outw %ax, %dx
@@ -105,6 +161,9 @@ asm_s3_suspend:
 
 .Ls3_resumed:
     /* Reached from the trampoline, in 64-bit mode with rsp restored. */
+    movq SAVE_CR4, %rax
+    movq %rax, %cr4
+
     movq SAVE_RBX, %rbx
     movq SAVE_RBP, %rbp
     movq SAVE_R12, %r12
@@ -113,6 +172,55 @@ asm_s3_suspend:
     movq SAVE_R15, %r15
     lgdt SAVE_GDTR
     lidt SAVE_IDTR
+
+    /* Reload Task Register (TSS) after clearing the busy bit (bit 1 of type)
+     * in the GDT TSS descriptor; ltr faults (#GP) if busy bit is still set. */
+    movq SAVE_TR, %rcx
+    andq $0xFFF8, %rcx
+    testq %rcx, %rcx
+    jz .Ls3_skip_tr
+    movq SAVE_GDTR + 2, %rax
+    addq %rcx, %rax
+    andb $0xFD, 5(%rax)
+    ltr %cx
+.Ls3_skip_tr:
+
+    /* Restore SYSCALL and FS/GS base MSRs. */
+    movl $0xC0000081, %ecx
+    movl SAVE_STAR, %eax
+    movl SAVE_STAR + 4, %edx
+    wrmsr
+
+    movl $0xC0000082, %ecx
+    movl SAVE_LSTAR, %eax
+    movl SAVE_LSTAR + 4, %edx
+    wrmsr
+
+    movl $0xC0000083, %ecx
+    movl SAVE_CSTAR, %eax
+    movl SAVE_CSTAR + 4, %edx
+    wrmsr
+
+    movl $0xC0000084, %ecx
+    movl SAVE_SFMASK, %eax
+    movl SAVE_SFMASK + 4, %edx
+    wrmsr
+
+    movl $0xC0000100, %ecx
+    movl SAVE_FS_BASE, %eax
+    movl SAVE_FS_BASE + 4, %edx
+    wrmsr
+
+    movl $0xC0000101, %ecx
+    movl SAVE_GS_BASE, %eax
+    movl SAVE_GS_BASE + 4, %edx
+    wrmsr
+
+    movl $0xC0000102, %ecx
+    movl SAVE_KERNEL_GS_BASE, %eax
+    movl SAVE_KERNEL_GS_BASE + 4, %edx
+    wrmsr
+
     movq $1, %rax
 
 .Ls3_return:
@@ -165,10 +273,12 @@ s3_trampoline_start:
     movl SAVE_CR3, %eax
     movl %eax, %cr3
 
-    /* EFER.LME */
+    /* Restore full saved EFER (including NXE=0x800 and SCE=0x1, plus LME=0x100)
+     * BEFORE enabling CR0.PG so NX-marked PTEs do not trigger reserved-bit #PF. */
     movl $0xC0000080, %ecx
-    rdmsr
+    movl SAVE_EFER, %eax
     orl $0x100, %eax
+    movl SAVE_EFER + 4, %edx
     wrmsr
 
     /* Paging on: this is the instruction that enters long mode. */

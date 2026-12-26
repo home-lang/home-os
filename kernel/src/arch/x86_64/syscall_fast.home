@@ -19,6 +19,9 @@ const MSR_STAR: u32 = 0xC0000081        // Legacy mode SYSCALL target
 const MSR_LSTAR: u32 = 0xC0000082       // Long mode SYSCALL target (RIP)
 const MSR_CSTAR: u32 = 0xC0000083       // Compatibility mode SYSCALL target
 const MSR_SFMASK: u32 = 0xC0000084      // SYSCALL flag mask (RFLAGS)
+const MSR_FS_BASE: u32 = 0xC0000100     // User FS base
+const MSR_GS_BASE: u32 = 0xC0000101     // Current GS base
+const MSR_KERNEL_GS_BASE: u32 = 0xC0000102  // Swapped GS base for SWAPGS
 
 // EFER bits
 const EFER_SCE: u64 = 1 << 0            // SYSCALL Enable
@@ -76,6 +79,10 @@ pub const PerCPUSyscall = struct {
 // Per-CPU data array (max 256 CPUs)
 const MAX_CPUS: u32 = 256
 var per_cpu_syscall: [MAX_CPUS]PerCPUSyscall = undefined
+
+// Fallback bootstrap kernel syscall stack for CPU 0 so kernel_stack is never 0
+const BOOT_SYSCALL_STACK_SIZE: u32 = 16384
+var boot_syscall_stack: [BOOT_SYSCALL_STACK_SIZE]u8 = undefined
 
 // Current CPU count
 var cpu_count: u32 = 1
@@ -205,7 +212,13 @@ fn init_per_cpu_data() void {
     while (i < cpu_count) {
         let idx: u32 = i
         if idx < per_cpu_syscall.len {
-            per_cpu_syscall[idx].kernel_stack = 0  // Will be set up by scheduler
+            if idx == 0 and per_cpu_syscall[idx].kernel_stack == 0 {
+                // Ensure CPU 0 always has a valid 16-byte-aligned kernel stack
+                let stack_top: u64 = (@intFromPtr(&boot_syscall_stack) + @as(u64, BOOT_SYSCALL_STACK_SIZE)) & ~@as(u64, 15)
+                per_cpu_syscall[idx].kernel_stack = stack_top
+            } else if idx != 0 {
+                per_cpu_syscall[idx].kernel_stack = 0  // Set up per AP before enabling SCE
+            }
             per_cpu_syscall[idx].user_stack = 0
             per_cpu_syscall[idx].scratch = 0
         }
@@ -213,8 +226,24 @@ fn init_per_cpu_data() void {
     }
 }
 
+// Program IA32_KERNEL_GS_BASE for a CPU so the first ring-3 SWAPGS loads its PerCPUSyscall struct
+export fn setup_cpu_gs_base(cpu_id: u32) bool {
+    if (cpu_id >= MAX_CPUS or cpu_id >= per_cpu_syscall.len) {
+        return false
+    }
+    if (per_cpu_syscall[cpu_id].kernel_stack == 0) {
+        serial.write_string("[SYSCALL] ERROR: Refusing to arm KERNEL_GS_BASE with null kernel_stack\n")
+        return false
+    }
+    write_msr(MSR_KERNEL_GS_BASE, @intFromPtr(&per_cpu_syscall[cpu_id]))
+    return true
+}
+
 // Set up MSRs for SYSCALL/SYSRET
 fn setup_syscall_msrs() void {
+    // Program IA32_KERNEL_GS_BASE for bootstrap CPU 0 before enabling SYSCALL
+    _ = setup_cpu_gs_base(0)
+
     // STAR MSR: Contains segment selectors
     // Bits 63:48 = SYSRET CS and SS (user mode)
     // Bits 47:32 = SYSCALL CS and SS (kernel mode)
@@ -238,8 +267,9 @@ fn setup_syscall_msrs() void {
     serial.write_hex(entry_point)
     serial.write_string("\n")
 
-    // CSTAR MSR: Compatibility mode entry (not used in pure 64-bit)
-    write_msr(MSR_CSTAR, 0)
+    // CSTAR MSR: Compatibility mode entry -> safe -ENOSYS stub (never RIP 0)
+    var compat_entry: u64 = @intFromPtr(&syscall_compat_entry_asm)
+    write_msr(MSR_CSTAR, compat_entry)
 
     // SFMASK MSR: Flags to clear on SYSCALL
     // Clear IF to disable interrupts during syscall entry
@@ -250,8 +280,12 @@ fn setup_syscall_msrs() void {
     serial.write_string("\n")
 }
 
-// Enable SYSCALL in EFER MSR
+// Enable SYSCALL in EFER MSR (requires valid kernel_stack for CPU 0)
 fn enable_syscall() void {
+    if (per_cpu_syscall[0].kernel_stack == 0) {
+        serial.write_string("[SYSCALL] ERROR: Cannot enable EFER.SCE without kernel stack\n")
+        return
+    }
     var efer: u64 = read_msr(MSR_EFER)
     efer |= EFER_SCE
     write_msr(MSR_EFER, efer)
@@ -259,6 +293,36 @@ fn enable_syscall() void {
     serial.write_string("[SYSCALL] EFER MSR: 0x")
     serial.write_hex(efer)
     serial.write_string(" (SCE enabled)\n")
+}
+
+// Safe compatibility-mode SYSCALL stub returning -ENOSYS without jumping to RIP 0
+export fn syscall_compat_entry_asm() callconv(.Naked) void {
+    asm volatile (
+        \\  swapgs
+        \\  movq %%rsp, %%gs:8
+        \\  movq %%gs:0, %%rsp
+        \\  testq %%rsp, %%rsp
+        \\  jz 2f
+        \\  andq $0x00000000003C0FD5, %%r11
+        \\  orq $0x202, %%r11
+        \\  movq $-38, %%rax
+        \\  movq %%gs:8, %%rsp
+        \\  swapgs
+        \\  sysretl
+        \\2:
+        \\  ud2
+    )
+}
+
+// Handler invoked while still on kernel GS and kernel stack when user RIP is non-canonical
+export fn syscall_noncanonical_rip(bad_rip: u64) void {
+    serial.write_string("[SYSCALL] SECURITY: Refusing SYSRET/IRETQ to non-canonical RIP 0x")
+    serial.write_hex(bad_rip)
+    serial.write_string("\n")
+    // Halt safely in ring 0 with kernel GS intact rather than taking #GP on iretq with user GS
+    loop {
+        asm volatile ("cli; hlt")
+    }
 }
 
 // ============================================================================
@@ -275,8 +339,10 @@ export fn syscall_entry_asm() callconv(.Naked) void {
         \\  // Save user stack pointer
         \\  movq %%rsp, %%gs:8          // Save RSP to per-CPU user_stack
         \\
-        \\  // Load kernel stack
+        \\  // Load kernel stack and verify it is non-null
         \\  movq %%gs:0, %%rsp          // Load kernel stack from per-CPU
+        \\  testq %%rsp, %%rsp
+        \\  jz 2f
         \\
         \\  // Push user state matching SyscallFrame layout (rsp last -> pushed first)
         \\  pushq %%gs:8                // User RSP
@@ -318,10 +384,15 @@ export fn syscall_entry_asm() callconv(.Naked) void {
         \\  popq %%r13
         \\  popq %%r14
         \\  popq %%r15
+        \\  // Sanitize user RFLAGS (%r11): clear privileged bits (IOPL/NT/RF/VM/VIF/VIP)
+        \\  // and force IF (bit 9) + reserved-1 (bit 1).
+        \\  andq $0x00000000003C0FD5, %%r11
+        \\  orq $0x202, %%r11
         \\  // CVE-2012-0217 mitigation: verify user RIP (%rcx) is canonical user
         \\  // (bits [63:47] all zero) before executing sysretq; non-canonical RIP
-        \\  // would fault in ring 0 with user GS/RSP loaded. Fall back to iretq
-        \\  // on non-canonical addresses so any #GP fires safely on kernel stack.
+        \\  // would fault in ring 0 with user GS/RSP loaded. Never execute iretq
+        \\  // after swapgs for a non-canonical RIP, as #GP on iretq would enter
+        \\  // ring 0 with user GS still active.
         \\  movq %%rcx, %%gs:16         // Save user RIP in scratch
         \\  shrq $47, %%rcx
         \\  cmpq $0, %%rcx
@@ -333,15 +404,12 @@ export fn syscall_entry_asm() callconv(.Naked) void {
         \\  // Return to user mode
         \\  sysretq
         \\1:
-        \\  // Safe iretq fallback for non-canonical RIP (user RSP still on stack)
-        \\  popq %%gs:8                 // Saved user RSP
-        \\  pushq $0x23                 // User SS
-        \\  pushq %%gs:8                // User RSP
-        \\  pushq %%r11                 // User RFLAGS
-        \\  pushq $0x2B                 // User CS (64-bit)
-        \\  pushq %%rcx                 // User RIP
-        \\  swapgs
-        \\  iretq
+        \\  // Non-canonical user RIP: keep kernel GS and kernel stack active
+        \\  addq $8, %%rsp              // Discard saved user RSP slot
+        \\  movq %%rcx, %%rdi           // Pass bad RIP to handler
+        \\  call syscall_noncanonical_rip
+        \\2:
+        \\  ud2
     )
 }
 
