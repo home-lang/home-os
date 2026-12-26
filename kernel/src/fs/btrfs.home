@@ -239,16 +239,31 @@ var btree_lookups: u64 = 0
 // ============================================================================
 
 fn read_physical(phys_addr: u64, buffer: *u8, size: u32): u32 {
-  // Use u64 for sector to avoid truncation on volumes > 2TB
-  var sector: u64 = phys_addr / 512
-  var sectors: u32 = (size + 511) / 512
+  if @intFromPtr(buffer) == 0 or size == 0 { return 1 }
 
-  var i: u32 = 0
-  while i < sectors {
-    if ata.ata_read_sector(0, sector + i, @ptrFromInt(@intFromPtr(buffer) + (i * 512))) != 0 {
+  // Use a 512-byte bounce buffer so unaligned phys_addr offsets and partial
+  // tail sectors never overflow the caller's buffer or drop phys_addr % 512.
+  var sector_buf: [u8; 512] = [0; 512]
+  let sb_addr: u64 = @intFromPtr(&sector_buf)
+  let dst_base: u64 = @intFromPtr(buffer)
+
+  var done: u32 = 0
+  while done < size {
+    let cur_addr: u64 = phys_addr + @as(u64, done)
+    let sector: u64 = cur_addr / 512
+    let sec_off: u32 = @truncate(cur_addr % 512, u32)
+    var chunk: u32 = 512 - sec_off
+    if chunk > size - done { chunk = size - done }
+
+    if ata.ata_read_sector(0, sector, @ptrFromInt(sb_addr)) != 0 {
       return 1
     }
-    i = i + 1
+    var k: u32 = 0
+    while k < chunk {
+      unsafe { @as(*u8, @ptrFromInt(dst_base + @as(u64, done + k))).* = @as(*u8, @ptrFromInt(sb_addr + @as(u64, sec_off + k))).* }
+      k = k + 1
+    }
+    done = done + chunk
   }
 
   reads_count = reads_count + 1
@@ -393,44 +408,57 @@ fn btree_search_dir(root: u64, dir_objectid: u64, name: *u8, name_len: u32, foun
 
 fn btree_search_dir_depth(root: u64, dir_objectid: u64, name: *u8, name_len: u32, found: *BtrfsDirItem, depth: u32): u32 {
   if depth >= 8 { return 1 }
-  // Read the tree node
-  if read_tree_node(root, @ptrFromInt(@intFromPtr(&io_buffer))) != 0 {
+  if node_size <= 101 or node_size > 16384 { return 1 }
+
+  // Allocate per-depth node buffer so recursive child descents do not clobber parent node data
+  let node_mem: u64 = memory.kmalloc(@as(u64, node_size))
+  if node_mem == 0 { return 1 }
+
+  if read_tree_node(root, @ptrFromInt(node_mem)) != 0 {
+    memory.kfree(node_mem)
     return 1
   }
 
-  var header: *BtrfsHeader = @ptrFromInt(@intFromPtr(&io_buffer))
+  var header: *BtrfsHeader = @ptrFromInt(node_mem)
   var items_start: u32 = 101
-  if node_size <= items_start or node_size > 16384 { return 1 }
   var usable_bytes: u32 = node_size - items_start
 
   if header.level > 0 {
     var max_ptrs: u32 = usable_bytes / 33
-    if header.nritems > max_ptrs { return 1 }
-    let ptrs_base: u64 = @intFromPtr(&io_buffer) + @as(u64, items_start)
+    if header.nritems > max_ptrs {
+      memory.kfree(node_mem)
+      return 1
+    }
+    let ptrs_base: u64 = node_mem + @as(u64, items_start)
     var i: u32 = 0
     while i < header.nritems {
       let entry: *BtrfsKeyPtr = @ptrFromInt(ptrs_base + @as(u64, i) * @sizeOf(BtrfsKeyPtr))
       if btree_search_dir_depth(entry.blockptr, dir_objectid, name, name_len, found, depth + 1) == 0 {
+        memory.kfree(node_mem)
         return 0
       }
       i = i + 1
     }
+    memory.kfree(node_mem)
     return 1
   }
 
   // Leaf - search for DIR_ITEM
   var max_items: u32 = usable_bytes / 25
-  if header.nritems > max_items { return 1 }
+  if header.nritems > max_items {
+    memory.kfree(node_mem)
+    return 1
+  }
   var i: u32 = 0
   while i < header.nritems {
-    var item: *BtrfsItem = @ptrFromInt(@intFromPtr(&io_buffer) + items_start + (i * 25))
+    var item: *BtrfsItem = @ptrFromInt(node_mem + @as(u64, items_start) + (@as(u64, i) * 25))
 
     if item.key.objectid == dir_objectid and item.key.type_ == BTRFS_DIR_ITEM_KEY {
       if item.size < 30 or item.offset > usable_bytes or item.size > usable_bytes - item.offset {
         i = i + 1
         continue
       }
-      var data_ptr: *u8 = @ptrFromInt(@intFromPtr(&io_buffer) + items_start + item.offset)
+      var data_ptr: *u8 = @ptrFromInt(node_mem + @as(u64, items_start) + @as(u64, item.offset))
       var dir_item: *BtrfsDirItem = @ptrFromInt(@intFromPtr(data_ptr))
 
       if dir_item.name_len == name_len and name_len <= item.size - 30 {
@@ -446,12 +474,12 @@ fn btree_search_dir_depth(root: u64, dir_objectid: u64, name: *u8, name_len: u32
         }
 
         if match != 0 {
-          // Copy dir item
           found.location = dir_item.location
           found.transid = dir_item.transid
           found.data_len = dir_item.data_len
           found.name_len = dir_item.name_len
           found.type_ = dir_item.type_
+          memory.kfree(node_mem)
           return 0
         }
       }
@@ -459,6 +487,7 @@ fn btree_search_dir_depth(root: u64, dir_objectid: u64, name: *u8, name_len: u32
     i = i + 1
   }
 
+  memory.kfree(node_mem)
   return 1
 }
 
@@ -466,10 +495,16 @@ fn btree_search_dir_depth(root: u64, dir_objectid: u64, name: *u8, name_len: u32
 // CHUNK MAPPING
 // ============================================================================
 
+// Parse sys_chunk_array directly from the raw 4096-byte superblock in io_buffer
+// at Btrfs spec offset 0x32B (811), rather than reading past the truncated BtrfsSuperblock struct.
 fn parse_sys_chunk_array() {
-  var array: *u8 = @ptrFromInt(@intFromPtr(&superblock) + 299)  // sys_chunk_array offset
+  const SYS_CHUNK_ARRAY_OFF: u32 = 811  // 0x32B in on-disk 4096-byte superblock
   var array_size: u32 = superblock.sys_chunk_array_size
   if array_size > 2048 { array_size = 2048 }
+  if SYS_CHUNK_ARRAY_OFF + array_size > 4096 {
+    array_size = 4096 - SYS_CHUNK_ARRAY_OFF
+  }
+  var array: *u8 = @ptrFromInt(@intFromPtr(&io_buffer) + @as(u64, SYS_CHUNK_ARRAY_OFF))
   var offset: u32 = 0
 
   while offset + 65 <= array_size and chunk_count < MAX_CHUNKS {
