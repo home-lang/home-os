@@ -3,6 +3,13 @@
 /* Entry point */
 ENTRY(_start)
 
+PHDRS
+{
+    text PT_LOAD FLAGS(5);   /* Read + Execute (.text.boot, .text, .vectors) */
+    rodata PT_LOAD FLAGS(4); /* Read only (.rodata — W^X separation) */
+    data PT_LOAD FLAGS(6);   /* Read + Write (.data, .bss, .stack, .page_tables) */
+}
+
 /* Memory layout for Raspberry Pi 5
  * The kernel is loaded at 0x80000 by the firmware
  */
@@ -19,30 +26,30 @@ SECTIONS
     /* Boot code section - must be first */
     .text.boot : {
         KEEP(*(.text.boot))
-    } > RAM
+    } > RAM :text
 
     /* Code section */
     .text : ALIGN(4096) {
         *(.text)
         *(.text.*)
-    } > RAM
+    } > RAM :text
+
+    /* Exception vectors (executable, 2KB aligned) */
+    .vectors : ALIGN(2048) {
+        *(.vectors)
+    } > RAM :text
 
     /* Read-only data */
     .rodata : ALIGN(4096) {
         *(.rodata)
         *(.rodata.*)
-    } > RAM
-
-    /* Exception vectors */
-    .vectors : ALIGN(2048) {
-        *(.vectors)
-    } > RAM
+    } > RAM :rodata
 
     /* Data section */
     .data : ALIGN(4096) {
         *(.data)
         *(.data.*)
-    } > RAM
+    } > RAM :data
 
     /* BSS section (uninitialized data) */
     .bss (NOLOAD) : ALIGN(4096) {
@@ -52,20 +59,20 @@ SECTIONS
         *(COMMON)
         . = ALIGN(8);
         __bss_end = .;
-    } > RAM
+    } > RAM :data
 
     /* Stack (16KB per CPU core, 4 cores = 64KB total) */
     .stack (NOLOAD) : ALIGN(4096) {
         . = . + 0x10000; /* 64KB stack space */
         __stack_top = .;
-    } > RAM
+    } > RAM :data
 
     /* Page tables (requires 16KB alignment for TTBR) */
     .page_tables (NOLOAD) : ALIGN(16384) {
         page_tables_start = .;
         . = . + 0x10000; /* 64KB for page tables */
         page_tables_end = .;
-    } > RAM
+    } > RAM :data
 
     /* Kernel end marker */
     __kernel_start = 0x80000;

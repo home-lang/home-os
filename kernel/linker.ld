@@ -5,8 +5,9 @@ ENTRY(_start)
 
 PHDRS
 {
-    boot PT_LOAD FLAGS(5); /* Read + Execute */
-    data PT_LOAD FLAGS(6); /* Read + Write */
+    boot PT_LOAD FLAGS(5);   /* Read + Execute (.multiboot, .text) */
+    rodata PT_LOAD FLAGS(4); /* Read only (.rodata — W^X separation) */
+    data PT_LOAD FLAGS(6);   /* Read + Write (.data, .idt, .tdata, .bss, .tbss) */
 }
 
 SECTIONS
@@ -23,7 +24,7 @@ SECTIONS
         KEEP(*(.multiboot))
     } :boot
 
-    /* Text section immediately after, in same segment */
+    /* Text section immediately after, in same RX segment */
     .text ALIGN(16) : {
         *(.text)
         *(.text.*)
@@ -32,7 +33,7 @@ SECTIONS
     .rodata ALIGN(4K) : {
         *(.rodata)
         *(.rodata.*)
-    } :boot
+    } :rodata
 
     .data ALIGN(4K) : {
         *(.data)
@@ -44,10 +45,16 @@ SECTIONS
         *(.idt)
     } :data
 
+    /* Initialized TLS data must precede __load_end so Multiboot loads it */
+    .tdata ALIGN(4K) : {
+        *(.tdata)
+        *(.tdata.*)
+    } :data
+
     /* End of data with file contents. Everything from __kernel_start to
        __load_end is copied verbatim by a Multiboot a.out-kludge loader; the
        gap up to __bss_end is zeroed by it. Both are read by the Multiboot1
-       header in boot.s, so they must bracket .bss exactly. */
+       header in boot.s, so they must bracket .bss + .tbss exactly. */
     __load_end = .;
 
     .bss ALIGN(4K) : {
@@ -56,18 +63,13 @@ SECTIONS
         *(.bss.*)
     } :data
 
-    __bss_end = .;
-
-    /* TLS support */
-    .tdata ALIGN(4K) : {
-        *(.tdata)
-        *(.tdata.*)
-    }
-
+    /* Zero-initialized TLS data must precede __bss_end so Multiboot zeroes it */
     .tbss ALIGN(4K) : {
         *(.tbss)
         *(.tbss.*)
-    }
+    } :data
+
+    __bss_end = .;
 
     /* Export kernel end */
     __kernel_end = .;
