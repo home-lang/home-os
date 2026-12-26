@@ -52,6 +52,7 @@ struct Token {
     value: [MAX_TOKEN_LEN]u8,
     length: u32,
     quoted: u32,           // Was this token quoted?
+    single_quoted: u32,    // Was this token single-quoted (suppresses variable expansion)?
     line: u32,             // Line number for error reporting
     column: u32,           // Column number for error reporting
 }
@@ -197,6 +198,9 @@ fn read_quoted_string(token: *Token, quote_char: u8) u32 {
     // Consume opening quote
     lexer_advance()
     token.quoted = 1
+    if (quote_char == '\'') {
+        token.single_quoted = 1
+    }
 
     var in_double: u32 = if (quote_char == '"') @as(u32, 1) else @as(u32, 0)
 
@@ -367,6 +371,7 @@ fn next_token() u32 {
     var token: *Token = &parse_result.tokens[tc]
     token.length = 0
     token.quoted = 0
+    token.single_quoted = 0
     token.line = lexer.line
     token.column = lexer.column
 
@@ -432,6 +437,12 @@ export fn shell_tokenize(input: *u8, length: u32) *ParseResult {
     parse_result.error_column = 0
     if (parse_result.error_message.len > 0) { parse_result.error_message[0] = 0 }
     parse_result.token_count = 0
+
+    if (input == null) {
+        parse_result.error_code = PARSE_ERR_SYNTAX
+        set_error_message(PARSE_ERR_SYNTAX)
+        return &parse_result
+    }
 
     // Initialize lexer
     lexer_init(input, length)
@@ -502,6 +513,10 @@ export fn shell_parse_pipeline(result: *ParseResult) *Pipeline {
     pipeline_error = PARSE_OK
 
     current_pipeline.stage_count = 0
+    if (result == null) {
+        pipeline_error = PARSE_ERR_SYNTAX
+        return &current_pipeline
+    }
     if (current_pipeline.commands.len == 0) { return &current_pipeline }
 
     var token_idx: u32 = 0
@@ -551,6 +566,7 @@ export fn shell_parse_pipeline(result: *ParseResult) *Pipeline {
 
             TOKEN_BACKGROUND => {
                 current_cmd.background = 1
+                break
             },
 
             TOKEN_REDIR_IN, TOKEN_REDIR_OUT, TOKEN_REDIR_APPEND, TOKEN_REDIR_HEREDOC => {
@@ -589,6 +605,12 @@ export fn shell_parse_pipeline(result: *ParseResult) *Pipeline {
                     else => redir.fd = 1,
                 }
 
+                // Reject over-long redirection targets instead of truncating to a wrong path
+                if (target_token.length > 255) {
+                    pipeline_error = PARSE_ERR_TOKEN_TOO_LONG
+                    return &current_pipeline
+                }
+
                 // Copy target
                 copy_str_n(@as(*u8, @ptrFromInt(@intFromPtr(&redir.target))), @as(*u8, @ptrFromInt(@intFromPtr(&target_token.value))), 255)
 
@@ -597,13 +619,15 @@ export fn shell_parse_pipeline(result: *ParseResult) *Pipeline {
             },
 
             TOKEN_WORD => {
-                // Add argument and keep argv NULL-terminated
+                // Add argument and keep argv NULL-terminated; error rather than dropping args
                 let ac: u32 = current_cmd.argc
-                if (ac < 63 and ac + 1 < current_cmd.argv.len) {
-                    current_cmd.argv[ac] = @as(*u8, @ptrFromInt(@intFromPtr(&token.value)))
-                    current_cmd.argc = ac + 1
-                    current_cmd.argv[ac + 1] = null
+                if (ac >= 63 or ac + 1 >= current_cmd.argv.len) {
+                    pipeline_error = PARSE_ERR_TOO_MANY_TOKENS
+                    return &current_pipeline
                 }
+                current_cmd.argv[ac] = @as(*u8, @ptrFromInt(@intFromPtr(&token.value)))
+                current_cmd.argc = ac + 1
+                current_cmd.argv[ac + 1] = null
                 expecting_stage = 0
             },
 
@@ -657,14 +681,25 @@ export fn shell_expand_variables(input: *u8, output: *u8, max_len: u32, getenv_f
     while (in_pos < input_len and rd_u8(input, in_pos) != 0 and out_pos < max_len - 1) {
         var c: u8 = rd_u8(input, in_pos)
 
-        // Backslash escape outside single quotes
+        // Preserve backslash escapes outside single quotes so downstream tokenization
+        // still sees escaped quotes/backslashes without quote breakout or stripping.
         if (c == '\\' and in_single_quote == 0 and in_pos + 1 < input_len) {
             var next_c: u8 = rd_u8(input, in_pos + 1)
-            if (in_double_quote == 0 or next_c == '$' or next_c == '\\' or next_c == '"' or next_c == '`') {
-                wr_u8(output, out_pos, next_c)
+            if (next_c == '$') {
+                // Escaped dollar stays literal '$' without triggering variable expansion
+                wr_u8(output, out_pos, '$')
                 out_pos += 1
                 in_pos += 2
                 continue
+            }
+            if (in_double_quote == 0 or next_c == '\\' or next_c == '"' or next_c == '`') {
+                if (out_pos + 2 < max_len) {
+                    wr_u8(output, out_pos, '\\')
+                    wr_u8(output, out_pos + 1, next_c)
+                    out_pos += 2
+                    in_pos += 2
+                    continue
+                }
             }
         }
 
@@ -745,6 +780,96 @@ export fn shell_expand_variables(input: *u8, output: *u8, max_len: u32, getenv_f
 
     wr_u8(output, out_pos, 0)
     return out_pos
+}
+
+// Post-tokenization per-token variable expansion: expands $VAR / ${VAR} in
+// TOKEN_WORD tokens (skipping single-quoted tokens) without re-lexing, preventing
+// quote breakout and shell metacharacter injection from variable values.
+export fn shell_expand_tokens(result: *ParseResult, getenv_fn: fn(*u8) *u8) u32 {
+    if (result == null) { return PARSE_ERR_SYNTAX }
+    var ti: u32 = 0
+    while (ti < result.token_count and ti < result.tokens.len) {
+        var tok: *Token = &result.tokens[ti]
+        if (tok.token_type == TOKEN_WORD and tok.single_quoted == 0) {
+            var expanded: [MAX_TOKEN_LEN]u8 = [0; MAX_TOKEN_LEN]
+            let src_ptr: *u8 = @as(*u8, @ptrFromInt(@intFromPtr(&tok.value)))
+            let dst_ptr: *u8 = @as(*u8, @ptrFromInt(@intFromPtr(&expanded)))
+            var in_pos: u32 = 0
+            var out_pos: u32 = 0
+
+            while (in_pos < tok.length and out_pos < MAX_TOKEN_LEN - 1) {
+                let c: u8 = rd_u8(src_ptr, in_pos)
+                if (c == '$') {
+                    in_pos += 1
+                    var var_name: [128]u8 = [0; 128]
+                    let vn_ptr: *u8 = @as(*u8, @ptrFromInt(@intFromPtr(&var_name)))
+                    var var_len: u32 = 0
+
+                    if (in_pos < tok.length and rd_u8(src_ptr, in_pos) == '{') {
+                        in_pos += 1
+                        while (in_pos < tok.length and rd_u8(src_ptr, in_pos) != '}' and var_len < 127) {
+                            wr_u8(vn_ptr, var_len, rd_u8(src_ptr, in_pos))
+                            var_len += 1
+                            in_pos += 1
+                        }
+                        if (in_pos >= tok.length or rd_u8(src_ptr, in_pos) != '}' or var_len == 0) {
+                            result.error_code = PARSE_ERR_SYNTAX
+                            set_error_message(PARSE_ERR_SYNTAX)
+                            return PARSE_ERR_SYNTAX
+                        }
+                        in_pos += 1
+                    } else {
+                        while (in_pos < tok.length and is_var_char(rd_u8(src_ptr, in_pos)) == 1 and var_len < 127) {
+                            wr_u8(vn_ptr, var_len, rd_u8(src_ptr, in_pos))
+                            var_len += 1
+                            in_pos += 1
+                        }
+                    }
+                    wr_u8(vn_ptr, var_len, 0)
+
+                    if (var_len > 0) {
+                        var value: *u8 = getenv_fn(vn_ptr)
+                        if (value != null) {
+                            var vi: u32 = 0
+                            while (rd_u8(value, vi) != 0) {
+                                if (out_pos >= MAX_TOKEN_LEN - 1) {
+                                    result.error_code = PARSE_ERR_TOKEN_TOO_LONG
+                                    set_error_message(PARSE_ERR_TOKEN_TOO_LONG)
+                                    return PARSE_ERR_TOKEN_TOO_LONG
+                                }
+                                wr_u8(dst_ptr, out_pos, rd_u8(value, vi))
+                                out_pos += 1
+                                vi += 1
+                            }
+                        }
+                    } else {
+                        wr_u8(dst_ptr, out_pos, '$')
+                        out_pos += 1
+                    }
+                    continue
+                }
+                wr_u8(dst_ptr, out_pos, c)
+                out_pos += 1
+                in_pos += 1
+            }
+
+            if (in_pos < tok.length) {
+                result.error_code = PARSE_ERR_TOKEN_TOO_LONG
+                set_error_message(PARSE_ERR_TOKEN_TOO_LONG)
+                return PARSE_ERR_TOKEN_TOO_LONG
+            }
+            wr_u8(dst_ptr, out_pos, 0)
+
+            var ci: u32 = 0
+            while (ci <= out_pos and ci < tok.value.len) {
+                tok.value[ci] = expanded[ci]
+                ci += 1
+            }
+            tok.length = out_pos
+        }
+        ti += 1
+    }
+    return PARSE_OK
 }
 
 fn is_var_char(c: u8) u32 {
