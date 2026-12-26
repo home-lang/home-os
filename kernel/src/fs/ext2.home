@@ -402,14 +402,19 @@ export fn ext2_init(): u32 {
   foundation.serial_write_u64(block_size)
   foundation.serial_write_string(" bytes\n")
 
-  // Calculate number of block groups
+  // Calculate number of block groups in u64 to avoid u32 addition overflow on large volumes
   let bpg: u32 = superblock.blocks_per_group
   let ipg: u32 = superblock.inodes_per_group
   if bpg == 0 or ipg == 0 {
     foundation.serial_write_string("[EXT2] Invalid superblock: zero blocks/inodes per group\n")
     return 1
   }
-  groups_count = (superblock.blocks_count + bpg - 1) / bpg
+  let groups_u64: u64 = (@as(u64, superblock.blocks_count) + @as(u64, bpg) - 1) / @as(u64, bpg)
+  if groups_u64 > 0xFFFFFFFF {
+    foundation.serial_write_string("[EXT2] Invalid superblock: block group count overflow\n")
+    return 1
+  }
+  groups_count = @truncate(groups_u64, u32)
 
   foundation.serial_write_string("[EXT2] Block groups: ")
   foundation.serial_write_u64(groups_count)
@@ -707,6 +712,9 @@ export fn ext2_lookup_entry(dir_ino: u32, name: u64): u32 {
     return 0
   }
 
+  let bsize: u32 = block_size
+  if bsize == 0 or bsize > 4096 { return 0 }
+
   // Read directory inode
   var dir_inode: Ext2Inode = undefined
   if ext2_read_inode(dir_ino, &dir_inode) != 0 {
@@ -718,71 +726,67 @@ export fn ext2_lookup_entry(dir_ino: u32, name: u64): u32 {
     return 0
   }
 
-  // Read directory data (clamp to buffer size)
-  var dir_buffer: [u8; 4096] = undefined
-  var read_size: u64 = dir_inode.size
-  if read_size > 4096 { read_size = 4096 }
-  var bytes_read: u64 = ext2_read_inode_data(dir_ino, 0, @intFromPtr(&dir_buffer), read_size)
+  // Allocate single-block directory buffer on heap (avoiding 4 KiB kernel stack frame)
+  // and walk ALL blocks of multi-block directories.
+  let dir_buf: u64 = memory.kmalloc(@as(u64, bsize))
+  if dir_buf == 0 { return 0 }
 
-  if bytes_read == 0 {
-    return 0
-  }
+  var dir_off: u64 = 0
+  let dir_total: u64 = @as(u64, dir_inode.size)
+  while dir_off < dir_total {
+    var chunk_size: u64 = @as(u64, bsize)
+    if dir_total - dir_off < chunk_size { chunk_size = dir_total - dir_off }
+    let bytes_read: u64 = ext2_read_inode_data(dir_ino, dir_off, dir_buf, chunk_size)
+    if bytes_read == 0 { break }
 
-  // Parse directory entries with tight bounds checking on rec_len and
-  // name_len to reject malformed/malicious directory blocks.
-  var offset: u32 = 0
-  while @as(u64, offset) < bytes_read {
-    var entry: *Ext2DirEntry = @ptrFromInt(@intFromPtr(&dir_buffer) + @as(u64, offset))
+    // Parse directory entries with tight bounds checking on rec_len and
+    // name_len to reject malformed/malicious directory blocks.
+    var offset: u32 = 0
+    while @as(u64, offset) + 8 <= bytes_read {
+      var entry: *Ext2DirEntry = @ptrFromInt(dir_buf + @as(u64, offset))
 
-    // rec_len must be at least the fixed-header size AND must not
-    // extend past the end of the directory buffer.
-    if entry.rec_len < 8 { break }
-    if (@as(u64, offset) + @as(u64, entry.rec_len)) > bytes_read { break }
+      if entry.rec_len < 8 { break }
+      if (@as(u64, offset) + @as(u64, entry.rec_len)) > bytes_read { break }
+      if (@as(u32, entry.name_len) + 8) > @as(u32, entry.rec_len) { break }
 
-    // name_len must also fit within the record.
-    if (@as(u32, entry.name_len) + 8) > @as(u32, entry.rec_len) { break }
+      if entry.inode == 0 {
+        offset = offset + @as(u32, entry.rec_len)
+        continue
+      }
 
-    if entry.inode == 0 {
+      var match: u32 = 1
+      var i: u32 = 0
+      var src_terminated: u32 = 0
+      while i < @as(u32, entry.name_len) {
+        let src_ch: u8 = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, i))).* }
+        if src_ch == 0 {
+          src_terminated = 1
+          match = 0
+          break
+        }
+        if src_ch != entry.name[i] {
+          match = 0
+          break
+        }
+        i = i + 1
+      }
+
+      if match == 1 and src_terminated == 0 {
+        let term: u8 = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, entry.name_len))).* }
+        if term == 0 {
+          let found_ino: u32 = entry.inode
+          memory.kfree(dir_buf)
+          return found_ino
+        }
+      }
+
       offset = offset + @as(u32, entry.rec_len)
-      continue
     }
 
-    // Compare names. Bound the `name` input by name_len bytes; do NOT
-    // read past the record's declared length. Also verify
-    // the caller-supplied name is null-terminated at exactly name_len
-    // by scanning up to that point; a shorter-terminated source is a
-    // mismatch (not an OOB read).
-    var match: u32 = 1
-    var i: u32 = 0
-    var src_terminated: u32 = 0
-    while i < @as(u32, entry.name_len) {
-      let src_ch: u8 = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, i))).* }
-      if src_ch == 0 {
-        // Input ended before name_len — can't match this entry.
-        src_terminated = 1
-        match = 0
-        break
-      }
-      if src_ch != entry.name[i] {
-        match = 0
-        break
-      }
-      i = i + 1
-    }
-
-    // Only check the terminator byte if we didn't already bail out.
-    // If we read name_len bytes successfully, the input must terminate
-    // exactly at name_len for a true match.
-    if match == 1 and src_terminated == 0 {
-      let term: u8 = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, entry.name_len))).* }
-      if term == 0 {
-        return entry.inode
-      }
-    }
-
-    offset = offset + @as(u32, entry.rec_len)
+    dir_off = dir_off + bytes_read
   }
 
+  memory.kfree(dir_buf)
   return 0
 }
 
@@ -790,6 +794,9 @@ export fn ext2_list_directory(dir_ino: u32): u32 {
   if ext2_initialized == 0 {
     return 1
   }
+
+  let bsize: u32 = block_size
+  if bsize == 0 or bsize > 4096 { return 1 }
 
   var dir_inode: Ext2Inode = undefined
   if ext2_read_inode(dir_ino, &dir_inode) != 0 {
@@ -800,48 +807,56 @@ export fn ext2_list_directory(dir_ino: u32): u32 {
     return 1
   }
 
-  var dir_buffer: [u8; 4096] = undefined
-  var read_size: u64 = dir_inode.size
-  if read_size > 4096 { read_size = 4096 }
-  var bytes_read: u64 = ext2_read_inode_data(dir_ino, 0, @intFromPtr(&dir_buffer), read_size)
+  let dir_buf: u64 = memory.kmalloc(@as(u64, bsize))
+  if dir_buf == 0 { return 1 }
 
   foundation.serial_write_string("[EXT2] Directory listing:\n")
 
-  // Count what is listed and return it. This returned a flat 0, which is
-  // also its failure value, so a caller could not tell an empty directory
-  // from an unreadable one from a full one.
+  // Walk all blocks of the directory and count listed entries.
   var listed: u32 = 0
-  var offset: u32 = 0
-  while @as(u64, offset) < bytes_read {
-    var entry: *Ext2DirEntry = @ptrFromInt(@intFromPtr(&dir_buffer) + @as(u64, offset))
+  var dir_off: u64 = 0
+  let dir_total: u64 = @as(u64, dir_inode.size)
+  while dir_off < dir_total {
+    var chunk_size: u64 = @as(u64, bsize)
+    if dir_total - dir_off < chunk_size { chunk_size = dir_total - dir_off }
+    let bytes_read: u64 = ext2_read_inode_data(dir_ino, dir_off, dir_buf, chunk_size)
+    if bytes_read == 0 { break }
 
-    if entry.rec_len < 8 { break }
-    if (@as(u64, offset) + @as(u64, entry.rec_len)) > bytes_read { break }
-    if (@as(u32, entry.name_len) + 8) > @as(u32, entry.rec_len) { break }
+    var offset: u32 = 0
+    while @as(u64, offset) + 8 <= bytes_read {
+      var entry: *Ext2DirEntry = @ptrFromInt(dir_buf + @as(u64, offset))
 
-    if entry.inode != 0 {
-      foundation.serial_write_string("  ")
-      foundation.serial_write_u64(entry.inode)
-      foundation.serial_write_string(": ")
+      if entry.rec_len < 8 { break }
+      if (@as(u64, offset) + @as(u64, entry.rec_len)) > bytes_read { break }
+      if (@as(u32, entry.name_len) + 8) > @as(u32, entry.rec_len) { break }
 
-      var i: u32 = 0
-      while i < @as(u32, entry.name_len) {
-        var c: [u8; 2] = [0, 0]
-        c[0] = entry.name[i]
-        c[1] = 0
-        foundation.serial_write_string(@intFromPtr(&c))
-        i = i + 1
+      if entry.inode != 0 {
+        foundation.serial_write_string("  ")
+        foundation.serial_write_u64(entry.inode)
+        foundation.serial_write_string(": ")
+
+        var i: u32 = 0
+        while i < @as(u32, entry.name_len) {
+          var c: [u8; 2] = [0, 0]
+          c[0] = entry.name[i]
+          c[1] = 0
+          foundation.serial_write_string(@intFromPtr(&c))
+          i = i + 1
+        }
+
+        foundation.serial_write_string(" (type ")
+        foundation.serial_write_u64(entry.file_type)
+        foundation.serial_write_string(")\n")
+        listed = listed + 1
       }
 
-      foundation.serial_write_string(" (type ")
-      foundation.serial_write_u64(entry.file_type)
-      foundation.serial_write_string(")\n")
-      listed = listed + 1
+      offset = offset + @as(u32, entry.rec_len)
     }
 
-    offset = offset + @as(u32, entry.rec_len)
+    dir_off = dir_off + bytes_read
   }
 
+  memory.kfree(dir_buf)
   return listed
 }
 
@@ -869,7 +884,7 @@ export fn ext2_mounted(): u32 {
 }
 
 export fn ext2_get_stats(): *Ext2Stats {
-  return @ptrFromInt(ext2_stats)
+  return &ext2_stats
 }
 
 export fn ext2_print_stats() {
@@ -1197,6 +1212,12 @@ export fn ext2_create_file(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
     return 0
   }
 
+  // Save free counts before mutating so ext2_sync() failure rolls back cleanly
+  let prev_sb_free_blocks: u32 = superblock.free_blocks_count
+  let prev_gd_free_blocks: u16 = group_descriptors[group].free_blocks_count
+  let prev_sb_free_inodes: u32 = superblock.free_inodes_count
+  let prev_gd_free_inodes: u16 = group_descriptors[group].free_inodes_count
+
   // Commit free counts only after all allocations and links succeeded.
   if superblock.free_blocks_count >= alloc_count {
     superblock.free_blocks_count = superblock.free_blocks_count - alloc_count
@@ -1218,9 +1239,53 @@ export fn ext2_create_file(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
       group_descriptors[group].free_inodes_count - 1
   }
 
-  if ext2_sync() != 0 { return 0 }
+  if ext2_sync() != 0 {
+    // Roll back directory link, bitmaps, and in-memory free counts
+    ext2_dir_unlink_ino(dir_ino, new_ino)
+    var rb_sync: u32 = 0
+    while rb_sync < alloc_count {
+      let ridx: u32 = rb_sync
+      if ridx < alloc_bits.len {
+        ext2_bitmap_release(bitmap_block_block, alloc_bits[ridx])
+      }
+      rb_sync = rb_sync + 1
+    }
+    ext2_bitmap_release(bitmap_inode_block, ino_bit)
+    superblock.free_blocks_count = prev_sb_free_blocks
+    group_descriptors[group].free_blocks_count = prev_gd_free_blocks
+    superblock.free_inodes_count = prev_sb_free_inodes
+    group_descriptors[group].free_inodes_count = prev_gd_free_inodes
+    return 0
+  }
 
   return new_ino
+}
+
+// Clear a directory entry referencing `target_ino` (used for rollback on sync failure).
+fn ext2_dir_unlink_ino(dir_ino: u32, target_ino: u32) {
+  let bsize: u32 = block_size
+  if bsize == 0 or bsize > 4096 { return }
+  var dir_inode: Ext2Inode = undefined
+  if ext2_read_inode(dir_ino, &dir_inode) != 0 { return }
+  if ext2_is_directory(dir_inode.mode) == 0 { return }
+  let dir_block: u32 = dir_inode.block[0]
+  if dir_block == 0 { return }
+  if ext2_read_block_raw(dir_block, @intFromPtr(&write_buffer)) != 0 { return }
+
+  var offset: u32 = 0
+  while offset + 8 <= bsize {
+    let e_ino: u32 = unsafe { @as(*u32, @ptrFromInt(@intFromPtr(&write_buffer) + @as(u64, offset))).* }
+    let e_rec: u16 = unsafe { @as(*u16, @ptrFromInt(@intFromPtr(&write_buffer) + @as(u64, offset) + 4)).* }
+    let rec_len: u32 = @as(u32, e_rec)
+    if rec_len < 8 or (rec_len & 3) != 0 or rec_len > bsize - offset { break }
+    if e_ino == target_ino {
+      unsafe { @as(*u32, @ptrFromInt(@intFromPtr(&write_buffer) + @as(u64, offset))).* = 0 }
+      let _ = ext2_write_block_raw(dir_block, @intFromPtr(&write_buffer))
+      ext2_cache_invalidate()
+      return
+    }
+    offset = offset + rec_len
+  }
 }
 
 // Add an entry to a directory's first data block.

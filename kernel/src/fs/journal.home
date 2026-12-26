@@ -17,6 +17,7 @@
 // 5. Mark transaction complete
 
 import "../core/memory.home" as memory
+import "../core/vfs_block_io.home" as vfs
 import "../drivers/serial.home" as serial
 
 // ============================================================================
@@ -95,11 +96,12 @@ pub const JournalSuperblock = struct {
     checksum: u32,
 }
 
-// Transaction descriptor block header
+// Transaction descriptor block header (16 bytes, 8-byte aligned for BlockTag array)
 pub const DescriptorHeader = struct {
     magic: u32,
     block_type: u32,
     sequence: u32,           // Transaction ID
+    tag_count: u32,          // Number of BlockTag entries following header
 }
 
 // Block tag in descriptor (describes one journaled block)
@@ -347,7 +349,9 @@ export fn journal_create(
     journal.free = block_count - 1
 
     // Write superblock to disk
-    write_superblock()
+    if (write_superblock() < 0) {
+        return -5  // EIO
+    }
 
     journal.initialized = true
     journal.mounted = true
@@ -490,7 +494,10 @@ export fn journal_get_write_access(handle: *JournalHandle, block_nr: u64) *Journ
     buf.valid = true
 
     // Read current block data
-    read_block(block_nr, &buf.data)
+    if (read_block(block_nr, &buf.data) < 0) {
+        buf.valid = false
+        return @ptrFromInt(0)
+    }
 
     // Add to transaction
     txn.buffers[txn.buffer_count] = buf
@@ -598,7 +605,9 @@ fn journal_commit_transaction(txn: *Transaction) i32 {
     txn.log_start = journal.head
 
     // Write descriptor block
-    write_descriptor_block(txn)
+    if (write_descriptor_block(txn) < 0) {
+        return -5
+    }
 
     // Write data blocks
     let jblocks: u32 = journal.block_count
@@ -606,16 +615,19 @@ fn journal_commit_transaction(txn: *Transaction) i32 {
     var i: u32 = 0
     while (i < txn.buffer_count) {
         if (txn.buffers[i] != null and txn.buffers[i].valid) {
-            write_journal_block(journal.head, &txn.buffers[i].data)
-            journal.head = (journal.head + 1) % jblocks
-            if (journal.head == 0) journal.head = 1  // Skip superblock
+            if (write_journal_block(journal.head, &txn.buffers[i].data) < 0) {
+                return -5
+            }
+            journal.head = journal_advance_block(journal.head, 1)
             txn.blocks_logged += 1
         }
         i += 1
     }
 
     // Write commit block
-    write_commit_block(txn)
+    if (write_commit_block(txn) < 0) {
+        return -5
+    }
 
     txn.log_end = journal.head
     journal.free -= blocks_needed
@@ -666,7 +678,9 @@ export fn journal_checkpoint() i32 {
             while (j < txn.buffer_count) {
                 if (txn.buffers[j] != null and txn.buffers[j].valid) {
                     // Write to final location
-                    write_block(txn.buffers[j].block_nr, &txn.buffers[j].data)
+                    if (write_block(txn.buffers[j].block_nr, &txn.buffers[j].data) < 0) {
+                        return -5
+                    }
                     txn.blocks_checkpointed += 1
 
                     // Free buffer
@@ -675,10 +689,16 @@ export fn journal_checkpoint() i32 {
                 j += 1
             }
 
-            // Free transaction
-            journal.free += txn.log_end - txn.log_start
-            if (journal.free > journal.block_count - 1) {
-                journal.free = journal.block_count - 1
+            // Free transaction ring slots with circular wraparound handling
+            let first_blk: u32 = journal.superblock.first_block
+            let freed_blocks: u32 = if (txn.log_end >= txn.log_start) {
+                txn.log_end - txn.log_start
+            } else {
+                (journal.block_count - txn.log_start) + (txn.log_end - first_blk)
+            }
+            journal.free += freed_blocks
+            if (journal.free > journal.block_count - first_blk) {
+                journal.free = journal.block_count - first_blk
             }
 
             journal.tail = txn.log_end
@@ -695,7 +715,9 @@ export fn journal_checkpoint() i32 {
 
     // Update superblock
     journal.superblock.sequence = journal.checkpoint_sequence + 1
-    write_superblock()
+    if (write_superblock() < 0) {
+        return -5
+    }
 
     serial.write_string("[JOURNAL] Checkpointed ")
     serial.write_u32(checkpointed)
@@ -708,17 +730,34 @@ export fn journal_checkpoint() i32 {
 // Recovery
 // ============================================================================
 
+fn journal_advance_block(cur: u32, delta: u32) u32 {
+    let first_blk: u32 = if (journal.superblock.first_block >= 1) { journal.superblock.first_block } else { 1 }
+    if (journal.block_count <= first_blk) { return first_blk }
+    let ring_len: u32 = journal.block_count - first_blk
+    let rel: u32 = if (cur >= first_blk) { cur - first_blk } else { 0 }
+    return first_blk + ((rel + delta) % ring_len)
+}
+
 fn journal_recover() i32 {
     serial.write_string("[JOURNAL] Scanning for recovery...\n")
 
+    let first_blk: u32 = if (journal.superblock.first_block >= 1) { journal.superblock.first_block } else { 1 }
+    if (journal.block_count <= first_blk) { return -22 }
+    let ring_len: u32 = journal.block_count - first_blk
+
     var recovered: u32 = 0
-    var block: u32 = journal.superblock.first_block
+    var block: u32 = first_blk
+    var scanned: u32 = 0
     var expected_seq: u32 = journal.superblock.sequence
 
-    // Scan journal for valid transactions
-    while (block < journal.block_count) {
+    // Scan journal ring for valid committed transactions
+    while (scanned < ring_len) {
+        var raw_blk: [JOURNAL_BLOCK_SIZE]u8 = [0; JOURNAL_BLOCK_SIZE]
+        if (read_journal_block(block, &raw_blk) < 0) {
+            return -5
+        }
         var header: DescriptorHeader = undefined
-        read_journal_block(block, @ptrCast(&header))
+        memory.memcpy(@intFromPtr(&header), @intFromPtr(&raw_blk[0]), @sizeOf(DescriptorHeader))
 
         if (header.magic != JOURNAL_MAGIC) {
             break  // End of valid journal
@@ -729,27 +768,27 @@ fn journal_recover() i32 {
         }
 
         if (header.block_type == JBD_DESCRIPTOR) {
-            // Replay this transaction
-            var result: i32 = replay_transaction(block, expected_seq)
-            if (result < 0) {
-                serial.write_string("[JOURNAL] Recovery error at block ")
+            // Replay only if verified JBD_COMMIT exists; returns blocks consumed (tag_count + 2) or < 0
+            var consumed: i32 = replay_transaction(block, expected_seq)
+            if (consumed < 0) {
+                serial.write_string("[JOURNAL] Uncommitted or invalid transaction at block ")
                 serial.write_u32(block)
-                serial.write_string("\n")
+                serial.write_string(", stopping replay\n")
                 break
             }
 
             recovered += 1
             expected_seq += 1
-
-            // Skip to after commit block
-            // (would need to parse descriptor to know size)
-            block += 10  // Simplified
+            let step: u32 = @as(u32, consumed)
+            block = journal_advance_block(block, step)
+            scanned += step
         } else if (header.block_type == JBD_REVOKE) {
-            // Process revoke block
             process_revoke(block)
-            block += 1
+            block = journal_advance_block(block, 1)
+            scanned += 1
         } else {
-            block += 1
+            block = journal_advance_block(block, 1)
+            scanned += 1
         }
     }
 
@@ -765,71 +804,79 @@ fn journal_recover() i32 {
     }
 
     // Reset journal
-    journal.head = journal.superblock.first_block
+    journal.head = first_blk
     journal.tail = journal.head
-    journal.free = journal.block_count - 1
+    journal.free = ring_len
     journal.sequence = expected_seq
 
     return 0
 }
 
+// Replays a committed transaction starting at `start_block`.
+// Returns total journal blocks consumed (`tag_count + 2`) on success, or negative error if uncommitted/corrupt.
 fn replay_transaction(start_block: u32, sequence: u32) i32 {
     serial.write_string("[JOURNAL] Replaying transaction ")
     serial.write_u32(sequence)
     serial.write_string("\n")
 
-    // Read descriptor to get block list
-    var block: u32 = start_block + 1  // After descriptor
-
-    // Read descriptor block to determine actual block count and mapping
-    var descriptor: [JOURNAL_BLOCK_SIZE]u8 = undefined
-    read_journal_block(start_block, &descriptor)
-
-    // Parse descriptor header to get block count
-    // Descriptor format: [magic:4][seq:4][block_count:4][block_numbers:4*N]
-    var block_count: u32 = (@as(u32, descriptor[8]) << 24) |
-                           (@as(u32, descriptor[9]) << 16) |
-                           (@as(u32, descriptor[10]) << 8) |
-                           @as(u32, descriptor[11])
-
-    // Validate block count to prevent buffer overread
-    const MAX_BLOCKS_PER_TXN: u32 = 256
-    if block_count > MAX_BLOCKS_PER_TXN {
-        serial.write_string("[JOURNAL] WARNING: block_count ")
-        serial.write_u32(block_count)
-        serial.write_string(" exceeds max, clamping to ")
-        serial.write_u32(MAX_BLOCKS_PER_TXN)
-        serial.write_string("\n")
-        block_count = MAX_BLOCKS_PER_TXN
+    var descriptor: [JOURNAL_BLOCK_SIZE]u8 = [0; JOURNAL_BLOCK_SIZE]
+    if (read_journal_block(start_block, &descriptor) < 0) {
+        return -5
     }
 
-    // Read and replay each block using mapping from descriptor
-    var i: u32 = 0
-    while (i < block_count) {
-        var data: [JOURNAL_BLOCK_SIZE]u8 = undefined
-        read_journal_block(block, &data)
+    // Decode unified DescriptorHeader matching write_descriptor_block
+    var desc_hdr: DescriptorHeader = undefined
+    memory.memcpy(@intFromPtr(&desc_hdr), @intFromPtr(&descriptor[0]), @sizeOf(DescriptorHeader))
+    if (desc_hdr.magic != JOURNAL_MAGIC or desc_hdr.block_type != JBD_DESCRIPTOR or desc_hdr.sequence != sequence) {
+        return -22
+    }
 
-        // Get actual destination block number from descriptor mapping
-        var desc_offset: u32 = 12 + (i * 4)
-        var dest_block: u64 = 0
-        if desc_offset + 4 <= JOURNAL_BLOCK_SIZE {
-            dest_block = (@as(u64, descriptor[desc_offset]) << 24) |
-                         (@as(u64, descriptor[desc_offset + 1]) << 16) |
-                         (@as(u64, descriptor[desc_offset + 2]) << 8) |
-                         @as(u64, descriptor[desc_offset + 3])
-        } else {
-            serial.write_string("[JOURNAL] WARNING: descriptor offset out of bounds\n")
-            break
+    let hdr_size: u32 = @sizeOf(DescriptorHeader)
+    let tag_size: u32 = @sizeOf(BlockTag)
+    let max_tags: u32 = (JOURNAL_BLOCK_SIZE - hdr_size) / tag_size
+    let tag_count: u32 = desc_hdr.tag_count
+    if (tag_count > max_tags) {
+        serial.write_string("[JOURNAL] Corrupt descriptor tag_count, aborting replay\n")
+        return -22
+    }
+
+    // Verify matching JBD_COMMIT block BEFORE replaying any blocks to disk
+    let commit_blk_idx: u32 = journal_advance_block(start_block, tag_count + 1)
+    var commit_raw: [JOURNAL_BLOCK_SIZE]u8 = [0; JOURNAL_BLOCK_SIZE]
+    if (read_journal_block(commit_blk_idx, &commit_raw) < 0) {
+        return -5
+    }
+    var commit_hdr: DescriptorHeader = undefined
+    memory.memcpy(@intFromPtr(&commit_hdr), @intFromPtr(&commit_raw[0]), @sizeOf(DescriptorHeader))
+    if (commit_hdr.magic != JOURNAL_MAGIC or commit_hdr.block_type != JBD_COMMIT or commit_hdr.sequence != sequence) {
+        serial.write_string("[JOURNAL] Missing/invalid JBD_COMMIT for txn ")
+        serial.write_u32(sequence)
+        serial.write_string(" — skipping uncommitted transaction\n")
+        return -1
+    }
+
+    // Verified committed transaction: replay each journaled block to its BlockTag destination
+    var block: u32 = journal_advance_block(start_block, 1)
+    var i: u32 = 0
+    while (i < tag_count) {
+        var data: [JOURNAL_BLOCK_SIZE]u8 = [0; JOURNAL_BLOCK_SIZE]
+        if (read_journal_block(block, &data) < 0) {
+            return -5
         }
 
-        // Write to final location
-        write_block(dest_block, &data)
+        let tag_off: u32 = hdr_size + (i * tag_size)
+        var tag: BlockTag = undefined
+        memory.memcpy(@intFromPtr(&tag), @intFromPtr(&descriptor[0]) + @as(u64, tag_off), tag_size)
 
-        block += 1
+        if (write_block(tag.block_nr, &data) < 0) {
+            return -5
+        }
+
+        block = journal_advance_block(block, 1)
         i += 1
     }
 
-    return 0
+    return @as(i32, tag_count + 2)
 }
 
 fn process_revoke(block: u32) void {
@@ -901,33 +948,19 @@ fn alloc_buffer() *JournalBuffer {
     return @ptrFromInt(0)
 }
 
-fn write_descriptor_block(txn: *Transaction) void {
+fn write_descriptor_block(txn: *Transaction) i32 {
     let jblocks: u32 = journal.block_count
-    if (jblocks < 2) { return }
-    var desc: DescriptorHeader = undefined
-    desc.magic = JOURNAL_MAGIC
-    desc.block_type = JBD_DESCRIPTOR
-    desc.sequence = txn.tid
+    if (jblocks < 2) { return -22 }
 
     // Zero-initialize block buffer to avoid leaking stack memory to disk
     var data: [JOURNAL_BLOCK_SIZE]u8 = [0; JOURNAL_BLOCK_SIZE]
 
-    // Copy header
-    let desc_addr: u64 = @intFromPtr(&desc)
-    var i: u32 = 0
-    while (i < @sizeOf(DescriptorHeader)) {
-        let hi: u32 = i
-        if (hi < data.len) {
-            data[hi] = unsafe { @as(*u8, @ptrFromInt(desc_addr + @as(u64, hi))).* }
-        }
-        i += 1
-    }
-
-    // Add block tags
+    // Add block tags first so we record the exact written tag_count in DescriptorHeader
     var tag_offset: u32 = @sizeOf(DescriptorHeader)
-    i = 0
-    while (i < txn.buffer_count and tag_offset + @sizeOf(BlockTag) < JOURNAL_BLOCK_SIZE) {
-        if (txn.buffers[i] != null) {
+    var written_tags: u32 = 0
+    var i: u32 = 0
+    while (i < txn.buffer_count and tag_offset + @sizeOf(BlockTag) <= JOURNAL_BLOCK_SIZE) {
+        if (txn.buffers[i] != null and txn.buffers[i].valid) {
             var tag: BlockTag = undefined
             tag.block_nr = txn.buffers[i].block_nr
             tag.flags = 0
@@ -943,25 +976,45 @@ fn write_descriptor_block(txn: *Transaction) void {
                 j += 1
             }
             tag_offset += @sizeOf(BlockTag)
+            written_tags += 1
         }
         i += 1
     }
 
-    write_journal_block(journal.head, &data)
-    journal.head = (journal.head + 1) % jblocks
-    if (journal.head == 0) journal.head = 1
+    var desc: DescriptorHeader = undefined
+    desc.magic = JOURNAL_MAGIC
+    desc.block_type = JBD_DESCRIPTOR
+    desc.sequence = txn.tid
+    desc.tag_count = written_tags
+
+    let desc_addr: u64 = @intFromPtr(&desc)
+    i = 0
+    while (i < @sizeOf(DescriptorHeader)) {
+        let hi: u32 = i
+        if (hi < data.len) {
+            data[hi] = unsafe { @as(*u8, @ptrFromInt(desc_addr + @as(u64, hi))).* }
+        }
+        i += 1
+    }
+
+    if (write_journal_block(journal.head, &data) < 0) {
+        return -5
+    }
+    journal.head = journal_advance_block(journal.head, 1)
+    return 0
 }
 
-fn write_commit_block(txn: *Transaction) void {
+fn write_commit_block(txn: *Transaction) i32 {
     let jblocks: u32 = journal.block_count
-    if (jblocks < 2) { return }
+    if (jblocks < 2) { return -22 }
     var commit: CommitBlock = undefined
     commit.header.magic = JOURNAL_MAGIC
     commit.header.block_type = JBD_COMMIT
     commit.header.sequence = txn.tid
+    commit.header.tag_count = 0
     commit.commit_time_sec = get_time()
     commit.commit_time_nsec = 0
-    commit.checksum = 0  // Would calculate
+    commit.checksum = 0
 
     var data: [JOURNAL_BLOCK_SIZE]u8 = [0; JOURNAL_BLOCK_SIZE]
     let commit_addr: u64 = @intFromPtr(&commit)
@@ -974,9 +1027,11 @@ fn write_commit_block(txn: *Transaction) void {
         i += 1
     }
 
-    write_journal_block(journal.head, &data)
-    journal.head = (journal.head + 1) % jblocks
-    if (journal.head == 0) journal.head = 1
+    if (write_journal_block(journal.head, &data) < 0) {
+        return -5
+    }
+    journal.head = journal_advance_block(journal.head, 1)
+    return 0
 }
 
 fn calculate_superblock_checksum() u32 {
@@ -1004,40 +1059,54 @@ fn calculate_superblock_checksum() u32 {
 }
 
 fn read_superblock() i32 {
-    // Would read from disk
+    var sb_blk: [JOURNAL_BLOCK_SIZE]u8 = [0; JOURNAL_BLOCK_SIZE]
+    let rc: i32 = read_block(journal.device_block_start, &sb_blk)
+    if (rc < 0) { return rc }
+    memory.memcpy(@intFromPtr(&journal.superblock), @intFromPtr(&sb_blk[0]), @sizeOf(JournalSuperblock))
     return 0
 }
 
-fn write_superblock() void {
-    // Would write to disk
+fn write_superblock() i32 {
+    journal.superblock.checksum = calculate_superblock_checksum()
+    var sb_blk: [JOURNAL_BLOCK_SIZE]u8 = [0; JOURNAL_BLOCK_SIZE]
+    memory.memcpy(@intFromPtr(&sb_blk[0]), @intFromPtr(&journal.superblock), @sizeOf(JournalSuperblock))
+    return write_block(journal.device_block_start, &sb_blk)
 }
 
-fn read_block(block_nr: u64, data: *[JOURNAL_BLOCK_SIZE]u8) void {
-    _ = block_nr
-    _ = data
-    // Would read from disk
+fn read_block(block_nr: u64, data: *[JOURNAL_BLOCK_SIZE]u8) i32 {
+    if (data == null) { return -22 }
+    let cached: u64 = vfs.bread(0, block_nr)
+    if (cached == 0) { return -5 }
+    memory.memcpy(@intFromPtr(data), cached, @as(u64, JOURNAL_BLOCK_SIZE))
+    vfs.brelse(cached)
+    return 0
 }
 
-fn write_block(block_nr: u64, data: *[JOURNAL_BLOCK_SIZE]u8) void {
-    _ = block_nr
-    _ = data
-    // Would write to disk
+fn write_block(block_nr: u64, data: *[JOURNAL_BLOCK_SIZE]u8) i32 {
+    if (data == null) { return -22 }
+    let cached: u64 = vfs.bread(0, block_nr)
+    if (cached == 0) { return -5 }
+    memory.memcpy(cached, @intFromPtr(data), @as(u64, JOURNAL_BLOCK_SIZE))
+    let rc: u32 = vfs.bwrite(0, block_nr, cached)
+    vfs.brelse(cached)
+    if (rc != 0) { return -5 }
+    return 0
 }
 
-fn read_journal_block(offset: u32, data: *[JOURNAL_BLOCK_SIZE]u8) void {
-    read_block(journal.device_block_start + @as(u64, offset), data)
+fn read_journal_block(offset: u32, data: *[JOURNAL_BLOCK_SIZE]u8) i32 {
+    return read_block(journal.device_block_start + @as(u64, offset), data)
 }
 
-fn write_journal_block(offset: u32, data: *[JOURNAL_BLOCK_SIZE]u8) void {
-    write_block(journal.device_block_start + @as(u64, offset), data)
+fn write_journal_block(offset: u32, data: *[JOURNAL_BLOCK_SIZE]u8) i32 {
+    return write_block(journal.device_block_start + @as(u64, offset), data)
 }
 
 fn sync_journal() void {
-    // Would flush journal to disk
+    vfs.sync_all()
 }
 
 fn sync_filesystem() void {
-    // Would flush filesystem to disk
+    vfs.sync_all()
 }
 
 fn get_time() u64 {
