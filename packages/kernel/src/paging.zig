@@ -5,6 +5,7 @@ const Basics = @import("basics");
 const assembly = @import("asm.zig");
 const memory = @import("memory.zig");
 const atomic = @import("atomic.zig");
+const sync = @import("sync.zig");
 
 // ============================================================================
 // Page Table Entry Flags

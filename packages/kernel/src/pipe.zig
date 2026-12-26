@@ -317,7 +317,7 @@ const PipeOps = struct {
             }
         }
 
-        return result & events;
+        return (result & events) | (result & (POLLERR | POLLHUP));
     }
 };
 

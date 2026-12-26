@@ -273,9 +273,21 @@ pub const ModuleVerifier = struct {
         return @enumFromInt(self.policy.load(.Acquire));
     }
 
-    /// Set policy
+    /// Set policy (strictly refuses weakening REQUIRED/STRICT or under lockdown)
     pub fn setPolicy(self: *ModuleVerifier, policy: VerificationPolicy) !void {
         if (!capabilities.hasCapability(.CAP_SYS_MODULE)) {
+            return error.PermissionDenied;
+        }
+
+        const current = self.getPolicy();
+        if (current == .STRICT or current == .REQUIRED) {
+            if (@intFromEnum(policy) < @intFromEnum(current)) {
+                audit.logSecurityViolation("Attempted downgrade of module verification policy rejected");
+                return error.PermissionDenied;
+            }
+        }
+        if (lockdown.getMode() != .NONE and @intFromEnum(policy) < @intFromEnum(current)) {
+            audit.logSecurityViolation("Module policy downgrade blocked under lockdown");
             return error.PermissionDenied;
         }
 
@@ -318,6 +330,13 @@ pub const ModuleVerifier = struct {
             return error.KeyNotFound;
         };
 
+        // Enforce trusted flag on signing key
+        if (!public_key.trusted) {
+            _ = self.failed_count.fetchAdd(1, .Release);
+            audit.logSecurityViolation("Module signature: key is not trusted");
+            return error.KeyNotTrusted;
+        }
+
         // Verify signature
         sig.verify(module_data, &public_key) catch |err| {
             _ = self.failed_count.fetchAdd(1, .Release);
@@ -339,12 +358,17 @@ pub const ModuleVerifier = struct {
         const is_signed = signature != null;
         try lockdown.checkModuleLoad(is_signed);
 
-        // Then check signature policy
-        // Note: We need module_data for actual verification, but this is a policy check
-        // In production, would be called with actual module data
-        if (!is_signed and self.getPolicy() != .NONE) {
-            if (!capabilities.hasCapability(.CAP_SYS_MODULE)) {
-                return error.SignatureRequired;
+        // Enforce signature policy regardless of CAP_SYS_MODULE for REQUIRED/STRICT
+        const pol = self.getPolicy();
+        if (!is_signed) {
+            switch (pol) {
+                .NONE => {},
+                .OPTIONAL => {
+                    if (!capabilities.hasCapability(.CAP_SYS_MODULE)) {
+                        return error.SignatureRequired;
+                    }
+                },
+                .REQUIRED, .STRICT => return error.SignatureRequired,
             }
         }
     }
@@ -426,15 +450,18 @@ pub const TrustStore = struct {
         _ = self.module_count.fetchAdd(1, .Release);
     }
 
-    /// Check if module is trusted
+    /// Check if module is trusted (constant-time hash comparison)
     pub fn isTrusted(self: *TrustStore, name: []const u8, hash: []const u8) bool {
+        if (hash.len != 32) return false;
+
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
+        const target_hash: [32]u8 = hash[0..32].*;
         for (self.modules) |maybe_module| {
             if (maybe_module) |module| {
                 if (Basics.mem.eql(u8, module.name[0..module.name_len], name) and
-                    Basics.mem.eql(u8, &module.hash, hash))
+                    std.crypto.timing_safe.eql([32]u8, module.hash, target_hash))
                 {
                     return true;
                 }
@@ -451,26 +478,27 @@ pub const TrustStore = struct {
 
 var global_verifier: ModuleVerifier = undefined;
 var global_trust_store: TrustStore = undefined;
-var module_signing_initialized = false;
+var module_signing_once = sync.Once.init();
+var module_signing_init_policy: VerificationPolicy = .REQUIRED;
 
-pub fn init(policy: VerificationPolicy) void {
-    if (module_signing_initialized) return;
-
-    global_verifier = ModuleVerifier.init(policy);
+fn initModuleSigningOnce() void {
+    global_verifier = ModuleVerifier.init(module_signing_init_policy);
     global_trust_store = TrustStore.init();
-
-    module_signing_initialized = true;
-
     audit.logSecurityViolation("Module signing initialized");
 }
 
+pub fn init(policy: VerificationPolicy) void {
+    module_signing_init_policy = policy;
+    module_signing_once.callOnce(initModuleSigningOnce);
+}
+
 pub fn getVerifier() *ModuleVerifier {
-    if (!module_signing_initialized) init(.OPTIONAL);
+    init(.OPTIONAL);
     return &global_verifier;
 }
 
 pub fn getTrustStore() *TrustStore {
-    if (!module_signing_initialized) init(.OPTIONAL);
+    init(.OPTIONAL);
     return &global_trust_store;
 }
 

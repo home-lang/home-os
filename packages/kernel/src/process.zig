@@ -346,6 +346,10 @@ pub const Process = struct {
     wake_time: u64,
     cpu_time_ns: u64,
 
+    /// Seccomp sandboxing state (owned by seccomp.zig, guarded by `lock`)
+    seccomp_filter: ?*anyopaque,
+    seccomp_mode: u32,
+
     /// Process lock
     lock: sync.Spinlock,
 
@@ -410,6 +414,8 @@ pub const Process = struct {
             .brk_addr = addr_space.heap_base,
             .wake_time = 0,
             .cpu_time_ns = 0,
+            .seccomp_filter = null,
+            .seccomp_mode = 0,
             .lock = sync.Spinlock.init(),
             .allocator = allocator,
             .fs_root = null,

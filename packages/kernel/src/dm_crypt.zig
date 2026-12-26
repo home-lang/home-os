@@ -56,7 +56,7 @@ pub const EncryptionKey = struct {
         key.key_material = @as([64]u8, @splat(0));
         key.key_size = key_size;
         key.cipher = cipher;
-        key.generation_time = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
+        key.generation_time = @import("timer.zig").getNanoseconds();
         key.use_count = atomic.AtomicU64.init(0);
 
         return key;
@@ -114,45 +114,89 @@ pub const BlockCipher = struct {
         };
     }
 
-    /// Encrypt a block using ChaCha20 with a per-block HMAC-SHA256 derived key and nonce
+    /// Encrypt a 4 KiB sector using IEEE 1619 AES-256-XTS (immune to stream-cipher rewrite keystream reuse)
     pub fn encryptBlock(self: *BlockCipher, plaintext: []const u8, ciphertext: []u8, block_num: u64) !void {
         if (plaintext.len != self.block_size or ciphertext.len != self.block_size) {
             return error.InvalidBlockSize;
         }
 
         _ = self.key.incrementUse();
-        self.applyBlockStream(plaintext, ciphertext, block_num);
+        self.applyXts(plaintext, ciphertext, block_num, true);
     }
 
-    /// Decrypt a block using ChaCha20 with a per-block HMAC-SHA256 derived key and nonce
+    /// Decrypt a 4 KiB sector using IEEE 1619 AES-256-XTS
     pub fn decryptBlock(self: *BlockCipher, ciphertext: []const u8, plaintext: []u8, block_num: u64) !void {
         if (ciphertext.len != self.block_size or plaintext.len != self.block_size) {
             return error.InvalidBlockSize;
         }
 
         _ = self.key.incrementUse();
-        self.applyBlockStream(ciphertext, plaintext, block_num);
+        self.applyXts(ciphertext, plaintext, block_num, false);
     }
 
-    fn applyBlockStream(self: *const BlockCipher, input: []const u8, output: []u8, block_num: u64) void {
-        const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
-        const ChaCha20IETF = std.crypto.stream.chacha.ChaCha20IETF;
+    fn deriveXtsKeys(self: *const BlockCipher, k1: *[32]u8, k2: *[32]u8) void {
+        if (self.key.key_size == 64) {
+            @memcpy(k1, self.key.key_material[0..32]);
+            @memcpy(k2, self.key.key_material[32..64]);
+        } else {
+            // Domain-separated split keys for 256-bit master keys
+            const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+            var m1 = HmacSha256.init(self.key.key_material[0..self.key.key_size]);
+            m1.update("home-dm-crypt-xts-k1");
+            m1.final(k1);
+            var m2 = HmacSha256.init(self.key.key_material[0..self.key.key_size]);
+            m2.update("home-dm-crypt-xts-k2");
+            m2.final(k2);
+        }
+    }
 
-        var block_le: [8]u8 = undefined;
-        std.mem.writeInt(u64, &block_le, block_num, .little);
+    fn gf128MulAlpha(tweak: *[16]u8) void {
+        var carry: u8 = 0;
+        for (tweak) |*b| {
+            const next_carry: u8 = b.* >> 7;
+            b.* = (b.* << 1) | carry;
+            carry = next_carry;
+        }
+        if (carry != 0) {
+            tweak[0] ^= 0x87;
+        }
+    }
 
-        // Derive an independent 32-byte per-sector key from the full key material + sector index
-        var sector_key: [32]u8 = undefined;
-        var mac = HmacSha256.init(self.key.key_material[0..self.key.key_size]);
-        mac.update("home-dm-crypt-sector-v1");
-        mac.update(&block_le);
-        mac.final(&sector_key);
-        defer std.crypto.secureZero(u8, &sector_key);
+    fn applyXts(self: *const BlockCipher, input: []const u8, output: []u8, block_num: u64, encrypt_mode: bool) void {
+        const Aes256 = std.crypto.core.aes.Aes256;
 
-        var nonce: [12]u8 = @as([12]u8, @splat(0));
-        @memcpy(nonce[0..8], &block_le);
+        var k1: [32]u8 = undefined;
+        var k2: [32]u8 = undefined;
+        defer {
+            std.crypto.secureZero(u8, &k1);
+            std.crypto.secureZero(u8, &k2);
+        }
+        self.deriveXtsKeys(&k1, &k2);
 
-        ChaCha20IETF.xor(output, input, 0, sector_key, nonce);
+        const tweak_enc = Aes256.initEnc(k2);
+        var iv: [16]u8 = @splat(0);
+        std.mem.writeInt(u64, iv[0..8], block_num, .little);
+        var tweak: [16]u8 = undefined;
+        tweak_enc.encrypt(&tweak, &iv);
+
+        const enc_ctx = if (encrypt_mode) Aes256.initEnc(k1) else undefined;
+        const dec_ctx = if (!encrypt_mode) Aes256.initDec(k1) else undefined;
+
+        var offset: usize = 0;
+        while (offset + 16 <= input.len) : (offset += 16) {
+            var tmp: [16]u8 = undefined;
+            for (0..16) |i| tmp[i] = input[offset + i] ^ tweak[i];
+
+            var out_blk: [16]u8 = undefined;
+            if (encrypt_mode) {
+                enc_ctx.encrypt(&out_blk, &tmp);
+            } else {
+                dec_ctx.decrypt(&out_blk, &tmp);
+            }
+
+            for (0..16) |i| output[offset + i] = out_blk[i] ^ tweak[i];
+            gf128MulAlpha(&tweak);
+        }
     }
 };
 
@@ -468,7 +512,7 @@ pub const EncryptionHeader = struct {
     }
 
     /// Try to unlock with password
-    pub fn tryUnlock(self: *const EncryptionHeader, password: []const u8, master_key: *EncryptionKey) !void {
+    pub fn tryUnlock(self: *EncryptionHeader, password: []const u8, master_key: *EncryptionKey) !void {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 

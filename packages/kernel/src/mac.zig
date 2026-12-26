@@ -130,7 +130,7 @@ pub const SecurityContext = struct {
             .categories = 0,
         };
 
-        var parts = Basics.mem.split(u8, str, ":");
+        var parts = Basics.mem.splitScalar(u8, str, ':');
         var i: usize = 0;
 
         while (parts.next()) |part| : (i += 1) {
@@ -229,7 +229,7 @@ pub const AvcEntry = struct {
             .target = target,
             .class = class,
             .allowed = allowed,
-            .timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
+            .timestamp = @import("timer.zig").getNanoseconds(),
         };
     }
 };
@@ -282,10 +282,22 @@ pub const Avc = struct {
         return null;
     }
 
-    /// Insert into cache
+    /// Insert into cache (updates matching (source, target, class) entry in place to avoid stale hits)
     pub fn insert(self: *Avc, entry: AvcEntry) void {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
+
+        for (&self.cache) |*slot| {
+            if (slot.*) |existing| {
+                if (existing.source.matches(&entry.source) and
+                    existing.target.matches(&entry.target) and
+                    existing.class == entry.class)
+                {
+                    slot.* = entry;
+                    return;
+                }
+            }
+        }
 
         const size = self.cache_size.load(.Acquire);
         const idx = size % 256;
@@ -376,26 +388,26 @@ pub const TypeEnforcement = struct {
         _ = self.rule_count.fetchAdd(1, .Release);
     }
 
-    /// Check access
+    /// Check access (unions permissions across all matching TE rules)
     pub fn checkAccess(self: *TypeEnforcement, source_ctx: *const SecurityContext, target_ctx: *const SecurityContext, class: ObjectClass, requested: AccessVector) bool {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        // Find matching rule
+        var union_allowed: u32 = 0;
+        var matched_any: bool = false;
+
         for (self.rules) |maybe_rule| {
             if (maybe_rule) |rule| {
                 if (rule.applies(source_ctx, target_ctx, class)) {
-                    // Check if requested permissions are allowed
-                    const requested_bits = requested.toBits();
-                    const allowed_bits = rule.allowed.toBits();
-
-                    return (requested_bits & allowed_bits) == requested_bits;
+                    matched_any = true;
+                    union_allowed |= rule.allowed.toBits();
                 }
             }
         }
 
-        // No rule found - default deny
-        return false;
+        if (!matched_any) return false;
+        const requested_bits = requested.toBits();
+        return (requested_bits & union_allowed) == requested_bits;
     }
 };
 
@@ -532,32 +544,34 @@ pub const Profile = struct {
 var global_framework: MacFramework = undefined;
 var global_avc: Avc = undefined;
 var global_te: TypeEnforcement = undefined;
-var mac_initialized = false;
+var mac_once = sync.Once.init();
+var mac_init_mode: MacMode = .ENFORCING;
 
-pub fn init(mode: MacMode) void {
-    if (mac_initialized) return;
-
-    global_framework = MacFramework.init(mode);
+fn initMacOnce() void {
+    global_framework = MacFramework.init(mac_init_mode);
     global_avc = Avc.init();
     global_te = TypeEnforcement.init();
+}
 
-    mac_initialized = true;
+pub fn init(mode: MacMode) void {
+    mac_init_mode = mode;
+    mac_once.callOnce(initMacOnce);
 
     audit.logSecurityViolation("MAC framework initialized");
 }
 
 pub fn getFramework() *MacFramework {
-    if (!mac_initialized) init(.PERMISSIVE);
+    init(.PERMISSIVE);
     return &global_framework;
 }
 
 pub fn getAvc() *Avc {
-    if (!mac_initialized) init(.PERMISSIVE);
+    init(.PERMISSIVE);
     return &global_avc;
 }
 
 pub fn getTe() *TypeEnforcement {
-    if (!mac_initialized) init(.PERMISSIVE);
+    init(.PERMISSIVE);
     return &global_te;
 }
 

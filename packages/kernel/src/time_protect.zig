@@ -62,10 +62,8 @@ pub const MonotonicClock = struct {
     }
 
     fn readHardwareClock(self: *MonotonicClock) u64 {
-        // In production, would read TSC (Time Stamp Counter) or HPET
-        // For now, simulate with monotonically increasing counter
         _ = self;
-        return @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())));
+        return @import("timer.zig").getNanoseconds();
     }
 };
 
@@ -84,9 +82,9 @@ pub const WallClock = struct {
     lock: sync.RwLock,
 
     pub fn init(initial_ns: u64) WallClock {
-        // Allow time to be set within reasonable bounds
-        const min = if (initial_ns > 86400_000_000_000) initial_ns - 86400_000_000_000 else 0; // -1 day
-        const max = initial_ns + 86400_000_000_000; // +1 day
+        // Allow time to be set within reasonable bounds (saturating to prevent overflow)
+        const min = initial_ns -| 86400_000_000_000; // -1 day
+        const max = initial_ns +| 86400_000_000_000; // +1 day
 
         return .{
             .current_time_ns = atomic.AtomicU64.init(initial_ns),
@@ -318,32 +316,29 @@ pub const IntervalTimer = struct {
 
         if (interval_ns > 0) {
             const now = clock.getTime();
-            self.next_expiration_ns.store(now + interval_ns, .Release);
+            self.next_expiration_ns.store(now +| interval_ns, .Release);
         } else {
             self.next_expiration_ns.store(0, .Release);
         }
     }
 
-    /// Check if timer has expired
+    /// Check if timer has expired (atomic CAS prevents SMP double-firing)
     pub fn checkExpiration(self: *IntervalTimer, clock: *MonotonicClock) bool {
-        const next = self.next_expiration_ns.load(.Acquire);
-        if (next == 0) return false;
+        while (true) {
+            const next = self.next_expiration_ns.load(.Acquire);
+            if (next == 0) return false;
 
-        const now = clock.getTime();
-        if (now >= next) {
-            // Timer expired, reset for next interval
+            const now = clock.getTime();
+            if (now < next) return false;
+
             const interval = self.interval_ns.load(.Acquire);
-            if (interval > 0) {
-                self.next_expiration_ns.store(now + interval, .Release);
-            } else {
-                self.next_expiration_ns.store(0, .Release);
+            const new_next: u64 = if (interval > 0) now +| interval else 0;
+
+            if (self.next_expiration_ns.compareExchange(next, new_next, .AcqRel, .Acquire) == null) {
+                _ = self.expiration_count.fetchAdd(1, .Release);
+                return true;
             }
-
-            _ = self.expiration_count.fetchAdd(1, .Release);
-            return true;
         }
-
-        return false;
     }
 
     /// Get time until next expiration

@@ -163,13 +163,13 @@ pub const ExecutionTimer = struct {
     pub fn init(target_ns: u64) ExecutionTimer {
         return .{
             .target_time_ns = target_ns,
-            .start_time_ns = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
+            .start_time_ns = @import("timer.zig").getNanoseconds(),
         };
     }
 
     /// Wait until target time is reached (guards backward clock jumps)
     pub fn normalize(self: *const ExecutionTimer) void {
-        const now = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
+        const now = @import("timer.zig").getNanoseconds();
         if (now < self.start_time_ns) return;
         const elapsed = now - self.start_time_ns;
 

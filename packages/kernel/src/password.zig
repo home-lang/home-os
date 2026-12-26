@@ -12,7 +12,9 @@ const self_mod = @This();
 
 const SALT_LENGTH = 16; // 128 bits
 const HASH_LENGTH = 32; // 256 bits
-const DEFAULT_COST = 12; // 2^12 iterations (4096)
+const MIN_COST: u8 = 12; // Floor: 4,096 rounds minimum
+const DEFAULT_COST: u8 = 17; // 2^17 = 131,072 PBKDF2-HMAC-SHA256 rounds
+const MAX_COST: u8 = 20; // Cap: 1,048,576 rounds (always fits 2 decimal digits)
 
 // ============================================================================
 // Password Hash Structure
@@ -37,7 +39,8 @@ pub const PasswordHash = struct {
         @memcpy(buffer[pos .. pos + 4], "$2b$");
         pos += 4;
 
-        // Cost (2 digits)
+        // Cost (2 digits; reject out-of-range cost >= 100)
+        if (self.cost > 99) return error.InvalidCost;
         buffer[pos] = '0' + (self.cost / 10);
         buffer[pos + 1] = '0' + (self.cost % 10);
         pos += 2;
@@ -86,7 +89,8 @@ fn deriveKey(password: []const u8, salt: []const u8, iterations: u32, output: []
 pub fn hashPassword(password: []const u8, cost: u8) !PasswordHash {
     if (password.len == 0) return error.EmptyPassword;
     if (password.len > 128) return error.PasswordTooLong;
-    if (cost > 20) return error.CostTooHigh; // Max 2^20 iterations
+    if (cost < MIN_COST) return error.CostTooLow;
+    if (cost > MAX_COST) return error.CostTooHigh;
 
     const salt = generateSalt();
     const iterations = @as(u32, 1) << @intCast(cost);
@@ -105,7 +109,8 @@ pub fn hashPassword(password: []const u8, cost: u8) !PasswordHash {
 pub fn hashPasswordWithSalt(password: []const u8, salt: []const u8, cost: u8) !PasswordHash {
     if (password.len == 0) return error.EmptyPassword;
     if (password.len > 128) return error.PasswordTooLong;
-    if (cost > 20) return error.CostTooHigh;
+    if (cost < MIN_COST) return error.CostTooLow;
+    if (cost > MAX_COST) return error.CostTooHigh;
     if (salt.len != SALT_LENGTH) return error.InvalidSalt;
 
     var salt_copy: [SALT_LENGTH]u8 = undefined;
@@ -162,6 +167,7 @@ pub const UserEntry = struct {
         if (username.len > 31) return error.UsernameTooLong;
 
         var entry: UserEntry = undefined;
+        entry.username = @as([32]u8, @splat(0));
 
         // Copy username
         @memcpy(entry.username[0..username.len], username);

@@ -410,7 +410,6 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
     const id: u32 = @intCast(shmid);
 
     const proc = process.current() orelse return error.NoProcess;
-    const vmm = @import("vmm.zig");
     const capabilities = @import("capabilities.zig");
 
     const manager = getManager();

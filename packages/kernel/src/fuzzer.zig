@@ -515,7 +515,7 @@ pub const CrashDetector = struct {
         crash.fault_addr = fault_addr;
         crash.input_len = Basics.math.min(input.len, 256);
         @memcpy(crash.input[0..crash.input_len], input[0..crash.input_len]);
-        crash.timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
+        crash.timestamp = @import("timer.zig").getNanoseconds();
 
         self.crashes[idx] = crash;
 

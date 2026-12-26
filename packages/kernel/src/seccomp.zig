@@ -159,9 +159,26 @@ pub const SECCOMP_SET_MODE_STRICT: u32 = 0;
 pub const SECCOMP_SET_MODE_FILTER: u32 = 1;
 pub const SECCOMP_GET_ACTION_AVAIL: u32 = 2;
 
+/// Strictness ranking: KILL_PROCESS > KILL_THREAD > ERRNO > TRACE > LOG > ALLOW
+fn actionStrictness(action: SeccompAction) u8 {
+    return switch (action) {
+        .SECCOMP_RET_ALLOW => 0,
+        .SECCOMP_RET_LOG => 1,
+        .SECCOMP_RET_TRACE => 2,
+        .SECCOMP_RET_ERRNO => 3,
+        .SECCOMP_RET_KILL_THREAD => 4,
+        .SECCOMP_RET_KILL_PROCESS => 5,
+    };
+}
+
 /// Set seccomp mode for current process (strictly one-way: can only tighten, never disable or widen)
 pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*SeccompFilter) !void {
-    if (proc.seccomp_filter) |existing| {
+    proc.lock.acquire();
+    defer proc.lock.release();
+
+    if (proc.seccomp_filter) |raw_existing| {
+        const existing: *SeccompFilter = @ptrCast(@alignCast(raw_existing));
+
         // Once enabled, seccomp cannot be disabled
         if (mode == .SECCOMP_MODE_DISABLED) {
             return error.CannotDisableSeccomp;
@@ -179,10 +196,8 @@ pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*Secco
         for (0..MAX_SYSCALLS) |i| {
             combined.whitelist[i] = existing.whitelist[i] and incoming.whitelist[i];
         }
-        // Keep the stricter default action (KILL_PROCESS / KILL_THREAD > ERRNO > TRACE > LOG > ALLOW)
-        if (existing.default_action == .SECCOMP_RET_KILL_PROCESS or
-            existing.default_action == .SECCOMP_RET_KILL_THREAD)
-        {
+        // Always retain the strictly more restrictive default action across the full hierarchy
+        if (actionStrictness(existing.default_action) > actionStrictness(combined.default_action)) {
             combined.default_action = existing.default_action;
         }
         combined.lock();
@@ -215,7 +230,7 @@ pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*Secco
 
     // Set filter on process's seccomp context
     proc.seccomp_filter = new_filter;
-    proc.seccomp_mode = .FILTER;
+    proc.seccomp_mode = @intFromEnum(mode);
 
     // Log seccomp activation
     audit.logSecurityViolation("Seccomp filter activated");

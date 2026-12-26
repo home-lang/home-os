@@ -310,52 +310,77 @@ pub const Quote = struct {
             .pcr_count = 0,
             .signature = @as([256]u8, @splat(0)),
             .signature_len = 0,
-            .timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
+            .timestamp = @import("timer.zig").getNanoseconds(),
         };
     }
 
-    fn generateSignature(self: *Quote) void {
-        // Simplified signature generation (real would use TPM AIK)
-        var state: u64 = 0x123456789abcdef0;
-
-        // Mix nonce
-        for (self.nonce[0..self.nonce_len]) |byte| {
-            state ^= byte;
-            state = state *% 0x9e3779b97f4a7c15;
-        }
-
-        // Mix PCR values
+    fn computeQuoteDigest(self: *const Quote) [32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("home-tpm-quote-v1");
+        const nlen = @min(self.nonce_len, self.nonce.len);
+        hasher.update(self.nonce[0..nlen]);
+        const count = @min(self.pcr_count, 24);
+        var count_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &count_le, @intCast(count), .little);
+        hasher.update(&count_le);
         var i: usize = 0;
-        while (i < self.pcr_count) : (i += 1) {
-            for (self.pcr_values[i]) |byte| {
-                state ^= byte;
-                state = state *% 0x9e3779b97f4a7c15;
-            }
+        while (i < count) : (i += 1) {
+            hasher.update(&.{self.pcr_indices[i]});
+            hasher.update(&self.pcr_values[i]);
         }
-
-        // Generate signature bytes
-        self.signature_len = 32;
-        for (self.signature[0..self.signature_len]) |*byte| {
-            state = state *% 0x9e3779b97f4a7c15;
-            state ^= state >> 32;
-            byte.* = @truncate(state & 0xFF);
-        }
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        return digest;
     }
 
-    /// Verify quote signature
+    fn generateSignature(self: *Quote) void {
+        const Ed25519 = std.crypto.sign.Ed25519;
+        const aik = getTpmAikKeyPair();
+        const digest = self.computeQuoteDigest();
+        const sig = aik.sign(&digest, null) catch {
+            self.signature_len = 0;
+            return;
+        };
+        const sig_bytes = sig.toBytes();
+        @memcpy(self.signature[0..sig_bytes.len], &sig_bytes);
+        self.signature_len = Ed25519.Signature.encoded_length;
+    }
+
+    /// Verify quote signature cryptographically against TPM AIK public key
     pub fn verify(self: *const Quote) bool {
-        // In production, would verify with TPM public key
-        // For now, just check signature is non-zero
-        var has_sig = false;
-        for (self.signature[0..self.signature_len]) |byte| {
-            if (byte != 0) {
-                has_sig = true;
-                break;
-            }
-        }
-        return has_sig;
+        const Ed25519 = std.crypto.sign.Ed25519;
+        if (self.signature_len != Ed25519.Signature.encoded_length) return false;
+        const aik = getTpmAikKeyPair();
+        const digest = self.computeQuoteDigest();
+        const sig_bytes: [Ed25519.Signature.encoded_length]u8 = self.signature[0..Ed25519.Signature.encoded_length].*;
+        const sig = Ed25519.Signature.fromBytes(sig_bytes);
+        sig.verify(&digest, aik.public_key) catch return false;
+        return true;
     }
 };
+
+// Internal TPM-held AIK and SRK (synchronized initialization via sync.Once)
+var tpm_keys_once = sync.Once.init();
+var tpm_aik_keypair: std.crypto.sign.Ed25519.KeyPair = undefined;
+var tpm_srk: [32]u8 = @splat(0);
+
+fn initTpmInternalKeys() void {
+    var seed: [32]u8 = undefined;
+    random.getRandomBytes(&seed);
+    tpm_aik_keypair = std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed) catch unreachable;
+    std.crypto.secureZero(u8, &seed);
+    random.getRandomBytes(&tpm_srk);
+}
+
+fn getTpmAikKeyPair() std.crypto.sign.Ed25519.KeyPair {
+    tpm_keys_once.callOnce(initTpmInternalKeys);
+    return tpm_aik_keypair;
+}
+
+fn getTpmSrk() [32]u8 {
+    tpm_keys_once.callOnce(initTpmInternalKeys);
+    return tpm_srk;
+}
 
 // ============================================================================
 // Sealed Storage
@@ -368,7 +393,11 @@ pub const SealedData = struct {
     pcr_count: usize,
     /// Expected PCR values
     expected_pcr_values: [24][64]u8,
-    /// Encrypted data
+    /// AES-256-GCM nonce
+    nonce: [12]u8,
+    /// AES-256-GCM authentication tag
+    auth_tag: [16]u8,
+    /// AEAD-encrypted data
     encrypted_data: [1024]u8,
     /// Data length
     data_len: usize,
@@ -378,6 +407,8 @@ pub const SealedData = struct {
             .pcr_selection = @as([24]u8, @splat(0)),
             .pcr_count = 0,
             .expected_pcr_values = @as([24][64]u8, @splat(@as([64]u8, @splat(0)))),
+            .nonce = @as([12]u8, @splat(0)),
+            .auth_tag = @as([16]u8, @splat(0)),
             .encrypted_data = @as([1024]u8, @splat(0)),
             .data_len = 0,
         };
@@ -391,51 +422,81 @@ pub const TpmSealing = struct {
         return .{ .device = device };
     }
 
-    /// Seal data to PCRs
+    fn computeSealAad(pcr_selection: *const [24]u8, pcr_values: *const [24][64]u8, pcr_count: usize) [32]u8 {
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("home-tpm-seal-aad-v1");
+        var count_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &count_le, @intCast(pcr_count), .little);
+        hasher.update(&count_le);
+        var i: usize = 0;
+        while (i < pcr_count) : (i += 1) {
+            hasher.update(&.{pcr_selection[i]});
+            hasher.update(&pcr_values[i]);
+        }
+        var aad: [32]u8 = undefined;
+        hasher.final(&aad);
+        return aad;
+    }
+
+    /// Seal data to PCRs using AES-256-GCM under internal TPM SRK with PCR state bound as AAD
     pub fn seal(self: *TpmSealing, data: []const u8, pcr_indices: []const u8) !SealedData {
         if (data.len > 1024) {
             return error.DataTooLarge;
         }
+        if (pcr_indices.len == 0 or pcr_indices.len > 24) {
+            return error.InvalidPcrSelection;
+        }
 
         var sealed = SealedData.init();
 
-        // Record current PCR values
+        // Snapshot current PCR values once (zero TOCTOU)
         for (pcr_indices) |pcr_idx| {
-            if (pcr_idx < PCR_COUNT and sealed.pcr_count < 24) {
-                const pcr_copy = try self.device.readPcr(pcr_idx);
-                const pcr_value = pcr_copy.slice();
-                @memcpy(sealed.expected_pcr_values[sealed.pcr_count][0..pcr_value.len], pcr_value);
-                sealed.pcr_selection[sealed.pcr_count] = pcr_idx;
-                sealed.pcr_count += 1;
-            }
+            if (pcr_idx >= PCR_COUNT) return error.InvalidPcrIndex;
+            const pcr_copy = try self.device.readPcr(pcr_idx);
+            const pcr_value = pcr_copy.slice();
+            @memcpy(sealed.expected_pcr_values[sealed.pcr_count][0..pcr_value.len], pcr_value);
+            sealed.pcr_selection[sealed.pcr_count] = pcr_idx;
+            sealed.pcr_count += 1;
         }
 
-        // "Encrypt" data (simplified - real would use TPM storage key)
         sealed.data_len = data.len;
-        @memcpy(sealed.encrypted_data[0..data.len], data);
+        const aad = computeSealAad(&sealed.pcr_selection, &sealed.expected_pcr_values, sealed.pcr_count);
+        random.getRandomBytes(&sealed.nonce);
+        const srk = getTpmSrk();
 
-        // XOR with first PCR value for simple "encryption"
-        if (sealed.pcr_count > 0) {
-            for (sealed.encrypted_data[0..sealed.data_len], 0..) |*byte, i| {
-                byte.* ^= sealed.expected_pcr_values[0][i % 32];
-            }
-        }
+        std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(
+            sealed.encrypted_data[0..data.len],
+            &sealed.auth_tag,
+            data,
+            &aad,
+            sealed.nonce,
+            srk,
+        );
 
         return sealed;
     }
 
-    /// Unseal data (only if PCRs match)
+    /// Unseal data (only if live PCRs match and AEAD tag/AAD verifies)
     pub fn unseal(self: *TpmSealing, sealed: *const SealedData, output: []u8) !void {
+        if (sealed.data_len > sealed.encrypted_data.len) {
+            return error.InvalidSealedData;
+        }
+        if (sealed.pcr_count == 0 or sealed.pcr_count > 24) {
+            return error.InvalidPcrSelection;
+        }
         if (output.len < sealed.data_len) {
             return error.OutputTooSmall;
         }
 
-        // Verify PCRs match
+        // Single-read live PCRs into a local snapshot and verify against expected values
+        var live_values: [24][64]u8 = @splat(@as([64]u8, @splat(0)));
         var i: usize = 0;
         while (i < sealed.pcr_count) : (i += 1) {
             const pcr_idx = sealed.pcr_selection[i];
+            if (pcr_idx >= PCR_COUNT) return error.InvalidPcrIndex;
             const current_copy = try self.device.readPcr(pcr_idx);
             const current_pcr = current_copy.slice();
+            @memcpy(live_values[i][0..current_pcr.len], current_pcr);
 
             if (!Basics.mem.eql(u8, current_pcr, sealed.expected_pcr_values[i][0..current_pcr.len])) {
                 audit.logSecurityViolation("TPM unseal failed - PCR mismatch");
@@ -443,17 +504,20 @@ pub const TpmSealing = struct {
             }
         }
 
-        // PCRs match - decrypt data
-        @memcpy(output[0..sealed.data_len], sealed.encrypted_data[0..sealed.data_len]);
-
-        // XOR with first PCR to decrypt
-        if (sealed.pcr_count > 0) {
-            const pcr_copy = try self.device.readPcr(sealed.pcr_selection[0]);
-            const pcr_value = pcr_copy.slice();
-            for (output[0..sealed.data_len], 0..) |*byte, j| {
-                byte.* ^= pcr_value[j % pcr_value.len];
-            }
-        }
+        // Recompute AAD from live PCR snapshot and authenticate + decrypt with AES-256-GCM
+        const live_aad = computeSealAad(&sealed.pcr_selection, &live_values, sealed.pcr_count);
+        const srk = getTpmSrk();
+        std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(
+            output[0..sealed.data_len],
+            sealed.encrypted_data[0..sealed.data_len],
+            sealed.auth_tag,
+            &live_aad,
+            sealed.nonce,
+            srk,
+        ) catch {
+            audit.logSecurityViolation("TPM unseal failed - AEAD authentication failed");
+            return error.AuthenticationFailed;
+        };
 
         audit.logSecurityViolation("TPM unseal successful");
     }

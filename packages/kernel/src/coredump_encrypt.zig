@@ -85,7 +85,7 @@ pub const EncryptedCoredump = struct {
         Aead.encrypt(out, &self.tag, plaintext, &aad, self.nonce, self.key.key_material[0..32].*);
 
         self.encrypted_data = out;
-        self.timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
+        self.timestamp = @import("timer.zig").getNanoseconds();
         audit.logSecurityViolation("Core dump encrypted");
     }
 

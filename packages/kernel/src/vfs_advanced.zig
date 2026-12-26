@@ -531,7 +531,7 @@ pub const InodeCache = struct {
                 self.entries[i] = .{
                     .inode_num = inode_num,
                     .refcount = vfs_sync.RefCount.init(1),
-                    .access_time = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
+                    .access_time = @import("timer.zig").getNanoseconds(),
                     .lru_prev = null,
                     .lru_next = self.lru_head,
                 };
@@ -559,7 +559,7 @@ pub const InodeCache = struct {
             self.entries[tail] = .{
                 .inode_num = inode_num,
                 .refcount = vfs_sync.RefCount.init(1),
-                .access_time = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
+                .access_time = @import("timer.zig").getNanoseconds(),
                 .lru_prev = null,
                 .lru_next = if (old_head != null and old_head.? != tail) old_head else null,
             };

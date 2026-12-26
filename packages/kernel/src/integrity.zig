@@ -179,20 +179,18 @@ pub const IntegrityDB = struct {
     }
 };
 
-// Global integrity database
+// Global integrity database (SMP-safe initialization via sync.Once)
 var global_integrity_db: IntegrityDB = undefined;
-var integrity_initialized = false;
+var integrity_once = sync.Once.init();
+
+fn initIntegrityOnce() void {
+    global_integrity_db = IntegrityDB.init();
+    initializeCriticalFiles() catch {};
+}
 
 /// Initialize integrity monitoring
 pub fn init() void {
-    if (integrity_initialized) return;
-
-    global_integrity_db = IntegrityDB.init();
-    integrity_initialized = true;
-
-    // Add critical system files to monitoring
-    // In production, these would be loaded from a config file
-    initializeCriticalFiles() catch {};
+    integrity_once.callOnce(initIntegrityOnce);
 }
 
 /// Initialize monitoring for critical system files
@@ -212,7 +210,7 @@ fn initializeCriticalFiles() !void {
 
 /// Verify file integrity before execution
 pub fn verifyBeforeExec(path: []const u8, data: []const u8) !void {
-    if (!integrity_initialized) return;
+    init();
 
     // Check if file is monitored
     if (!global_integrity_db.isMonitored(path)) {
@@ -240,10 +238,44 @@ pub fn verifyBeforeExec(path: []const u8, data: []const u8) !void {
 
 /// Add file to integrity monitoring
 pub fn addMonitoredFile(path: []const u8, data: []const u8) !void {
-    if (!integrity_initialized) init();
+    init();
 
     const hash = hashData(data);
     try global_integrity_db.addFile(path, hash);
+}
+
+// ============================================================================
+// Pinned Trusted Kernel Module Keyring
+// ============================================================================
+
+const MAX_TRUSTED_KEYS: usize = 32;
+var trusted_keys: [MAX_TRUSTED_KEYS][32]u8 = @splat(@as([32]u8, @splat(0)));
+var trusted_key_count: usize = 0;
+var trusted_keys_lock = sync.RwLock.init();
+
+/// Register a trusted Ed25519 public key into the pinned kernel keyring
+pub fn addTrustedModuleKey(pub_key: [32]u8) !void {
+    trusted_keys_lock.acquireWrite();
+    defer trusted_keys_lock.releaseWrite();
+
+    if (trusted_key_count >= MAX_TRUSTED_KEYS) return error.KeyringFull;
+    trusted_keys[trusted_key_count] = pub_key;
+    trusted_key_count += 1;
+}
+
+/// Check in constant time whether a public key is pinned in the kernel keyring
+pub fn isTrustedModuleKey(pub_key: [32]u8) bool {
+    trusted_keys_lock.acquireRead();
+    defer trusted_keys_lock.releaseRead();
+
+    var found: bool = false;
+    var i: usize = 0;
+    while (i < trusted_key_count) : (i += 1) {
+        if (std.crypto.timing_safe.eql([32]u8, trusted_keys[i], pub_key)) {
+            found = true;
+        }
+    }
+    return found;
 }
 
 // ============================================================================
@@ -253,7 +285,7 @@ pub fn addMonitoredFile(path: []const u8, data: []const u8) !void {
 pub const ModuleSignature = struct {
     /// Module SHA-256 hash
     hash: Hash,
-    /// Ed25519 signer public key (32 bytes)
+    /// Ed25519 signer public key (32 bytes, MUST match a pinned trusted kernel key)
     public_key: [32]u8 = @as([32]u8, @splat(0)),
     /// Ed25519 signature bytes (first 64 bytes used)
     signature: [256]u8 = @as([256]u8, @splat(0)),
@@ -261,6 +293,11 @@ pub const ModuleSignature = struct {
 
     pub fn verify(self: *const ModuleSignature, module_data: []const u8) bool {
         const Ed25519 = std.crypto.sign.Ed25519;
+
+        // Reject any untrusted/self-signed public key not pinned in the kernel keyring
+        if (!isTrustedModuleKey(self.public_key)) {
+            return false;
+        }
 
         const computed_hash = hashData(module_data);
         if (!computed_hash.equal(&self.hash)) {

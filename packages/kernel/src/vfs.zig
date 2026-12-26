@@ -413,8 +413,6 @@ pub const FileOperations = struct {
     poll: ?*const fn (file: *File, events: u32) u32 = null,
     /// IO control
     ioctl: ?*const fn (file: *File, cmd: u32, arg: u64) anyerror!i64 = null,
-    /// Poll for events
-    poll: ?*const fn (file: *File) u32 = null,
 };
 
 // ============================================================================

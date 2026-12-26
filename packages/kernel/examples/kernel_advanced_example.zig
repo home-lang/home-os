@@ -112,12 +112,12 @@ pub fn main() !void {
     Basics.println("    • RIP: 0x{x:0>16}", .{frame.rip});
 
     // FPU state
-    var fpu_state = Kernel.FpuState.init();
+    const fpu_state = Kernel.FpuState.init();
     Basics.println("  - FPU state structure initialized (512 bytes)", .{});
     _ = fpu_state;
 
     // Task state
-    var task = Kernel.TaskState.init();
+    const task = Kernel.TaskState.init();
     Basics.println("  - Task state initialized (CPU + FPU)", .{});
     _ = task;
     Basics.println("", .{});

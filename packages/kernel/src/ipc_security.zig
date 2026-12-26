@@ -135,7 +135,7 @@ pub const IpcObject = struct {
         }
 
         // Update access time
-        const now = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
+        const now = @import("timer.zig").getNanoseconds();
         self.last_access_time.store(now, .Release);
     }
 
@@ -218,9 +218,15 @@ pub const ShmSegment = struct {
         }
     }
 
-    /// Detach from shared memory
+    /// Detach from shared memory (saturating CAS decrement, never underflows on double-detach)
     pub fn detach(self: *ShmSegment) void {
-        _ = self.attach_count.fetchSub(1, .Release);
+        while (true) {
+            const current = self.attach_count.load(.Acquire);
+            if (current == 0) return;
+            if (self.attach_count.compareExchange(current, current - 1, .AcqRel, .Acquire) == null) {
+                return;
+            }
+        }
     }
 
     /// Lock memory (prevent swapping, requires CAP_IPC_LOCK)
@@ -380,7 +386,7 @@ pub const Semaphore = struct {
     }
 
     /// Get current value
-    pub fn getValue(self: *const Semaphore, uid: u32, gid: u32) !i32 {
+    pub fn getValue(self: *Semaphore, uid: u32, gid: u32) !i32 {
         try self.base.checkAccess(uid, gid, .Read);
         return self.value.load(.Acquire);
     }
@@ -443,24 +449,34 @@ pub const Pipe = struct {
         }
     }
 
-    /// Close pipe end
+    fn decNonZero(counter: *atomic.AtomicU32) bool {
+        while (true) {
+            const current = counter.load(.Acquire);
+            if (current == 0) return false;
+            if (counter.compareExchange(current, current - 1, .AcqRel, .Acquire) == null) {
+                return current == 1;
+            }
+        }
+    }
+
+    /// Close pipe end (safe against double-close underflow)
     pub fn close(self: *Pipe, end: PipeEnd) void {
         switch (end) {
             .Read => {
-                if (self.reader_count.fetchSub(1, .Release) == 1) {
+                if (decNonZero(&self.reader_count)) {
                     self.read_open.store(false, .Release);
                 }
             },
             .Write => {
-                if (self.writer_count.fetchSub(1, .Release) == 1) {
+                if (decNonZero(&self.writer_count)) {
                     self.write_open.store(false, .Release);
                 }
             },
             .Both => {
-                if (self.reader_count.fetchSub(1, .Release) == 1) {
+                if (decNonZero(&self.reader_count)) {
                     self.read_open.store(false, .Release);
                 }
-                if (self.writer_count.fetchSub(1, .Release) == 1) {
+                if (decNonZero(&self.writer_count)) {
                     self.write_open.store(false, .Release);
                 }
             },
@@ -492,6 +508,8 @@ pub const IpcNamespace = struct {
     sem_count: atomic.AtomicU32,
     /// Maximum IPC objects
     max_objects: u32,
+    /// Lock serializing quota check + counter updates (eliminates 3-counter TOCTOU)
+    lock: sync.Spinlock,
 
     pub fn init(id: u64) IpcNamespace {
         return .{
@@ -500,19 +518,23 @@ pub const IpcNamespace = struct {
             .mq_count = atomic.AtomicU32.init(0),
             .sem_count = atomic.AtomicU32.init(0),
             .max_objects = 1024,
+            .lock = sync.Spinlock.init(),
         };
     }
 
     /// Check if can create new IPC object
     pub fn canCreate(self: *const IpcNamespace) bool {
-        const total = self.shm_count.load(.Acquire) +
-            self.mq_count.load(.Acquire) +
+        const total = self.shm_count.load(.Acquire) +|
+            self.mq_count.load(.Acquire) +|
             self.sem_count.load(.Acquire);
         return total < self.max_objects;
     }
 
-    /// Register new object
+    /// Register new object atomically under namespace lock
     pub fn registerObject(self: *IpcNamespace, obj_type: IpcType) !void {
+        self.lock.acquire();
+        defer self.lock.release();
+
         if (!self.canCreate()) {
             return error.TooManyIpcObjects;
         }
@@ -524,12 +546,19 @@ pub const IpcNamespace = struct {
         }
     }
 
-    /// Unregister object
+    /// Unregister object safely without underflow
     pub fn unregisterObject(self: *IpcNamespace, obj_type: IpcType) void {
-        switch (obj_type) {
-            .SharedMemory => _ = self.shm_count.fetchSub(1, .Release),
-            .MessageQueue => _ = self.mq_count.fetchSub(1, .Release),
-            .Semaphore => _ = self.sem_count.fetchSub(1, .Release),
+        self.lock.acquire();
+        defer self.lock.release();
+
+        const counter = switch (obj_type) {
+            .SharedMemory => &self.shm_count,
+            .MessageQueue => &self.mq_count,
+            .Semaphore => &self.sem_count,
+        };
+        const cur = counter.load(.Acquire);
+        if (cur > 0) {
+            counter.store(cur - 1, .Release);
         }
     }
 };

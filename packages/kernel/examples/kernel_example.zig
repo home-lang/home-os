@@ -146,9 +146,9 @@ pub fn main() !void {
     var flag = Kernel.AtomicFlag.init(false);
     const was_set = flag.testAndSet(.SeqCst);
     Basics.println("  - Flag was set: {}", .{was_set});
-    Basics.println("  - Flag is now: {}", .{flag.test(.SeqCst)});
+    Basics.println("  - Flag is now: {}", .{flag.value.load(.SeqCst)});
     flag.clear(.SeqCst);
-    Basics.println("  - Flag after clear: {}", .{flag.test(.SeqCst)});
+    Basics.println("  - Flag after clear: {}", .{flag.value.load(.SeqCst)});
 
     // Reference counting
     var refcount = Kernel.AtomicRefCount.init(1);

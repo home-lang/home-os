@@ -130,11 +130,16 @@ pub const EntropyPool = struct {
 
     /// Extract random bytes (non-blocking, uses ChaCha20 DRBG with per-call state ratcheting)
     pub fn extractNonBlocking(self: *EntropyPool, output: []u8) !void {
+        // Refuse to generate output from an unseeded all-zero DRBG key
+        if (!self.isInitialized()) {
+            return error.InsufficientEntropy;
+        }
+
         self.lock.acquire();
         defer self.lock.release();
 
         // Check if we need to reseed (guard against non-monotonic timestamps)
-        const now = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
+        const now = @import("timer.zig").getNanoseconds();
         const last_reseed = self.last_reseed_ns.load(.Acquire);
 
         if (now >= last_reseed and (now - last_reseed) > MIN_RESEED_INTERVAL_NS) {
@@ -403,8 +408,7 @@ pub const CpuEntropyCollector = struct {
 
     fn readTsc(self: *CpuEntropyCollector) u64 {
         _ = self;
-        // In production, would use RDTSC instruction
-        return @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp()))));
+        return @import("timer.zig").getNanoseconds();
     }
 };
 
