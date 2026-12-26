@@ -112,6 +112,42 @@ var ehci_num_ports: u32 = 0
 var ehci_devices: [EhciDevice; 128] = undefined
 var ehci_next_address: u8 = 1
 var ehci_initialized: u32 = 0
+var ehci_lock_state: u32 = 0
+var ehci_xfer_qh_page: u64 = 0
+var ehci_xfer_qtd_page: u64 = 0
+var ehci_setup_dma_page: u64 = 0
+
+fn ehci_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&ehci_lock_state), 0, 1) == 0 {}
+  foundation.memory_barrier_acquire()
+  return flags
+}
+
+fn ehci_lock_release(flags: u64) {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&ehci_lock_state), 0)
+  foundation.irq_restore(flags)
+}
+
+// Wait for the EHCI Async Advance Doorbell handshake after unlinking a QH so
+// the controller has dropped any cached references before we reuse/free DMA memory.
+fn ehci_wait_async_advance() {
+  ehci_op_write32(EHCI_USBSTS, EHCI_STS_IAA)  // Clear any stale IAA bit (W1C)
+  let cmd: u32 = ehci_op_read32(EHCI_USBCMD)
+  ehci_op_write32(EHCI_USBCMD, cmd | EHCI_CMD_IAAD)
+  foundation.memory_barrier()
+
+  var wait: u32 = 100000
+  while wait > 0 {
+    if (ehci_op_read32(EHCI_USBSTS) & EHCI_STS_IAA) != 0 {
+      ehci_op_write32(EHCI_USBSTS, EHCI_STS_IAA)
+      break
+    }
+    wait = wait - 1
+  }
+  foundation.memory_barrier()
+}
 
 // ============================================================================
 // LOW-LEVEL ACCESS
@@ -295,7 +331,21 @@ export fn ehci_init() {
       var prog_if: u8 = pci.pci_read_config8(dev, 0x09)
 
       if class_code == 0x0C and subclass == 0x03 and prog_if == 0x20 {
-        ehci_mmio_base = pci.pci_read_bar(dev, 0) & ~0xF
+        ehci_mmio_base = pci.pci_get_bar(dev, 0) & ~@as(u64, 0xF)
+        if ehci_mmio_base == 0 {
+          foundation.serial_write_string("[EHCI] Invalid zero BAR0\n")
+          return
+        }
+
+        // Map EHCI MMIO register window (16 KiB) uncacheable (Present | Writable | PCD)
+        var map_off: u64 = 0
+        while map_off < 16384 {
+          if memory.vmm_map_page(ehci_mmio_base + map_off, ehci_mmio_base + map_off, 0x13) != 0 {
+            foundation.serial_write_string("[EHCI] Failed to map BAR0 MMIO\n")
+            return
+          }
+          map_off = map_off + 4096
+        }
 
         // Enable bus mastering and memory space
         var cmd: u16 = pci.pci_read_config16(dev, 0x04)
@@ -426,6 +476,20 @@ export fn ehci_init() {
     i = i + 1
   }
 
+  // Allocate reusable <4 GB physical DMA pages for transfers so we never pass
+  // virtual kmalloc addresses to hardware or leak 4 KB QH pages per transfer.
+  ehci_xfer_qh_page = memory.pmm_alloc_pages(1)
+  ehci_xfer_qtd_page = memory.pmm_alloc_pages(1)
+  ehci_setup_dma_page = memory.pmm_alloc_pages(1)
+  if ehci_xfer_qh_page == 0 or ehci_xfer_qtd_page == 0 or ehci_setup_dma_page == 0 or
+     ehci_xfer_qh_page > 0xFFFFFFFF or ehci_xfer_qtd_page > 0xFFFFFFFF or ehci_setup_dma_page > 0xFFFFFFFF {
+    foundation.serial_write_string("[EHCI] Failed to allocate <4GB DMA transfer pool\n")
+    return
+  }
+  memory.memset(ehci_xfer_qh_page, 0, 4096)
+  memory.memset(ehci_xfer_qtd_page, 0, 4096)
+  memory.memset(ehci_setup_dma_page, 0, 4096)
+
   ehci_initialized = 1
   foundation.serial_write_string("[EHCI] Initialization complete\n")
 }
@@ -436,62 +500,48 @@ export fn ehci_init() {
 
 export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, value: u16, index: u16, data: u64, length: u16): u32 {
   if ehci_initialized == 0 { return 1 }
+  if length > 0 and (data == 0 or data > 0xFFFFFFFF) { return 1 }
 
-  // Allocate QH for this transfer
-  var qh: u64 = ehci_alloc_qh()
-  if qh == 0 { return 1 }
+  let irq_flags: u64 = ehci_lock_acquire()
 
+  // Reuse pooled physical QH, qTDs (64-byte aligned), and setup packet DMA page.
+  let qh: u64 = ehci_xfer_qh_page
+  let setup_qtd: u64 = ehci_xfer_qtd_page
+  let data_qtd_slot: u64 = ehci_xfer_qtd_page + 64
+  let status_qtd: u64 = ehci_xfer_qtd_page + 128
+  let setup_data: u64 = ehci_setup_dma_page
+
+  memory.memset(qh, 0, 64)
+  memory.memset(setup_qtd, 0, 192)
   ehci_init_qh(qh, address, 0, 64, 2)  // EP0, max 64, high speed
 
-  // Allocate setup QTD
-  var setup_qtd: u64 = ehci_alloc_qtd()
-  if setup_qtd == 0 { return 1 }
-
-  // Build setup packet. Check the kmalloc result — an OOM return of 0
-  // would make the following *u8/u16 writes null-dereference.
-  var setup_data: u64 = memory.kmalloc(8)
-  if setup_data == 0 { return 1 }
-  @as(*u8, @ptrFromInt(setup_data)).* = request_type
-  @as(*u8, @ptrFromInt(setup_data + 1)).* = request
+  // Build 8-byte USB setup packet in identity-mapped <4 GB physical DMA page.
+  @as(*volatile u8, @ptrFromInt(setup_data)).* = request_type
+  @as(*volatile u8, @ptrFromInt(setup_data + 1)).* = request
   @as(*volatile u16, @ptrFromInt(setup_data + 2)).* = value
   @as(*volatile u16, @ptrFromInt(setup_data + 4)).* = index
   @as(*volatile u16, @ptrFromInt(setup_data + 6)).* = length
 
   if ehci_init_qtd(setup_qtd, PID_SETUP, 0, setup_data, 8) != 0 {
-    memory.kfree(setup_data)
+    ehci_lock_release(irq_flags)
     return 1
   }
 
-  // Allocate data QTD if needed
   var data_qtd: u64 = 0
   if length > 0 {
-    data_qtd = ehci_alloc_qtd()
-    if data_qtd == 0 {
-      memory.kfree(setup_data)
-      return 1
-    }
-
+    data_qtd = data_qtd_slot
     var pid: u8 = if (request_type & 0x80) != 0 { PID_IN } else { PID_OUT }
     if ehci_init_qtd(data_qtd, pid, 1, data, length as u32) != 0 {
-      memory.kfree(setup_data)
+      ehci_lock_release(irq_flags)
       return 1
     }
-
-    // Link setup -> data
     var setup: *EhciQtd = @ptrFromInt(setup_qtd)
     setup.next = (data_qtd & 0xFFFFFFFF) as u32
   }
 
-  // Allocate status QTD
-  var status_qtd: u64 = ehci_alloc_qtd()
-  if status_qtd == 0 {
-    memory.kfree(setup_data)
-    return 1
-  }
-
   var status_pid: u8 = if length == 0 or (request_type & 0x80) == 0 { PID_IN } else { PID_OUT }
   if ehci_init_qtd(status_qtd, status_pid, 1, 0, 0) != 0 {
-    memory.kfree(setup_data)
+    ehci_lock_release(irq_flags)
     return 1
   }
 
@@ -504,69 +554,91 @@ export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, valu
     setup.next = (status_qtd & 0xFFFFFFFF) as u32
   }
 
-  // Link QTD chain to QH
+  // Link QTD chain to QH and publish to async schedule with barrier
   var qh_ptr: *EhciQh = @ptrFromInt(qh)
   qh_ptr.overlay.next = (setup_qtd & 0xFFFFFFFF) as u32
 
-  // Insert QH into async list
   var head: *EhciQh = @ptrFromInt(ehci_async_list_head)
   qh_ptr.next = head.next
-  head.next = (qh & 0xFFFFFFFF) as u32 | (QH_TYPE << 1)
+  foundation.memory_barrier()
+  @as(*volatile u32, @ptrFromInt(ehci_async_list_head)).* = (qh & 0xFFFFFFFF) as u32 | (QH_TYPE << 1)
+  foundation.memory_barrier()
 
-  // Wait for completion
+  // Poll status qTD token via volatile read (offset 8 in EhciQtd)
   var timeout: u32 = 100000
+  var final_token: u32 = 0x80
   while timeout > 0 {
-    var status: *EhciQtd = @ptrFromInt(status_qtd)
-    if (status.token & 0x80) == 0 {  // Not active
+    final_token = unsafe { @as(*volatile u32, @ptrFromInt(status_qtd + 8)).* }
+    if (final_token & 0x80) == 0 { break }
+    // Also stop if QH halted due to STALL/error on setup/data stage
+    let qh_tok: u32 = unsafe { @as(*volatile u32, @ptrFromInt(qh + 24)).* }
+    if (qh_tok & 0x40) != 0 {
+      final_token = qh_tok
       break
     }
     timeout = timeout - 1
   }
+  foundation.memory_barrier()
 
-  // Remove QH from list
-  head.next = qh_ptr.next
-  memory.kfree(setup_data)
+  // Unlink QH and wait for Async Advance Doorbell before reusing DMA buffers
+  @as(*volatile u32, @ptrFromInt(ehci_async_list_head)).* = qh_ptr.next
+  foundation.memory_barrier()
+  ehci_wait_async_advance()
 
-  if timeout == 0 {
-    return 1  // Timeout
+  ehci_lock_release(irq_flags)
+
+  if timeout == 0 or (final_token & 0x7E) != 0 {
+    return 1
   }
-
   return 0
 }
 
 export fn ehci_bulk_transfer(address: u8, endpoint: u8, data: u64, length: u32, direction: u8): u32 {
   if ehci_initialized == 0 { return 1 }
   if length > 20480 { return 1 }
+  if length > 0 and (data == 0 or data > 0xFFFFFFFF) { return 1 }
 
-  var qh: u64 = ehci_alloc_qh()
-  if qh == 0 { return 1 }
+  let irq_flags: u64 = ehci_lock_acquire()
+
+  let qh: u64 = ehci_xfer_qh_page
+  let qtd: u64 = ehci_xfer_qtd_page
+  memory.memset(qh, 0, 64)
+  memory.memset(qtd, 0, 64)
 
   ehci_init_qh(qh, address, endpoint, 512, 2)
 
-  var qtd: u64 = ehci_alloc_qtd()
-  if qtd == 0 { return 1 }
-
   var pid: u8 = if direction != 0 { PID_IN } else { PID_OUT }
-  if ehci_init_qtd(qtd, pid, 0, data, length) != 0 { return 1 }
+  if ehci_init_qtd(qtd, pid, 0, data, length) != 0 {
+    ehci_lock_release(irq_flags)
+    return 1
+  }
 
   var qh_ptr: *EhciQh = @ptrFromInt(qh)
   qh_ptr.overlay.next = (qtd & 0xFFFFFFFF) as u32
 
-  // Insert and wait
   var head: *EhciQh = @ptrFromInt(ehci_async_list_head)
   qh_ptr.next = head.next
-  head.next = (qh & 0xFFFFFFFF) as u32 | (QH_TYPE << 1)
+  foundation.memory_barrier()
+  @as(*volatile u32, @ptrFromInt(ehci_async_list_head)).* = (qh & 0xFFFFFFFF) as u32 | (QH_TYPE << 1)
+  foundation.memory_barrier()
 
   var timeout: u32 = 100000
+  var final_token: u32 = 0x80
   while timeout > 0 {
-    var td: *EhciQtd = @ptrFromInt(qtd)
-    if (td.token & 0x80) == 0 { break }
+    final_token = unsafe { @as(*volatile u32, @ptrFromInt(qtd + 8)).* }
+    if (final_token & 0x80) == 0 { break }
     timeout = timeout - 1
   }
+  foundation.memory_barrier()
 
-  head.next = qh_ptr.next
+  @as(*volatile u32, @ptrFromInt(ehci_async_list_head)).* = qh_ptr.next
+  foundation.memory_barrier()
+  ehci_wait_async_advance()
 
-  return if timeout == 0 { 1 } else { 0 }
+  ehci_lock_release(irq_flags)
+
+  if timeout == 0 or (final_token & 0x7E) != 0 { return 1 }
+  return 0
 }
 
 export fn ehci_is_initialized(): u32 {

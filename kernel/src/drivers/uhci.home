@@ -102,6 +102,35 @@ var uhci_td_pool: u64 = 0
 var uhci_devices: [UhciDevice; 128] = undefined
 var uhci_next_address: u8 = 1
 var uhci_initialized: u32 = 0
+var uhci_lock_state: u32 = 0
+var uhci_xfer_qh_page: u64 = 0
+var uhci_xfer_td_page: u64 = 0
+var uhci_setup_dma_page: u64 = 0
+
+fn uhci_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&uhci_lock_state), 0, 1) == 0 {}
+  foundation.memory_barrier_acquire()
+  return flags
+}
+
+fn uhci_lock_release(flags: u64) {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&uhci_lock_state), 0)
+  foundation.irq_restore(flags)
+}
+
+// Wait for UHCI_FRNUM to advance at least one frame after unlinking a QH from
+// the frame list so the HC drops all references before we reuse DMA descriptors.
+fn uhci_wait_frame_advance() {
+  let start_fr: u16 = uhci_read16(UHCI_FRNUM) & 0x3FF
+  var wait: u32 = 100000
+  while wait > 0 {
+    if (uhci_read16(UHCI_FRNUM) & 0x3FF) != start_fr { break }
+    wait = wait - 1
+  }
+  foundation.memory_barrier()
+}
 
 // ============================================================================
 // LOW-LEVEL ACCESS
@@ -244,6 +273,10 @@ export fn uhci_init() {
       if class_code == 0x0C and subclass == 0x03 and prog_if == 0x00 {
         // UHCI uses I/O space (BAR4)
         uhci_io_base = (pci.pci_read_bar(dev, 4) & ~0x3) as u16
+        if uhci_io_base == 0 {
+          foundation.serial_write_string("[UHCI] Invalid zero I/O BAR4\n")
+          return
+        }
 
         // Enable bus mastering and I/O space
         var cmd: u16 = pci.pci_read_config16(dev, 0x04)
@@ -328,6 +361,19 @@ export fn uhci_init() {
     i = i + 1
   }
 
+  // Allocate reusable <4 GB physical DMA pages for QHs, TDs, and setup packets.
+  uhci_xfer_qh_page = memory.pmm_alloc_pages(1)
+  uhci_xfer_td_page = memory.pmm_alloc_pages(1)
+  uhci_setup_dma_page = memory.pmm_alloc_pages(1)
+  if uhci_xfer_qh_page == 0 or uhci_xfer_td_page == 0 or uhci_setup_dma_page == 0 or
+     uhci_xfer_qh_page > 0xFFFFFFFF or uhci_xfer_td_page > 0xFFFFFFFF or uhci_setup_dma_page > 0xFFFFFFFF {
+    foundation.serial_write_string("[UHCI] Failed to allocate <4GB DMA transfer pool\n")
+    return
+  }
+  memory.memset(uhci_xfer_qh_page, 0, 4096)
+  memory.memset(uhci_xfer_td_page, 0, 4096)
+  memory.memset(uhci_setup_dma_page, 0, 4096)
+
   uhci_initialized = 1
   foundation.serial_write_string("[UHCI] Initialization complete\n")
 }
@@ -337,47 +383,54 @@ export fn uhci_init() {
 // ============================================================================
 
 export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, value: u16, index: u16, data: u64, length: u16): u32 {
-  if uhci_initialized == 0 { return 1 }
+  if uhci_initialized == 0 or uhci_io_base == 0 { return 1 }
+  if length > 0 and (data == 0 or data > 0xFFFFFFFF) { return 1 }
+  // 4 KB TD pool holds 128 x 32-byte TDs: 1 setup + up to 126 data (8064 B) + 1 status.
+  if length > 8064 { return 1 }
 
-  // Allocate QH
-  var qh: u64 = uhci_alloc_qh()
-  if qh == 0 { return 1 }
+  let irq_flags: u64 = uhci_lock_acquire()
 
-  // Allocate setup TD
-  var setup_td: u64 = uhci_alloc_td()
-  if setup_td == 0 { return 1 }
+  let qh: u64 = uhci_xfer_qh_page
+  let setup_td: u64 = uhci_xfer_td_page
+  let setup_data: u64 = uhci_setup_dma_page
+  var next_td_slot: u32 = 1
 
-  // Build setup packet. Check the kmalloc return so a null deref
-  // can't silently corrupt page 0 under memory pressure.
-  var setup_data: u64 = memory.kmalloc(8)
-  if setup_data == 0 { return 1 }
-  @as(*u8, @ptrFromInt(setup_data)).* = request_type
-  @as(*u8, @ptrFromInt(setup_data + 1)).* = request
+  memory.memset(qh, 0, 16)
+  memory.memset(setup_td, 0, 32)
+  var q: *UhciQh = @ptrFromInt(qh)
+  q.head = TD_PTR_TERMINATE
+  q.element = TD_PTR_TERMINATE
+
+  // Build setup packet in <4 GB identity-mapped physical DMA page.
+  @as(*volatile u8, @ptrFromInt(setup_data)).* = request_type
+  @as(*volatile u8, @ptrFromInt(setup_data + 1)).* = request
   @as(*volatile u16, @ptrFromInt(setup_data + 2)).* = value
   @as(*volatile u16, @ptrFromInt(setup_data + 4)).* = index
   @as(*volatile u16, @ptrFromInt(setup_data + 6)).* = length
 
   if uhci_init_td(setup_td, PID_SETUP, address, 0, 0, setup_data, 8, 0) != 0 {
-    memory.kfree(setup_data)
+    uhci_lock_release(irq_flags)
     return 1
   }
 
-  // Allocate chunked data TDs (USB 1.1 EP0 max packet <= 64 bytes) if needed.
+  // Allocate chunked data TDs (USB 1.1 EP0 max packet <= 64 bytes) from pool.
   var prev_td: u64 = setup_td
   if length > 0 {
     var pid: u8 = if (request_type & 0x80) != 0 { PID_IN } else { PID_OUT }
     var offset: u32 = 0
     var toggle: u8 = 1
     while offset < @as(u32, length) {
-      let td: u64 = uhci_alloc_td()
-      if td == 0 {
-        memory.kfree(setup_data)
+      if next_td_slot >= 127 {
+        uhci_lock_release(irq_flags)
         return 1
       }
+      let td: u64 = uhci_xfer_td_page + (@as(u64, next_td_slot) * 32)
+      next_td_slot = next_td_slot + 1
+      memory.memset(td, 0, 32)
       var chunk: u32 = @as(u32, length) - offset
       if chunk > 64 { chunk = 64 }
       if uhci_init_td(td, pid, address, 0, toggle, data + @as(u64, offset), chunk, 0) != 0 {
-        memory.kfree(setup_data)
+        uhci_lock_release(irq_flags)
         return 1
       }
       var prev: *UhciTd = @ptrFromInt(prev_td)
@@ -388,16 +441,12 @@ export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, valu
     }
   }
 
-  // Allocate status TD
-  var status_td: u64 = uhci_alloc_td()
-  if status_td == 0 {
-    memory.kfree(setup_data)
-    return 1
-  }
+  let status_td: u64 = uhci_xfer_td_page + (@as(u64, next_td_slot) * 32)
+  memory.memset(status_td, 0, 32)
 
   var status_pid: u8 = if length == 0 or (request_type & 0x80) == 0 { PID_IN } else { PID_OUT }
   if uhci_init_td(status_td, status_pid, address, 0, 1, 0, 0, 0) != 0 {
-    memory.kfree(setup_data)
+    uhci_lock_release(irq_flags)
     return 1
   }
 
@@ -409,68 +458,90 @@ export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, valu
   var prev_tail: *UhciTd = @ptrFromInt(prev_td)
   prev_tail.link = (status_td & 0xFFFFFFFF) as u32 | TD_PTR_DEPTH
 
-  // Link QH to TD chain
-  var q: *UhciQh = @ptrFromInt(qh)
+  // Link QH to TD chain and insert into frame list with barrier
   q.element = (setup_td & 0xFFFFFFFF) as u32
-
-  // Insert QH into frame list (frame 0)
   var old_frame: u32 = unsafe { @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* }
   q.head = old_frame
+  foundation.memory_barrier()
   @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = (qh & 0xFFFFFFFF) as u32 | TD_PTR_QH
+  foundation.memory_barrier()
 
-  // Wait for completion
+  // Poll status TD status field (offset 4) via volatile read
+  let err_mask: u32 = TD_STS_STALLED | TD_STS_DBERR | TD_STS_BABBLE | TD_STS_CRCTMO | TD_STS_BITSTUFF
   var timeout: u32 = 100000
+  var final_status: u32 = TD_STS_ACTIVE
   while timeout > 0 {
-    var s: *UhciTd = @ptrFromInt(status_td)
-    if (s.status & TD_STS_ACTIVE) == 0 { break }
+    final_status = unsafe { @as(*volatile u32, @ptrFromInt(status_td + 4)).* }
+    if (final_status & TD_STS_ACTIVE) == 0 { break }
+    let elem: u32 = unsafe { @as(*volatile u32, @ptrFromInt(qh + 4)).* }
+    if (elem & TD_PTR_TERMINATE) != 0 {
+      final_status = unsafe { @as(*volatile u32, @ptrFromInt(status_td + 4)).* }
+      break
+    }
     timeout = timeout - 1
   }
+  foundation.memory_barrier()
 
-  // Remove QH from frame list
+  // Remove QH from frame list and wait for frame advance before reusing DMA descriptors
   @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = old_frame
-  memory.kfree(setup_data)
+  foundation.memory_barrier()
+  uhci_wait_frame_advance()
 
-  if timeout == 0 {
+  uhci_lock_release(irq_flags)
+
+  if timeout == 0 or (final_status & (TD_STS_ACTIVE | err_mask)) != 0 {
     return 1
   }
-
   return 0
 }
 
 export fn uhci_bulk_transfer(address: u8, endpoint: u8, data: u64, length: u32, direction: u8): u32 {
-  if uhci_initialized == 0 { return 1 }
+  if uhci_initialized == 0 or uhci_io_base == 0 { return 1 }
   if length > 1280 { return 1 }
+  if length > 0 and (data == 0 or data > 0xFFFFFFFF) { return 1 }
 
-  var qh: u64 = uhci_alloc_qh()
-  if qh == 0 { return 1 }
+  let irq_flags: u64 = uhci_lock_acquire()
 
-  var td: u64 = uhci_alloc_td()
-  if td == 0 { return 1 }
+  let qh: u64 = uhci_xfer_qh_page
+  let td: u64 = uhci_xfer_td_page
+  memory.memset(qh, 0, 16)
+  memory.memset(td, 0, 32)
 
   var pid: u8 = if direction != 0 { PID_IN } else { PID_OUT }
-  if uhci_init_td(td, pid, address, endpoint, 0, data, length, 0) != 0 { return 1 }
+  if uhci_init_td(td, pid, address, endpoint, 0, data, length, 0) != 0 {
+    uhci_lock_release(irq_flags)
+    return 1
+  }
 
-  // Set IOC
   var t: *UhciTd = @ptrFromInt(td)
   t.status = t.status | (1 << 24)
 
   var q: *UhciQh = @ptrFromInt(qh)
-  q.element = (td & 0xFFFFFFFF) as u32
-
-  // Insert and wait
   var old_frame: u32 = unsafe { @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* }
   q.head = old_frame
+  q.element = (td & 0xFFFFFFFF) as u32
+  foundation.memory_barrier()
   @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = (qh & 0xFFFFFFFF) as u32 | TD_PTR_QH
+  foundation.memory_barrier()
 
+  let err_mask: u32 = TD_STS_STALLED | TD_STS_DBERR | TD_STS_BABBLE | TD_STS_CRCTMO | TD_STS_BITSTUFF
   var timeout: u32 = 100000
+  var final_status: u32 = TD_STS_ACTIVE
   while timeout > 0 {
-    if (t.status & TD_STS_ACTIVE) == 0 { break }
+    final_status = unsafe { @as(*volatile u32, @ptrFromInt(td + 4)).* }
+    if (final_status & TD_STS_ACTIVE) == 0 { break }
     timeout = timeout - 1
   }
+  foundation.memory_barrier()
 
   @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = old_frame
+  foundation.memory_barrier()
+  uhci_wait_frame_advance()
 
-  return if timeout == 0 { 1 } else { 0 }
+  uhci_lock_release(irq_flags)
+
+  if timeout == 0 or (final_status & (TD_STS_ACTIVE | err_mask)) != 0 { return 1 }
+  return 0
 }
 
 export fn uhci_is_initialized(): u32 {

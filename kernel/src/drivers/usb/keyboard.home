@@ -4,6 +4,7 @@
 const basics = @import("basics")
 const usb = @import("drivers/usb")
 const input = @import("drivers/input")
+import "../../core/foundation.home" as foundation
 
 // ============================================
 // USB HID Keyboard Constants
@@ -119,6 +120,20 @@ struct USBKeyboard {
 
 var keyboards: [MAX_USB_KEYBOARDS]USBKeyboard = undefined
 var num_keyboards: u32 = 0
+var kbd_lock_state: u32 = 0
+
+fn kbd_lock_acquire(): u64 {
+    let flags: u64 = foundation.irq_save()
+    while foundation.atomic_cas_u32(@intFromPtr(&kbd_lock_state), 0, 1) == 0 {}
+    foundation.memory_barrier_acquire()
+    return flags
+}
+
+fn kbd_lock_release(flags: u64): void {
+    foundation.memory_barrier_release()
+    foundation.atomic_store_u32(@intFromPtr(&kbd_lock_state), 0)
+    foundation.irq_restore(flags)
+}
 
 // ============================================
 // USB HID Scancode to ASCII Tables
@@ -209,15 +224,8 @@ fn usb_keyboard_probe(dev: *USBDevice, interface: *USBInterface): i32 {
     if dev == null or interface == null {
         return -1
     }
-    if num_keyboards >= MAX_USB_KEYBOARDS {
-        return -1  // No slots available
-    }
-    let kbd_idx: u32 = num_keyboards
-    if kbd_idx >= keyboards.len {
-        return -1
-    }
 
-    // Find interrupt IN endpoint
+    // Find interrupt IN endpoint before taking the lock
     var ep_in: u8 = 0
     var max_packet: u16 = 8
 
@@ -234,6 +242,22 @@ fn usb_keyboard_probe(dev: *USBDevice, interface: *USBInterface): i32 {
 
     if ep_in == 0 {
         return -1  // No interrupt IN endpoint found
+    }
+
+    // Reuse an inactive slot (never compact keyboards[] so in-flight URB contexts stay valid).
+    let irq_flags: u64 = kbd_lock_acquire()
+    var kbd_idx: u32 = MAX_USB_KEYBOARDS
+    i = 0
+    while i < MAX_USB_KEYBOARDS and i < keyboards.len {
+        if not keyboards[i].active {
+            kbd_idx = i
+            break
+        }
+        i = i + 1
+    }
+    if kbd_idx >= MAX_USB_KEYBOARDS or kbd_idx >= keyboards.len {
+        kbd_lock_release(irq_flags)
+        return -1  // No slots available
     }
 
     // Set up keyboard structure
@@ -255,12 +279,6 @@ fn usb_keyboard_probe(dev: *USBDevice, interface: *USBInterface): i32 {
     basics.memset(&kbd.current_report, 0, basics.sizeof(BootKeyboardReport))
     basics.memset(&kbd.prev_report, 0, basics.sizeof(BootKeyboardReport))
 
-    // Set boot protocol
-    usb_keyboard_set_protocol(kbd, 0)  // 0 = boot protocol
-
-    // Set idle rate (0 = report only on change)
-    usb_keyboard_set_idle(kbd, 0)
-
     // Find LED endpoint (optional)
     i = 0
     while i < interface.num_endpoints and i < interface.endpoints.len {
@@ -272,10 +290,19 @@ fn usb_keyboard_probe(dev: *USBDevice, interface: *USBInterface): i32 {
         i = i + 1
     }
 
-    num_keyboards = kbd_idx + 1
+    num_keyboards = num_keyboards + 1
+    kbd_lock_release(irq_flags)
 
-    // Start polling
-    usb_keyboard_start_polling(kbd)
+    // Set boot protocol & idle rate (0 = report only on change)
+    usb_keyboard_set_protocol(kbd, 0)
+    usb_keyboard_set_idle(kbd, 0)
+
+    // Start polling if still active
+    let poll_flags: u64 = kbd_lock_acquire()
+    if kbd.active and kbd.device != null {
+        usb_keyboard_start_polling(kbd)
+    }
+    kbd_lock_release(poll_flags)
 
     return 0
 }
@@ -327,6 +354,9 @@ fn usb_keyboard_set_leds(kbd: *USBKeyboard, leds: u8): i32 {
 // ============================================
 
 fn usb_keyboard_start_polling(kbd: *USBKeyboard): void {
+    if kbd == null or not kbd.active or kbd.device == null {
+        return
+    }
     // Set up interrupt transfer for polling
     usb.usb_submit_interrupt_transfer(
         kbd.device,
@@ -344,10 +374,18 @@ fn usb_keyboard_report_callback(status: i32, data: *void, length: u32, context: 
     }
     let kbd = context as *USBKeyboard
 
+    let irq_flags: u64 = kbd_lock_acquire()
+    if not kbd.active or kbd.device == null {
+        // Device was hot-unplugged while URB was in flight; do not touch or re-submit.
+        kbd_lock_release(irq_flags)
+        return
+    }
+
     if status != 0 or length < 8 {
         kbd.errors = kbd.errors + 1
-        // Re-submit transfer
+        // Re-submit transfer only while still active
         usb_keyboard_start_polling(kbd)
+        kbd_lock_release(irq_flags)
         return
     }
 
@@ -361,6 +399,7 @@ fn usb_keyboard_report_callback(status: i32, data: *void, length: u32, context: 
 
     // Re-submit transfer
     usb_keyboard_start_polling(kbd)
+    kbd_lock_release(irq_flags)
 }
 
 fn usb_keyboard_process_report(kbd: *USBKeyboard): void {
@@ -579,22 +618,21 @@ fn usb_to_linux_keycode(usb_code: u8): u16 {
 
 export fn usb_keyboard_timer_tick(): void {
     let now: u64 = basics.get_timestamp() as u64
+    let irq_flags: u64 = kbd_lock_acquire()
 
     var i: u32 = 0
-    while i < num_keyboards and i < keyboards.len {
-        let idx: u32 = i
-        if idx < keyboards.len {
-            let kbd = &keyboards[idx]
-            if kbd.active and kbd.repeat_key != 0 {
-                if now >= kbd.repeat_timer {
-                    // Generate repeat event
-                    process_key_press(kbd.repeat_key, kbd.current_report.modifiers)
-                    kbd.repeat_timer = now + (kbd.repeat_rate as u64) * 1000
-                }
+    while i < MAX_USB_KEYBOARDS and i < keyboards.len {
+        let kbd = &keyboards[i]
+        if kbd.active and kbd.device != null and kbd.repeat_key != 0 {
+            if now >= kbd.repeat_timer {
+                // Generate repeat event
+                process_key_press(kbd.repeat_key, kbd.current_report.modifiers)
+                kbd.repeat_timer = now + (kbd.repeat_rate as u64) * 1000
             }
         }
         i = i + 1
     }
+    kbd_lock_release(irq_flags)
 }
 
 // ============================================
@@ -602,30 +640,25 @@ export fn usb_keyboard_timer_tick(): void {
 // ============================================
 
 export fn usb_keyboard_disconnect(dev: *USBDevice): void {
+    if dev == null { return }
+    let irq_flags: u64 = kbd_lock_acquire()
     var i: u32 = 0
-    while i < num_keyboards and i < keyboards.len {
-        let idx: u32 = i
-        if idx < keyboards.len and keyboards[idx].device == dev {
-            keyboards[idx].active = false
-            keyboards[idx].device = null
-
-            // Compact array
-            var j: u32 = idx
-            while j + 1 < num_keyboards and j + 1 < keyboards.len {
-                let dst: u32 = j
-                let src: u32 = j + 1
-                if dst < keyboards.len and src < keyboards.len {
-                    keyboards[dst] = keyboards[src]
-                }
-                j = j + 1
-            }
+    while i < MAX_USB_KEYBOARDS and i < keyboards.len {
+        if keyboards[i].active and keyboards[i].device == dev {
+            // Mark inactive in-place (never compact keyboards[] so pending URB context pointers
+            // cannot alias another slot or read shifted memory).
+            keyboards[i].active = false
+            keyboards[i].device = null
+            keyboards[i].repeat_key = 0
             if num_keyboards > 0 {
                 num_keyboards = num_keyboards - 1
             }
+            kbd_lock_release(irq_flags)
             return
         }
         i = i + 1
     }
+    kbd_lock_release(irq_flags)
 }
 
 // ============================================
@@ -640,11 +673,16 @@ export fn usb_keyboard_get_stats(idx: u32, reports: *u64, errors: *u64): bool {
     if reports == null or errors == null {
         return false
     }
-    if idx >= num_keyboards or idx >= keyboards.len {
+    if idx >= MAX_USB_KEYBOARDS or idx >= keyboards.len {
         return false
     }
-
+    let irq_flags: u64 = kbd_lock_acquire()
+    if not keyboards[idx].active {
+        kbd_lock_release(irq_flags)
+        return false
+    }
     *reports = keyboards[idx].reports_received
     *errors = keyboards[idx].errors
+    kbd_lock_release(irq_flags)
     return true
 }
