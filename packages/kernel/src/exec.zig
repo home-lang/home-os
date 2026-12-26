@@ -47,7 +47,7 @@ pub fn detectFormat(header: []const u8) ExecutableFormat {
 
     // Check for Mach-O
     if (header.len >= 4) {
-        const magic = Basics.mem.readInt(u32, header[0..4].*, .little);
+        const magic = Basics.mem.readInt(u32, header[0..4], .little);
         if (magic == MACHO_MAGIC_64) return .MachO;
         if (magic == MACHO_MAGIC_32) return .MachO;
     }
@@ -224,25 +224,23 @@ pub fn spawn(
     const stack_ptr = try setupProgramStack(proc.address_space, allocator, args, envp);
 
     // Create initial thread with entry point and stack pointer
-    const main_thread = try thread.Thread.create(allocator, proc);
-    errdefer main_thread.destroy(allocator);
+    const main_thread = try thread.Thread.create(allocator, proc, entry_point, 0, path);
+    errdefer main_thread.destroy();
 
-    // Set up thread CPU context
+    // Set up thread CPU context with valid user segment selectors (CS=0x1B user code, SS=0x23 user data)
     main_thread.context.rip = entry_point; // Instruction pointer
     main_thread.context.rsp = stack_ptr; // Stack pointer
-    main_thread.context.rflags = 0x202; // Interrupts enabled
-    main_thread.context.cs = 0x23; // User code segment
-    main_thread.context.ss = 0x1b; // User data segment
+    main_thread.context.rflags = @import("cpu_context.zig").RFlags.fromU64(0x202); // Interrupts enabled
+    main_thread.context.cs = 0x1b; // User code segment (ring 3)
+    main_thread.context.ss = 0x23; // User data segment (ring 3)
+    main_thread.context.ds = 0x23;
+    main_thread.context.es = 0x23;
 
     // Add thread to process
-    proc.main_thread = main_thread;
     try proc.addThread(main_thread);
 
-    // Initialize signal queue
-    proc.signals = try signal.SignalQueue.init(allocator);
-
     // Add thread to scheduler
-    try sched.addThread(main_thread);
+    sched.addThread(main_thread);
 
     // Mark process as runnable
     proc.markRunning();
@@ -482,38 +480,38 @@ pub fn wait(parent: *process.Process, pid: process.Pid) !i32 {
         }
 
         // Not a zombie yet - sleep until child status changes
-        // Set the PID we're waiting for so exit() can wake us up
-        parent.wait_pid = pid;
         parent.state = .Sleeping;
 
-        // Remove from run queue and yield to scheduler
-        if (parent.main_thread) |main_thr| {
-            sched.removeThread(main_thr);
+        // Remove active thread from run queue and yield to scheduler
+        if (thread.getCurrentThread()) |cur_thr| {
+            sched.removeThread(cur_thr);
         }
         sched.schedule();
-
-        // When we wake up, loop again to check if child is now a zombie
-        parent.wait_pid = 0;
     }
 }
 
-/// Wait for any child process
+/// Wait for any child process (avoids re-acquiring children_lock and unregisters before destroy)
 pub fn waitAny(parent: *process.Process) !struct { pid: process.Pid, exit_code: i32 } {
+    var reaped_child: ?*process.Process = null;
+    var reaped_pid: process.Pid = 0;
+    var reaped_code: i32 = 0;
+
     parent.children_lock.acquire();
-    defer parent.children_lock.release();
-
-    // Look for zombie children
-    for (parent.children.items) |child| {
+    for (parent.children.items, 0..) |child, idx| {
         if (child.state == .Zombie) {
-            const pid = child.pid;
-            const exit_code = child.exit_code;
-
-            // Remove and destroy
-            parent.removeChild(child);
-            child.destroy(parent.allocator);
-
-            return .{ .pid = pid, .exit_code = exit_code };
+            reaped_child = child;
+            reaped_pid = child.pid;
+            reaped_code = child.exit_code;
+            _ = parent.children.swapRemove(idx);
+            break;
         }
+    }
+    parent.children_lock.release();
+
+    if (reaped_child) |child| {
+        process.unregisterProcess(child);
+        child.destroy(parent.allocator);
+        return .{ .pid = reaped_pid, .exit_code = reaped_code };
     }
 
     // No zombie children

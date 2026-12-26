@@ -5,25 +5,27 @@ const std = @import("std");
 const Basics = @import("basics");
 const random = @import("random.zig");
 const capabilities = @import("capabilities.zig");
+const sync = @import("sync.zig");
 
 // ============================================================================
 // Pointer Obfuscation (One-way keyed SipHash-2-4, matching Linux %p)
 // ============================================================================
 
 var pointer_key: [16]u8 = @as([16]u8, @splat(0));
-var cookie_initialized = false;
+var cookie_once = sync.Once.init();
 
-/// Initialize pointer obfuscation 128-bit SipHash key
-pub fn initPointerCookie() void {
-    if (cookie_initialized) return;
-
+fn initPointerCookieOnce() void {
     random.getRandomBytes(&pointer_key);
-    cookie_initialized = true;
+}
+
+/// Initialize pointer obfuscation 128-bit SipHash key (SMP-safe via Once)
+pub fn initPointerCookie() void {
+    cookie_once.callOnce(initPointerCookieOnce);
 }
 
 /// Obfuscate a kernel pointer using keyed SipHash-2-4 so ptr=0 never leaks the key
 pub fn obfuscatePointer(ptr: usize) usize {
-    if (!cookie_initialized) initPointerCookie();
+    initPointerCookie();
 
     var input: [8]u8 = undefined;
     std.mem.writeInt(u64, &input, @as(u64, ptr), .little);
@@ -167,7 +169,7 @@ pub const StackFrame = struct {
             return Basics.fmt.bufPrint(out, "0x{x}", .{self.ip}) catch "<kernel>";
         } else {
             // Unprivileged user sees obfuscated address
-            return Basics.fmt.bufPrint(out, "<kernel>") catch "<kernel>";
+            return Basics.fmt.bufPrint(out, "<kernel>", .{}) catch "<kernel>";
         }
     }
 

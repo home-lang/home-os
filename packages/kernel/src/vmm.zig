@@ -66,8 +66,12 @@ pub const Vmm = struct {
 
     pub fn init(allocator: Basics.Allocator) !*Vmm {
         const vmm = try allocator.create(Vmm);
+        errdefer allocator.destroy(vmm);
+        const mapper = try allocator.create(paging.PageMapper);
+        errdefer allocator.destroy(mapper);
+        mapper.* = try paging.PageMapper.init(allocator);
         vmm.* = .{
-            .page_mapper = try paging.PageMapper.init(allocator),
+            .page_mapper = mapper,
             .vma_list = null,
             .lock = sync.Spinlock.init(),
             .allocator = allocator,
@@ -84,25 +88,48 @@ pub const Vmm = struct {
             vma = next;
         }
         self.page_mapper.deinit();
+        self.allocator.destroy(self.page_mapper);
         self.allocator.destroy(self);
     }
 
     pub fn mapRegion(self: *Vmm, vaddr: u64, size: u64, flags: VmaFlags) !void {
+        if (size == 0 or vaddr < memory.PAGE_SIZE or (vaddr & (memory.PAGE_SIZE - 1)) != 0) {
+            return error.InvalidAddress;
+        }
+        // Enforce W^X
+        if (flags.write and flags.execute) {
+            return error.WriteAndExecuteNotAllowed;
+        }
+        const end = Basics.math.add(u64, vaddr, size) catch return error.InvalidAddress;
+        if (end > USER_SPACE_END) {
+            return error.InvalidAddress;
+        }
+
         self.lock.acquire();
         defer self.lock.release();
 
-        const vma = try self.allocator.create(Vma);
-        vma.* = Vma.init(vaddr, vaddr + size, flags);
+        // Reject overlapping VMA regions
+        var existing = self.vma_list;
+        while (existing) |e| {
+            if (vaddr < e.end and end > e.start) {
+                return error.AlreadyMapped;
+            }
+            existing = e.next;
+        }
 
-        // Insert into list
+        const vma = try self.allocator.create(Vma);
+        errdefer self.allocator.destroy(vma);
+        vma.* = Vma.init(vaddr, end, flags);
+
+        // Map pages first so partial OOM never leaves a dangling VMA in vma_list
+        try self.mapVmaPages(vma);
+
+        // Insert into list only after all pages are mapped
         vma.next = self.vma_list;
         if (self.vma_list) |head| {
             head.prev = vma;
         }
         self.vma_list = vma;
-
-        // Map pages
-        try self.mapVmaPages(vma);
     }
 
     fn mapVmaPages(self: *Vmm, vma: *Vma) !void {
@@ -114,8 +141,26 @@ pub const Vmm = struct {
         };
 
         var addr = vma.start;
+        errdefer {
+            // Rollback any frames already mapped before the failing page
+            var rb = vma.start;
+            while (rb < addr) : (rb += memory.PAGE_SIZE) {
+                if (self.page_mapper.getPhysicalAddress(rb)) |phys| {
+                    self.page_mapper.unmap(rb) catch {};
+                    if (@hasDecl(memory, "freeFrame")) {
+                        memory.freeFrame(phys);
+                    }
+                } else |_| {}
+            }
+        }
+
         while (addr < vma.end) : (addr += memory.PAGE_SIZE) {
             const phys_frame = try memory.allocateFrame();
+            errdefer {
+                if (@hasDecl(memory, "freeFrame")) {
+                    memory.freeFrame(phys_frame);
+                }
+            }
             try self.page_mapper.mapPage(addr, phys_frame, page_flags);
         }
     }
@@ -167,11 +212,12 @@ pub const Vmm = struct {
         // Invalidate TLB across CPUs so stale RO mapping is evicted
         paging.tlbShootdownAll(page_addr);
 
-        // Release old frame reference
-        if (vma.refcount.load(.Acquire) > 1) {
-            _ = vma.refcount.fetchSub(1, .AcqRel);
-        } else if (@hasDecl(memory, "freeFrame")) {
-            memory.freeFrame(old_frame);
+        // Atomically decrement per-physical-page refcount; free only when last reference drops
+        paging.PageRefCount.inc(new_frame);
+        if (paging.PageRefCount.dec(old_frame) == 0) {
+            if (@hasDecl(memory, "freeFrame")) {
+                memory.freeFrame(old_frame);
+            }
         }
     }
 
@@ -251,6 +297,8 @@ pub fn validateUserPointer(addr: usize, len: usize, write: bool) !void {
 
 /// Copy data from user space to kernel space safely
 pub fn copyFromUser(dst: []u8, src_addr: usize, len: usize) !void {
+    if (len > dst.len) return error.BufferTooSmall;
+    if (len == 0) return;
     try validateUserPointer(src_addr, len, false);
     const src: [*]const u8 = @ptrFromInt(src_addr);
     @memcpy(dst[0..len], src[0..len]);
@@ -258,23 +306,45 @@ pub fn copyFromUser(dst: []u8, src_addr: usize, len: usize) !void {
 
 /// Copy data from kernel space to user space safely
 pub fn copyToUser(dst_addr: usize, src: []const u8) !void {
+    if (src.len == 0) return;
     try validateUserPointer(dst_addr, src.len, true);
     const dst: [*]u8 = @ptrFromInt(dst_addr);
     @memcpy(dst[0..src.len], src);
 }
 
-/// Safely read a null-terminated string from user space
+/// Safely read a null-terminated string from user space (single-fetch page-by-page copy)
 pub fn copyStringFromUser(allocator: Basics.Allocator, src_addr: usize, max_len: usize) ![]u8 {
     if (max_len == 0) return error.StringTooLong;
-    try validateUserPointer(src_addr, max_len, false);
 
-    // Search strictly within validated [0..max_len) window
-    const src: [*]const u8 = @ptrFromInt(src_addr);
-    const len = Basics.mem.indexOfScalar(u8, src[0..max_len], 0) orelse return error.StringTooLong;
+    var buf = try allocator.alloc(u8, max_len);
+    errdefer allocator.free(buf);
 
-    const result = try allocator.alloc(u8, len);
-    @memcpy(result, src[0..len]);
-    return result;
+    var copied: usize = 0;
+    while (copied < max_len) {
+        const cur_addr = Basics.math.add(usize, src_addr, copied) catch return error.InvalidAddress;
+        const page_off = cur_addr & (memory.PAGE_SIZE - 1);
+        const page_rem = memory.PAGE_SIZE - page_off;
+        const chunk = @min(page_rem, max_len - copied);
+
+        try validateUserPointer(cur_addr, chunk, false);
+
+        const src: [*]const u8 = @ptrFromInt(cur_addr);
+        var i: usize = 0;
+        while (i < chunk) : (i += 1) {
+            // Single fetch from user memory into kernel buffer
+            const b = @as(*const volatile u8, @ptrCast(&src[i])).*;
+            if (b == 0) {
+                const exact = try allocator.alloc(u8, copied + i);
+                @memcpy(exact, buf[0 .. copied + i]);
+                allocator.free(buf);
+                return exact;
+            }
+            buf[copied + i] = b;
+        }
+        copied += chunk;
+    }
+
+    return error.StringTooLong;
 }
 
 // ============================================================================

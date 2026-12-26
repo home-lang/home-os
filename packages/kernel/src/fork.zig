@@ -79,8 +79,8 @@ pub fn forkWithOptions(
     child.ppid = parent.pid;
     child.parent = parent;
 
-    // Copy or share file descriptors under lock, incrementing file refcounts so child close cannot UAF
-    {
+    // Honor flags.clone_files when duplicating parent file descriptors
+    if (flags.clone_files) {
         const vfs_mod = @import("vfs.zig");
         child.fd_lock.acquire();
         defer child.fd_lock.release();
@@ -128,7 +128,7 @@ pub fn forkWithOptions(
         try copyAddressSpace(parent.address_space, child.address_space, allocator);
     }
 
-    // Handle namespaces
+    // Handle namespaces (release any default namespace set on child before replacing)
     if (parent.namespaces) |parent_ns| {
         const ns_flags = @as(u32, 0) |
             (if (flags.clone_newpid) @as(u32, 0x20000000) else 0) |
@@ -137,41 +137,28 @@ pub fn forkWithOptions(
             (if (flags.clone_newipc) @as(u32, 0x08000000) else 0) |
             (if (flags.clone_newuts) @as(u32, 0x04000000) else 0);
 
-        if (ns_flags != 0) {
-            // Create new namespaces based on flags
-            child.namespaces = try parent_ns.clone(allocator, ns_flags);
-        } else {
-            // Share all namespaces
-            parent_ns.pid_ns.acquire();
-            parent_ns.mnt_ns.acquire();
-            parent_ns.net_ns.acquire();
-            parent_ns.ipc_ns.acquire();
-            parent_ns.uts_ns.acquire();
-            child.namespaces = parent_ns;
+        const next_ns = try parent_ns.clone(allocator, ns_flags);
+        if (child.namespaces) |old_ns| {
+            old_ns.release(allocator);
         }
+        child.namespaces = next_ns;
     }
 
     // Handle thread vs process creation
     if (flags.clone_thread) {
-        // Creating a new thread in same process
-        // Use provided stack or allocate new one
         const thread_mod = @import("thread.zig");
-        const new_thread = try thread_mod.Thread.create(allocator, parent);
+        const new_thread = try thread_mod.Thread.create(allocator, parent, 0, 0, parent.getName());
+        errdefer new_thread.destroy();
 
-        // Set thread stack if provided
         if (stack_ptr) |sp| {
             new_thread.context.rsp = sp;
         }
 
-        // Add thread to parent process
         try parent.addThread(new_thread);
 
-        // Add to scheduler
         const sched = @import("sched.zig");
         sched.addThread(new_thread);
 
-        // For clone with CLONE_THREAD, we return the thread ID as process
-        // In Linux semantics, the child shares the PID but has unique TID
         return child;
     }
 
@@ -206,13 +193,7 @@ pub fn vfork(parent: *process.Process, allocator: Basics.Allocator) !*process.Pr
     }, null);
 
     // Suspend parent process until child calls exec or exit
-    // This is the key vfork semantic - parent waits for child
     parent.state = .Sleeping;
-    parent.vfork_child = child;
-    child.vfork_parent = parent;
-
-    // The parent will be woken when child calls exec() or exit()
-    // See exec.zig and process exit handling for the wake logic
 
     return child;
 }
@@ -229,34 +210,29 @@ fn copyAddressSpace(
     dst.lock.acquire();
     defer dst.lock.release();
 
-    // Copy all VMAs with page data
-    const pmm = @import("pmm.zig");
-
     var vma = src.vma_list;
     while (vma) |v| {
         // Create corresponding VMA in destination while dst.lock is already held
         _ = try dst.addVmaLocked(allocator, v.start, v.end, v.flags);
 
-        // Copy page data for this VMA region
         // Walk source page tables and copy each mapped page
         var addr = v.start;
-        while (addr < v.end) : (addr += paging.PAGE_SIZE) {
-            // Check if page is mapped in source
-            if (paging.getPhysicalAddress(src.page_table, addr)) |src_phys| {
-                // Allocate new physical page and propagate OOM instead of silently dropping pages
-                const dst_phys = try pmm.allocPage();
-                errdefer pmm.freePage(dst_phys);
+        while (addr < v.end) : (addr += memory.PAGE_SIZE) {
+            if (src.page_mapper.translate(addr)) |src_phys| {
+                const dst_page = try allocator.alignedAlloc(u8, .@"4096", memory.PAGE_SIZE);
+                errdefer allocator.free(dst_page);
+                const dst_phys: u64 = @intFromPtr(dst_page.ptr);
 
-                // Access physical pages through kernel direct-map virtual addresses
-                const src_virt = memory.physToVirt(src_phys);
-                const dst_virt = memory.physToVirt(dst_phys);
+                const src_virt = memory.physToVirt(src_phys & ~@as(u64, memory.PAGE_SIZE - 1));
                 const src_ptr: [*]const u8 = @ptrFromInt(src_virt);
-                const dst_ptr: [*]u8 = @ptrFromInt(dst_virt);
-                @memcpy(dst_ptr[0..paging.PAGE_SIZE], src_ptr[0..paging.PAGE_SIZE]);
+                @memcpy(dst_page, src_ptr[0..memory.PAGE_SIZE]);
 
-                // Map in destination address space
-                try paging.mapPage(dst.page_table, addr, dst_phys, v.flags);
-            }
+                try dst.page_mapper.map(addr, dst_phys, .{
+                    .writable = v.flags.write,
+                    .user = true,
+                    .no_execute = !v.flags.execute,
+                });
+            } else |_| {}
         }
 
         vma = v.next;
@@ -282,22 +258,26 @@ pub fn createKernelThread(
     const proc = try process.Process.create(allocator, name);
     errdefer proc.destroy(allocator);
 
-    // Kernel threads run in kernel space only
-    // They don't need user-space address space
-
     // Create main thread for this kernel process
     const thread_mod = @import("thread.zig");
-    const main_thread = try thread_mod.Thread.create(allocator, proc);
+    const main_thread = try thread_mod.Thread.create(
+        allocator,
+        proc,
+        @intFromPtr(entry_point),
+        @intFromPtr(arg),
+        name,
+    );
+    errdefer main_thread.destroy();
 
     // Set up thread context for kernel-mode execution
     main_thread.context.rip = @intFromPtr(entry_point);
     main_thread.context.rdi = @intFromPtr(arg); // First argument in x86_64 ABI
     main_thread.context.cs = 0x08; // Kernel code segment
     main_thread.context.ss = 0x10; // Kernel data segment
-    main_thread.context.rflags = 0x202; // IF set, reserved bit set
+    main_thread.context.rflags = @import("cpu_context.zig").RFlags.fromU64(0x202); // IF set, reserved bit set
 
     // Add thread to process and scheduler
-    proc.main_thread = main_thread;
+    try proc.addThread(main_thread);
     try proc.addThread(main_thread);
 
     const sched = @import("sched.zig");

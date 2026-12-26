@@ -73,7 +73,7 @@ pub const PageRefCount = struct {
     /// Increment reference count for a physical page
     pub fn acquire(self: *PageRefCount, phys_addr: u64) !u32 {
         const index = try self.getPageIndex(phys_addr);
-        return self.refcounts[index].fetchAdd(1, .Monotonic);
+        return self.refcounts[index].fetchAdd(1, .Relaxed);
     }
 
     /// Decrement reference count, returns true if page should be freed
@@ -92,13 +92,13 @@ pub const PageRefCount = struct {
     /// Get current reference count
     pub fn getRefCount(self: *PageRefCount, phys_addr: u64) !u32 {
         const index = try self.getPageIndex(phys_addr);
-        return self.refcounts[index].load(.Monotonic);
+        return self.refcounts[index].load(.Relaxed);
     }
 
     /// Set reference count (for initialization)
     pub fn setRefCount(self: *PageRefCount, phys_addr: u64, count: u32) !void {
         const index = try self.getPageIndex(phys_addr);
-        self.refcounts[index].store(count, .Monotonic);
+        self.refcounts[index].store(count, .Relaxed);
     }
 };
 
@@ -368,21 +368,21 @@ pub const CowStats = struct {
     }
 
     pub fn recordCowFault(self: *CowStats) void {
-        _ = self.cow_faults.fetchAdd(1, .Monotonic);
+        _ = self.cow_faults.fetchAdd(1, .Relaxed);
     }
 
     pub fn recordPageCopied(self: *CowStats) void {
-        _ = self.pages_copied.fetchAdd(1, .Monotonic);
-        _ = self.active_cow_pages.fetchSub(1, .Monotonic);
+        _ = self.pages_copied.fetchAdd(1, .Relaxed);
+        _ = self.active_cow_pages.fetchSub(1, .Relaxed);
     }
 
     pub fn recordPageMadeWritable(self: *CowStats) void {
-        _ = self.pages_made_writable.fetchAdd(1, .Monotonic);
-        _ = self.active_cow_pages.fetchSub(1, .Monotonic);
+        _ = self.pages_made_writable.fetchAdd(1, .Relaxed);
+        _ = self.active_cow_pages.fetchSub(1, .Relaxed);
     }
 
     pub fn recordCowPageCreated(self: *CowStats) void {
-        _ = self.active_cow_pages.fetchAdd(1, .Monotonic);
+        _ = self.active_cow_pages.fetchAdd(1, .Relaxed);
     }
 };
 
@@ -390,10 +390,10 @@ var global_cow_stats = CowStats.init();
 
 pub fn getCowStats() CowStats {
     return CowStats{
-        .cow_faults = atomic.AtomicU64.init(global_cow_stats.cow_faults.load(.Monotonic)),
-        .pages_copied = atomic.AtomicU64.init(global_cow_stats.pages_copied.load(.Monotonic)),
-        .pages_made_writable = atomic.AtomicU64.init(global_cow_stats.pages_made_writable.load(.Monotonic)),
-        .active_cow_pages = atomic.AtomicU64.init(global_cow_stats.active_cow_pages.load(.Monotonic)),
+        .cow_faults = atomic.AtomicU64.init(global_cow_stats.cow_faults.load(.Relaxed)),
+        .pages_copied = atomic.AtomicU64.init(global_cow_stats.pages_copied.load(.Relaxed)),
+        .pages_made_writable = atomic.AtomicU64.init(global_cow_stats.pages_made_writable.load(.Relaxed)),
+        .active_cow_pages = atomic.AtomicU64.init(global_cow_stats.active_cow_pages.load(.Relaxed)),
     };
 }
 
@@ -459,8 +459,8 @@ test "COW statistics" {
     stats.recordCowFault();
     stats.recordPageCopied();
 
-    const cow_faults = stats.cow_faults.load(.Monotonic);
-    const pages_copied = stats.pages_copied.load(.Monotonic);
+    const cow_faults = stats.cow_faults.load(.Relaxed);
+    const pages_copied = stats.pages_copied.load(.Relaxed);
 
     try Basics.testing.expectEqual(@as(u64, 2), cow_faults);
     try Basics.testing.expectEqual(@as(u64, 1), pages_copied);

@@ -388,14 +388,13 @@ pub fn sysShmat(shmid: i32, addr: ?usize, flags: i32) !usize {
 pub fn sysShmdt(addr: usize) !void {
     const proc = process.current() orelse return error.NoProcess;
 
-    // Find segment that contains this address
+    // Find segment that contains this address under manager.lock
     const manager = getManager();
+    manager.lock.acquireWrite();
+    defer manager.lock.releaseWrite();
     var it = manager.segments.valueIterator();
 
     while (it.next()) |segment| {
-        // Check if this address belongs to this segment for this process
-        // The attachment is tracked via the attach_count and the mapped address
-        // In a full implementation, we'd have a per-process attachment list
         if (segment.*.isAttachedAt(addr)) {
             try segment.*.detach(proc, addr);
             return;
@@ -407,19 +406,32 @@ pub fn sysShmdt(addr: usize) !void {
 
 /// sys_shmctl - Control shared memory segment
 pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
+    if (shmid < 0) return error.InvalidSegment;
+    const id: u32 = @intCast(shmid);
+
+    const proc = process.current() orelse return error.NoProcess;
+    const vmm = @import("vmm.zig");
+    const capabilities = @import("capabilities.zig");
+
     const manager = getManager();
-    const segment = manager.getById(@intCast(shmid)) orelse return error.InvalidSegment;
+    const segment = manager.getById(id) orelse return error.InvalidSegment;
 
     const IPC_STAT = 2;
     const IPC_SET = 1;
     const IPC_RMID = 0;
 
+    const is_owner_or_priv = (proc.euid == 0) or
+        (proc.euid == segment.perms.uid) or
+        capabilities.hasCapability(.CAP_IPC_OWNER);
+
     switch (cmd) {
         IPC_STAT => {
-            // Get segment info - copy to user buffer
+            if (!is_owner_or_priv and !segment.perms.canRead(proc.euid, proc.egid)) {
+                return error.PermissionDenied;
+            }
             if (buf) |user_buf| {
-                const shmid_ds = @as(*ShmIdDs, @ptrCast(@alignCast(user_buf)));
-                shmid_ds.* = .{
+                segment.lock.acquire();
+                const shmid_ds = ShmIdDs{
                     .shm_perm = .{
                         .uid = segment.perms.uid,
                         .gid = segment.perms.gid,
@@ -433,13 +445,20 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
                     .shm_lpid = segment.last_pid,
                     .shm_nattch = segment.attach_count,
                 };
+                segment.lock.release();
+                try vmm.copyToUser(@intFromPtr(user_buf), Basics.mem.asBytes(&shmid_ds));
             }
             return 0;
         },
         IPC_SET => {
-            // Set segment info from user buffer
+            if (!is_owner_or_priv) {
+                return error.PermissionDenied;
+            }
             if (buf) |user_buf| {
-                const shmid_ds = @as(*const ShmIdDs, @ptrCast(@alignCast(user_buf)));
+                var shmid_ds: ShmIdDs = undefined;
+                try vmm.copyFromUser(Basics.mem.asBytes(&shmid_ds), @intFromPtr(user_buf), @sizeOf(ShmIdDs));
+                segment.lock.acquire();
+                defer segment.lock.release();
                 segment.perms.uid = shmid_ds.shm_perm.uid;
                 segment.perms.gid = shmid_ds.shm_perm.gid;
                 segment.perms.mode = shmid_ds.shm_perm.mode;
@@ -447,8 +466,10 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
             return 0;
         },
         IPC_RMID => {
-            // Remove segment
-            try manager.remove(@intCast(shmid));
+            if (!is_owner_or_priv) {
+                return error.PermissionDenied;
+            }
+            try manager.remove(id);
             return 0;
         },
         else => return error.InvalidCommand,
@@ -520,6 +541,8 @@ fn getTimeSeconds() u64 {
 /// Detach all shared memory segments for a process (called on process exit)
 pub fn detachAllSegments(proc: *process.Process) void {
     const manager = getManager();
+    manager.lock.acquireWrite();
+    defer manager.lock.releaseWrite();
 
     // Iterate through all segments and detach any belonging to this process
     var it = manager.segments.valueIterator();

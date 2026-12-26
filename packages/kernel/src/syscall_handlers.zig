@@ -5,7 +5,7 @@ const Basics = @import("basics");
 const syscall = @import("syscall.zig");
 const process = @import("process.zig");
 const thread = @import("thread.zig");
-const vfs = @import("../fs/src/vfs.zig");
+const vfs = @import("vfs.zig");
 const signal = @import("signal.zig");
 const pipe = @import("pipe.zig");
 const vmm = @import("vmm.zig");
@@ -68,43 +68,43 @@ fn returnError(err: anyerror) u64 {
 // Process Management Syscalls
 // ============================================================================
 
-export fn sys_getpid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_getpid(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
     return current.pid;
 }
 
-export fn sys_getppid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_getppid(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
     return current.parent_pid orelse 0;
 }
 
-export fn sys_getuid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_getuid(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
     return current.uid;
 }
 
-export fn sys_getgid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_getgid(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
     return current.gid;
 }
 
-export fn sys_geteuid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_geteuid(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
     return current.euid;
 }
 
-export fn sys_getegid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_getegid(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
     return current.egid;
 }
 
-export fn sys_setuid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_setuid(args: syscall.SyscallArgs) callconv(.c) u64 {
     const uid = @as(u32, @truncate(args.arg1));
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
 
@@ -130,7 +130,7 @@ export fn sys_setuid(args: syscall.SyscallArgs) callconv(.C) u64 {
     return returnError(error.AccessDenied);
 }
 
-export fn sys_setgid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_setgid(args: syscall.SyscallArgs) callconv(.c) u64 {
     const gid = @as(u32, @truncate(args.arg1));
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
 
@@ -156,7 +156,7 @@ export fn sys_setgid(args: syscall.SyscallArgs) callconv(.C) u64 {
     return returnError(error.AccessDenied);
 }
 
-export fn sys_seteuid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_seteuid(args: syscall.SyscallArgs) callconv(.c) u64 {
     const euid = @as(u32, @truncate(args.arg1));
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
 
@@ -180,7 +180,7 @@ export fn sys_seteuid(args: syscall.SyscallArgs) callconv(.C) u64 {
     return returnError(error.AccessDenied);
 }
 
-export fn sys_setegid(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_setegid(args: syscall.SyscallArgs) callconv(.c) u64 {
     const egid = @as(u32, @truncate(args.arg1));
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
 
@@ -204,13 +204,13 @@ export fn sys_setegid(args: syscall.SyscallArgs) callconv(.C) u64 {
     return returnError(error.AccessDenied);
 }
 
-export fn sys_exit(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_exit(args: syscall.SyscallArgs) callconv(.c) u64 {
     const exit_code = @as(i32, @truncate(@as(i64, @bitCast(args.arg1))));
     process.exitCurrentProcess(exit_code);
     unreachable; // Should never return
 }
 
-export fn sys_fork(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_fork(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
 
     // Check resource limits (fork bomb prevention)
@@ -230,7 +230,7 @@ export fn sys_fork(args: syscall.SyscallArgs) callconv(.C) u64 {
     return child_pid;
 }
 
-export fn sys_wait4(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_wait4(args: syscall.SyscallArgs) callconv(.c) u64 {
     const pid = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const wstatus_ptr = args.arg2;
     const options = @as(i32, @bitCast(@as(u32, @truncate(args.arg3))));
@@ -271,21 +271,25 @@ export fn sys_wait4(args: syscall.SyscallArgs) callconv(.C) u64 {
 
     const wait_result = result.?;
 
-    // Write status if pointer provided
+    // Write status safely without assuming alignment on user pointer
     if (wstatus_ptr != 0) {
-        const status_ptr: *i32 = @ptrFromInt(wstatus_ptr);
-        status_ptr.* = wait_result.status;
+        vmm.copyToUser(wstatus_ptr, Basics.mem.asBytes(&wait_result.status)) catch |err| {
+            return returnError(err);
+        };
     }
 
     return @as(u64, @intCast(wait_result.pid));
 }
 
-export fn sys_kill(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_kill(args: syscall.SyscallArgs) callconv(.c) u64 {
     const pid = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const sig_num = @as(i32, @bitCast(@as(u32, @truncate(args.arg2))));
 
-    // Validate signal number
-    if (sig_num < 1 or sig_num > signal.MAX_SIGNALS) {
+    // Validate target PID and signal number (Signal enum values are 1..31)
+    if (pid <= 0) {
+        return returnError(error.InvalidArgument);
+    }
+    if (sig_num < 1 or sig_num >= signal.MAX_SIGNALS) {
         return returnError(error.InvalidArgument);
     }
 
@@ -297,7 +301,7 @@ export fn sys_kill(args: syscall.SyscallArgs) callconv(.C) u64 {
     defer process.process_table_lock.release();
 
     // Find target process (this must happen while holding the lock)
-    const target = process.findProcessById(pid) catch |err| {
+    const target = process.findProcessById(@as(u32, @intCast(pid))) catch |err| {
         return returnError(err);
     };
 
@@ -333,7 +337,7 @@ export fn sys_kill(args: syscall.SyscallArgs) callconv(.C) u64 {
     return 0;
 }
 
-export fn sys_sched_yield(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_sched_yield(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     thread.yield();
     return 0;
@@ -343,7 +347,7 @@ export fn sys_sched_yield(args: syscall.SyscallArgs) callconv(.C) u64 {
 // File I/O Syscalls
 // ============================================================================
 
-export fn sys_read(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_read(args: syscall.SyscallArgs) callconv(.c) u64 {
     const fd = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const buf_ptr = args.arg2;
     const count = args.arg3;
@@ -373,7 +377,7 @@ export fn sys_read(args: syscall.SyscallArgs) callconv(.C) u64 {
     return bytes_read;
 }
 
-export fn sys_write(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_write(args: syscall.SyscallArgs) callconv(.c) u64 {
     const fd = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const buf_ptr = args.arg2;
     const count = args.arg3;
@@ -403,7 +407,7 @@ export fn sys_write(args: syscall.SyscallArgs) callconv(.C) u64 {
     return bytes_written;
 }
 
-export fn sys_open(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_open(args: syscall.SyscallArgs) callconv(.c) u64 {
     const pathname_ptr = args.arg1;
     const flags = @as(i32, @bitCast(@as(u32, @truncate(args.arg2))));
     const mode = @as(u32, @truncate(args.arg3));
@@ -443,7 +447,7 @@ export fn sys_open(args: syscall.SyscallArgs) callconv(.C) u64 {
     return @as(u64, @bitCast(@as(i64, fd)));
 }
 
-export fn sys_close(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_close(args: syscall.SyscallArgs) callconv(.c) u64 {
     const fd = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
 
     vfs.close(fd) catch |err| {
@@ -453,7 +457,7 @@ export fn sys_close(args: syscall.SyscallArgs) callconv(.C) u64 {
     return 0;
 }
 
-export fn sys_lseek(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_lseek(args: syscall.SyscallArgs) callconv(.c) u64 {
     const fd = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const offset = @as(i64, @bitCast(args.arg2));
     const whence = @as(i32, @bitCast(@as(u32, @truncate(args.arg3))));
@@ -469,7 +473,7 @@ export fn sys_lseek(args: syscall.SyscallArgs) callconv(.C) u64 {
 // Memory Management Syscalls
 // ============================================================================
 
-export fn sys_brk(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_brk(args: syscall.SyscallArgs) callconv(.c) u64 {
     const addr = args.arg1;
 
     const new_brk = process.setBrk(addr) catch |err| {
@@ -479,7 +483,7 @@ export fn sys_brk(args: syscall.SyscallArgs) callconv(.C) u64 {
     return new_brk;
 }
 
-export fn sys_mmap(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_mmap(args: syscall.SyscallArgs) callconv(.c) u64 {
     const addr = args.arg1;
     const length = args.arg2;
     const prot = @as(i32, @bitCast(@as(u32, @truncate(args.arg3))));
@@ -494,7 +498,7 @@ export fn sys_mmap(args: syscall.SyscallArgs) callconv(.C) u64 {
     return mapped_addr;
 }
 
-export fn sys_munmap(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_munmap(args: syscall.SyscallArgs) callconv(.c) u64 {
     const addr = args.arg1;
     const length = args.arg2;
 
@@ -505,7 +509,7 @@ export fn sys_munmap(args: syscall.SyscallArgs) callconv(.C) u64 {
     return 0;
 }
 
-export fn sys_mprotect(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_mprotect(args: syscall.SyscallArgs) callconv(.c) u64 {
     const addr = args.arg1;
     const length = args.arg2;
     const prot = @as(i32, @bitCast(@as(u32, @truncate(args.arg3))));
@@ -521,7 +525,7 @@ export fn sys_mprotect(args: syscall.SyscallArgs) callconv(.C) u64 {
 // IPC Syscalls
 // ============================================================================
 
-export fn sys_pipe(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_pipe(args: syscall.SyscallArgs) callconv(.c) u64 {
     const pipefd_ptr = args.arg1;
 
     if (pipefd_ptr == 0) return returnError(error.InvalidArgument);
@@ -543,7 +547,7 @@ export fn sys_pipe(args: syscall.SyscallArgs) callconv(.C) u64 {
     return 0;
 }
 
-export fn sys_pipe2(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_pipe2(args: syscall.SyscallArgs) callconv(.c) u64 {
     const pipefd_ptr = args.arg1;
     const flags = @as(i32, @bitCast(@as(u32, @truncate(args.arg2))));
 
@@ -570,7 +574,7 @@ export fn sys_pipe2(args: syscall.SyscallArgs) callconv(.C) u64 {
 // Signal Syscalls
 // ============================================================================
 
-export fn sys_rt_sigaction(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_rt_sigaction(args: syscall.SyscallArgs) callconv(.c) u64 {
     const sig = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const act_ptr = args.arg2;
     const oldact_ptr = args.arg3;
@@ -582,7 +586,7 @@ export fn sys_rt_sigaction(args: syscall.SyscallArgs) callconv(.C) u64 {
     return 0;
 }
 
-export fn sys_rt_sigprocmask(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_rt_sigprocmask(args: syscall.SyscallArgs) callconv(.c) u64 {
     const how = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const set_ptr = args.arg2;
     const oldset_ptr = args.arg3;
@@ -603,7 +607,7 @@ const Timespec = extern struct {
     tv_nsec: i64,
 };
 
-export fn sys_nanosleep(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_nanosleep(args: syscall.SyscallArgs) callconv(.c) u64 {
     const req_ptr = args.arg1;
     const rem_ptr = args.arg2;
 
@@ -707,7 +711,7 @@ pub fn registerAllSyscalls(table: *syscall.SyscallTable) void {
 // ============================================================================
 
 /// unshare - create new namespaces for current process
-export fn sys_unshare(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_unshare(args: syscall.SyscallArgs) callconv(.c) u64 {
     const flags = @as(u32, @truncate(args.arg1));
 
     const current = process.getCurrentProcess() orelse return returnError(error.NoProcess);
@@ -738,7 +742,7 @@ export fn sys_unshare(args: syscall.SyscallArgs) callconv(.C) u64 {
 }
 
 /// setns - join an existing namespace
-export fn sys_setns(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_setns(args: syscall.SyscallArgs) callconv(.c) u64 {
     const ns_fd = @as(i32, @bitCast(@as(u32, @truncate(args.arg1))));
     const ns_type = @as(u32, @truncate(args.arg2));
 
@@ -773,32 +777,40 @@ export fn sys_setns(args: syscall.SyscallArgs) callconv(.C) u64 {
         current.lock.acquire();
         defer current.lock.release();
 
-        const cur_ns = current.namespaces orelse return returnError(error.InvalidArgument);
+        const old_ns = current.namespaces orelse return returnError(error.InvalidArgument);
 
-        // Join the appropriate namespace based on type
+        // COW-clone NamespaceSet so sibling/parent processes sharing old_ns are never mutated
+        const new_ns = namespaces.NamespaceSet.clone(current.allocator, old_ns, 0) catch |err| {
+            return returnError(err);
+        };
+
+        // Join the appropriate namespace based on type on our private copy
         if (ns_type == 0 or ns_type == @intFromEnum(namespaces.NamespaceType.CLONE_NEWPID)) {
             if (ns_info.pid_ns) |target_ns| {
-                cur_ns.pid_ns.release();
+                new_ns.pid_ns.release();
                 target_ns.acquire();
-                cur_ns.pid_ns = target_ns;
+                new_ns.pid_ns = target_ns;
             }
         }
 
         if (ns_type == 0 or ns_type == @intFromEnum(namespaces.NamespaceType.CLONE_NEWNET)) {
             if (ns_info.net_ns) |target_ns| {
-                cur_ns.net_ns.release();
+                new_ns.net_ns.release();
                 target_ns.acquire();
-                cur_ns.net_ns = target_ns;
+                new_ns.net_ns = target_ns;
             }
         }
 
         if (ns_type == 0 or ns_type == @intFromEnum(namespaces.NamespaceType.CLONE_NEWNS)) {
             if (ns_info.mnt_ns) |target_ns| {
-                cur_ns.mnt_ns.release();
+                new_ns.mnt_ns.release();
                 target_ns.acquire();
-                cur_ns.mnt_ns = target_ns;
+                new_ns.mnt_ns = target_ns;
             }
         }
+
+        current.namespaces = new_ns;
+        old_ns.release(current.allocator);
 
         audit.logProcessNamespaceChange(current.pid, ns_type);
         return 0;
@@ -808,7 +820,7 @@ export fn sys_setns(args: syscall.SyscallArgs) callconv(.C) u64 {
 }
 
 /// clone - create child process with namespace flags
-export fn sys_clone(args: syscall.SyscallArgs) callconv(.C) u64 {
+export fn sys_clone(args: syscall.SyscallArgs) callconv(.c) u64 {
     const flags = @as(u32, @truncate(args.arg1));
     // arg2 = child_stack (not used in basic implementation)
     // arg3 = parent_tid ptr

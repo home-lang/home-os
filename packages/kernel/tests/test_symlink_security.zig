@@ -2,7 +2,7 @@
 // Tests for TOCTOU prevention and symlink vulnerability fixes
 
 const Basics = @import("basics");
-const vfs = @import("../packages/fs/src/vfs.zig");
+const vfs = @import("../src/vfs.zig");
 
 // ============================================================================
 // Path Sanitization Tests

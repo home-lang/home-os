@@ -126,8 +126,8 @@ pub const RwSpinlock = struct {
         while (true) {
             const current = self.state.load(.Acquire);
 
-            // Wait if there's a writer
-            if (current & WRITER_BIT != 0) {
+            // Wait if there's a writer or reader count is saturated
+            if ((current & WRITER_BIT) != 0 or (current & READER_MASK) == READER_MASK) {
                 assembly.pause();
                 continue;
             }
@@ -144,7 +144,7 @@ pub const RwSpinlock = struct {
     pub fn tryAcquireRead(self: *RwSpinlock) bool {
         const current = self.state.load(.Acquire);
 
-        if (current & WRITER_BIT != 0) {
+        if ((current & WRITER_BIT) != 0 or (current & READER_MASK) == READER_MASK) {
             return false;
         }
 
@@ -381,6 +381,7 @@ pub const SyncBarrier = struct {
 
     /// Wait at the barrier
     pub fn wait(self: *SyncBarrier) void {
+        if (self.total == 0) return;
         const gen = self.generation.load(.Acquire);
         const remaining = self.count.fetchSub(1, .AcqRel);
 
@@ -396,6 +397,9 @@ pub const SyncBarrier = struct {
         }
     }
 };
+
+/// Alias for callers expecting `sync.RwLock`
+pub const RwLock = RwSpinlock;
 
 // ============================================================================
 // Once (execute code exactly once)

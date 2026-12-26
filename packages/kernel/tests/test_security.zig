@@ -5,7 +5,7 @@ const std = @import("std");
 const Basics = @import("basics");
 const process = @import("../src/process.zig");
 const vmm = @import("../src/vmm.zig");
-const vfs = @import("../../fs/src/vfs.zig");
+const vfs = @import("../src/vfs.zig");
 const syscall_handlers = @import("../src/syscall_handlers.zig");
 
 test "Process has UID/GID fields" {
@@ -107,8 +107,6 @@ test "Buffer size validation constants" {
 }
 
 test "File permission check - root bypasses all checks" {
-    const allocator = Basics.testing.allocator;
-
     // Create an inode with restricted permissions (owner-only read)
     const inode_ops = vfs.InodeOps{
         .lookup = null,

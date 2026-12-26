@@ -12,7 +12,7 @@ pub fn main() !void {
     // 1. CPU Feature Detection
     // ========================================================================
     Basics.println("1. CPU Features:", .{});
-    const features = Kernel.asm.CpuFeatures.detect();
+    const features = Kernel.assembly.CpuFeatures.detect();
     Basics.println("  - FPU: {}", .{features.fpu});
     Basics.println("  - SSE: {}", .{features.sse});
     Basics.println("  - SSE2: {}", .{features.sse2});

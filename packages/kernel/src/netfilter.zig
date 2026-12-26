@@ -270,7 +270,7 @@ pub const FilterChain = struct {
 
 fn logPacket(packet: *const Packet, rule: *const FilterRule) void {
     var buf: [256]u8 = undefined;
-    const msg = Basics.fmt.bufPrint(&buf, "NETFILTER: {} packet from {}:{} to {}:{}", .{
+    const msg = Basics.fmt.bufPrint(&buf, "NETFILTER: {s} packet from {}:{} to {}:{}", .{
         @tagName(packet.protocol),
         packet.src_ip,
         packet.src_port,

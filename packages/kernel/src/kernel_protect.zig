@@ -1,8 +1,16 @@
 // Home OS Kernel - Kernel Memory Protection
 // Protects kernel code and data sections with appropriate permissions
 
+const builtin = @import("builtin");
 const Basics = @import("basics");
 const paging = @import("paging.zig");
+
+/// Registered kernel PageMapper used by `protectKernelMemory`
+var kernel_page_mapper: ?*paging.PageMapper = null;
+
+pub fn setKernelPageMapper(mapper: *paging.PageMapper) void {
+    kernel_page_mapper = mapper;
+}
 
 // ============================================================================
 // Kernel Section Protection Flags
@@ -119,13 +127,27 @@ pub fn getKernelSections() [4]KernelSection {
 
 /// Check if CPU supports NX bit (No-Execute)
 pub fn hasNxSupport() bool {
-    var eax: u32 = undefined;
+    if (builtin.cpu.arch != .x86_64) return false;
+
+    // Verify extended CPUID leaf 0x80000001 is supported
+    var max_ext: u32 = 0x80000000;
+    var ebx_tmp: u32 = undefined;
+    var ecx_tmp: u32 = undefined;
+    var edx_tmp: u32 = undefined;
+    asm volatile (
+        \\cpuid
+        : [eax] "={eax}" (max_ext),
+          [ebx] "={ebx}" (ebx_tmp),
+          [ecx] "={ecx}" (ecx_tmp),
+          [edx] "={edx}" (edx_tmp),
+        : [eax_in] "{eax}" (max_ext),
+    );
+    if (max_ext < 0x80000001) return false;
+
+    var eax: u32 = 0x80000001;
     var ebx: u32 = undefined;
     var ecx: u32 = undefined;
     var edx: u32 = undefined;
-
-    // CPUID function 0x80000001 (Extended Processor Info)
-    eax = 0x80000001;
 
     asm volatile (
         \\cpuid
@@ -140,16 +162,31 @@ pub fn hasNxSupport() bool {
     return (edx & (1 << 20)) != 0;
 }
 
+fn hasLeaf7() bool {
+    if (builtin.cpu.arch != .x86_64) return false;
+    var max_leaf: u32 = 0;
+    var ebx_tmp: u32 = undefined;
+    var ecx_tmp: u32 = undefined;
+    var edx_tmp: u32 = undefined;
+    asm volatile (
+        \\cpuid
+        : [eax] "={eax}" (max_leaf),
+          [ebx] "={ebx}" (ebx_tmp),
+          [ecx] "={ecx}" (ecx_tmp),
+          [edx] "={edx}" (edx_tmp),
+        : [eax_in] "{eax}" (max_leaf),
+    );
+    return max_leaf >= 7;
+}
+
 /// Check if CPU supports SMEP (Supervisor Mode Execution Prevention)
 pub fn hasSmepSupport() bool {
-    var eax: u32 = undefined;
-    var ebx: u32 = undefined;
-    var ecx: u32 = undefined;
-    var edx: u32 = undefined;
+    if (!hasLeaf7()) return false;
 
-    // CPUID function 0x7, sub-leaf 0 (Extended Features)
-    eax = 0x7;
-    ecx = 0;
+    var eax: u32 = 0x7;
+    var ebx: u32 = undefined;
+    var ecx: u32 = 0;
+    var edx: u32 = undefined;
 
     asm volatile (
         \\cpuid
@@ -167,14 +204,12 @@ pub fn hasSmepSupport() bool {
 
 /// Check if CPU supports SMAP (Supervisor Mode Access Prevention)
 pub fn hasSmapSupport() bool {
-    var eax: u32 = undefined;
-    var ebx: u32 = undefined;
-    var ecx: u32 = undefined;
-    var edx: u32 = undefined;
+    if (!hasLeaf7()) return false;
 
-    // CPUID function 0x7, sub-leaf 0
-    eax = 0x7;
-    ecx = 0;
+    var eax: u32 = 0x7;
+    var ebx: u32 = undefined;
+    var ecx: u32 = 0;
+    var edx: u32 = undefined;
 
     asm volatile (
         \\cpuid
@@ -196,10 +231,10 @@ pub fn hasSmapSupport() bool {
 
 /// Enable NX bit in EFER (Extended Feature Enable Register)
 pub fn enableNx() void {
+    if (builtin.cpu.arch != .x86_64) return;
     const MSR_EFER: u32 = 0xC0000080;
     const EFER_NXE: u64 = 1 << 11; // NX Enable bit
 
-    // Read current EFER value
     var eax: u32 = undefined;
     var edx: u32 = undefined;
 
@@ -211,11 +246,8 @@ pub fn enableNx() void {
     );
 
     var efer: u64 = (@as(u64, edx) << 32) | @as(u64, eax);
-
-    // Set NX enable bit
     efer |= EFER_NXE;
 
-    // Write back to EFER
     eax = @truncate(efer);
     edx = @truncate(efer >> 32);
 
@@ -230,20 +262,18 @@ pub fn enableNx() void {
 
 /// Enable SMEP in CR4
 pub fn enableSmep() void {
+    if (builtin.cpu.arch != .x86_64) return;
     const CR4_SMEP: u64 = 1 << 20;
 
     var cr4: u64 = undefined;
 
-    // Read CR4
     asm volatile (
         \\mov %%cr4, %[cr4]
         : [cr4] "=r" (cr4),
     );
 
-    // Set SMEP bit
     cr4 |= CR4_SMEP;
 
-    // Write back to CR4
     asm volatile (
         \\mov %[cr4], %%cr4
         :
@@ -253,20 +283,18 @@ pub fn enableSmep() void {
 
 /// Enable SMAP in CR4
 pub fn enableSmap() void {
+    if (builtin.cpu.arch != .x86_64) return;
     const CR4_SMAP: u64 = 1 << 21;
 
     var cr4: u64 = undefined;
 
-    // Read CR4
     asm volatile (
         \\mov %%cr4, %[cr4]
         : [cr4] "=r" (cr4),
     );
 
-    // Set SMAP bit
     cr4 |= CR4_SMAP;
 
-    // Write back to CR4
     asm volatile (
         \\mov %[cr4], %%cr4
         :
@@ -320,19 +348,19 @@ fn protectSection(section: *const KernelSection) !void {
     const end_page = (section.end_addr + PAGE_SIZE - 1) / PAGE_SIZE;
     const page_count = end_page - start_page;
 
-    const page_table = paging.getKernelPageTable() orelse return error.NoKernelPageTable;
+    const mapper = kernel_page_mapper orelse return error.NoKernelPageTable;
+    const writable = (page_flags & (1 << 1)) != 0;
+    const user = (page_flags & (1 << 2)) != 0;
+    const no_execute = (page_flags & (1 << 63)) != 0;
 
-    const paging_flags = paging.PageFlags{
-        .writable = (page_flags & (1 << 1)) != 0, // Bit 1 = writable
-        .user = (page_flags & (1 << 2)) != 0, // Bit 2 = user accessible
-        .no_execute = (page_flags & (1 << 63)) != 0, // Bit 63 = NX bit
-    };
-
-    // Apply protection to each page in the section and propagate any mapping error
+    // Preserve existing PTE `.present` and `.address`; update ONLY permission bits in place
     var i: u64 = 0;
     while (i < page_count) : (i += 1) {
         const page_addr = (start_page + i) * PAGE_SIZE;
-        try paging.updatePageFlags(page_table, page_addr, paging_flags);
+        const pte = try mapper.getEntryMut(page_addr);
+        pte.writable = writable;
+        pte.user = user;
+        pte.no_execute = no_execute;
     }
 
     // Flush TLB across all CPUs so updated W^X/NX permissions take effect immediately

@@ -372,7 +372,7 @@ pub const SyscallArgs = struct {
 // System Call Handler Type
 // ============================================================================
 
-pub const SyscallHandler = *const fn (SyscallArgs) callconv(.C) u64;
+pub const SyscallHandler = *const fn (SyscallArgs) callconv(.c) u64;
 
 // ============================================================================
 // System Call Table
@@ -416,7 +416,7 @@ pub const SyscallTable = struct {
 var syscall_table: SyscallTable = undefined;
 var syscall_table_initialized: bool = false;
 
-export fn syscallDispatcher(args: *const SyscallArgs) callconv(.C) u64 {
+export fn syscallDispatcher(args: *const SyscallArgs) callconv(.c) u64 {
     if (!syscall_table_initialized) {
         // Syscall table not initialized
         return @as(u64, @bitCast(@as(i64, -38))); // ENOSYS
@@ -441,7 +441,7 @@ pub fn getSyscallTable() *SyscallTable {
 
 /// Assembly stub for SYSCALL entry
 /// This is called when userspace executes SYSCALL instruction
-export fn syscallEntry() callconv(.Naked) noreturn {
+export fn syscallEntry() callconv(.naked) noreturn {
     // Save userspace registers and switch to kernel GS base before touching per-CPU state
     asm volatile (
         \\// Switch GS base to kernel per-CPU area
@@ -646,7 +646,7 @@ fn toSyscallResult(result: anytype) u64 {
     const ResultType = @TypeOf(result);
     const result_info = @typeInfo(ResultType);
 
-    if (result_info == .ErrorUnion) {
+    if (result_info == .error_union) {
         if (result) |val| {
             return toSyscallValue(val);
         } else |err| {
@@ -662,9 +662,9 @@ fn toSyscallResult(result: anytype) u64 {
 fn toSyscallValue(value: anytype) u64 {
     const T = @TypeOf(value);
     return switch (@typeInfo(T)) {
-        .Int, .ComptimeInt => @intCast(value),
-        .Pointer => @intFromPtr(value),
-        .Void => 0,
+        .int, .comptime_int => @intCast(value),
+        .pointer => @intFromPtr(value),
+        .void => 0,
         else => 0,
     };
 }
@@ -688,7 +688,7 @@ fn errorToErrno(err: anyerror) u32 {
 }
 
 // File operations
-fn sysRead(args: SyscallArgs) callconv(.C) u64 {
+fn sysRead(args: SyscallArgs) callconv(.c) u64 {
     const fd = std.math.cast(i32, args.arg1) orelse return toSyscallResult(error.InvalidArgument);
     const count = std.math.cast(usize, args.arg3) orelse return toSyscallResult(error.InvalidArgument);
     if (count > 0) {
@@ -703,7 +703,7 @@ fn sysRead(args: SyscallArgs) callconv(.C) u64 {
     return toSyscallResult(result);
 }
 
-fn sysWrite(args: SyscallArgs) callconv(.C) u64 {
+fn sysWrite(args: SyscallArgs) callconv(.c) u64 {
     const fd = std.math.cast(i32, args.arg1) orelse return toSyscallResult(error.InvalidArgument);
     const count = std.math.cast(usize, args.arg3) orelse return toSyscallResult(error.InvalidArgument);
     if (count > 0) {
@@ -718,7 +718,7 @@ fn sysWrite(args: SyscallArgs) callconv(.C) u64 {
     return toSyscallResult(result);
 }
 
-fn sysOpen(args: SyscallArgs) callconv(.C) u64 {
+fn sysOpen(args: SyscallArgs) callconv(.c) u64 {
     const flags = std.math.cast(u32, args.arg2) orelse return toSyscallResult(error.InvalidArgument);
     const mode: u16 = @truncate(args.arg3 & 0o7777);
 
@@ -773,7 +773,7 @@ fn sysOpen(args: SyscallArgs) callconv(.C) u64 {
     return @intCast(fd);
 }
 
-fn sysClose(args: SyscallArgs) callconv(.C) u64 {
+fn sysClose(args: SyscallArgs) callconv(.c) u64 {
     const fd = std.math.cast(i32, args.arg1) orelse return toSyscallResult(error.InvalidArgument);
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
@@ -782,7 +782,7 @@ fn sysClose(args: SyscallArgs) callconv(.C) u64 {
 }
 
 // Process operations
-fn sysExit(args: SyscallArgs) callconv(.C) u64 {
+fn sysExit(args: SyscallArgs) callconv(.c) u64 {
     const exit_code: i32 = @truncate(@as(i64, @bitCast(args.arg1)));
     const proc = process.current() orelse return 0;
 
@@ -811,39 +811,39 @@ fn sysExit(args: SyscallArgs) callconv(.C) u64 {
     return 0;
 }
 
-fn sysFork(args: SyscallArgs) callconv(.C) u64 {
+fn sysFork(args: SyscallArgs) callconv(.c) u64 {
     _ = args;
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
     const result = proc.fork();
     return toSyscallResult(result);
 }
 
-fn sysGetpid(args: SyscallArgs) callconv(.C) u64 {
+fn sysGetpid(args: SyscallArgs) callconv(.c) u64 {
     _ = args;
     const proc = process.current() orelse return 0;
     return proc.pid;
 }
 
-fn sysGetppid(args: SyscallArgs) callconv(.C) u64 {
+fn sysGetppid(args: SyscallArgs) callconv(.c) u64 {
     _ = args;
     const proc = process.current() orelse return 0;
     return if (proc.parent) |p| p.pid else 0;
 }
 
-fn sysGetuid(args: SyscallArgs) callconv(.C) u64 {
+fn sysGetuid(args: SyscallArgs) callconv(.c) u64 {
     _ = args;
     const proc = process.current() orelse return 0;
     return proc.uid;
 }
 
-fn sysGetgid(args: SyscallArgs) callconv(.C) u64 {
+fn sysGetgid(args: SyscallArgs) callconv(.c) u64 {
     _ = args;
     const proc = process.current() orelse return 0;
     return proc.gid;
 }
 
 // Signal operations
-fn sysKill(args: SyscallArgs) callconv(.C) u64 {
+fn sysKill(args: SyscallArgs) callconv(.c) u64 {
     const pid = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
     const sig = std.math.cast(i32, @as(i64, @bitCast(args.arg2))) orelse return toSyscallResult(error.InvalidArgument);
 
@@ -851,7 +851,7 @@ fn sysKill(args: SyscallArgs) callconv(.C) u64 {
     return toSyscallResult(result);
 }
 
-fn sysRtSigaction(args: SyscallArgs) callconv(.C) u64 {
+fn sysRtSigaction(args: SyscallArgs) callconv(.c) u64 {
     const sig = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
     if (args.arg2 != 0) {
         vmm.validateUserPointer(args.arg2, @sizeOf(signal.SigAction), false) catch |err| return toSyscallResult(err);
@@ -866,7 +866,7 @@ fn sysRtSigaction(args: SyscallArgs) callconv(.C) u64 {
     return toSyscallResult(result);
 }
 
-fn sysRtSigprocmask(args: SyscallArgs) callconv(.C) u64 {
+fn sysRtSigprocmask(args: SyscallArgs) callconv(.c) u64 {
     const how = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
     if (args.arg2 != 0) {
         vmm.validateUserPointer(args.arg2, @sizeOf(signal.SignalSet), false) catch |err| return toSyscallResult(err);
@@ -881,7 +881,7 @@ fn sysRtSigprocmask(args: SyscallArgs) callconv(.C) u64 {
     return toSyscallResult(result);
 }
 
-fn sysRtSigpending(args: SyscallArgs) callconv(.C) u64 {
+fn sysRtSigpending(args: SyscallArgs) callconv(.c) u64 {
     vmm.validateUserPointer(args.arg1, @sizeOf(signal.SignalSet), true) catch |err| return toSyscallResult(err);
     const set = @as(*signal.SignalSet, @ptrFromInt(args.arg1));
 
@@ -890,7 +890,7 @@ fn sysRtSigpending(args: SyscallArgs) callconv(.C) u64 {
 }
 
 // Pipe operations
-fn sysPipe(args: SyscallArgs) callconv(.C) u64 {
+fn sysPipe(args: SyscallArgs) callconv(.c) u64 {
     vmm.validateUserPointer(args.arg1, @sizeOf([2]i32), true) catch |err| return toSyscallResult(err);
     const pipefd = @as(*[2]i32, @ptrFromInt(args.arg1));
 
@@ -898,7 +898,7 @@ fn sysPipe(args: SyscallArgs) callconv(.C) u64 {
     return toSyscallResult(result);
 }
 
-fn sysPipe2(args: SyscallArgs) callconv(.C) u64 {
+fn sysPipe2(args: SyscallArgs) callconv(.c) u64 {
     vmm.validateUserPointer(args.arg1, @sizeOf([2]i32), true) catch |err| return toSyscallResult(err);
     const pipefd = @as(*[2]i32, @ptrFromInt(args.arg1));
     const flags = std.math.cast(u32, args.arg2) orelse return toSyscallResult(error.InvalidArgument);
@@ -908,7 +908,7 @@ fn sysPipe2(args: SyscallArgs) callconv(.C) u64 {
 }
 
 // Shared memory operations
-fn sysShmget(args: SyscallArgs) callconv(.C) u64 {
+fn sysShmget(args: SyscallArgs) callconv(.c) u64 {
     const key = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
     const size = args.arg2;
     const flags = std.math.cast(i32, @as(i64, @bitCast(args.arg3))) orelse return toSyscallResult(error.InvalidArgument);
@@ -917,7 +917,7 @@ fn sysShmget(args: SyscallArgs) callconv(.C) u64 {
     return toSyscallResult(result);
 }
 
-fn sysShmat(args: SyscallArgs) callconv(.C) u64 {
+fn sysShmat(args: SyscallArgs) callconv(.c) u64 {
     const shmid = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
     const addr = if (args.arg2 == 0) null else @as(usize, args.arg2);
     const flags = std.math.cast(i32, @as(i64, @bitCast(args.arg3))) orelse return toSyscallResult(error.InvalidArgument);
@@ -926,14 +926,14 @@ fn sysShmat(args: SyscallArgs) callconv(.C) u64 {
     return toSyscallResult(result);
 }
 
-fn sysShmdt(args: SyscallArgs) callconv(.C) u64 {
+fn sysShmdt(args: SyscallArgs) callconv(.c) u64 {
     const addr = args.arg1;
 
     const result = shm.sysShmdt(addr);
     return toSyscallResult(result);
 }
 
-fn sysShmctl(args: SyscallArgs) callconv(.C) u64 {
+fn sysShmctl(args: SyscallArgs) callconv(.c) u64 {
     const shmid = std.math.cast(i32, @as(i64, @bitCast(args.arg1))) orelse return toSyscallResult(error.InvalidArgument);
     const cmd = std.math.cast(i32, @as(i64, @bitCast(args.arg2))) orelse return toSyscallResult(error.InvalidArgument);
     const buf = if (args.arg3 != 0) @as(?*anyopaque, @ptrFromInt(args.arg3)) else null;
@@ -943,7 +943,7 @@ fn sysShmctl(args: SyscallArgs) callconv(.C) u64 {
 }
 
 // Memory operations
-fn sysBrk(args: SyscallArgs) callconv(.C) u64 {
+fn sysBrk(args: SyscallArgs) callconv(.c) u64 {
     const addr = args.arg1;
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
@@ -953,13 +953,14 @@ fn sysBrk(args: SyscallArgs) callconv(.C) u64 {
         return proc.brk_addr;
     }
 
-    // Align address to page boundary
+    // Align address to page boundary with overflow protection
     const page_size: u64 = 4096;
-    const aligned_addr = (addr + page_size - 1) & ~(page_size - 1);
+    const added_addr = std.math.add(u64, addr, page_size - 1) catch return proc.brk_addr;
+    const aligned_addr = added_addr & ~(page_size - 1);
 
-    // Validate new break address
-    if (aligned_addr < proc.heap_start) {
-        return proc.brk_addr; // Cannot shrink below heap start
+    // Validate new break address stays within user space and heap bounds
+    if (aligned_addr < proc.heap_start or aligned_addr > paging.USER_END) {
+        return proc.brk_addr;
     }
 
     const max_heap: u64 = 0x8000_0000; // 2GB heap limit
@@ -969,7 +970,10 @@ fn sysBrk(args: SyscallArgs) callconv(.C) u64 {
 
     // Get old break address (page-aligned)
     const old_brk = proc.brk_addr;
-    const old_brk_aligned = (old_brk + page_size - 1) & ~(page_size - 1);
+    const old_added = std.math.add(u64, old_brk, page_size - 1) catch return proc.brk_addr;
+    const old_brk_aligned = old_added & ~(page_size - 1);
+
+    const mapper = &proc.address_space.page_mapper;
 
     // If expanding, map new pages
     if (aligned_addr > old_brk_aligned) {
@@ -982,11 +986,17 @@ fn sysBrk(args: SyscallArgs) callconv(.C) u64 {
 
             // Allocate a physical page
             const phys_page = Basics.heap.page_allocator.alloc(u8, page_size) catch {
-                // Rollback on failure
+                // Rollback on failure: unmap AND free previously allocated physical frames
                 var j: u64 = 0;
                 while (j < i) : (j += 1) {
                     const rollback_addr = start_page + (j * page_size);
-                    proc.page_mapper.unmap(rollback_addr) catch {};
+                    if (mapper.translate(rollback_addr)) |rb_phys| {
+                        mapper.unmap(rollback_addr) catch {};
+                        const rb_ptr: [*]u8 = @ptrFromInt(rb_phys & ~(page_size - 1));
+                        Basics.heap.page_allocator.free(rb_ptr[0..page_size]);
+                    } else |_| {
+                        mapper.unmap(rollback_addr) catch {};
+                    }
                 }
                 return proc.brk_addr; // Return old break on failure
             };
@@ -997,17 +1007,23 @@ fn sysBrk(args: SyscallArgs) callconv(.C) u64 {
             const phys_addr = @intFromPtr(phys_page.ptr);
 
             // Map the page (readable, writable, user-accessible)
-            proc.page_mapper.map(virt_addr, phys_addr, .{
+            mapper.map(virt_addr, phys_addr, .{
                 .writable = true,
                 .user = true,
                 .no_execute = true, // Heap should not be executable
             }) catch {
-                // Rollback on failure
+                // Rollback on failure: free current page + previously mapped frames
                 Basics.heap.page_allocator.free(phys_page);
                 var j: u64 = 0;
                 while (j < i) : (j += 1) {
                     const rollback_addr = start_page + (j * page_size);
-                    proc.page_mapper.unmap(rollback_addr) catch {};
+                    if (mapper.translate(rollback_addr)) |rb_phys| {
+                        mapper.unmap(rollback_addr) catch {};
+                        const rb_ptr: [*]u8 = @ptrFromInt(rb_phys & ~(page_size - 1));
+                        Basics.heap.page_allocator.free(rb_ptr[0..page_size]);
+                    } else |_| {
+                        mapper.unmap(rollback_addr) catch {};
+                    }
                 }
                 return proc.brk_addr;
             };
@@ -1021,12 +1037,12 @@ fn sysBrk(args: SyscallArgs) callconv(.C) u64 {
             const virt_addr = aligned_addr + (i * page_size);
 
             // Get physical address before unmapping
-            const phys_addr = proc.page_mapper.translate(virt_addr) catch {
+            const phys_addr = mapper.translate(virt_addr) catch {
                 continue;
             };
 
             // Unmap the page
-            proc.page_mapper.unmap(virt_addr) catch {
+            mapper.unmap(virt_addr) catch {
                 continue;
             };
 
@@ -1045,7 +1061,7 @@ fn sysBrk(args: SyscallArgs) callconv(.C) u64 {
     return proc.brk_addr;
 }
 
-fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
+fn sysMmap(args: SyscallArgs) callconv(.c) u64 {
     const addr = args.arg1;
     const length = args.arg2;
     const prot = std.math.cast(u32, args.arg3) orelse return toSyscallResult(error.InvalidArgument);
@@ -1055,20 +1071,28 @@ fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
 
-    // Validate length
-    if (length == 0) {
+    // Validate length and align without u64 overflow
+    const page_size: u64 = 4096;
+    const max_mmap_size: u64 = 0x8000_0000; // 2 GiB cap per mapping
+    if (length == 0 or length > max_mmap_size) {
         return toSyscallResult(error.InvalidArgument);
     }
-
-    // Align length to page boundary
-    const page_size: u64 = 4096;
-    const aligned_length = (length + page_size - 1) & ~(page_size - 1);
+    const added_len = std.math.add(u64, length, page_size - 1) catch return toSyscallResult(error.InvalidArgument);
+    const aligned_length = added_len & ~(page_size - 1);
+    if (aligned_length == 0 or aligned_length > max_mmap_size) {
+        return toSyscallResult(error.InvalidArgument);
+    }
 
     // Protection flags
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
     const PROT_EXEC: u32 = 0x4;
     _ = PROT_READ;
+
+    // Enforce W^X: never map writable + executable memory
+    if ((prot & PROT_WRITE) != 0 and (prot & PROT_EXEC) != 0) {
+        return toSyscallResult(error.PermissionDenied);
+    }
 
     // Mapping flags
     const MAP_SHARED: u32 = 0x01;
@@ -1083,14 +1107,24 @@ fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
 
     _ = is_shared;
 
-    // Determine mapping address
+    // Determine and validate mapping address strictly within user address space [page_size, USER_END]
     var map_addr: u64 = addr;
 
-    if (!is_fixed or addr == 0) {
+    if (is_fixed) {
+        if (addr < page_size or (addr & (page_size - 1)) != 0) {
+            return toSyscallResult(error.InvalidArgument);
+        }
+        if (addr > paging.USER_END or aligned_length > paging.USER_END - addr) {
+            return toSyscallResult(error.InvalidArgument);
+        }
+    } else {
         // Find free region in address space
         map_addr = proc.findFreeVirtualRegion(aligned_length) catch {
             return toSyscallResult(error.OutOfMemory);
         };
+        if (map_addr < page_size or map_addr > paging.USER_END or aligned_length > paging.USER_END - map_addr) {
+            return toSyscallResult(error.OutOfMemory);
+        }
     }
 
     // Validate file descriptor for file-backed mappings
@@ -1106,6 +1140,8 @@ fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
         return toSyscallResult(error.OutOfMemory);
     };
 
+    const mapper = &proc.address_space.page_mapper;
+
     // For anonymous mappings, allocate and map physical pages
     if (is_anonymous) {
         const page_count = aligned_length / page_size;
@@ -1116,10 +1152,17 @@ fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
 
             // Allocate a physical page
             const phys_page = Basics.heap.page_allocator.alloc(u8, page_size) catch {
-                // Rollback on failure - unmap already mapped pages
+                // Rollback on failure - unmap AND free already allocated physical pages
                 var j: u64 = 0;
                 while (j < i) : (j += 1) {
-                    proc.page_mapper.unmap(map_addr + (j * page_size)) catch {};
+                    const rb_virt = map_addr + (j * page_size);
+                    if (mapper.translate(rb_virt)) |rb_phys| {
+                        mapper.unmap(rb_virt) catch {};
+                        const rb_ptr: [*]u8 = @ptrFromInt(rb_phys & ~(page_size - 1));
+                        Basics.heap.page_allocator.free(rb_ptr[0..page_size]);
+                    } else |_| {
+                        mapper.unmap(rb_virt) catch {};
+                    }
                 }
                 proc.removeMemoryMapping(map_addr, aligned_length) catch {};
                 return toSyscallResult(error.OutOfMemory);
@@ -1131,15 +1174,23 @@ fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
             const phys_addr = @intFromPtr(phys_page.ptr);
 
             // Map the physical page to virtual address
-            proc.page_mapper.map(virt_addr, phys_addr, .{
+            mapper.map(virt_addr, phys_addr, .{
                 .writable = (prot & PROT_WRITE) != 0,
                 .user = true, // User-accessible
                 .no_execute = (prot & PROT_EXEC) == 0,
             }) catch {
-                // Rollback on failure
+                // Rollback on failure - free current page and all previously mapped pages
+                Basics.heap.page_allocator.free(phys_page);
                 var j: u64 = 0;
                 while (j < i) : (j += 1) {
-                    proc.page_mapper.unmap(map_addr + (j * page_size)) catch {};
+                    const rb_virt = map_addr + (j * page_size);
+                    if (mapper.translate(rb_virt)) |rb_phys| {
+                        mapper.unmap(rb_virt) catch {};
+                        const rb_ptr: [*]u8 = @ptrFromInt(rb_phys & ~(page_size - 1));
+                        Basics.heap.page_allocator.free(rb_ptr[0..page_size]);
+                    } else |_| {
+                        mapper.unmap(rb_virt) catch {};
+                    }
                 }
                 proc.removeMemoryMapping(map_addr, aligned_length) catch {};
                 return toSyscallResult(error.OutOfMemory);
@@ -1154,49 +1205,53 @@ fn sysMmap(args: SyscallArgs) callconv(.C) u64 {
     return map_addr;
 }
 
-fn sysMunmap(args: SyscallArgs) callconv(.C) u64 {
+fn sysMunmap(args: SyscallArgs) callconv(.c) u64 {
     const addr = args.arg1;
     const length = args.arg2;
 
     const proc = process.current() orelse return toSyscallResult(error.NoProcess);
 
-    // Validate address alignment
+    // Validate address alignment and user-space bounds (never allow unmapping null/kernel pages)
     const page_size: u64 = 4096;
-    if (addr & (page_size - 1) != 0) {
+    if (addr < page_size or (addr & (page_size - 1)) != 0) {
         return toSyscallResult(error.InvalidArgument);
     }
 
-    // Validate length
+    // Validate length and align without u64 overflow
     if (length == 0) {
         return toSyscallResult(error.InvalidArgument);
     }
+    const added_len = std.math.add(u64, length, page_size - 1) catch return toSyscallResult(error.InvalidArgument);
+    const aligned_length = added_len & ~(page_size - 1);
+    if (aligned_length == 0 or addr > paging.USER_END or aligned_length > paging.USER_END - addr) {
+        return toSyscallResult(error.InvalidArgument);
+    }
 
-    // Align length to page boundary
-    const aligned_length = (length + page_size - 1) & ~(page_size - 1);
+    const mapper = &proc.address_space.page_mapper;
 
-    // Unmap pages from page table and free physical memory
+    // Only unmap pages belonging to tracked user VMAs
     const page_count = aligned_length / page_size;
     var i: u64 = 0;
 
     while (i < page_count) : (i += 1) {
         const virt_addr = addr + (i * page_size);
+        if (proc.address_space.findVma(virt_addr) == null) {
+            continue;
+        }
 
         // Get physical address before unmapping (for freeing)
-        const phys_addr = proc.page_mapper.translate(virt_addr) catch {
+        const phys_addr = mapper.translate(virt_addr) catch {
             // Page not mapped, skip
             continue;
         };
 
         // Unmap the page
-        proc.page_mapper.unmap(virt_addr) catch {
+        mapper.unmap(virt_addr) catch {
             // Already unmapped or error, continue
             continue;
         };
 
         // Free the physical page
-        // Note: We need to be careful here - only free if this was an anonymous mapping
-        // For file-backed or shared mappings, we shouldn't free the physical page
-        // For now, we free all physical pages (this is correct for anonymous mappings)
         const page_ptr: [*]u8 = @ptrFromInt(phys_addr & ~(page_size - 1));
         Basics.heap.page_allocator.free(page_ptr[0..page_size]);
     }
@@ -1213,14 +1268,14 @@ fn sysMunmap(args: SyscallArgs) callconv(.C) u64 {
 }
 
 // Scheduling operations
-fn sysSchedYield(args: SyscallArgs) callconv(.C) u64 {
+fn sysSchedYield(args: SyscallArgs) callconv(.c) u64 {
     _ = args;
     // Yield CPU to next runnable process
     sched.schedule();
     return 0;
 }
 
-fn sysNanosleep(args: SyscallArgs) callconv(.C) u64 {
+fn sysNanosleep(args: SyscallArgs) callconv(.c) u64 {
     const Timespec = extern struct {
         tv_sec: i64,
         tv_nsec: i64,
@@ -1314,7 +1369,7 @@ inline fn readTSC() u64 {
 }
 
 // Time operations
-fn sysGettimeofday(args: SyscallArgs) callconv(.C) u64 {
+fn sysGettimeofday(args: SyscallArgs) callconv(.c) u64 {
     const Timeval = extern struct {
         tv_sec: i64,
         tv_usec: i64,
@@ -1435,7 +1490,7 @@ fn isLeapYear(year: u64) bool {
     return (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0);
 }
 
-fn sysClockGettime(args: SyscallArgs) callconv(.C) u64 {
+fn sysClockGettime(args: SyscallArgs) callconv(.c) u64 {
     const Timespec = extern struct {
         tv_sec: i64,
         tv_nsec: i64,

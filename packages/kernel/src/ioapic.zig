@@ -272,12 +272,8 @@ pub const IoApic = struct {
     /// Print IOAPIC information
     pub fn format(
         self: IoApic,
-        comptime fmt: []const u8,
-        options: Basics.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+        writer: *@import("std").Io.Writer,
+    ) @import("std").Io.Writer.Error!void {
         try writer.print(
             "IOAPIC[{}] base=0x{X:0>16} ver={d} irqs={d} gsi_base={d}",
             .{

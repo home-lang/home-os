@@ -191,12 +191,8 @@ pub const InterruptFrame = extern struct {
 
     pub fn format(
         self: InterruptFrame,
-        comptime fmt: []const u8,
-        options: Basics.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+        writer: *@import("std").Io.Writer,
+    ) @import("std").Io.Writer.Error!void {
         try writer.print(
             \\InterruptFrame {{
             \\  RIP: 0x{x:0>16}
@@ -238,12 +234,8 @@ pub const PageFaultError = packed struct(u64) {
 
     pub fn format(
         self: PageFaultError,
-        comptime fmt: []const u8,
-        options: Basics.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+        writer: *@import("std").Io.Writer,
+    ) @import("std").Io.Writer.Error!void {
         try writer.writeAll("PageFault(");
         if (self.present) try writer.writeAll("protection-violation ")
         else try writer.writeAll("not-present ");

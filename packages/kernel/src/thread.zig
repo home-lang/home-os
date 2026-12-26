@@ -21,7 +21,7 @@ pub const INVALID_TID: Tid = 0;
 var next_tid = atomic.AtomicU64.init(1);
 
 pub fn allocateTid() Tid {
-    return next_tid.fetchAdd(1, .Monotonic);
+    return next_tid.fetchAdd(1, .Relaxed);
 }
 
 // ============================================================================
@@ -128,12 +128,16 @@ pub const Thread = struct {
     time_slice: u64,
     /// Total CPU time used (in ticks)
     cpu_time: u64,
+    /// Monotonic tick target when sleeping
+    wake_time: u64,
 
     /// Exit code (valid when state == Dead)
     exit_code: i32,
 
     /// Wait queue this thread is on (if any)
     wait_queue: ?*WaitQueue,
+    /// Threads waiting to join this thread
+    join_waiters: WaitQueue,
 
     /// Next/previous in scheduler queue
     sched_next: ?*Thread,
@@ -162,7 +166,7 @@ pub const Thread = struct {
         const kernel_stack = try allocator.alloc(u8, 8192);
         errdefer allocator.free(kernel_stack);
 
-        var thread_name: [64]u8 = undefined;
+        var thread_name: [64]u8 = @splat(0);
         const name_len = Basics.math.min(name.len, 63);
         @memcpy(thread_name[0..name_len], name[0..name_len]);
 
@@ -184,8 +188,10 @@ pub const Thread = struct {
             .tls = Tls.init(),
             .time_slice = 0,
             .cpu_time = 0,
+            .wake_time = 0,
             .exit_code = 0,
             .wait_queue = null,
+            .join_waiters = WaitQueue.init(),
             .sched_next = null,
             .sched_prev = null,
             .in_run_queue = false,
@@ -222,19 +228,21 @@ pub const Thread = struct {
         self.context.es = 0x10;
     }
 
-    /// Destroy thread and free resources
+    /// Destroy thread and free resources (release lock BEFORE destroying self to avoid UAF)
     pub fn destroy(self: *Thread) void {
         self.lock.acquire();
-        defer self.lock.release();
+        const allocator = self.allocator;
+        const kstack = self.kernel_stack;
+        const ustack = self.user_stack;
+        self.kernel_stack = &[_]u8{};
+        self.user_stack = null;
+        self.lock.release();
 
-        // Free stacks
-        self.allocator.free(self.kernel_stack);
-        if (self.user_stack) |stack| {
-            self.allocator.free(stack);
+        allocator.free(kstack);
+        if (ustack) |stack| {
+            allocator.free(stack);
         }
-
-        // Free thread structure
-        self.allocator.destroy(self);
+        allocator.destroy(self);
     }
 
     /// Get thread name
@@ -356,12 +364,8 @@ pub const Thread = struct {
     /// Format for printing
     pub fn format(
         self: Thread,
-        comptime fmt: []const u8,
-        options: Basics.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+        writer: *@import("std").Io.Writer,
+    ) @import("std").Io.Writer.Error!void {
         try writer.print(
             "Thread[{d}] '{s}' state={s} prio={d} cpu={d}",
             .{
@@ -511,7 +515,7 @@ pub fn join(target: *Thread) i32 {
     // Block until target thread is dead
     while (target.isAlive()) {
         // Add current thread to join waiters and yield
-        target.join_waiters.add(getCurrentThread() orelse break);
+        target.join_waiters.wait(getCurrentThread() orelse break);
         sched.yield();
     }
 
@@ -526,7 +530,7 @@ pub fn join(target: *Thread) i32 {
 pub fn createKernelThread(
     allocator: Basics.Allocator,
     process: *Process,
-    entry: fn (arg: usize) void,
+    entry: *const fn (arg: usize) void,
     arg: usize,
     name: []const u8,
 ) !*Thread {

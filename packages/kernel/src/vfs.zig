@@ -275,7 +275,8 @@ pub const OpenFlags = packed struct(u32) {
     no_ctty: bool = false,
     nonblock: bool = false,
     sync: bool = false,
-    _padding: u21 = 0,
+    cloexec: bool = false,
+    _padding: u20 = 0,
 
     pub const O_RDONLY: OpenFlags = .{ .read = true };
     pub const O_WRONLY: OpenFlags = .{ .write = true };
@@ -408,6 +409,8 @@ pub const FileOperations = struct {
     fsync: ?*const fn (file: *File, datasync: bool) anyerror!void = null,
     /// Read directory entries
     readdir: ?*const fn (file: *File, callback: *const fn (name: []const u8, ino: u64, itype: InodeType) bool) anyerror!void = null,
+    /// Poll readiness mask
+    poll: ?*const fn (file: *File, events: u32) u32 = null,
     /// IO control
     ioctl: ?*const fn (file: *File, cmd: u32, arg: u64) anyerror!i64 = null,
     /// Poll for events
@@ -454,9 +457,10 @@ pub const Dentry = struct {
     ops: *const DentryOperations,
 
     pub fn init(sb: *Superblock, parent: ?*Dentry, name: []const u8, inode: *Inode) !*Dentry {
+        if (name.len > 255) return error.NameTooLong;
         const dentry = try sb.allocator.create(Dentry);
         dentry.* = .{
-            .name = undefined,
+            .name = @as([256]u8, @splat(0)),
             .name_len = @intCast(name.len),
             .parent = parent,
             .inode = inode,
@@ -730,8 +734,16 @@ pub const PathLookupFlags = packed struct(u16) {
     _padding: u12 = 0,
 };
 
+const MAX_SYMLINK_DEPTH: u32 = 40;
+
 /// Resolve a path to a dentry
 pub fn pathLookup(path: []const u8, flags: PathLookupFlags, root: *Dentry, cwd: *Dentry) !*Dentry {
+    return pathLookupDepth(path, flags, root, cwd, 0);
+}
+
+fn pathLookupDepth(path: []const u8, flags: PathLookupFlags, root: *Dentry, cwd: *Dentry, depth: u32) anyerror!*Dentry {
+    if (depth > MAX_SYMLINK_DEPTH) return error.TooManySymlinks;
+
     var current: *Dentry = undefined;
 
     // Determine starting point
@@ -740,6 +752,7 @@ pub fn pathLookup(path: []const u8, flags: PathLookupFlags, root: *Dentry, cwd: 
     } else {
         current = cwd.get();
     }
+    errdefer current.put(current.sb.allocator);
 
     // Parse path components
     var start: usize = 0;
@@ -760,31 +773,35 @@ pub fn pathLookup(path: []const u8, flags: PathLookupFlags, root: *Dentry, cwd: 
                 } else {
                     // Look up child
                     if (current.inode.inode_type != .Directory) {
-                        current.put(current.sb.allocator);
                         return error.NotADirectory;
                     }
 
                     const lookup_fn = current.inode.ops.lookup orelse {
-                        current.put(current.sb.allocator);
                         return error.NotSupported;
                     };
 
                     const child_dentry = try lookup_fn(current.inode, component) orelse {
-                        current.put(current.sb.allocator);
                         return error.FileNotFound;
                     };
 
-                    // Handle symlinks
-                    if (flags.follow and child_dentry.inode.inode_type == .Symlink) {
-                        // Follow symlink by reading target and recursively resolving
+                    // Handle symlinks (bounded depth, preserving any trailing suffix)
+                    if ((flags.follow or i < path.len) and child_dentry.inode.inode_type == .Symlink) {
                         if (child_dentry.inode.ops.readlink) |readlink_fn| {
                             var target_buf: [MAX_PATH_LEN]u8 = undefined;
                             const target_len = readlink_fn(child_dentry.inode, &target_buf) catch 0;
                             if (target_len > 0) {
-                                // Recursively resolve symlink target
-                                const target_path = target_buf[0..target_len];
                                 child_dentry.put(child_dentry.sb.allocator);
-                                return pathLookup(target_path, flags);
+                                const suffix = if (i < path.len) path[i..] else "";
+                                if (target_len + suffix.len > MAX_PATH_LEN) {
+                                    return error.PathTooLong;
+                                }
+                                var combined: [MAX_PATH_LEN]u8 = undefined;
+                                @memcpy(combined[0..target_len], target_buf[0..target_len]);
+                                @memcpy(combined[target_len .. target_len + suffix.len], suffix);
+                                const next_path = combined[0 .. target_len + suffix.len];
+                                const resolved = try pathLookupDepth(next_path, flags, root, current, depth + 1);
+                                current.put(current.sb.allocator);
+                                return resolved;
                             }
                         }
                     }
@@ -801,12 +818,10 @@ pub fn pathLookup(path: []const u8, flags: PathLookupFlags, root: *Dentry, cwd: 
 
     // Verify final result
     if (flags.directory and current.inode.inode_type != .Directory) {
-        current.put(current.sb.allocator);
         return error.NotADirectory;
     }
 
     if (flags.regular and current.inode.inode_type != .Regular) {
-        current.put(current.sb.allocator);
         return error.InvalidArgument;
     }
 
@@ -836,14 +851,17 @@ pub fn open(path: []const u8, flags: OpenFlags, mode: u16, proc: *process.Proces
     };
     errdefer dentry.put(dentry.sb.allocator);
 
-    // Check permissions
+    // Enforce POSIX O_CREAT | O_EXCL: fail if target already exists
+    if (flags.create and flags.exclusive) {
+        return error.AlreadyExists;
+    }
+
+    // Check permissions (errdefer above handles dentry.put on failure)
     if (flags.read and !dentry.inode.mode.canRead(proc.euid, proc.egid, dentry.inode.uid, dentry.inode.gid)) {
-        dentry.put(dentry.sb.allocator);
         return error.PermissionDenied;
     }
 
     if (flags.write and !dentry.inode.mode.canWrite(proc.euid, proc.egid, dentry.inode.uid, dentry.inode.gid)) {
-        dentry.put(dentry.sb.allocator);
         return error.PermissionDenied;
     }
 
@@ -864,18 +882,21 @@ pub fn open(path: []const u8, flags: OpenFlags, mode: u16, proc: *process.Proces
 
 /// Create a new file
 fn createFile(path: []const u8, flags: OpenFlags, mode: FileMode, proc: *process.Process) !*File {
-    _ = flags;
-
     const root = proc.fs_root orelse return error.NoRootFilesystem;
     const cwd = proc.fs_cwd orelse root;
 
     // Find parent directory
     const last_slash = Basics.mem.lastIndexOf(u8, path, "/");
-    const dir_path = if (last_slash) |idx| path[0..idx] else ".";
+    const dir_path = if (last_slash) |idx| (if (idx == 0) "/" else path[0..idx]) else ".";
     const file_name = if (last_slash) |idx| path[idx + 1 ..] else path;
 
     const parent = try pathLookup(dir_path, .{ .directory = true }, root, cwd);
     errdefer parent.put(parent.sb.allocator);
+
+    // Enforce parent directory write permission before creating a new entry
+    if (!parent.inode.mode.canWrite(proc.euid, proc.egid, parent.inode.uid, parent.inode.gid)) {
+        return error.PermissionDenied;
+    }
 
     // Create inode
     const create_fn = parent.inode.ops.create orelse return error.NotSupported;
@@ -883,11 +904,12 @@ fn createFile(path: []const u8, flags: OpenFlags, mode: FileMode, proc: *process
 
     // Create dentry
     const dentry = try Dentry.init(parent.sb, parent, file_name, new_inode);
+    errdefer dentry.put(parent.sb.allocator);
 
     // Create file object
     const file_ops = getFileOps(new_inode) orelse return error.NotSupported;
     const file = try parent.sb.allocator.create(File);
-    file.* = File.init(dentry, .{ .read = true, .write = true }, file_ops);
+    file.* = File.init(dentry, flags, file_ops);
 
     return file;
 }

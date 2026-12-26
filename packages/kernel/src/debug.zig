@@ -19,13 +19,8 @@ pub const StackFrame = struct {
 
     pub fn format(
         self: StackFrame,
-        comptime fmt: []const u8,
-        options: Basics.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-
+        writer: *@import("std").Io.Writer,
+    ) @import("std").Io.Writer.Error!void {
         try writer.print("0x{x:0>16} in ", .{self.rip});
 
         if (self.function_name) |name| {

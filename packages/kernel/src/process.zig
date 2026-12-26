@@ -32,7 +32,7 @@ var next_pid = atomic.AtomicU32.init(2); // Start after init
 
 /// Allocate a new PID
 pub fn allocatePid() Pid {
-    return next_pid.fetchAdd(1, .Monotonic);
+    return next_pid.fetchAdd(1, .Relaxed);
 }
 
 // ============================================================================
@@ -226,8 +226,11 @@ pub const AddressSpace = struct {
 
         // Update page table entries to reflect new permissions
         var addr = vma.start;
-        while (addr < vma.end) : (addr += paging.PAGE_SIZE) {
-            paging.updatePagePermissions(self.page_table, addr, new_flags) catch {};
+        while (addr < vma.end) : (addr += memory.PAGE_SIZE) {
+            if (self.page_mapper.getEntryMut(addr)) |pte| {
+                pte.writable = new_flags.write;
+                pte.no_execute = !new_flags.execute;
+            } else |_| {}
         }
         // Flush TLB for the modified range
         paging.tlbShootdownRange(vma.start, vma.end - vma.start);
@@ -253,7 +256,7 @@ pub const AddressSpace = struct {
 
     /// Increment reference count
     pub fn acquire(self: *AddressSpace) void {
-        _ = self.refcount.fetchAdd(1, .Monotonic);
+        _ = self.refcount.fetchAdd(1, .Relaxed);
     }
 
     /// Decrement reference count and free if zero
@@ -365,9 +368,12 @@ pub const Process = struct {
         const addr_space = try AddressSpace.init(allocator);
         errdefer addr_space.deinit(allocator);
 
-        var proc_name: [256]u8 = undefined;
+        var proc_name: [256]u8 = @splat(0);
         const name_len = Basics.math.min(name.len, 255);
         @memcpy(proc_name[0..name_len], name[0..name_len]);
+
+        var init_cwd: [4096]u8 = @splat(0);
+        init_cwd[0] = '/';
 
         process.* = .{
             .pid = allocatePid(),
@@ -384,7 +390,7 @@ pub const Process = struct {
             .children_lock = sync.Spinlock.init(),
             .fd_table = @as([256]?FileDescriptor, @splat(null)),
             .fd_lock = sync.Spinlock.init(),
-            .cwd = undefined,
+            .cwd = init_cwd,
             .cwd_len = 1,
             // Initialize credentials (kernel processes start as root)
             .uid = 0,
@@ -670,14 +676,13 @@ pub const Process = struct {
         // Wake up parent if waiting
         if (findProcess(self.ppid)) |parent| {
             if (parent.state == .Sleeping) {
-                // Check if parent is waiting for this child
-                if (parent.wait_pid == 0 or parent.wait_pid == self.pid) {
-                    parent.state = .Ready;
-                    // Re-add to scheduler
-                    const sched = @import("sched.zig");
-                    if (parent.main_thread) |main_thr| {
-                        sched.addThread(main_thr);
-                    }
+                parent.state = .Running;
+                const sched = @import("sched.zig");
+                parent.thread_lock.acquire();
+                const first_thr: ?*Thread = if (parent.threads.items.len > 0) parent.threads.items[0] else null;
+                parent.thread_lock.release();
+                if (first_thr) |main_thr| {
+                    sched.addThread(main_thr);
                 }
             }
         }
@@ -689,44 +694,32 @@ pub const Process = struct {
         self.fd_lock.acquire();
         for (&self.fd_table, 0..) |*fd_opt, i| {
             if (fd_opt.*) |_| {
-                // Close FD (will be handled by VFS layer)
                 self.fd_table[i] = null;
             }
         }
         self.fd_lock.release();
 
-        // 2. Clean up memory mappings (VMAs)
-        // User-space page tables are freed when the address space is destroyed
-        // on process reaping. For now, mark VMAs as unmapped.
-        self.vma_lock.acquire();
-        self.vma_list.clearRetainingCapacity();
-        self.vma_lock.release();
+        // 2. Clean up memory mappings (VMAs) under address_space.lock
+        self.address_space.lock.acquire();
+        var vma = self.address_space.vma_list;
+        while (vma) |v| {
+            const next = v.next;
+            self.allocator.destroy(v);
+            vma = next;
+        }
+        self.address_space.vma_list = null;
+        self.address_space.lock.release();
 
-        // 3. Clean up IPC resources
-        // Pipes - close any pipe FDs (handled above in FD cleanup)
-
-        // Shared memory - detach all segments
+        // 3. Shared memory - detach all segments
         const shm = @import("shm.zig");
         shm.detachAllSegments(self);
 
-        // Message queues - close all queues (refs decremented in FD cleanup above)
-
-        // 4. Clean up signal handlers
-        // Reset to default handlers
-        if (self.signals) |*sig| {
-            sig.resetHandlersToDefault();
-        }
-
-        // 5. Terminate all threads
+        // 4. Terminate all threads
         self.thread_lock.acquire();
         for (self.threads.items) |thread_ptr| {
-            // Mark thread as terminated
             thread_ptr.markDead(self.exit_code);
         }
         self.thread_lock.release();
-
-        // Note: Actual memory deallocation happens when parent reaps us
-        // or when we transition from Zombie to Dead state
     }
 
     /// Fully destroy process and free all memory (called after reaping)
@@ -736,11 +729,10 @@ pub const Process = struct {
             self.terminate(0);
         }
 
-        // Free all dynamically allocated memory
+        // Free all threads including their kernel/user stacks via Thread.destroy()
         self.thread_lock.acquire();
         for (self.threads.items) |thread_ptr| {
-            // Free thread resources
-            allocator.destroy(thread_ptr);
+            thread_ptr.destroy();
         }
         self.threads.deinit();
         self.thread_lock.release();
@@ -788,21 +780,15 @@ pub const Process = struct {
     pub fn fork(self: *Process) !u64 {
         // Use the fork module for full fork implementation
         const fork_mod = @import("fork.zig");
-        const allocator = self.allocator orelse return error.NoAllocator;
-
-        const child = try fork_mod.fork(self, allocator);
+        const child = try fork_mod.fork(self, self.allocator);
         return child.pid;
     }
 
     /// Format for printing
     pub fn format(
         self: Process,
-        comptime fmt: []const u8,
-        options: Basics.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+        writer: *@import("std").Io.Writer,
+    ) @import("std").Io.Writer.Error!void {
         try writer.print(
             "Process[{d}] '{s}' state={s} threads={d}",
             .{
@@ -916,7 +902,7 @@ pub fn getAllProcesses(allocator: Basics.Allocator) ![]const *Process {
 /// Fork current process (create a copy)
 pub fn fork(parent: *Process, allocator: Basics.Allocator) !*Process {
     const child = try Process.create(allocator, parent.getName());
-    errdefer child.destroy();
+    errdefer child.destroy(allocator);
 
     // Copy process state
     child.ppid = parent.pid;
@@ -985,7 +971,7 @@ pub fn forkWithFlags(parent: *Process, allocator: Basics.Allocator, flags: u32) 
     }
 
     const child = try Process.create(allocator, parent.getName());
-    errdefer child.destroy();
+    errdefer child.destroy(allocator);
 
     // Copy process state (same as fork)
     child.ppid = parent.pid;

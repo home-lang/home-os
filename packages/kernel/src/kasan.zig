@@ -132,29 +132,48 @@ pub const ShadowMemory = struct {
         }
     }
 
-    /// Poison memory region (mark as inaccessible)
+    /// Poison memory region (mark as inaccessible, covering full [first_granule..=last_granule])
     pub fn poison(self: *ShadowMemory, addr: usize, size: usize, poison_value: ShadowValue) void {
+        if (size == 0) return;
+        const end_addr = Basics.math.add(usize, addr, size) catch return;
+
         self.lock.acquire();
         defer self.lock.release();
 
-        var offset: usize = 0;
-        while (offset < size) : (offset += SHADOW_GRANULARITY) {
-            if (self.getShadowAddr(addr + offset)) |shadow_ptr| {
+        const first_granule = addr >> SHADOW_SCALE;
+        const last_granule = (end_addr - 1) >> SHADOW_SCALE;
+        var g = first_granule;
+        while (g <= last_granule) : (g += 1) {
+            if (self.getShadowAddr(g << SHADOW_SCALE)) |shadow_ptr| {
                 shadow_ptr.* = @intFromEnum(poison_value);
             }
+            if (g == last_granule) break;
         }
     }
 
-    /// Unpoison memory region (mark as accessible)
+    /// Unpoison memory region (encodes partial tail granule bytes 1..7 precisely)
     pub fn unpoison(self: *ShadowMemory, addr: usize, size: usize) void {
+        if (size == 0) return;
+        const end_addr = Basics.math.add(usize, addr, size) catch return;
+
         self.lock.acquire();
         defer self.lock.release();
 
-        var offset: usize = 0;
-        while (offset < size) : (offset += SHADOW_GRANULARITY) {
-            if (self.getShadowAddr(addr + offset)) |shadow_ptr| {
-                shadow_ptr.* = @intFromEnum(ShadowValue.ACCESSIBLE);
+        const first_granule = addr >> SHADOW_SCALE;
+        const last_granule = (end_addr - 1) >> SHADOW_SCALE;
+        const tail_bytes = end_addr & (SHADOW_GRANULARITY - 1);
+
+        var g = first_granule;
+        while (g <= last_granule) : (g += 1) {
+            if (self.getShadowAddr(g << SHADOW_SCALE)) |shadow_ptr| {
+                if (g == last_granule and tail_bytes != 0) {
+                    // Partial final granule: only [0..tail_bytes) are accessible (1..7)
+                    shadow_ptr.* = @intCast(tail_bytes);
+                } else {
+                    shadow_ptr.* = @intFromEnum(ShadowValue.ACCESSIBLE);
+                }
             }
+            if (g == last_granule) break;
         }
     }
 
@@ -212,7 +231,7 @@ pub const AllocationInfo = struct {
         return .{
             .addr = addr,
             .size = size,
-            .timestamp = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
+            .timestamp = @import("timer.zig").getNanoseconds(),
             .stack = @as([4]usize, @splat(0)),
             .freed = false,
         };
@@ -418,26 +437,25 @@ pub const StackProtector = struct {
 
 var global_shadow: ShadowMemory = undefined;
 var global_tracker: AllocationTracker = undefined;
-var kasan_initialized = false;
+var kasan_once = sync.Once.init();
 
-pub fn init() void {
-    if (kasan_initialized) return;
-
+fn initKasanOnce() void {
     global_shadow = ShadowMemory.init();
     global_tracker = AllocationTracker.init();
-
-    kasan_initialized = true;
-
     audit.logSecurityViolation("KASAN initialized");
 }
 
+pub fn init() void {
+    kasan_once.callOnce(initKasanOnce);
+}
+
 pub fn getShadow() *ShadowMemory {
-    if (!kasan_initialized) init();
+    init();
     return &global_shadow;
 }
 
 pub fn getTracker() *AllocationTracker {
-    if (!kasan_initialized) init();
+    init();
     return &global_tracker;
 }
 

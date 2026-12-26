@@ -410,12 +410,8 @@ pub const PciDevice = struct {
     /// Format device for printing
     pub fn format(
         self: PciDevice,
-        comptime fmt: []const u8,
-        options: Basics.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+        writer: *@import("std").Io.Writer,
+    ) @import("std").Io.Writer.Error!void {
         try writer.print(
             "PCI {x:0>2}:{x:0>2}.{x} [{x:0>4}:{x:0>4}] {s}: {s}",
             .{

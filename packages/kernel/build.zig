@@ -37,9 +37,10 @@ pub fn build(b: *std.Build) void {
     // Set code model for kernel
     kernel.root_module.code_model = .kernel;
 
-    // Add kernel dependencies
+    // Add kernel dependencies (allow overriding basics path via -Dbasics-path=...)
+    const basics_path = b.option([]const u8, "basics-path", "Path to basics.zig") orelse "../../lang/packages/basics/src/basics.zig";
     const basics_module = b.createModule(.{
-        .root_source_file = b.path("../basics/src/basics.zig"),
+        .root_source_file = b.path(basics_path),
         .target = kernel_target,
         .optimize = optimize,
     });
@@ -217,8 +218,9 @@ pub fn build(b: *std.Build) void {
     });
     memory_module.addImport("basics", basics_module);
 
-    // Memory tests
-    const memory_tests = b.addTest(.{
+    // Memory tests (executable harness via modern_test.zig pub fn main)
+    const memory_tests = b.addExecutable(.{
+        .name = "test_memory",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/test_memory.zig"),
             .target = target,
@@ -231,7 +233,8 @@ pub fn build(b: *std.Build) void {
     const run_memory_tests = b.addRunArtifact(memory_tests);
 
     // Paging tests
-    const paging_tests = b.addTest(.{
+    const paging_tests = b.addExecutable(.{
+        .name = "test_paging",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/test_paging.zig"),
             .target = target,
@@ -243,7 +246,8 @@ pub fn build(b: *std.Build) void {
     const run_paging_tests = b.addRunArtifact(paging_tests);
 
     // Scheduler tests
-    const scheduler_tests = b.addTest(.{
+    const scheduler_tests = b.addExecutable(.{
+        .name = "test_scheduler",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/test_scheduler.zig"),
             .target = target,
@@ -255,7 +259,8 @@ pub fn build(b: *std.Build) void {
     const run_scheduler_tests = b.addRunArtifact(scheduler_tests);
 
     // Integration tests
-    const integration_tests = b.addTest(.{
+    const integration_tests = b.addExecutable(.{
+        .name = "test_integration",
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/test_integration.zig"),
             .target = target,

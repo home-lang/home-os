@@ -303,3 +303,19 @@ pub fn getTicks() u64 {
     }
     return 0;
 }
+
+/// Monotonic kernel clock in nanoseconds (freestanding-safe, no OS libc required)
+var fallback_ns_counter = atomic.AtomicU64.init(0);
+
+pub fn getNanoseconds() u64 {
+    if (timer_manager) |*mgr| {
+        if (mgr.tsc.calibrated) {
+            return mgr.tsc.toNanoseconds(Tsc.read());
+        }
+        return mgr.getTicks() *| 1_000_000;
+    }
+    if (@import("builtin").cpu.arch == .x86_64) {
+        return Tsc.read();
+    }
+    return fallback_ns_counter.fetchAdd(1000, .Relaxed);
+}

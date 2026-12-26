@@ -140,14 +140,26 @@ pub const PipeBuffer = struct {
         return bytes_written;
     }
 
-    /// Wait for data to be available
+    /// Wait for data to be available (enqueue current thread on wait queue before yielding)
     pub fn waitForData(self: *PipeBuffer) void {
-        self.read_wait.wait();
+        const thread_mod = @import("thread.zig");
+        if (thread_mod.getCurrentThread()) |cur| {
+            self.read_wait.wait(cur);
+            @import("sched.zig").yield();
+        } else {
+            @import("asm.zig").pause();
+        }
     }
 
-    /// Wait for space to be available
+    /// Wait for space to be available (enqueue current thread on wait queue before yielding)
     pub fn waitForSpace(self: *PipeBuffer) void {
-        self.write_wait.wait();
+        const thread_mod = @import("thread.zig");
+        if (thread_mod.getCurrentThread()) |cur| {
+            self.write_wait.wait(cur);
+            @import("sched.zig").yield();
+        } else {
+            @import("asm.zig").pause();
+        }
     }
 };
 
@@ -211,19 +223,26 @@ const PipeOps = struct {
         if (!pipe.is_read_end) return error.InvalidOperation;
         if (!pipe.is_open.load(.Acquire)) return error.BrokenPipe;
 
+        const thread_mod = @import("thread.zig");
         while (true) {
-            pipe.buffer.lock.acquireRead();
-            const empty = pipe.buffer.isEmpty();
-            const writers_alive = pipe.buffer.hasWriters();
-            pipe.buffer.lock.releaseRead();
-
-            if (!empty) {
+            pipe.buffer.lock.acquireWrite();
+            if (!pipe.buffer.isEmpty()) {
+                pipe.buffer.lock.releaseWrite();
                 return pipe.buffer.read(buffer);
             }
-            if (!writers_alive) {
+            if (!pipe.buffer.hasWriters()) {
+                pipe.buffer.lock.releaseWrite();
                 return 0; // EOF: all write ends closed
             }
-            pipe.buffer.waitForData();
+            // Enqueue waiter BEFORE releasing buffer lock to eliminate lost wakeups
+            if (thread_mod.getCurrentThread()) |cur| {
+                pipe.buffer.read_wait.wait(cur);
+                pipe.buffer.lock.releaseWrite();
+                @import("sched.zig").yield();
+            } else {
+                pipe.buffer.lock.releaseWrite();
+                @import("asm.zig").pause();
+            }
         }
     }
 
@@ -234,17 +253,27 @@ const PipeOps = struct {
         if (pipe.is_read_end) return error.InvalidOperation;
         if (!pipe.is_open.load(.Acquire)) return error.BrokenPipe;
 
+        const thread_mod = @import("thread.zig");
         var written: usize = 0;
         while (written < buffer.len) {
+            pipe.buffer.lock.acquireWrite();
             if (!pipe.buffer.hasReaders()) {
+                pipe.buffer.lock.releaseWrite();
                 return if (written > 0) written else error.BrokenPipe;
             }
-            while (pipe.buffer.isFull()) {
-                if (!pipe.buffer.hasReaders()) {
-                    return if (written > 0) written else error.BrokenPipe;
+            if (pipe.buffer.isFull()) {
+                // Enqueue waiter BEFORE releasing buffer lock to eliminate lost wakeups
+                if (thread_mod.getCurrentThread()) |cur| {
+                    pipe.buffer.write_wait.wait(cur);
+                    pipe.buffer.lock.releaseWrite();
+                    @import("sched.zig").yield();
+                } else {
+                    pipe.buffer.lock.releaseWrite();
+                    @import("asm.zig").pause();
                 }
-                pipe.buffer.waitForSpace();
+                continue;
             }
+            pipe.buffer.lock.releaseWrite();
 
             const chunk = pipe.buffer.write(buffer[written..]);
             if (chunk == 0) {
@@ -296,6 +325,20 @@ const PipeOps = struct {
 // Pipe Creation
 // ============================================================================
 
+const pipe_read_ops = vfs.FileOperations{
+    .read = PipeOps.read,
+    .write = null,
+    .release = PipeOps.close,
+    .poll = PipeOps.poll,
+};
+
+const pipe_write_ops = vfs.FileOperations{
+    .read = null,
+    .write = PipeOps.write,
+    .release = PipeOps.close,
+    .poll = PipeOps.poll,
+};
+
 /// Create a pipe pair
 pub fn createPipe(allocator: Basics.Allocator) ![2]*vfs.File {
     // Create shared buffer (initial refcount = 1; released after endpoints take refs)
@@ -312,28 +355,30 @@ pub fn createPipe(allocator: Basics.Allocator) ![2]*vfs.File {
     write_endpoint.* = PipeEndpoint.init(buffer, false, allocator);
     errdefer write_endpoint.close();
 
-    // Create VFS file objects
-    const read_file = try vfs.File.create(allocator);
-    errdefer read_file.destroy();
-    read_file.ops = .{
-        .read = PipeOps.read,
-        .write = null,
-        .close = PipeOps.close,
-        .poll = PipeOps.poll,
+    // Create VFS file objects aligned with vfs.File layout
+    const read_file = try allocator.create(vfs.File);
+    errdefer allocator.destroy(read_file);
+    read_file.* = .{
+        .refcount = @import("vfs_sync.zig").RefCount.init(1),
+        .flags = vfs.OpenFlags.O_RDONLY,
+        .pos = atomic.AtomicU64.init(0),
+        .dentry = undefined,
+        .ops = &pipe_read_ops,
+        .private_data = read_endpoint,
+        .lock = sync.Mutex.init(),
     };
-    read_file.private_data = read_endpoint;
-    read_file.flags = vfs.O_RDONLY;
 
-    const write_file = try vfs.File.create(allocator);
-    errdefer write_file.destroy();
-    write_file.ops = .{
-        .read = null,
-        .write = PipeOps.write,
-        .close = PipeOps.close,
-        .poll = PipeOps.poll,
+    const write_file = try allocator.create(vfs.File);
+    errdefer allocator.destroy(write_file);
+    write_file.* = .{
+        .refcount = @import("vfs_sync.zig").RefCount.init(1),
+        .flags = vfs.OpenFlags.O_WRONLY,
+        .pos = atomic.AtomicU64.init(0),
+        .dentry = undefined,
+        .ops = &pipe_write_ops,
+        .private_data = write_endpoint,
+        .lock = sync.Mutex.init(),
     };
-    write_file.private_data = write_endpoint;
-    write_file.flags = vfs.O_WRONLY;
 
     return [2]*vfs.File{ read_file, write_file };
 }
@@ -349,8 +394,10 @@ pub fn sysPipe(pipefd: *[2]i32) !void {
 
     const files = try createPipe(allocator);
     errdefer {
-        files[0].destroy();
-        files[1].destroy();
+        PipeOps.close(files[0]);
+        PipeOps.close(files[1]);
+        allocator.destroy(files[0]);
+        allocator.destroy(files[1]);
     }
 
     // Find two free file descriptors
@@ -375,22 +422,20 @@ pub fn sysPipe2(pipefd: *[2]i32, flags: u32) !void {
     const current = process.current() orelse return error.NoProcess;
 
     if (flags & O_CLOEXEC != 0) {
-        // Set close-on-exec flag for both file descriptors
         if (current.getFile(@intCast(pipefd[0]))) |fd| {
-            fd.flags |= vfs.O_CLOEXEC;
+            fd.flags.cloexec = true;
         }
         if (current.getFile(@intCast(pipefd[1]))) |fd| {
-            fd.flags |= vfs.O_CLOEXEC;
+            fd.flags.cloexec = true;
         }
     }
 
     if (flags & O_NONBLOCK != 0) {
-        // Set non-blocking flag for both file descriptors
         if (current.getFile(@intCast(pipefd[0]))) |fd| {
-            fd.flags |= vfs.O_NONBLOCK;
+            fd.flags.nonblock = true;
         }
         if (current.getFile(@intCast(pipefd[1]))) |fd| {
-            fd.flags |= vfs.O_NONBLOCK;
+            fd.flags.nonblock = true;
         }
     }
 }
@@ -443,7 +488,8 @@ pub const Fifo = struct {
             self.readers -= 1;
         }
         if (self.readers == 0) {
-            self.buffer.read_wait.wakeAll();
+            // Wake waiting writers so they observe broken pipe instead of hanging forever
+            self.buffer.write_wait.wakeAll();
         }
     }
 
@@ -454,7 +500,8 @@ pub const Fifo = struct {
             self.writers -= 1;
         }
         if (self.writers == 0) {
-            self.buffer.write_wait.wakeAll();
+            // Wake waiting readers so they observe EOF instead of hanging forever
+            self.buffer.read_wait.wakeAll();
         }
     }
 };

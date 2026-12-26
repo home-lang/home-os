@@ -45,12 +45,8 @@ pub const CpuContext = extern struct {
 
     pub fn format(
         self: CpuContext,
-        comptime fmt: []const u8,
-        options: Basics.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
+        writer: *@import("std").Io.Writer,
+    ) @import("std").Io.Writer.Error!void {
         try writer.print(
             \\CPU Context [Vector: {}]:
             \\  RAX: 0x{x:0>16}  RBX: 0x{x:0>16}  RCX: 0x{x:0>16}

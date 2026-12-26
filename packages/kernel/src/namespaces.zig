@@ -55,22 +55,22 @@ pub const PidNamespace = struct {
 
     /// Allocate a PID within this namespace
     pub fn allocatePid(self: *PidNamespace) u32 {
-        return self.next_pid.fetchAdd(1, .Monotonic);
+        return self.next_pid.fetchAdd(1, .Relaxed);
     }
 
     /// Acquire reference
     pub fn acquire(self: *PidNamespace) void {
-        _ = self.refcount.fetchAdd(1, .Monotonic);
+        _ = self.refcount.fetchAdd(1, .Relaxed);
     }
 
     /// Release reference
     pub fn release(self: *PidNamespace) void {
-        const old_count = self.refcount.fetchSub(1, .Monotonic);
+        const old_count = self.refcount.fetchSub(1, .Relaxed);
         if (old_count == 1) {
             // Last reference, cleanup resources
             self.lock.acquire();
             // No dynamic allocations in PidNamespace itself, just reset state
-            self.next_pid.store(0, .Monotonic);
+            self.next_pid.store(0, .Relaxed);
             self.lock.release();
             // Note: Actual deallocation handled by whoever allocated this
         }
@@ -120,11 +120,11 @@ pub const MountNamespace = struct {
     }
 
     pub fn acquire(self: *MountNamespace) void {
-        _ = self.refcount.fetchAdd(1, .Monotonic);
+        _ = self.refcount.fetchAdd(1, .Relaxed);
     }
 
     pub fn release(self: *MountNamespace) void {
-        const old_count = self.refcount.fetchSub(1, .Monotonic);
+        const old_count = self.refcount.fetchSub(1, .Relaxed);
         if (old_count == 1) {
             // Last reference, cleanup
         }
@@ -158,11 +158,11 @@ pub const NetworkNamespace = struct {
     }
 
     pub fn acquire(self: *NetworkNamespace) void {
-        _ = self.refcount.fetchAdd(1, .Monotonic);
+        _ = self.refcount.fetchAdd(1, .Relaxed);
     }
 
     pub fn release(self: *NetworkNamespace) void {
-        const old_count = self.refcount.fetchSub(1, .Monotonic);
+        const old_count = self.refcount.fetchSub(1, .Relaxed);
         if (old_count == 1) {
             // Last reference, cleanup
         }
@@ -199,11 +199,11 @@ pub const IpcNamespace = struct {
     }
 
     pub fn acquire(self: *IpcNamespace) void {
-        _ = self.refcount.fetchAdd(1, .Monotonic);
+        _ = self.refcount.fetchAdd(1, .Relaxed);
     }
 
     pub fn release(self: *IpcNamespace) void {
-        const old_count = self.refcount.fetchSub(1, .Monotonic);
+        const old_count = self.refcount.fetchSub(1, .Relaxed);
         if (old_count == 1) {
             // Last reference, cleanup
         }
@@ -249,11 +249,11 @@ pub const UtsNamespace = struct {
     }
 
     pub fn acquire(self: *UtsNamespace) void {
-        _ = self.refcount.fetchAdd(1, .Monotonic);
+        _ = self.refcount.fetchAdd(1, .Relaxed);
     }
 
     pub fn release(self: *UtsNamespace) void {
-        const old_count = self.refcount.fetchSub(1, .Monotonic);
+        const old_count = self.refcount.fetchSub(1, .Relaxed);
         if (old_count == 1) {
             // Last reference, cleanup
         }
@@ -290,21 +290,27 @@ pub const NamespaceSet = struct {
 
     pub fn initDefault(allocator: Basics.Allocator) !*NamespaceSet {
         const ns_set = try allocator.create(NamespaceSet);
+        errdefer allocator.destroy(ns_set);
 
-        // Allocate default namespaces
+        // Allocate default namespaces with complete errdefer rollback on OOM
         const pid_ns = try allocator.create(PidNamespace);
+        errdefer allocator.destroy(pid_ns);
         pid_ns.* = PidNamespace.init(null);
 
         const mnt_ns = try allocator.create(MountNamespace);
+        errdefer allocator.destroy(mnt_ns);
         mnt_ns.* = MountNamespace.init();
 
         const net_ns = try allocator.create(NetworkNamespace);
+        errdefer allocator.destroy(net_ns);
         net_ns.* = NetworkNamespace.init();
 
         const ipc_ns = try allocator.create(IpcNamespace);
+        errdefer allocator.destroy(ipc_ns);
         ipc_ns.* = IpcNamespace.init();
 
         const uts_ns = try allocator.create(UtsNamespace);
+        errdefer allocator.destroy(uts_ns);
         uts_ns.* = UtsNamespace.init();
 
         ns_set.* = .{
@@ -318,38 +324,40 @@ pub const NamespaceSet = struct {
         return ns_set;
     }
 
-    /// Clone namespace set, creating new namespaces based on flags
+    /// Clone namespace set, creating new namespaces based on flags (with full errdefer cleanup)
     pub fn clone(self: *NamespaceSet, allocator: Basics.Allocator, flags: u32) !*NamespaceSet {
         const new_set = try allocator.create(NamespaceSet);
+        errdefer allocator.destroy(new_set);
 
         // Clone PID namespace if requested
-        const new_pid_ns = if (flags & @intFromEnum(NamespaceType.CLONE_NEWPID) != 0) blk: {
+        const cloned_pid = (flags & @intFromEnum(NamespaceType.CLONE_NEWPID)) != 0;
+        const new_pid_ns = if (cloned_pid) blk: {
             const ns = try allocator.create(PidNamespace);
-            ns.* = PidNamespace.init(self.pid_ns); // Set parent
+            ns.* = PidNamespace.init(self.pid_ns);
             break :blk ns;
         } else blk: {
             self.pid_ns.acquire();
             break :blk self.pid_ns;
         };
+        errdefer if (cloned_pid) allocator.destroy(new_pid_ns) else new_pid_ns.release();
 
         // Clone mount namespace if requested
-        const new_mnt_ns = if (flags & @intFromEnum(NamespaceType.CLONE_NEWNS) != 0) blk: {
+        const cloned_mnt = (flags & @intFromEnum(NamespaceType.CLONE_NEWNS)) != 0;
+        const new_mnt_ns = if (cloned_mnt) blk: {
             const ns = try allocator.create(MountNamespace);
             ns.* = MountNamespace.init();
-            // Copy mounts from parent namespace (copy-on-write semantics)
             ns.root = self.mnt_ns.root;
             ns.mounts = self.mnt_ns.mounts;
-            // Note: In a full implementation, we would create a deep copy of the
-            // mount tree with proper reference counting on each mount point.
-            // For now, we share the same mount list (which works for read-only ops).
             break :blk ns;
         } else blk: {
             self.mnt_ns.acquire();
             break :blk self.mnt_ns;
         };
+        errdefer if (cloned_mnt) allocator.destroy(new_mnt_ns) else new_mnt_ns.release();
 
         // Clone network namespace if requested
-        const new_net_ns = if (flags & @intFromEnum(NamespaceType.CLONE_NEWNET) != 0) blk: {
+        const cloned_net = (flags & @intFromEnum(NamespaceType.CLONE_NEWNET)) != 0;
+        const new_net_ns = if (cloned_net) blk: {
             const ns = try allocator.create(NetworkNamespace);
             ns.* = NetworkNamespace.init();
             break :blk ns;
@@ -357,9 +365,11 @@ pub const NamespaceSet = struct {
             self.net_ns.acquire();
             break :blk self.net_ns;
         };
+        errdefer if (cloned_net) allocator.destroy(new_net_ns) else new_net_ns.release();
 
         // Clone IPC namespace if requested
-        const new_ipc_ns = if (flags & @intFromEnum(NamespaceType.CLONE_NEWIPC) != 0) blk: {
+        const cloned_ipc = (flags & @intFromEnum(NamespaceType.CLONE_NEWIPC)) != 0;
+        const new_ipc_ns = if (cloned_ipc) blk: {
             const ns = try allocator.create(IpcNamespace);
             ns.* = IpcNamespace.init();
             break :blk ns;
@@ -367,12 +377,13 @@ pub const NamespaceSet = struct {
             self.ipc_ns.acquire();
             break :blk self.ipc_ns;
         };
+        errdefer if (cloned_ipc) allocator.destroy(new_ipc_ns) else new_ipc_ns.release();
 
         // Clone UTS namespace if requested
-        const new_uts_ns = if (flags & @intFromEnum(NamespaceType.CLONE_NEWUTS) != 0) blk: {
+        const cloned_uts = (flags & @intFromEnum(NamespaceType.CLONE_NEWUTS)) != 0;
+        const new_uts_ns = if (cloned_uts) blk: {
             const ns = try allocator.create(UtsNamespace);
             ns.* = UtsNamespace.init();
-            // Copy hostname from parent
             ns.hostname_len = self.uts_ns.hostname_len;
             @memcpy(ns.hostname[0..ns.hostname_len], self.uts_ns.hostname[0..self.uts_ns.hostname_len]);
             break :blk ns;
@@ -380,6 +391,7 @@ pub const NamespaceSet = struct {
             self.uts_ns.acquire();
             break :blk self.uts_ns;
         };
+        errdefer if (cloned_uts) allocator.destroy(new_uts_ns) else new_uts_ns.release();
 
         new_set.* = .{
             .pid_ns = new_pid_ns,
@@ -392,12 +404,24 @@ pub const NamespaceSet = struct {
         return new_set;
     }
 
-    pub fn release(self: *NamespaceSet) void {
-        self.pid_ns.release();
-        self.mnt_ns.release();
-        self.net_ns.release();
-        self.ipc_ns.release();
-        self.uts_ns.release();
+    /// Release all 5 namespace references, freeing any whose refcount reaches 0, and free self
+    pub fn release(self: *NamespaceSet, allocator: Basics.Allocator) void {
+        if (self.pid_ns.refcount.fetchSub(1, .AcqRel) == 1) {
+            allocator.destroy(self.pid_ns);
+        }
+        if (self.mnt_ns.refcount.fetchSub(1, .AcqRel) == 1) {
+            allocator.destroy(self.mnt_ns);
+        }
+        if (self.net_ns.refcount.fetchSub(1, .AcqRel) == 1) {
+            allocator.destroy(self.net_ns);
+        }
+        if (self.ipc_ns.refcount.fetchSub(1, .AcqRel) == 1) {
+            allocator.destroy(self.ipc_ns);
+        }
+        if (self.uts_ns.refcount.fetchSub(1, .AcqRel) == 1) {
+            allocator.destroy(self.uts_ns);
+        }
+        allocator.destroy(self);
     }
 };
 
@@ -408,7 +432,7 @@ pub const NamespaceSet = struct {
 var next_namespace_id = atomic.AtomicU32.init(1);
 
 fn allocateNamespaceId() u32 {
-    return next_namespace_id.fetchAdd(1, .Monotonic);
+    return next_namespace_id.fetchAdd(1, .Relaxed);
 }
 
 // ============================================================================
@@ -476,7 +500,7 @@ test "namespace ID allocation" {
 test "PID namespace creation" {
     var ns = PidNamespace.init(null);
 
-    try Basics.testing.expect(ns.refcount.load(.Monotonic) == 1);
+    try Basics.testing.expect(ns.refcount.load(.Relaxed) == 1);
     try Basics.testing.expect(ns.parent == null);
 
     const pid1 = ns.allocatePid();
@@ -489,13 +513,13 @@ test "PID namespace creation" {
 test "mount namespace creation" {
     var ns = MountNamespace.init();
 
-    try Basics.testing.expect(ns.refcount.load(.Monotonic) == 1);
+    try Basics.testing.expect(ns.refcount.load(.Relaxed) == 1);
 
     ns.acquire();
-    try Basics.testing.expect(ns.refcount.load(.Monotonic) == 2);
+    try Basics.testing.expect(ns.refcount.load(.Relaxed) == 2);
 
     ns.release();
-    try Basics.testing.expect(ns.refcount.load(.Monotonic) == 1);
+    try Basics.testing.expect(ns.refcount.load(.Relaxed) == 1);
 }
 
 test "UTS namespace hostname" {
@@ -512,13 +536,13 @@ test "UTS namespace hostname" {
 test "namespace reference counting" {
     var ns = NetworkNamespace.init();
 
-    try Basics.testing.expect(ns.refcount.load(.Monotonic) == 1);
+    try Basics.testing.expect(ns.refcount.load(.Relaxed) == 1);
 
     ns.acquire();
     ns.acquire();
-    try Basics.testing.expect(ns.refcount.load(.Monotonic) == 3);
+    try Basics.testing.expect(ns.refcount.load(.Relaxed) == 3);
 
     ns.release();
     ns.release();
-    try Basics.testing.expect(ns.refcount.load(.Monotonic) == 1);
+    try Basics.testing.expect(ns.refcount.load(.Relaxed) == 1);
 }

@@ -418,6 +418,36 @@ pub const PageMapper = struct {
             try self.unmap(virt);
         }
     }
+
+    /// Get mutable leaf PTE (checking huge-page flags before dereferencing subtables)
+    pub fn getEntryMut(self: *PageMapper, virt: u64) !*PageFlags {
+        const vaddr = VirtualAddress.fromU64(virt);
+
+        const pml4e = self.pml4.getEntry(vaddr.pml4_index);
+        if (!pml4e.present) {
+            return error.PageNotMapped;
+        }
+
+        const pdpt: *PDPT = @ptrFromInt(@as(usize, @intCast(pml4e.getAddress())));
+        const pdpte = pdpt.getEntry(vaddr.pdpt_index);
+        if (!pdpte.present or pdpte.huge) {
+            return error.PageNotMapped;
+        }
+
+        const pd: *PD = @ptrFromInt(@as(usize, @intCast(pdpte.getAddress())));
+        const pde = pd.getEntry(vaddr.pd_index);
+        if (!pde.present or pde.huge) {
+            return error.PageNotMapped;
+        }
+
+        const pt: *PT = @ptrFromInt(@as(usize, @intCast(pde.getAddress())));
+        return pt.getEntry(vaddr.pt_index);
+    }
+
+    /// Get read-only leaf PTE for lookup
+    pub fn getEntry(self: *PageMapper, virt: u64) !*const PageFlags {
+        return try self.getEntryMut(virt);
+    }
 };
 
 // ============================================================================
@@ -476,43 +506,37 @@ pub const TlbShootdownRequest = struct {
     }
 };
 
-/// Global TLB shootdown request (used by IPI handler)
-pub var tlb_shootdown_request: ?*TlbShootdownRequest = null;
+/// Synchronized global TLB shootdown state (serialized across SMP callers)
+var tlb_shootdown_lock = sync.IrqSpinlock.init();
+var tlb_shootdown_ptr = atomic.AtomicU64.init(0);
 
 /// Perform TLB shootdown on all CPUs
 pub fn tlbShootdownAll(address: u64) void {
     // Invalidate on local CPU first
     assembly.invlpg(address);
 
-    // Send IPI to all other CPUs for TLB shootdown
     const smp = @import("smp.zig");
     const apic = @import("apic.zig");
 
     const online_cpus = smp.getOnlineCpuCount();
     if (online_cpus <= 1) {
-        // Single CPU system, local invalidation is sufficient
         return;
     }
 
-    // Create TLB shootdown request
-    var request = TlbShootdownRequest{
-        .address = address,
-        .size = memory.PAGE_SIZE,
-        .is_range = false,
-        .cpus_pending = @intCast(online_cpus - 1), // Exclude current CPU
-    };
-    tlb_shootdown_request = &request;
+    const expected_acks: usize = online_cpus - 1;
+    tlb_shootdown_lock.acquire();
+    defer tlb_shootdown_lock.release();
 
-    // Send TLB shootdown IPI to all other CPUs
-    // Vector 0xFE is conventionally used for TLB shootdown
+    var request = TlbShootdownRequest.init(address, false, memory.PAGE_SIZE, 0);
+    tlb_shootdown_ptr.store(@intFromPtr(&request), .Release);
+
+    // Send TLB shootdown IPI (vector 0xFE) to all other CPUs
     if (apic.getLocalApic()) |local_apic| {
         local_apic.sendIpiAllExcludingSelf(0xFE);
     }
 
-    // Wait for all CPUs to acknowledge
-    request.wait();
-
-    tlb_shootdown_request = null;
+    request.waitForAcknowledgments(expected_acks);
+    tlb_shootdown_ptr.store(0, .Release);
 }
 
 /// Perform TLB shootdown for a range on all CPUs
@@ -525,39 +549,34 @@ pub fn tlbShootdownRange(address: u64, size: u64) void {
         assembly.invlpg(virt);
     }
 
-    // Send IPI to all other CPUs for TLB shootdown
     const smp = @import("smp.zig");
     const apic = @import("apic.zig");
 
     const online_cpus = smp.getOnlineCpuCount();
     if (online_cpus <= 1) {
-        // Single CPU system, local invalidation is sufficient
         return;
     }
 
-    // Create TLB shootdown request for range
-    var request = TlbShootdownRequest{
-        .address = address,
-        .size = size,
-        .is_range = true,
-        .cpus_pending = @intCast(online_cpus - 1),
-    };
-    tlb_shootdown_request = &request;
+    const expected_acks: usize = online_cpus - 1;
+    tlb_shootdown_lock.acquire();
+    defer tlb_shootdown_lock.release();
 
-    // Send TLB shootdown IPI to all other CPUs
+    var request = TlbShootdownRequest.init(address, true, size, 0);
+    tlb_shootdown_ptr.store(@intFromPtr(&request), .Release);
+
     if (apic.getLocalApic()) |local_apic| {
         local_apic.sendIpiAllExcludingSelf(0xFE);
     }
 
-    // Wait for all CPUs to acknowledge
-    request.wait();
-
-    tlb_shootdown_request = null;
+    request.waitForAcknowledgments(expected_acks);
+    tlb_shootdown_ptr.store(0, .Release);
 }
 
 /// TLB shootdown IPI handler (called by interrupt handler)
 pub fn tlbShootdownIpiHandler() void {
-    if (tlb_shootdown_request) |req| {
+    const req_addr = tlb_shootdown_ptr.load(.Acquire);
+    if (req_addr != 0) {
+        const req: *TlbShootdownRequest = @ptrFromInt(@as(usize, @intCast(req_addr)));
         if (req.is_range) {
             const page_count = memory.pageCount(req.size);
             var i: usize = 0;
@@ -664,19 +683,20 @@ pub const PageRefCount = struct {
     /// Increment reference count
     pub fn inc(phys_addr: u64) void {
         const index = getIndex(phys_addr);
-        _ = ref_counts[index].fetchAdd(1, .Monotonic);
+        _ = ref_counts[index].fetchAdd(1, .Relaxed);
     }
 
     /// Decrement reference count, return new count
     pub fn dec(phys_addr: u64) u32 {
         const index = getIndex(phys_addr);
-        return ref_counts[index].fetchSub(1, .Monotonic) - 1;
+        const old = ref_counts[index].fetchSub(1, .AcqRel);
+        return if (old > 0) old - 1 else 0;
     }
 
     /// Get reference count
     pub fn get(phys_addr: u64) u32 {
         const index = getIndex(phys_addr);
-        return ref_counts[index].load(.Monotonic);
+        return ref_counts[index].load(.Relaxed);
     }
 
     /// Mark page entry as COW
@@ -715,8 +735,8 @@ pub const CowHandler = struct {
             return false; // Not a write fault, not COW
         }
 
-        // Look up the page table entry
-        const entry = try self.mapper.getEntry(faulting_addr);
+        // Look up the mutable page table entry
+        const entry = try self.mapper.getEntryMut(faulting_addr);
 
         // Check if this is a COW page
         if (!PageRefCount.isCow(entry.*)) {
@@ -737,9 +757,8 @@ pub const CowHandler = struct {
             return true; // Fault handled
         }
 
-        // Multiple references, need to copy
-        // Allocate new physical page
-        const new_page = try self.allocator.alloc(u8, memory.PAGE_SIZE);
+        // Multiple references, need to copy into a 4 KiB-aligned page frame
+        const new_page = try self.allocator.alignedAlloc(u8, .@"4096", memory.PAGE_SIZE);
         const new_phys = @intFromPtr(new_page.ptr);
 
         // Copy old page content
@@ -817,40 +836,6 @@ pub fn markCowForFork(parent_mapper: *PageMapper, child_mapper: *PageMapper) !vo
             }
         }
     }
-}
-
-/// Get mutable entry (for COW handler)
-fn getEntryMut(self: *PageMapper, virt: u64) !*PageFlags {
-    const vaddr = VirtualAddress.fromU64(virt);
-
-    // Get or create PML4 entry
-    var pml4e = self.pml4.getEntry(vaddr.pml4_index);
-    if (!pml4e.present) {
-        return error.PageNotMapped;
-    }
-
-    // Get PDPT
-    const pdpt: *PDPT = @ptrFromInt(@as(usize, @intCast(pml4e.getAddress())));
-    var pdpte = pdpt.getEntry(vaddr.pdpt_index);
-    if (!pdpte.present) {
-        return error.PageNotMapped;
-    }
-
-    // Get PD
-    const pd: *PD = @ptrFromInt(@as(usize, @intCast(pdpte.getAddress())));
-    var pde = pd.getEntry(vaddr.pd_index);
-    if (!pde.present) {
-        return error.PageNotMapped;
-    }
-
-    // Get PT
-    const pt: *PT = @ptrFromInt(@as(usize, @intCast(pde.getAddress())));
-    return pt.getEntry(vaddr.pt_index);
-}
-
-/// Get read-only entry for lookup
-fn getEntry(self: *PageMapper, virt: u64) !*const PageFlags {
-    return try self.getEntryMut(virt);
 }
 
 // ============================================================================

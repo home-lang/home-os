@@ -5,7 +5,8 @@ const Basics = @import("basics");
 const Kernel = @import("kernel");
 
 pub fn main() !void {
-    var gpa = Basics.heap.GeneralPurposeAllocator(.{}){};
+    var debug_allocator = Basics.heap.DebugAllocator(.{}).init;
+    defer _ = debug_allocator.deinit();
     const allocator = debug_allocator.allocator();
 
     Basics.println("=== Home Advanced Kernel Features ===", .{});
@@ -167,10 +168,10 @@ pub fn main() !void {
     Basics.println("  - Walking stack frames:", .{});
 
     var depth: usize = 0;
-    Kernel.cpu_context.walkStack({}, struct {
-        fn print(_: void, f: Kernel.StackFrame) void {
-            Basics.println("    #{} RBP: 0x{x:0>16}  RIP: 0x{x:0>16}", .{ depth, f.rbp, f.rip });
-            depth += 1;
+    Kernel.cpu_context.walkStack(&depth, struct {
+        fn print(d: *usize, f: Kernel.StackFrame) void {
+            Basics.println("    #{} RBP: 0x{x:0>16}  RIP: 0x{x:0>16}", .{ d.*, f.rbp, f.rip });
+            d.* += 1;
         }
     }.print);
     Basics.println("", .{});
@@ -188,7 +189,7 @@ pub fn main() !void {
     cpu_ctx.vector = 14; // Page fault
 
     Basics.println("  - Simulated exception context:", .{});
-    Basics.println("{}", .{cpu_ctx});
+    Basics.println("{f}", .{cpu_ctx});
     Basics.println("", .{});
 
     // ========================================================================
@@ -227,17 +228,17 @@ pub fn main() !void {
 }
 
 // System call handlers
-fn sysExitHandler(args: Kernel.syscall.SyscallArgs) callconv(.C) u64 {
+fn sysExitHandler(args: Kernel.syscall.SyscallArgs) callconv(.c) u64 {
     Basics.println("  [SYSCALL] Exit with code: {}", .{args.arg1});
     return 0;
 }
 
-fn sysWriteHandler(args: Kernel.syscall.SyscallArgs) callconv(.C) u64 {
+fn sysWriteHandler(args: Kernel.syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     return 0;
 }
 
-fn sysGetpidHandler(args: Kernel.syscall.SyscallArgs) callconv(.C) u64 {
+fn sysGetpidHandler(args: Kernel.syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     return 1234; // Mock PID
 }

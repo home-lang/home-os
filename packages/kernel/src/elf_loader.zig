@@ -149,12 +149,25 @@ pub const SegmentLoader = struct {
         }
         const num_pages = (end_page - start_page) / page_size;
 
-        // Allocate and map pages
+        // Allocate and map pages (rollback already-mapped pages if any page fails mid-segment)
         var page_addr = start_page;
         var file_offset = offset;
         var bytes_remaining = filesz;
         var mem_remaining = memsz;
         var page_idx: usize = 0;
+
+        errdefer {
+            var rb_idx: usize = 0;
+            while (rb_idx < page_idx) : (rb_idx += 1) {
+                const rb_addr = start_page + (rb_idx * page_size);
+                if (page_mapper.translate(rb_addr)) |rb_phys| {
+                    page_mapper.unmap(rb_addr) catch {};
+                    freePhysicalPage(rb_phys & ~(page_size - 1));
+                } else |_| {
+                    page_mapper.unmap(rb_addr) catch {};
+                }
+            }
+        }
 
         while (page_idx < num_pages) : (page_idx += 1) {
             // Allocate physical page
@@ -283,16 +296,26 @@ pub const StackSetup = struct {
         if (stack_base < stack_size or stack_base > USER_SPACE_END + 1) {
             return error.InvalidStackAddress;
         }
-        const required_size = calculateArgSize(args, envp) + @sizeOf(u64) + 32;
+        const required_size = (try calculateArgSize(args, envp)) + @sizeOf(u64) + 32;
         if (required_size > stack_size - memory.PAGE_SIZE) {
             return error.ArgumentsTooLarge;
         }
 
         const total_pages = (stack_size + memory.PAGE_SIZE - 1) / memory.PAGE_SIZE;
 
-        // Allocate stack pages (from high to low address)
+        // Allocate stack pages (from high to low address), rolling back on partial OOM
         var page_addr = stack_base - memory.PAGE_SIZE;
         var i: usize = 0;
+        errdefer {
+            var rb: usize = 0;
+            while (rb < i) : (rb += 1) {
+                const rb_virt = stack_base - ((rb + 1) * memory.PAGE_SIZE);
+                if (page_mapper.translate(rb_virt)) |rb_phys| {
+                    page_mapper.unmap(rb_virt) catch {};
+                    freePhysicalPage(rb_phys & ~@as(u64, memory.PAGE_SIZE - 1));
+                } else |_| {}
+            }
+        }
         while (i < total_pages) : (i += 1) {
             const phys_page = try allocPhysicalPage();
             errdefer freePhysicalPage(phys_page);
@@ -309,108 +332,103 @@ pub const StackSetup = struct {
             page_addr -= memory.PAGE_SIZE;
         }
 
-        // Setup argv/envp on stack following System V AMD64 ABI layout:
-        // Stack layout (high to low):
-        //   - environment strings
-        //   - argument strings
-        //   - NULL (envp terminator)
-        //   - envp[n-1] ... envp[0] pointers
-        //   - NULL (argv terminator)
-        //   - argv[argc-1] ... argv[0] pointers
-        //   - argc
-        //   <- RSP points here
-
         _ = allocator;
 
-        // Calculate positions for strings (write from top down)
+        // Write strings and pointer tables via target page_mapper physical direct map
+        // (never dereferencing target virtual addresses under caller's CR3)
         var string_ptr = stack_base;
-
-        // First pass: write all strings and record their positions
         var arg_positions: [256]u64 = undefined;
         var env_positions: [256]u64 = undefined;
 
-        // Write environment strings (backwards to preserve order)
         var env_write_idx: usize = envp.len;
         while (env_write_idx > 0) {
             env_write_idx -= 1;
-            string_ptr -= envp[env_write_idx].len + 1; // +1 for null terminator
-            const dest: [*]u8 = @ptrFromInt(string_ptr);
-            @memcpy(dest[0..envp[env_write_idx].len], envp[env_write_idx]);
-            dest[envp[env_write_idx].len] = 0; // null terminator
+            string_ptr -= envp[env_write_idx].len + 1;
+            try writeToMapped(page_mapper, string_ptr, envp[env_write_idx]);
+            try writeToMapped(page_mapper, string_ptr + envp[env_write_idx].len, &[_]u8{0});
             env_positions[env_write_idx] = string_ptr;
         }
 
-        // Write argument strings (backwards to preserve order)
         var arg_write_idx: usize = args.len;
         while (arg_write_idx > 0) {
             arg_write_idx -= 1;
             string_ptr -= args[arg_write_idx].len + 1;
-            const dest: [*]u8 = @ptrFromInt(string_ptr);
-            @memcpy(dest[0..args[arg_write_idx].len], args[arg_write_idx]);
-            dest[args[arg_write_idx].len] = 0;
+            try writeToMapped(page_mapper, string_ptr, args[arg_write_idx]);
+            try writeToMapped(page_mapper, string_ptr + args[arg_write_idx].len, &[_]u8{0});
             arg_positions[arg_write_idx] = string_ptr;
         }
 
         // Align to 16 bytes for pointers
         string_ptr = string_ptr & ~@as(u64, 0xF);
 
-        // Calculate pointer table position
         const total_ptrs = 1 + args.len + 1 + envp.len + 1; // argc + argv + NULL + envp + NULL
         var ptr_pos = string_ptr - (total_ptrs * @sizeOf(u64));
-        ptr_pos = ptr_pos & ~@as(u64, 0xF); // Align to 16 bytes
+        ptr_pos = ptr_pos & ~@as(u64, 0xF);
 
         const stack_ptr = ptr_pos;
 
         // Write argc
-        const argc_ptr: *u64 = @ptrFromInt(ptr_pos);
-        argc_ptr.* = args.len;
+        try writeU64ToMapped(page_mapper, ptr_pos, args.len);
         ptr_pos += @sizeOf(u64);
 
-        // Write argv pointers
+        // Write argv pointers + NULL terminator
         for (0..args.len) |arg_idx| {
-            const argv_ptr: *u64 = @ptrFromInt(ptr_pos);
-            argv_ptr.* = arg_positions[arg_idx];
+            try writeU64ToMapped(page_mapper, ptr_pos, arg_positions[arg_idx]);
             ptr_pos += @sizeOf(u64);
         }
-        // NULL terminator for argv
-        const argv_null: *u64 = @ptrFromInt(ptr_pos);
-        argv_null.* = 0;
+        try writeU64ToMapped(page_mapper, ptr_pos, 0);
         ptr_pos += @sizeOf(u64);
 
-        // Write envp pointers
+        // Write envp pointers + NULL terminator
         for (0..envp.len) |env_idx| {
-            const envp_ptr: *u64 = @ptrFromInt(ptr_pos);
-            envp_ptr.* = env_positions[env_idx];
+            try writeU64ToMapped(page_mapper, ptr_pos, env_positions[env_idx]);
             ptr_pos += @sizeOf(u64);
         }
-        // NULL terminator for envp
-        const envp_null: *u64 = @ptrFromInt(ptr_pos);
-        envp_null.* = 0;
+        try writeU64ToMapped(page_mapper, ptr_pos, 0);
 
         return stack_ptr;
     }
 
-    fn calculateArgSize(args: []const []const u8, envp: []const []const u8) usize {
+    fn writeToMapped(page_mapper: *paging.PageMapper, virt_addr: u64, data: []const u8) !void {
+        var written: usize = 0;
+        while (written < data.len) {
+            const cur_virt = virt_addr + written;
+            const page_off: usize = @intCast(cur_virt & (memory.PAGE_SIZE - 1));
+            const chunk = @min(memory.PAGE_SIZE - page_off, data.len - written);
+            const phys_addr = try page_mapper.translate(cur_virt & ~@as(u64, memory.PAGE_SIZE - 1));
+            copyToPage(phys_addr & ~@as(u64, memory.PAGE_SIZE - 1), page_off, data[written .. written + chunk]);
+            written += chunk;
+        }
+    }
+
+    fn writeU64ToMapped(page_mapper: *paging.PageMapper, virt_addr: u64, value: u64) !void {
+        var bytes: [8]u8 = undefined;
+        Basics.mem.writeInt(u64, &bytes, value, .little);
+        try writeToMapped(page_mapper, virt_addr, &bytes);
+    }
+
+    fn calculateArgSize(args: []const []const u8, envp: []const []const u8) !usize {
         var size: usize = 0;
 
-        // Space for argv pointers (including NULL terminator)
-        size += (args.len + 1) * @sizeOf(usize);
+        // Checked arithmetic to prevent integer overflow bypassing stack size limit
+        const argv_bytes = try Basics.math.mul(usize, try Basics.math.add(usize, args.len, 1), @sizeOf(usize));
+        size = try Basics.math.add(usize, size, argv_bytes);
 
-        // Space for envp pointers (including NULL terminator)
-        size += (envp.len + 1) * @sizeOf(usize);
+        const envp_bytes = try Basics.math.mul(usize, try Basics.math.add(usize, envp.len, 1), @sizeOf(usize));
+        size = try Basics.math.add(usize, size, envp_bytes);
 
-        // Space for arg strings
         for (args) |arg| {
-            size += arg.len + 1;
+            const entry = try Basics.math.add(usize, arg.len, 1);
+            size = try Basics.math.add(usize, size, entry);
         }
 
-        // Space for env strings
         for (envp) |env| {
-            size += env.len + 1;
+            const entry = try Basics.math.add(usize, env.len, 1);
+            size = try Basics.math.add(usize, size, entry);
         }
 
-        // Align to 16 bytes
-        return Basics.mem.alignForward(usize, size, 16);
+        const padded = try Basics.math.add(usize, size, 15);
+        return padded & ~@as(usize, 15);
     }
 };
 

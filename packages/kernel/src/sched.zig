@@ -273,7 +273,7 @@ pub const CpuScheduler = struct {
             n.markRunning(self.cpu_id);
             n.time_slice = TIME_SLICE_MS;
             self.current = n;
-            _ = self.total_switches.fetchAdd(1, .Monotonic);
+            _ = self.total_switches.fetchAdd(1, .Relaxed);
         } else {
             self.current = null;
         }
@@ -305,7 +305,7 @@ pub const CpuScheduler = struct {
 
     /// Timer tick handler (called on each timer interrupt)
     pub fn tick(self: *CpuScheduler) void {
-        _ = self.total_ticks.fetchAdd(1, .Monotonic);
+        _ = self.total_ticks.fetchAdd(1, .Relaxed);
 
         if (self.current) |thread| {
             if (thread.time_slice > 0) {
@@ -343,8 +343,8 @@ pub const CpuScheduler = struct {
         return .{
             .cpu_id = self.cpu_id,
             .runnable = self.countRunnable(),
-            .total_switches = self.total_switches.load(.Monotonic),
-            .total_ticks = self.total_ticks.load(.Monotonic),
+            .total_switches = self.total_switches.load(.Relaxed),
+            .total_ticks = self.total_ticks.load(.Relaxed),
         };
     }
 };
@@ -397,10 +397,10 @@ pub fn addThread(thread: *Thread) void {
     }
 }
 
-/// Remove thread from scheduler
+/// Remove thread from scheduler (checks `in_run_queue` under scheduler lock)
 pub fn removeThread(thread: *Thread) void {
-    if (thread.state == .Running) {
-        if (getCpuScheduler(thread.current_cpu)) |sched| {
+    if (getCpuScheduler(thread.current_cpu)) |sched| {
+        if (thread.in_run_queue) {
             sched.removeThread(thread);
         }
     }
@@ -465,13 +465,14 @@ fn idleThreadEntry(arg: usize) void {
 
 /// Create idle thread for CPU
 pub fn createIdleThread(allocator: Basics.Allocator, cpu_id: u8) !void {
-    const Process = @import("process.zig").Process;
+    const process_mod = @import("process.zig");
+    const Process = process_mod.Process;
 
     // Get or create kernel process
-    const kernel_proc = Process.findProcess(0) orelse {
+    const kernel_proc = process_mod.findProcess(0) orelse blk: {
         const proc = try Process.create(allocator, "kernel");
-        try Process.registerProcess(proc);
-        proc;
+        try process_mod.registerProcess(proc);
+        break :blk proc;
     };
 
     var name_buf: [32]u8 = undefined;
@@ -526,25 +527,40 @@ pub fn balanceLoad() void {
 }
 
 fn migrateThreadFromCpu(from_sched: *CpuScheduler) void {
-    // Find a thread to migrate
-    for (from_sched.run_queues) |*rq| {
-        if (rq.peek()) |thread| {
-            // Check if thread can run on other CPUs
-            const n = num_cpus.load(.Acquire);
-            for (0..n) |cpu| {
-                const cpu_id: u8 = @intCast(cpu);
-                if (cpu_id == from_sched.cpu_id) continue;
-                if (!thread.canRunOnCpu(cpu_id)) continue;
+    const n = num_cpus.load(.Acquire);
+    var migrated: ?*Thread = null;
+    var dest_sched: ?*CpuScheduler = null;
 
-                if (getCpuScheduler(cpu_id)) |to_sched| {
-                    if (to_sched.countRunnable() < from_sched.countRunnable() - 1) {
-                        // Migrate thread
-                        from_sched.removeThread(thread);
-                        to_sched.addThread(thread);
-                        return;
+    // Dequeue candidate thread while holding from_sched.lock (never peek unlocked)
+    from_sched.lock.acquire();
+    const from_load = from_sched.countRunnable();
+    if (from_load > 1) {
+        outer: for (&from_sched.run_queues) |*rq| {
+            if (rq.peek()) |thread| {
+                for (0..n) |cpu| {
+                    const cpu_id: u8 = @intCast(cpu);
+                    if (cpu_id == from_sched.cpu_id) continue;
+                    if (!thread.canRunOnCpu(cpu_id)) continue;
+
+                    if (getCpuScheduler(cpu_id)) |to_sched| {
+                        if (to_sched.countRunnable() + 1 < from_load) {
+                            rq.remove(thread);
+                            thread.in_run_queue = false;
+                            migrated = thread;
+                            dest_sched = to_sched;
+                            break :outer;
+                        }
                     }
                 }
             }
+        }
+    }
+    from_sched.lock.release();
+
+    // Enqueue onto destination CPU after releasing source lock (no AB-BA deadlock)
+    if (migrated) |thread| {
+        if (dest_sched) |to_sched| {
+            to_sched.addThread(thread);
         }
     }
 }

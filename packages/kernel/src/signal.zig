@@ -424,9 +424,9 @@ pub fn notifyParentChildStatusChanged(child: *process.Process, reason: enum { Ex
         .Continued => 6, // CLD_CONTINUED
     };
 
-    // Set exit status as value for exited processes
+    // Set exit status as value for exited processes without panicking on negative exit codes
     if (reason == .Exited) {
-        info.value = @as(usize, @intCast(child.exit_code));
+        info.value = @as(usize, @as(u32, @bitCast(child.exit_code)));
     }
 
     // Queue the signal
@@ -437,9 +437,11 @@ pub fn notifyParentChildStatusChanged(child: *process.Process, reason: enum { Ex
 fn continueProcess(proc: *process.Process) void {
     if (proc.state == .Stopped) {
         proc.state = .Running;
-        // Add main thread to scheduler run queue
         const sched = @import("sched.zig");
-        if (proc.main_thread) |main_thr| {
+        proc.thread_lock.acquire();
+        const first_thr: ?*thread.Thread = if (proc.threads.items.len > 0) proc.threads.items[0] else null;
+        proc.thread_lock.release();
+        if (first_thr) |main_thr| {
             sched.addThread(main_thr);
         }
     }
@@ -490,7 +492,7 @@ fn setupSignalFrame(thr: *thread.Thread, handler: *const fn (Signal) void, info:
 // System Call Interface
 // ============================================================================
 
-/// sys_kill - Send signal to a process
+/// sys_kill - Send signal to a process (enforces UID / CAP_KILL permissions)
 pub fn sysKill(pid: i32, sig: i32) !void {
     if (pid <= 0) return error.InvalidArgument;
     if (sig < 1 or sig >= MAX_SIGNALS) return error.InvalidSignal;
@@ -498,10 +500,24 @@ pub fn sysKill(pid: i32, sig: i32) !void {
     const signal: Signal = @enumFromInt(@as(u8, @intCast(sig)));
     const target_pid: u32 = @intCast(pid);
 
-    const proc = process.findById(target_pid) orelse return error.NoSuchProcess;
     const caller = process.current() orelse return error.NoProcess;
+    const proc = process.findProcess(target_pid) orelse return error.NoSuchProcess;
+
+    // Enforce POSIX kill permission checks
+    const capabilities = @import("capabilities.zig");
+    const allowed = (caller.euid == 0) or
+        capabilities.hasCapability(.CAP_KILL) or
+        (caller.euid == proc.uid) or
+        (caller.euid == proc.saved_uid) or
+        (caller.uid == proc.uid) or
+        (caller.uid == proc.saved_uid);
+    if (!allowed) {
+        return error.PermissionDenied;
+    }
+
     var info = SigInfo.init(signal);
     info.pid = caller.pid;
+    info.uid = caller.uid;
 
     try sendSignal(proc, signal, info);
 }

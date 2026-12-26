@@ -72,7 +72,7 @@ const RamfsSuperblockData = struct {
     }
 
     pub fn allocIno(self: *RamfsSuperblockData) u64 {
-        return self.next_ino.fetchAdd(1, .Monotonic);
+        return self.next_ino.fetchAdd(1, .Relaxed);
     }
 };
 
@@ -334,8 +334,17 @@ fn ramfsTruncate(inode: *vfs.Inode, size: u64) anyerror!void {
             data.data = null;
         }
     } else if (size > old_size) {
+        // Check quota for delta growth before allocating
+        const delta = size - old_size;
+        if (sb_data.max_bytes > 0) {
+            const current_used = sb_data.bytes_used.load(.Acquire);
+            if (current_used +| delta > sb_data.max_bytes) {
+                return error.NoSpace;
+            }
+        }
         // Extend file
-        const new_data = try data.allocator.alloc(u8, size);
+        const new_size_usize = Basics.math.cast(usize, size) orelse return error.NoSpace;
+        const new_data = try data.allocator.alloc(u8, new_size_usize);
         if (data.data) |d| {
             @memcpy(new_data[0..d.len], d);
             @memset(new_data[d.len..], 0);
@@ -407,28 +416,33 @@ fn ramfsWrite(file: *vfs.File, write_data: []const u8, offset: u64) anyerror!usi
     const data: *RamfsInodeData = @ptrCast(@alignCast(inode.private_data));
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(inode.sb.private_data));
 
-    const end_offset = offset + write_data.len;
+    const end_offset = Basics.math.add(u64, offset, write_data.len) catch return error.FileTooBig;
+    const old_len: u64 = if (data.data) |d| d.len else 0;
+    const growth: u64 = if (end_offset > old_len) end_offset - old_len else 0;
 
-    // Check quota
-    if (sb_data.max_bytes > 0) {
+    // Check quota against actual new allocation delta (including sparse holes)
+    if (sb_data.max_bytes > 0 and growth > 0) {
         const current_used = sb_data.bytes_used.load(.Acquire);
-        if (current_used + write_data.len > sb_data.max_bytes) {
+        if (current_used +| growth > sb_data.max_bytes) {
             return error.NoSpace;
         }
     }
 
     // Extend file if necessary
-    if (data.data == null or end_offset > data.data.?.len) {
-        const new_size = end_offset;
+    if (data.data == null or end_offset > old_len) {
+        const new_size = Basics.math.cast(usize, end_offset) orelse return error.FileTooBig;
+        const off_usize = Basics.math.cast(usize, offset) orelse return error.FileTooBig;
         const new_data = try data.allocator.alloc(u8, new_size);
 
         if (data.data) |d| {
             @memcpy(new_data[0..d.len], d);
-            @memset(new_data[d.len..offset], 0);
+            if (off_usize > d.len) {
+                @memset(new_data[d.len..off_usize], 0);
+            }
             _ = sb_data.bytes_used.fetchSub(d.len, .Release);
             data.allocator.free(d);
         } else {
-            @memset(new_data[0..offset], 0);
+            @memset(new_data[0..off_usize], 0);
         }
 
         data.data = new_data;
@@ -436,7 +450,8 @@ fn ramfsWrite(file: *vfs.File, write_data: []const u8, offset: u64) anyerror!usi
     }
 
     // Write data
-    @memcpy(data.data.?[offset..][0..write_data.len], write_data);
+    const off_usize: usize = @intCast(offset);
+    @memcpy(data.data.?[off_usize..][0..write_data.len], write_data);
 
     if (end_offset > inode.size) {
         inode.size = end_offset;
@@ -492,12 +507,13 @@ fn ramfsFreeInode(sb: *vfs.Superblock, inode: *vfs.Inode) void {
 fn ramfsStatfs(sb: *vfs.Superblock, buf: *vfs.StatFs) anyerror!void {
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(sb.private_data));
 
+    const free_bytes = sb_data.max_bytes -| sb_data.bytes_used.load(.Acquire);
     buf.* = .{
         .fs_type = 0x858458f6, // RAMFS_MAGIC
         .block_size = 4096,
         .blocks = if (sb_data.max_bytes > 0) sb_data.max_bytes / 4096 else 0,
-        .blocks_free = if (sb_data.max_bytes > 0) (sb_data.max_bytes - sb_data.bytes_used.load(.Acquire)) / 4096 else 0,
-        .blocks_avail = if (sb_data.max_bytes > 0) (sb_data.max_bytes - sb_data.bytes_used.load(.Acquire)) / 4096 else 0,
+        .blocks_free = if (sb_data.max_bytes > 0) free_bytes / 4096 else 0,
+        .blocks_avail = if (sb_data.max_bytes > 0) free_bytes / 4096 else 0,
         .files = 0,
         .files_free = 0,
         .fsid = .{ 0, 0 },
