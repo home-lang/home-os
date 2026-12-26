@@ -97,11 +97,19 @@ fn ramfsLookup(dir: *vfs.Inode, name: []const u8) anyerror!?*vfs.Dentry {
 }
 
 fn ramfsCreate(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*vfs.Inode {
+    if (name.len == 0 or name.len > 255) return error.InvalidName;
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(dir.sb.private_data));
     const dir_data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
 
+    for (dir_data.entries.items) |existing| {
+        if (Basics.mem.eql(u8, existing.name[0..existing.name_len], name)) {
+            return error.AlreadyExists;
+        }
+    }
+
     // Create new inode
     const inode = try dir.sb.allocator.create(vfs.Inode);
+    errdefer dir.sb.allocator.destroy(inode);
     inode.* = vfs.Inode.init(dir.sb, sb_data.allocIno(), .Regular, &ramfs_inode_ops);
     inode.mode = mode;
     inode.uid = dir.uid;
@@ -109,12 +117,14 @@ fn ramfsCreate(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*
 
     // Create inode data
     const inode_data = try dir.sb.allocator.create(RamfsInodeData);
+    errdefer dir.sb.allocator.destroy(inode_data);
     inode_data.* = RamfsInodeData.init(dir.sb.allocator);
+    errdefer inode_data.deinit();
     inode.private_data = inode_data;
 
     // Add to directory
     var entry = RamfsInodeData.DirectoryEntry{
-        .name = undefined,
+        .name = @as([256]u8, @splat(0)),
         .name_len = @intCast(name.len),
         .inode = inode,
     };
@@ -130,11 +140,19 @@ fn ramfsCreate(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*
 }
 
 fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*vfs.Inode {
+    if (name.len == 0 or name.len > 255) return error.InvalidName;
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(dir.sb.private_data));
     const dir_data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
 
+    for (dir_data.entries.items) |existing| {
+        if (Basics.mem.eql(u8, existing.name[0..existing.name_len], name)) {
+            return error.AlreadyExists;
+        }
+    }
+
     // Create new directory inode
     const inode = try dir.sb.allocator.create(vfs.Inode);
+    errdefer dir.sb.allocator.destroy(inode);
     inode.* = vfs.Inode.init(dir.sb, sb_data.allocIno(), .Directory, &ramfs_inode_ops);
     inode.mode = mode;
     inode.uid = dir.uid;
@@ -143,12 +161,14 @@ fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*v
 
     // Create inode data
     const inode_data = try dir.sb.allocator.create(RamfsInodeData);
+    errdefer dir.sb.allocator.destroy(inode_data);
     inode_data.* = RamfsInodeData.init(dir.sb.allocator);
+    errdefer inode_data.deinit();
     inode.private_data = inode_data;
 
     // Add . and .. entries
     var dot_entry = RamfsInodeData.DirectoryEntry{
-        .name = undefined,
+        .name = @as([256]u8, @splat(0)),
         .name_len = 1,
         .inode = inode,
     };
@@ -156,7 +176,7 @@ fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*v
     try inode_data.entries.append(dot_entry);
 
     var dotdot_entry = RamfsInodeData.DirectoryEntry{
-        .name = undefined,
+        .name = @as([256]u8, @splat(0)),
         .name_len = 2,
         .inode = dir,
     };
@@ -166,7 +186,7 @@ fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*v
 
     // Add to parent directory
     var entry = RamfsInodeData.DirectoryEntry{
-        .name = undefined,
+        .name = @as([256]u8, @splat(0)),
         .name_len = @intCast(name.len),
         .inode = inode,
     };
@@ -192,15 +212,13 @@ fn ramfsUnlink(dir: *vfs.Inode, name: []const u8) anyerror!void {
             // Remove from directory
             _ = dir_data.entries.orderedRemove(i);
 
-            // Decrement link count
-            inode.nlink -= 1;
+            // Decrement link count; defer private_data destruction to ramfsDestroy
+            // when inode.refcount drops to 0 so open file descriptors remain valid.
+            if (inode.nlink > 0) {
+                inode.nlink -= 1;
+            }
             if (inode.nlink == 0) {
-                // Free inode data
-                if (inode.private_data) |pd| {
-                    const inode_data: *RamfsInodeData = @ptrCast(@alignCast(pd));
-                    inode_data.deinit();
-                    inode.sb.allocator.destroy(inode_data);
-                }
+                inode.flags.deleted = true;
             }
 
             dir.mtime = 0;
@@ -231,14 +249,14 @@ fn ramfsRmdir(dir: *vfs.Inode, name: []const u8) anyerror!void {
                 return error.DirectoryNotEmpty;
             }
 
-            // Remove from parent
+            // Remove from parent; defer private_data teardown to ramfsDestroy on last ref
             _ = dir_data.entries.orderedRemove(i);
+            inode.nlink = 0;
+            inode.flags.deleted = true;
 
-            // Cleanup
-            inode_data.deinit();
-            inode.sb.allocator.destroy(inode_data);
-
-            dir.nlink -= 1;
+            if (dir.nlink > 0) {
+                dir.nlink -= 1;
+            }
             dir.mtime = 0;
             dir.ctime = 0;
             return;
@@ -249,11 +267,19 @@ fn ramfsRmdir(dir: *vfs.Inode, name: []const u8) anyerror!void {
 }
 
 fn ramfsSymlink(dir: *vfs.Inode, name: []const u8, target: []const u8) anyerror!*vfs.Inode {
+    if (name.len == 0 or name.len > 255) return error.InvalidName;
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(dir.sb.private_data));
     const dir_data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
 
+    for (dir_data.entries.items) |existing| {
+        if (Basics.mem.eql(u8, existing.name[0..existing.name_len], name)) {
+            return error.AlreadyExists;
+        }
+    }
+
     // Create symlink inode
     const inode = try dir.sb.allocator.create(vfs.Inode);
+    errdefer dir.sb.allocator.destroy(inode);
     inode.* = vfs.Inode.init(dir.sb, sb_data.allocIno(), .Symlink, &ramfs_inode_ops);
     inode.mode = vfs.FileMode.fromU16(0o777);
     inode.uid = dir.uid;
@@ -262,7 +288,9 @@ fn ramfsSymlink(dir: *vfs.Inode, name: []const u8, target: []const u8) anyerror!
 
     // Create inode data with symlink target
     const inode_data = try dir.sb.allocator.create(RamfsInodeData);
+    errdefer dir.sb.allocator.destroy(inode_data);
     inode_data.* = RamfsInodeData.init(dir.sb.allocator);
+    errdefer inode_data.deinit();
 
     const target_copy = try dir.sb.allocator.alloc(u8, target.len);
     @memcpy(target_copy, target);
@@ -272,7 +300,7 @@ fn ramfsSymlink(dir: *vfs.Inode, name: []const u8, target: []const u8) anyerror!
 
     // Add to directory
     var entry = RamfsInodeData.DirectoryEntry{
-        .name = undefined,
+        .name = @as([256]u8, @splat(0)),
         .name_len = @intCast(name.len),
         .inode = inode,
     };
@@ -340,6 +368,7 @@ fn ramfsDestroy(inode: *vfs.Inode) void {
         const data: *RamfsInodeData = @ptrCast(@alignCast(pd));
         data.deinit();
         inode.sb.allocator.destroy(data);
+        inode.private_data = null;
     }
 }
 

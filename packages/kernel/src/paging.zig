@@ -182,21 +182,14 @@ pub const VirtualAddress = packed struct(u64) {
     }
 
     pub fn alignUp(self: VirtualAddress) VirtualAddress {
-        if (self.offset == 0) return self;
-        var aligned = self;
-        aligned.offset = 0;
-        aligned.pt_index += 1;
-        // Handle carry propagation
-        if (aligned.pt_index == 0) {
-            aligned.pd_index += 1;
-            if (aligned.pd_index == 0) {
-                aligned.pdpt_index += 1;
-                if (aligned.pdpt_index == 0) {
-                    aligned.pml4_index += 1;
-                }
-            }
+        const raw = self.toU64();
+        if ((raw & 0xFFF) == 0) return self;
+        const max_alignable = (@as(u64, 0) -% 1) & ~@as(u64, 0xFFF);
+        if (raw > max_alignable) {
+            return VirtualAddress.fromU64(max_alignable);
         }
-        return aligned;
+        const aligned = (raw + 0xFFF) & ~@as(u64, 0xFFF);
+        return VirtualAddress.fromU64(aligned);
     }
 };
 
@@ -362,6 +355,16 @@ pub const PageMapper = struct {
         user: bool,
     ) !*TableType {
         if (entry.present) {
+            if (entry.huge) {
+                return error.HugePageConflict;
+            }
+            // Upgrade intermediate directory permissions so child mappings are accessible
+            if (writable and !entry.writable) {
+                entry.writable = true;
+            }
+            if (user and !entry.user) {
+                entry.user = true;
+            }
             return @ptrFromInt(@as(usize, @intCast(entry.getAddress())));
         }
 

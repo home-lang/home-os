@@ -79,23 +79,25 @@ pub fn forkWithOptions(
     child.ppid = parent.pid;
     child.parent = parent;
 
-    // Copy or share file descriptors
-    if (flags.clone_files) {
-        // Share file descriptor table (increment refcounts)
-        @memcpy(&child.fd_table, &parent.fd_table);
-    } else {
-        // Deep copy file descriptor table with refcount increment
+    // Copy or share file descriptors under lock, incrementing file refcounts so child close cannot UAF
+    {
+        const vfs_mod = @import("vfs.zig");
         child.fd_lock.acquire();
+        defer child.fd_lock.release();
         parent.fd_lock.acquire();
+        defer parent.fd_lock.release();
+
         for (parent.fd_table, 0..) |fd_opt, i| {
             if (fd_opt) |fd| {
-                // Increment file refcount for the copied descriptor
-                fd.refcount.fetchAdd(1, .Monotonic);
+                if (fd.file_ptr) |fp| {
+                    const file: *vfs_mod.File = @ptrCast(@alignCast(fp));
+                    _ = file.refcount.acquire();
+                }
                 child.fd_table[i] = fd;
+            } else {
+                child.fd_table[i] = null;
             }
         }
-        parent.fd_lock.release();
-        child.fd_lock.release();
     }
 
     // Copy filesystem info
@@ -232,9 +234,8 @@ fn copyAddressSpace(
 
     var vma = src.vma_list;
     while (vma) |v| {
-        // Create corresponding VMA in destination
-        const new_vma = try dst.addVma(allocator, v.start, v.end, v.flags);
-        _ = new_vma;
+        // Create corresponding VMA in destination while dst.lock is already held
+        _ = try dst.addVmaLocked(allocator, v.start, v.end, v.flags);
 
         // Copy page data for this VMA region
         // Walk source page tables and copy each mapped page
@@ -242,19 +243,19 @@ fn copyAddressSpace(
         while (addr < v.end) : (addr += paging.PAGE_SIZE) {
             // Check if page is mapped in source
             if (paging.getPhysicalAddress(src.page_table, addr)) |src_phys| {
-                // Allocate new physical page
-                const dst_phys = pmm.allocPage() catch continue;
+                // Allocate new physical page and propagate OOM instead of silently dropping pages
+                const dst_phys = try pmm.allocPage();
+                errdefer pmm.freePage(dst_phys);
 
-                // Copy page contents (4KB)
-                const src_ptr: [*]u8 = @ptrFromInt(src_phys);
-                const dst_ptr: [*]u8 = @ptrFromInt(dst_phys);
+                // Access physical pages through kernel direct-map virtual addresses
+                const src_virt = memory.physToVirt(src_phys);
+                const dst_virt = memory.physToVirt(dst_phys);
+                const src_ptr: [*]const u8 = @ptrFromInt(src_virt);
+                const dst_ptr: [*]u8 = @ptrFromInt(dst_virt);
                 @memcpy(dst_ptr[0..paging.PAGE_SIZE], src_ptr[0..paging.PAGE_SIZE]);
 
                 // Map in destination address space
-                paging.mapPage(dst.page_table, addr, dst_phys, v.flags) catch {
-                    pmm.freePage(dst_phys);
-                    continue;
-                };
+                try paging.mapPage(dst.page_table, addr, dst_phys, v.flags);
             }
         }
 

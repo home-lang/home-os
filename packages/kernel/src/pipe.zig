@@ -3,7 +3,9 @@
 
 const Basics = @import("basics");
 const sync = @import("sync.zig");
+const atomic = @import("atomic.zig");
 const vfs = @import("vfs.zig");
+const process = @import("process.zig");
 
 // ============================================================================
 // Pipe Buffer
@@ -16,6 +18,9 @@ pub const PipeBuffer = struct {
     read_pos: usize,
     write_pos: usize,
     size: usize,
+    readers: atomic.AtomicU32,
+    writers: atomic.AtomicU32,
+    refcount: atomic.AtomicU32,
     lock: sync.RwLock,
     read_wait: sync.WaitQueue,
     write_wait: sync.WaitQueue,
@@ -30,6 +35,9 @@ pub const PipeBuffer = struct {
             .read_pos = 0,
             .write_pos = 0,
             .size = size,
+            .readers = atomic.AtomicU32.init(0),
+            .writers = atomic.AtomicU32.init(0),
+            .refcount = atomic.AtomicU32.init(1),
             .lock = sync.RwLock.init(),
             .read_wait = sync.WaitQueue.init(),
             .write_wait = sync.WaitQueue.init(),
@@ -37,6 +45,24 @@ pub const PipeBuffer = struct {
         };
 
         return buffer;
+    }
+
+    pub fn acquireRef(self: *PipeBuffer) void {
+        _ = self.refcount.fetchAdd(1, .AcqRel);
+    }
+
+    pub fn releaseRef(self: *PipeBuffer) void {
+        if (self.refcount.fetchSub(1, .AcqRel) == 1) {
+            self.deinit();
+        }
+    }
+
+    pub fn hasReaders(self: *const PipeBuffer) bool {
+        return self.readers.load(.Acquire) > 0;
+    }
+
+    pub fn hasWriters(self: *const PipeBuffer) bool {
+        return self.writers.load(.Acquire) > 0;
     }
 
     pub fn deinit(self: *PipeBuffer) void {
@@ -132,33 +158,44 @@ pub const PipeBuffer = struct {
 pub const PipeEndpoint = struct {
     buffer: *PipeBuffer,
     is_read_end: bool,
-    is_open: bool,
-    refcount: sync.RefCount,
+    is_open: atomic.AtomicBool,
+    allocator: Basics.Allocator,
 
-    pub fn init(buffer: *PipeBuffer, is_read_end: bool) PipeEndpoint {
+    pub fn init(buffer: *PipeBuffer, is_read_end: bool, allocator: Basics.Allocator) PipeEndpoint {
+        buffer.acquireRef();
+        if (is_read_end) {
+            _ = buffer.readers.fetchAdd(1, .AcqRel);
+        } else {
+            _ = buffer.writers.fetchAdd(1, .AcqRel);
+        }
         return .{
             .buffer = buffer,
             .is_read_end = is_read_end,
-            .is_open = true,
-            .refcount = sync.RefCount.init(),
+            .is_open = atomic.AtomicBool.init(true),
+            .allocator = allocator,
         };
     }
 
     pub fn close(self: *PipeEndpoint) void {
-        if (!self.is_open) return;
-        self.is_open = false;
+        if (!self.is_open.swap(false, .AcqRel)) return;
 
-        // Wake up any waiting processes
+        // Decrement shared endpoint count and wake peer waiters under buffer lock
+        self.buffer.lock.acquireWrite();
         if (self.is_read_end) {
-            self.buffer.write_wait.wakeAll();
+            if (self.buffer.readers.fetchSub(1, .AcqRel) == 1) {
+                self.buffer.write_wait.wakeAll();
+            }
         } else {
-            self.buffer.read_wait.wakeAll();
+            if (self.buffer.writers.fetchSub(1, .AcqRel) == 1) {
+                self.buffer.read_wait.wakeAll();
+            }
         }
+        self.buffer.lock.releaseWrite();
 
-        if (self.refcount.release()) {
-            // Last reference, clean up
-            self.buffer.deinit();
-        }
+        const buf = self.buffer;
+        const alloc = self.allocator;
+        alloc.destroy(self);
+        buf.releaseRef();
     }
 };
 
@@ -172,17 +209,22 @@ const PipeOps = struct {
         const pipe = @as(*PipeEndpoint, @ptrCast(@alignCast(file.private_data)));
 
         if (!pipe.is_read_end) return error.InvalidOperation;
-        if (!pipe.is_open) return error.BrokenPipe;
+        if (!pipe.is_open.load(.Acquire)) return error.BrokenPipe;
 
-        while (pipe.buffer.isEmpty()) {
-            // Check if write end is closed
-            if (!pipe.is_open) {
-                return 0; // EOF
+        while (true) {
+            pipe.buffer.lock.acquireRead();
+            const empty = pipe.buffer.isEmpty();
+            const writers_alive = pipe.buffer.hasWriters();
+            pipe.buffer.lock.releaseRead();
+
+            if (!empty) {
+                return pipe.buffer.read(buffer);
+            }
+            if (!writers_alive) {
+                return 0; // EOF: all write ends closed
             }
             pipe.buffer.waitForData();
         }
-
-        return pipe.buffer.read(buffer);
     }
 
     pub fn write(file: *vfs.File, buffer: []const u8, offset: u64) !usize {
@@ -190,16 +232,27 @@ const PipeOps = struct {
         const pipe = @as(*PipeEndpoint, @ptrCast(@alignCast(file.private_data)));
 
         if (pipe.is_read_end) return error.InvalidOperation;
-        if (!pipe.is_open) return error.BrokenPipe;
+        if (!pipe.is_open.load(.Acquire)) return error.BrokenPipe;
 
         var written: usize = 0;
         while (written < buffer.len) {
+            if (!pipe.buffer.hasReaders()) {
+                return if (written > 0) written else error.BrokenPipe;
+            }
             while (pipe.buffer.isFull()) {
+                if (!pipe.buffer.hasReaders()) {
+                    return if (written > 0) written else error.BrokenPipe;
+                }
                 pipe.buffer.waitForSpace();
             }
 
             const chunk = pipe.buffer.write(buffer[written..]);
-            if (chunk == 0) break;
+            if (chunk == 0) {
+                if (!pipe.buffer.hasReaders()) {
+                    return if (written > 0) written else error.BrokenPipe;
+                }
+                continue;
+            }
             written += chunk;
         }
 
@@ -217,21 +270,21 @@ const PipeOps = struct {
 
         const POLLIN = 0x0001;
         const POLLOUT = 0x0004;
+        const POLLERR = 0x0008;
         const POLLHUP = 0x0010;
 
         if (pipe.is_read_end) {
             if (!pipe.buffer.isEmpty()) {
                 result |= POLLIN;
             }
-            if (!pipe.is_open) {
+            if (!pipe.buffer.hasWriters()) {
                 result |= POLLHUP;
             }
         } else {
-            if (!pipe.buffer.isFull()) {
+            if (!pipe.buffer.hasReaders()) {
+                result |= POLLERR | POLLHUP;
+            } else if (!pipe.buffer.isFull()) {
                 result |= POLLOUT;
-            }
-            if (!pipe.is_open) {
-                result |= POLLHUP;
             }
         }
 
@@ -245,21 +298,19 @@ const PipeOps = struct {
 
 /// Create a pipe pair
 pub fn createPipe(allocator: Basics.Allocator) ![2]*vfs.File {
-    // Create shared buffer
+    // Create shared buffer (initial refcount = 1; released after endpoints take refs)
     const buffer = try PipeBuffer.init(allocator, PIPE_SIZE);
-    errdefer buffer.deinit();
+    defer buffer.releaseRef();
 
     // Create read endpoint
     const read_endpoint = try allocator.create(PipeEndpoint);
-    errdefer allocator.destroy(read_endpoint);
-    read_endpoint.* = PipeEndpoint.init(buffer, true);
-    read_endpoint.refcount.acquire();
+    read_endpoint.* = PipeEndpoint.init(buffer, true, allocator);
+    errdefer read_endpoint.close();
 
     // Create write endpoint
     const write_endpoint = try allocator.create(PipeEndpoint);
-    errdefer allocator.destroy(write_endpoint);
-    write_endpoint.* = PipeEndpoint.init(buffer, false);
-    write_endpoint.refcount.acquire();
+    write_endpoint.* = PipeEndpoint.init(buffer, false, allocator);
+    errdefer write_endpoint.close();
 
     // Create VFS file objects
     const read_file = try vfs.File.create(allocator);

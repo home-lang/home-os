@@ -1,6 +1,7 @@
 // Home OS Kernel - KASAN (Kernel Address Sanitizer)
 // Detects memory errors: use-after-free, buffer overflows, etc.
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
@@ -77,36 +78,57 @@ pub const ShadowMemory = struct {
         return &self.shadow[shadow_offset];
     }
 
-    /// Check if memory access is valid
+    /// Check if memory access is valid across every touched 8-byte granule (including unaligned/partial tails)
     pub fn checkAccess(self: *ShadowMemory, addr: usize, size: usize) !void {
-        if (!self.enabled.load(.Acquire)) {
+        if (!self.enabled.load(.Acquire) or size == 0) {
             return;
         }
 
-        var offset: usize = 0;
-        while (offset < size) : (offset += SHADOW_GRANULARITY) {
-            const check_addr = addr + offset;
-            const shadow_ptr = self.getShadowAddr(check_addr) orelse return error.ShadowMemoryOutOfRange;
+        const end_addr = std.math.add(usize, addr, size) catch return error.ShadowMemoryOutOfRange;
+        const first_granule = addr >> SHADOW_SCALE;
+        const last_granule = (end_addr - 1) >> SHADOW_SCALE;
 
-            const shadow_val = shadow_ptr.*;
+        if (last_granule >= SHADOW_SIZE) {
+            return error.ShadowMemoryOutOfRange;
+        }
+
+        self.lock.acquire();
+        var violation: ?ShadowValue = null;
+        var violation_addr: usize = addr;
+
+        var granule = first_granule;
+        while (granule <= last_granule) : (granule += 1) {
+            const shadow_val = self.shadow[granule];
             const shadow_enum: ShadowValue = @enumFromInt(shadow_val);
 
             switch (shadow_enum) {
                 .ACCESSIBLE => continue,
                 .ACCESSIBLE_1, .ACCESSIBLE_2, .ACCESSIBLE_3, .ACCESSIBLE_4, .ACCESSIBLE_5, .ACCESSIBLE_6, .ACCESSIBLE_7 => {
-                    // Partial access - check if offset is within accessible range
-                    const offset_in_block = check_addr & 0x7;
-                    if (offset_in_block >= shadow_val) {
-                        return self.reportViolation(.HEAP_OVERFLOW, check_addr);
+                    // Check the highest byte touched inside this granule (handles both unaligned starts and multi-byte tails)
+                    const granule_end = @min(end_addr, (granule + 1) << SHADOW_SCALE);
+                    const last_byte_in_granule = (granule_end - 1) & 0x7;
+                    if (last_byte_in_granule >= shadow_val) {
+                        violation = .HEAP_OVERFLOW;
+                        violation_addr = granule_end - 1;
+                        break;
                     }
                 },
-                .REDZONE => return self.reportViolation(.HEAP_OVERFLOW, check_addr),
-                .STACK_FREE => return self.reportViolation(.STACK_FREE, check_addr),
-                .USE_AFTER_FREE => return self.reportViolation(.USE_AFTER_FREE, check_addr),
-                .STACK_OVERFLOW => return self.reportViolation(.STACK_OVERFLOW, check_addr),
-                .HEAP_OVERFLOW => return self.reportViolation(.HEAP_OVERFLOW, check_addr),
-                else => continue,
+                .REDZONE, .STACK_FREE, .USE_AFTER_FREE, .STACK_OVERFLOW, .HEAP_OVERFLOW => {
+                    violation = shadow_enum;
+                    violation_addr = @max(addr, granule << SHADOW_SCALE);
+                    break;
+                },
+                else => {
+                    violation = .REDZONE;
+                    violation_addr = @max(addr, granule << SHADOW_SCALE);
+                    break;
+                },
             }
+        }
+        self.lock.release();
+
+        if (violation) |v| {
+            return self.reportViolation(v, violation_addr);
         }
     }
 
@@ -354,35 +376,35 @@ pub const StackProtector = struct {
         };
     }
 
-    /// Enter stack frame
+    /// Enter stack frame (reuses freed slots so protection never exhausts after 64 calls)
     pub fn enterFrame(self: *StackProtector, frame_addr: usize, frame_size: usize) void {
         self.lock.acquire();
         defer self.lock.release();
 
-        if (self.frame_count < 64) {
-            self.frames[self.frame_count] = StackFrame.init(frame_addr, frame_size);
-            self.frame_count += 1;
-
-            // Unpoison frame
-            self.shadow.unpoison(frame_addr, frame_size);
+        for (&self.frames) |*slot| {
+            if (slot.* == null) {
+                slot.* = StackFrame.init(frame_addr, frame_size);
+                self.frame_count += 1;
+                self.shadow.unpoison(frame_addr, frame_size);
+                return;
+            }
         }
     }
 
-    /// Exit stack frame
+    /// Exit stack frame and release its slot for reuse
     pub fn exitFrame(self: *StackProtector, frame_addr: usize) void {
         self.lock.acquire();
         defer self.lock.release();
 
-        // Find and deactivate frame
-        var i: usize = 0;
-        while (i < self.frame_count) : (i += 1) {
-            if (self.frames[i]) |*frame| {
+        for (&self.frames) |*slot| {
+            if (slot.*) |frame| {
                 if (frame.start_addr == frame_addr) {
-                    frame.active = false;
-
-                    // Poison freed stack
-                    self.shadow.poison(frame_addr, frame.size, .STACK_FREE);
-
+                    const size = frame.size;
+                    slot.* = null;
+                    if (self.frame_count > 0) {
+                        self.frame_count -= 1;
+                    }
+                    self.shadow.poison(frame_addr, size, .STACK_FREE);
                     return;
                 }
             }

@@ -1,6 +1,7 @@
 // Home Programming Language - Shared Memory
 // System V and POSIX shared memory implementation
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const vmm = @import("vmm.zig");
@@ -75,6 +76,9 @@ pub const ShmSegment = struct {
     detached_time: u64,
     creator_pid: u32,
     last_pid: u32,
+    marked_for_deletion: bool,
+
+    const USER_SPACE_MAX: usize = 0x0000_7FFF_FFFF_F000;
 
     pub fn init(
         allocator: Basics.Allocator,
@@ -84,16 +88,25 @@ pub const ShmSegment = struct {
         perms: ShmPermissions,
         creator_pid: u32,
     ) !*ShmSegment {
+        if (size == 0) return error.InvalidArgument;
+
         const segment = try allocator.create(ShmSegment);
         errdefer allocator.destroy(segment);
 
-        // Allocate physical pages
-        const page_count = (size + 4095) / 4096;
+        // Allocate physical pages without integer overflow and clean up on partial OOM
+        const page_count = try std.math.divCeil(usize, size, 4096);
         const pages = try allocator.alloc(usize, page_count);
         errdefer allocator.free(pages);
 
+        var allocated: usize = 0;
+        errdefer {
+            for (pages[0..allocated]) |p| {
+                freePhysicalPage(p);
+            }
+        }
         for (pages) |*page| {
             page.* = try allocatePhysicalPage();
+            allocated += 1;
         }
 
         segment.* = .{
@@ -110,6 +123,7 @@ pub const ShmSegment = struct {
             .detached_time = 0,
             .creator_pid = creator_pid,
             .last_pid = creator_pid,
+            .marked_for_deletion = false,
         };
 
         return segment;
@@ -128,22 +142,40 @@ pub const ShmSegment = struct {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
-        // Check permissions
+        // Check permissions against effective UID/GID
         const SHM_RDONLY = 0o10000;
         const is_readonly = (flags & SHM_RDONLY) != 0;
 
-        if (!self.perms.canRead(proc.uid, proc.gid)) {
+        if (!self.perms.canRead(proc.euid, proc.egid)) {
             return error.PermissionDenied;
         }
 
-        if (!is_readonly and !self.perms.canWrite(proc.uid, proc.gid)) {
+        if (!is_readonly and !self.perms.canWrite(proc.euid, proc.egid)) {
             return error.PermissionDenied;
         }
 
-        // Find virtual address
-        const virt_addr = addr orelse try proc.vmm.?.findFreeRegion(self.size);
+        const mapped_bytes = try std.math.mul(usize, self.physical_pages.len, 4096);
 
-        // Map pages into process address space
+        // Validate caller-supplied attach address stays page-aligned in canonical user space
+        const virt_addr = if (addr) |req_addr| blk: {
+            if (req_addr < 4096 or (req_addr & 4095) != 0) {
+                return error.InvalidArgument;
+            }
+            const end_addr = std.math.add(usize, req_addr, mapped_bytes) catch return error.InvalidArgument;
+            if (end_addr > USER_SPACE_MAX) {
+                return error.InvalidArgument;
+            }
+            break :blk req_addr;
+        } else try proc.vmm.?.findFreeRegion(mapped_bytes);
+
+        // Map pages into process address space (rollback on partial failure)
+        var mapped_count: usize = 0;
+        errdefer {
+            var k: usize = 0;
+            while (k < mapped_count) : (k += 1) {
+                proc.vmm.?.unmapPage(virt_addr + k * 4096) catch {};
+            }
+        }
         var offset: usize = 0;
         for (self.physical_pages) |phys_page| {
             const virt_page = virt_addr + offset;
@@ -154,6 +186,7 @@ pub const ShmSegment = struct {
 
             try proc.vmm.?.mapPage(virt_page, phys_page, prot);
             offset += 4096;
+            mapped_count += 1;
         }
 
         self.attach_count += 1;
@@ -251,6 +284,8 @@ pub const ShmManager = struct {
         errdefer segment.deinit();
 
         try self.segments.put(id, segment);
+        errdefer _ = self.segments.remove(id);
+
         if (key != 0) {
             try self.key_to_id.put(key, id);
         }
@@ -289,24 +324,19 @@ pub const ShmManager = struct {
 
     /// Mark segment for deletion when all processes detach
     pub fn markForDeletion(self: *ShmManager, id: u32) !void {
-        self.lock.acquire();
-        defer self.lock.release();
+        self.lock.acquireWrite();
+        defer self.lock.releaseWrite();
 
-        if (self.segments.get(id)) |segment| {
-            // Mark for deferred deletion - segment will be freed when attach_count reaches 0
-            segment.marked_for_deletion = true;
+        const segment = self.segments.get(id) orelse return error.NoSuchSegment;
+        segment.marked_for_deletion = true;
 
-            // If no attachments, delete immediately
-            if (segment.attach_count.load(.Monotonic) == 0) {
-                // Free physical pages
-                const page_count = (segment.size + 4095) / 4096;
-                for (segment.pages[0..page_count]) |page| {
-                    if (page != 0) {
-                        freePhysicalPage(page);
-                    }
-                }
-                _ = self.segments.remove(id);
+        // If no attachments remain, delete immediately
+        if (segment.attach_count == 0) {
+            _ = self.segments.remove(id);
+            if (segment.key != 0) {
+                _ = self.key_to_id.remove(segment.key);
             }
+            segment.deinit();
         }
     }
 };
@@ -396,12 +426,12 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
                         .mode = segment.perms.mode,
                     },
                     .shm_segsz = segment.size,
-                    .shm_atime = segment.atime,
-                    .shm_dtime = segment.dtime,
-                    .shm_ctime = segment.ctime,
-                    .shm_cpid = segment.perms.creator_pid,
+                    .shm_atime = segment.attached_time,
+                    .shm_dtime = segment.detached_time,
+                    .shm_ctime = segment.created_time,
+                    .shm_cpid = segment.creator_pid,
                     .shm_lpid = segment.last_pid,
-                    .shm_nattch = segment.attach_count.load(.Monotonic),
+                    .shm_nattch = segment.attach_count,
                 };
             }
             return 0;
@@ -494,11 +524,8 @@ pub fn detachAllSegments(proc: *process.Process) void {
     // Iterate through all segments and detach any belonging to this process
     var it = manager.segments.valueIterator();
     while (it.next()) |segment| {
-        // Decrement attach count if this process had it attached
-        // Note: In a full implementation, we'd track per-process attachments
-        // For now, just check if creator matches
-        if (segment.*.perms.creator_pid == proc.pid) {
-            _ = segment.*.attach_count.fetchSub(1, .Monotonic);
+        if (segment.*.creator_pid == proc.pid and segment.*.attach_count > 0) {
+            segment.*.attach_count -= 1;
         }
     }
 }

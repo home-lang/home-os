@@ -154,8 +154,7 @@ fn markVmaCow(page_mapper: *paging.PageMapper, vma: *process.Vma) !void {
     while (addr < vma.end) : (addr += memory.PAGE_SIZE) {
         // Get current page flags
         const flags = page_mapper.getPageFlags(addr) catch {
-            // Page not mapped yet, skip
-            addr += memory.PAGE_SIZE;
+            // Page not mapped yet, skip (loop increment advances addr)
             continue;
         };
 
@@ -216,36 +215,41 @@ pub const CowFaultHandler = struct {
             return false;
         }
 
-        // This is a COW fault - handle it
-        const old_phys = old_flags.getAddress();
-
-        // Check reference count
+        // This is a COW fault - serialize refcount inspection and resolution under lock
         const refcount = global_page_refcount orelse return error.NoPageRefCount;
+        refcount.lock.acquire();
+        defer refcount.lock.release();
+
+        // Re-read page flags under lock to avoid TOCTOU with concurrent threads
+        const cur_flags = try page_mapper.getPageFlags(virt_addr);
+        if (!cur_flags.present or !isCowPage(cur_flags)) {
+            return true;
+        }
+        const old_phys = cur_flags.getAddress();
         const ref_count = try refcount.getRefCount(old_phys);
 
-        if (ref_count == 1) {
-            // We're the only user - just make it writable
-            var new_flags = old_flags;
+        if (ref_count <= 1) {
+            // We are the sole owner - promote to writable in place while keeping refcount == 1
+            var new_flags = cur_flags;
             new_flags.writable = true;
             clearCowPage(&new_flags);
 
             try page_mapper.updatePageFlags(virt_addr, new_flags);
-
-            // Decrement refcount to 0
-            _ = try refcount.release(old_phys);
-
             return true;
         }
 
-        // Multiple users - need to copy the page
+        // Multiple users - allocate a private copy of the page
         const new_phys = try allocatePhysicalPage();
         errdefer freePhysicalPage(new_phys);
 
         // Copy page contents
         copyPageContents(old_phys, new_phys);
 
+        // Initialize refcount on new page before exposing it in page tables
+        try refcount.setRefCount(new_phys, 1);
+
         // Create new page flags (writable, not COW)
-        var new_flags = old_flags;
+        var new_flags = cur_flags;
         new_flags.writable = true;
         clearCowPage(&new_flags);
         new_flags.setAddress(new_phys);
@@ -258,9 +262,6 @@ pub const CowFaultHandler = struct {
         if (should_free) {
             freePhysicalPage(old_phys);
         }
-
-        // Increment refcount on new page (to 1)
-        try refcount.setRefCount(new_phys, 1);
 
         return true;
     }

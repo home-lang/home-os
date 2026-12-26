@@ -1,11 +1,13 @@
 // Home OS Kernel - Time Protection
 // Prevents time manipulation attacks and provides monotonic clocks
 
+const std = @import("std");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
 const audit = @import("audit.zig");
 const capabilities = @import("capabilities.zig");
+const random = @import("random.zig");
 
 // ============================================================================
 // Monotonic Clock - Cannot Go Backwards
@@ -29,18 +31,18 @@ pub const MonotonicClock = struct {
 
     /// Get current monotonic time (nanoseconds since boot)
     pub fn getTime(self: *MonotonicClock) u64 {
-        // Read hardware clock (in production, would read TSC or HPET)
         const now = self.readHardwareClock();
 
-        // Ensure monotonicity
-        const last = self.last_time_ns.load(.Acquire);
-        if (now > last) {
-            _ = self.last_time_ns.compareAndSwap(last, now, .Release, .Acquire);
-            return now;
+        // Retry CAS until either we advance last_time_ns to now or observe a newer value
+        while (true) {
+            const last = self.last_time_ns.load(.Acquire);
+            if (now <= last) {
+                return last;
+            }
+            if (self.last_time_ns.compareExchange(last, now, .AcqRel, .Acquire) == null) {
+                return now;
+            }
         }
-
-        // Clock went backwards (hardware issue), return last valid time
-        return last;
     }
 
     /// Update boot time (called during boot initialization)
@@ -151,6 +153,12 @@ pub const WallClock = struct {
 // Timestamp Validation (Replay Attack Prevention)
 // ============================================================================
 
+const NonceCacheEntry = struct {
+    nonce: u64 = 0,
+    expires_at_ns: u64 = 0,
+    used: bool = false,
+};
+
 pub const TimestampValidator = struct {
     /// Maximum age of valid timestamp (nanoseconds)
     max_age_ns: u64,
@@ -158,43 +166,77 @@ pub const TimestampValidator = struct {
     skew_tolerance_ns: u64,
     /// Reference to monotonic clock
     clock: *MonotonicClock,
+    /// Expiring nonce replay cache
+    nonce_cache: [256]NonceCacheEntry,
+    /// Lock for nonce cache
+    nonce_lock: sync.Spinlock,
 
     pub fn init(clock: *MonotonicClock, max_age_seconds: u64) TimestampValidator {
         return .{
-            .max_age_ns = max_age_seconds * 1_000_000_000,
+            .max_age_ns = max_age_seconds *| 1_000_000_000,
             .skew_tolerance_ns = 5_000_000_000, // 5 seconds default
             .clock = clock,
+            .nonce_cache = @as([256]NonceCacheEntry, @splat(.{})),
+            .nonce_lock = sync.Spinlock.init(),
         };
     }
 
-    /// Validate timestamp is recent and not from future
+    /// Validate timestamp is recent and not from future (overflow-safe subtraction)
     pub fn validate(self: *const TimestampValidator, timestamp_ns: u64) bool {
         const now = self.clock.getTime();
 
         // Check if timestamp is too old (replay attack)
-        if (timestamp_ns + self.max_age_ns < now) {
+        if (now > timestamp_ns and (now - timestamp_ns) > self.max_age_ns) {
             return false; // Too old
         }
 
         // Check if timestamp is too far in future (clock skew)
-        if (timestamp_ns > now + self.skew_tolerance_ns) {
+        if (timestamp_ns > now and (timestamp_ns - now) > self.skew_tolerance_ns) {
             return false; // Too far in future
         }
 
         return true;
     }
 
-    /// Validate and record timestamp (prevents replay)
-    pub fn validateAndRecord(self: *const TimestampValidator, timestamp_ns: u64, nonce: u64) bool {
-        // First check basic timestamp validity
+    /// Validate timestamp and record nonce in expiring replay cache
+    pub fn validateAndRecord(self: *TimestampValidator, timestamp_ns: u64, nonce: u64) bool {
         if (!self.validate(timestamp_ns)) {
             return false;
         }
 
-        // In production, would check nonce against database of used nonces
-        // For now, just validate timestamp
-        _ = nonce;
+        const now = self.clock.getTime();
+        const expires_at = timestamp_ns +| self.max_age_ns +| self.skew_tolerance_ns;
 
+        self.nonce_lock.acquire();
+        defer self.nonce_lock.release();
+
+        var free_slot: ?usize = null;
+        var oldest_slot: usize = 0;
+        var oldest_expiry: u64 = std.math.maxInt(u64);
+
+        for (&self.nonce_cache, 0..) |*entry, idx| {
+            if (entry.used and entry.expires_at_ns <= now) {
+                entry.used = false;
+            }
+            if (entry.used) {
+                if (entry.nonce == nonce) {
+                    return false; // Replay detected
+                }
+                if (entry.expires_at_ns < oldest_expiry) {
+                    oldest_expiry = entry.expires_at_ns;
+                    oldest_slot = idx;
+                }
+            } else if (free_slot == null) {
+                free_slot = idx;
+            }
+        }
+
+        const target = free_slot orelse oldest_slot;
+        self.nonce_cache[target] = .{
+            .nonce = nonce,
+            .expires_at_ns = expires_at,
+            .used = true,
+        };
         return true;
     }
 };
@@ -362,13 +404,20 @@ pub fn getUptime() u64 {
 
 var nonce_counter: atomic.AtomicU64 = atomic.AtomicU64.init(0);
 
-/// Generate unique nonce (combines time + counter)
+/// Generate unique 64-bit nonce combining monotonic 64-bit counter with CSPRNG entropy
 pub fn generateNonce() u64 {
     const time_part = getMonotonicTime();
-    const counter_part = nonce_counter.fetchAdd(1, .Release);
+    const counter_part = nonce_counter.fetchAdd(1, .AcqRel);
+    const rng_part = random.getRandom();
 
-    // Combine time (upper 48 bits) and counter (lower 16 bits)
-    return (time_part & 0xFFFFFFFFFFFF0000) | (counter_part & 0xFFFF);
+    var input: [24]u8 = undefined;
+    std.mem.writeInt(u64, input[0..8], time_part, .little);
+    std.mem.writeInt(u64, input[8..16], counter_part, .little);
+    std.mem.writeInt(u64, input[16..24], rng_part, .little);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&input, &digest, .{});
+    return std.mem.readInt(u64, digest[0..8], .little);
 }
 
 // ============================================================================

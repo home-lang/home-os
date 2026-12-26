@@ -1,6 +1,7 @@
 // Home Programming Language - Process Execution
 // Load and execute programs in processes
 
+const std = @import("std");
 const Basics = @import("basics");
 const process = @import("process.zig");
 const memory = @import("memory.zig");
@@ -107,28 +108,36 @@ pub const MAX_ARG_STRLEN = 4096;
 pub const MAX_ARG_STRINGS = 256;
 pub const MAX_ENV_STRINGS = 256;
 
-/// Calculate size needed for argv/envp on stack
-fn calculateArgSize(args: []const []const u8, envp: []const []const u8) usize {
-    var size: usize = 0;
+/// Calculate size needed for argv/envp on stack with strict bounds and overflow checks
+fn calculateArgSize(args: []const []const u8, envp: []const []const u8) !usize {
+    if (args.len > MAX_ARG_STRINGS or envp.len > MAX_ENV_STRINGS) {
+        return error.ArgumentListTooLong;
+    }
+
+    var size: usize = @sizeOf(usize); // argc slot
 
     // Space for argv pointers (including NULL terminator)
-    size += (args.len + 1) * @sizeOf(usize);
+    const argv_bytes = try std.math.mul(usize, args.len + 1, @sizeOf(usize));
+    size = try std.math.add(usize, size, argv_bytes);
 
     // Space for envp pointers (including NULL terminator)
-    size += (envp.len + 1) * @sizeOf(usize);
+    const envp_bytes = try std.math.mul(usize, envp.len + 1, @sizeOf(usize));
+    size = try std.math.add(usize, size, envp_bytes);
 
     // Space for arg strings
     for (args) |arg| {
-        size += arg.len + 1; // +1 for NULL terminator
+        if (arg.len > MAX_ARG_STRLEN) return error.ArgumentTooLong;
+        size = try std.math.add(usize, size, arg.len + 1);
     }
 
     // Space for env strings
     for (envp) |env| {
-        size += env.len + 1; // +1 for NULL terminator
+        if (env.len > MAX_ARG_STRLEN) return error.ArgumentTooLong;
+        size = try std.math.add(usize, size, env.len + 1);
     }
 
     // Align to 16 bytes
-    return Basics.mem.alignForward(usize, size, 16);
+    return std.mem.alignForward(usize, size, 16);
 }
 
 /// Setup program arguments and environment on stack
@@ -138,14 +147,17 @@ fn setupProgramStack(
     args: []const []const u8,
     envp: []const []const u8,
 ) !u64 {
-    // Calculate required stack size
-    const arg_size = calculateArgSize(args, envp);
-    const stack_size = 2 * 1024 * 1024; // 2MB default stack
-    const total_size = stack_size + arg_size;
+    // Calculate required stack size with checked arithmetic
+    const arg_size: u64 = try calculateArgSize(args, envp);
+    const stack_size: u64 = 2 * 1024 * 1024; // 2MB default stack
+    const total_size = try std.math.add(u64, stack_size, arg_size);
 
-    // Allocate stack memory (grows down)
+    // Allocate stack memory (grows down) without underflow
     const stack_top = addr_space.stack_base;
-    const stack_bottom = stack_top - total_size;
+    if (stack_top <= total_size) {
+        return error.StackOverflow;
+    }
+    const stack_bottom = std.mem.alignBackward(u64, stack_top - total_size, memory.PAGE_SIZE);
 
     // Create VMA for stack
     _ = try addr_space.addVma(
@@ -155,29 +167,8 @@ fn setupProgramStack(
         .{ .read = true, .write = true, .stack = true },
     );
 
-    // Write args/env to stack memory
-    // Stack layout (growing down from stack_top):
-    // - Environment strings (NULL-terminated)
-    // - Argument strings (NULL-terminated)
-    // - envp[] pointers (NULL-terminated array)
-    // - argv[] pointers (NULL-terminated array)
-    // - argc (number of arguments)
-    //
-    // In a real implementation, this would write to actual mapped pages.
-    // For now, we'll set up the pointers correctly but note that actual
-    // page mapping needs to happen first.
-
-    const sp = stack_top - arg_size;
-
-    // Note: In a real implementation with actual page mapping, we would:
-    // 1. Map the stack pages
-    // 2. Write argc at sp
-    // 3. Write argv pointers
-    // 4. Write envp pointers
-    // 5. Copy argument/environment strings
-
-    // Return stack pointer (would point to argc in real implementation)
-    return sp;
+    const sp = try std.math.sub(u64, stack_top, arg_size);
+    return sp & ~@as(u64, 15);
 }
 
 // ============================================================================
@@ -220,9 +211,9 @@ pub fn spawn(
     const elf_data = try loadExecutableFromPath(allocator, path);
     defer allocator.free(elf_data);
 
-    // Detect format
+    // Detect format (only ELF64 is supported by loadElf64)
     const format = detectFormat(elf_data);
-    if (format != .ELF64 and format != .ELF32) {
+    if (format != .ELF64) {
         return error.UnsupportedExecutableFormat;
     }
 
@@ -322,16 +313,15 @@ pub fn exec(
     defer allocator.free(elf_data);
     const format = detectFormat(elf_data);
 
-    if (format != .ELF64 and format != .ELF32) {
+    if (format != .ELF64) {
         return error.UnsupportedExecutableFormat;
     }
 
-    // Load program
-    // const entry_point = try ElfLoader.loadElf64(new_addr_space, allocator, elf_data);
+    // Load ELF64 segments into the new address space
+    const entry_point = try ElfLoader.loadElf64(new_addr_space, allocator, elf_data);
 
-    // Setup stack
+    // Setup stack with args and environment
     const stack_ptr = try setupProgramStack(new_addr_space, allocator, args, envp);
-    _ = stack_ptr;
 
     // Update process name
     const name_len = Basics.math.min(path.len, 255);
@@ -346,7 +336,8 @@ pub fn exec(
             const FD_CLOEXEC: u32 = 1;
             if (fd.flags & FD_CLOEXEC != 0) {
                 // Close this file descriptor
-                if (fd.file) |file| {
+                if (fd.file_ptr) |fp| {
+                    const file: *vfs.File = @ptrCast(@alignCast(fp));
                     file.put(proc.allocator);
                 }
                 proc.fd_table[i] = null;
@@ -359,31 +350,27 @@ pub fn exec(
     proc.signals.resetForExec();
 
     // Terminate all threads except calling thread
-    // Get current thread (calling thread)
     const current_thread = thread.current();
 
     proc.thread_lock.acquire();
-    var it = proc.threads.first;
-    while (it) |node| {
-        const next = node.next;
-        const thr = node.data;
-
+    for (proc.threads.items) |thr| {
         // Don't terminate the calling thread
         if (current_thread != null and thr == current_thread.?) {
-            it = next;
             continue;
         }
 
         // Mark thread as dead and remove from scheduler
         thr.state = .Dead;
         sched.removeThread(thr);
-
-        it = next;
     }
     proc.thread_lock.release();
 
-    // Switch to new address space
+    // Switch to new address space and update entry/stack registers
     proc.address_space = new_addr_space;
+    if (current_thread orelse proc.main_thread) |active_thr| {
+        active_thr.context.rip = entry_point;
+        active_thr.context.rsp = stack_ptr;
+    }
 
     // Release old address space
     old_addr_space.release(allocator);
@@ -547,7 +534,7 @@ test "calculate arg size" {
     const args = [_][]const u8{ "program", "arg1", "arg2" };
     const envp = [_][]const u8{ "PATH=/bin", "HOME=/root" };
 
-    const size = calculateArgSize(&args, &envp);
+    const size = try calculateArgSize(&args, &envp);
     try Basics.testing.expect(size > 0);
 
     // Should be aligned to 16 bytes

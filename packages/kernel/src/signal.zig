@@ -118,7 +118,8 @@ pub const SignalSet = struct {
     }
 
     pub fn fill(self: *SignalSet) void {
-        self.bits = 0xFFFFFFFF;
+        // Valid signals are 1..31 (bits 0..30); leave bit 31 clear so firstSignal never emits @enumFromInt(32)
+        self.bits = 0x7FFFFFFF;
     }
 
     pub fn merge(self: *SignalSet, other: SignalSet) void {
@@ -194,23 +195,13 @@ pub const SignalQueue = struct {
         self.info_queue.deinit();
     }
 
-    /// Queue a signal for delivery
+    /// Queue a signal for delivery (blocked signals remain pending until unblocked)
     pub fn queue(self: *SignalQueue, sig: Signal, info: SigInfo) !void {
         self.lock.acquire();
         defer self.lock.release();
 
-        // Cannot block SIGKILL or SIGSTOP
-        if (sig == .SIGKILL or sig == .SIGSTOP) {
-            self.pending.add(sig);
-            try self.info_queue.append(info);
-            return;
-        }
-
-        // Check if signal is blocked
-        if (!self.blocked.contains(sig)) {
-            self.pending.add(sig);
-            try self.info_queue.append(info);
-        }
+        self.pending.add(sig);
+        try self.info_queue.append(info);
     }
 
     /// Get the next pending signal
@@ -236,8 +227,10 @@ pub const SignalQueue = struct {
         return SigInfo.init(sig);
     }
 
-    /// Set signal action
+    /// Set signal action (SIGKILL and SIGSTOP cannot be caught or ignored)
     pub fn setAction(self: *SignalQueue, sig: Signal, action: SigAction) void {
+        if (sig == .SIGKILL or sig == .SIGSTOP) return;
+
         self.lock.acquire();
         defer self.lock.release();
 
@@ -254,12 +247,16 @@ pub const SignalQueue = struct {
         return self.actions[idx];
     }
 
-    /// Block signals
+    /// Block signals (SIGKILL and SIGSTOP can never be blocked)
     pub fn block(self: *SignalQueue, mask: SignalSet) void {
         self.lock.acquire();
         defer self.lock.release();
 
-        self.blocked.merge(mask);
+        var sanitized = mask;
+        sanitized.bits &= 0x7FFFFFFF;
+        sanitized.remove(.SIGKILL);
+        sanitized.remove(.SIGSTOP);
+        self.blocked.merge(sanitized);
     }
 
     /// Unblock signals
@@ -331,7 +328,7 @@ pub fn sendSignal(proc: *process.Process, sig: Signal, info: SigInfo) !void {
 
     // Wake up the process if it's sleeping
     if (proc.state == .Sleeping) {
-        proc.state = .Ready;
+        proc.state = .Running;
         // Add main thread to scheduler run queue
         const sched = @import("sched.zig");
         if (proc.main_thread) |main_thr| {
@@ -439,7 +436,7 @@ pub fn notifyParentChildStatusChanged(child: *process.Process, reason: enum { Ex
 /// Continue a stopped process
 fn continueProcess(proc: *process.Process) void {
     if (proc.state == .Stopped) {
-        proc.state = .Ready;
+        proc.state = .Running;
         // Add main thread to scheduler run queue
         const sched = @import("sched.zig");
         if (proc.main_thread) |main_thr| {
@@ -495,14 +492,16 @@ fn setupSignalFrame(thr: *thread.Thread, handler: *const fn (Signal) void, info:
 
 /// sys_kill - Send signal to a process
 pub fn sysKill(pid: i32, sig: i32) !void {
-    if (sig < 0 or sig >= MAX_SIGNALS) return error.InvalidSignal;
+    if (pid <= 0) return error.InvalidArgument;
+    if (sig < 1 or sig >= MAX_SIGNALS) return error.InvalidSignal;
 
     const signal: Signal = @enumFromInt(@as(u8, @intCast(sig)));
     const target_pid: u32 = @intCast(pid);
 
     const proc = process.findById(target_pid) orelse return error.NoSuchProcess;
+    const caller = process.current() orelse return error.NoProcess;
     var info = SigInfo.init(signal);
-    info.pid = process.current().?.pid;
+    info.pid = caller.pid;
 
     try sendSignal(proc, signal, info);
 }
@@ -537,10 +536,18 @@ pub fn sysSigprocmask(how: i32, set: ?*const SignalSet, oldset: ?*SignalSet) !vo
         old.* = proc.signals.blocked;
     }
 
-    // Update mask if set is provided
+    // Update mask if set is provided (SIGKILL and SIGSTOP can never be blocked)
     if (set) |new| {
         switch (how) {
-            0 => proc.signals.blocked = new.*, // SIG_SETMASK
+            0 => {
+                proc.signals.lock.acquire();
+                defer proc.signals.lock.release();
+                var sanitized = new.*;
+                sanitized.bits &= 0x7FFFFFFF;
+                sanitized.remove(.SIGKILL);
+                sanitized.remove(.SIGSTOP);
+                proc.signals.blocked = sanitized;
+            }, // SIG_SETMASK
             1 => proc.signals.block(new.*), // SIG_BLOCK
             2 => proc.signals.unblock(new.*), // SIG_UNBLOCK
             else => return error.InvalidArgument,

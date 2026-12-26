@@ -3,7 +3,9 @@
 
 const Basics = @import("basics");
 const sync = @import("sync.zig");
+const atomic = @import("atomic.zig");
 const audit = @import("audit.zig");
+const capabilities = @import("capabilities.zig");
 
 // ============================================================================
 // Packet Filter Rules
@@ -111,10 +113,10 @@ pub const FilterRule = struct {
         return true;
     }
 
-    /// Update counters
+    /// Update counters atomically (safe under FilterChain read lock)
     pub fn updateCounters(self: *FilterRule, packet_size: u64) void {
-        self.packet_count += 1;
-        self.byte_count += packet_size;
+        _ = @atomicRmw(u64, &self.packet_count, .Add, 1, .monotonic);
+        _ = @atomicRmw(u64, &self.byte_count, .Add, packet_size, .monotonic);
     }
 };
 
@@ -281,79 +283,194 @@ fn logPacket(packet: *const Packet, rule: *const FilterRule) void {
 }
 
 // ============================================================================
+// Connection Tracking (Stateful Established Detection)
+// ============================================================================
+
+const MAX_CONNTRACK = 256;
+
+pub const ConntrackEntry = struct {
+    local_ip: u32,
+    remote_ip: u32,
+    local_port: u16,
+    remote_port: u16,
+    protocol: Protocol,
+    active: bool,
+};
+
+var conntrack_table: [MAX_CONNTRACK]ConntrackEntry = @as([MAX_CONNTRACK]ConntrackEntry, @splat(.{
+    .local_ip = 0,
+    .remote_ip = 0,
+    .local_port = 0,
+    .remote_port = 0,
+    .protocol = .ANY,
+    .active = false,
+}));
+var conntrack_lock = sync.RwLock.init();
+var allow_established_flag = atomic.AtomicBool.init(false);
+
+/// Track an outbound connection so legitimate return packets are recognized as established
+pub fn trackConnection(local_ip: u32, remote_ip: u32, local_port: u16, remote_port: u16, protocol: Protocol) !void {
+    conntrack_lock.acquireWrite();
+    defer conntrack_lock.releaseWrite();
+
+    for (&conntrack_table) |*entry| {
+        if (entry.active and
+            entry.local_ip == local_ip and
+            entry.remote_ip == remote_ip and
+            entry.local_port == local_port and
+            entry.remote_port == remote_port and
+            entry.protocol == protocol)
+        {
+            return;
+        }
+    }
+    for (&conntrack_table) |*entry| {
+        if (!entry.active) {
+            entry.* = .{
+                .local_ip = local_ip,
+                .remote_ip = remote_ip,
+                .local_port = local_port,
+                .remote_port = remote_port,
+                .protocol = protocol,
+                .active = true,
+            };
+            return;
+        }
+    }
+    return error.ConntrackFull;
+}
+
+fn isEstablishedPacket(packet: *const Packet) bool {
+    conntrack_lock.acquireRead();
+    defer conntrack_lock.releaseRead();
+
+    for (conntrack_table) |entry| {
+        if (entry.active and
+            entry.protocol == packet.protocol and
+            entry.remote_ip == packet.src_ip and
+            entry.local_ip == packet.dst_ip and
+            entry.remote_port == packet.src_port and
+            entry.local_port == packet.dst_port)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
 // Global Filter Tables
 // ============================================================================
 
 var input_chain: FilterChain = undefined;
 var output_chain: FilterChain = undefined;
 var forward_chain: FilterChain = undefined;
-var filter_initialized = false;
-var filter_enabled = false;
+var global_lock = sync.Spinlock.init();
+var filter_initialized = atomic.AtomicBool.init(false);
+var filter_enabled = atomic.AtomicBool.init(false);
 
 /// Initialize network filtering
 pub fn init() void {
-    if (filter_initialized) return;
+    global_lock.acquire();
+    defer global_lock.release();
+
+    if (filter_initialized.load(.Acquire)) return;
 
     // Default policy: ACCEPT (permissive by default)
     input_chain = FilterChain.init(.ACCEPT);
     output_chain = FilterChain.init(.ACCEPT);
     forward_chain = FilterChain.init(.ACCEPT);
 
-    filter_initialized = true;
+    filter_initialized.store(true, .Release);
 }
 
-/// Enable filtering
-pub fn enable() void {
-    if (!filter_initialized) init();
-    filter_enabled = true;
+/// Enable filtering (requires CAP_NET_ADMIN)
+pub fn enable() !void {
+    if (!capabilities.hasCapability(.CAP_NET_ADMIN)) {
+        return error.PermissionDenied;
+    }
+    if (!filter_initialized.load(.Acquire)) init();
+    filter_enabled.store(true, .Release);
 }
 
-/// Disable filtering
-pub fn disable() void {
-    filter_enabled = false;
+/// Disable filtering (requires CAP_NET_ADMIN)
+pub fn disable() !void {
+    if (!capabilities.hasCapability(.CAP_NET_ADMIN)) {
+        return error.PermissionDenied;
+    }
+    filter_enabled.store(false, .Release);
 }
 
 /// Filter incoming packet
 pub fn filterInput(packet: *const Packet) Action {
-    if (!filter_enabled) return .ACCEPT;
+    if (!filter_enabled.load(.Acquire)) return .ACCEPT;
+    if (allow_established_flag.load(.Acquire) and isEstablishedPacket(packet)) {
+        return .ACCEPT;
+    }
     return input_chain.filterPacket(packet);
 }
 
 /// Filter outgoing packet
 pub fn filterOutput(packet: *const Packet) Action {
-    if (!filter_enabled) return .ACCEPT;
-    return output_chain.filterPacket(packet);
+    if (!filter_enabled.load(.Acquire)) return .ACCEPT;
+    const action = output_chain.filterPacket(packet);
+    if (action == .ACCEPT and allow_established_flag.load(.Acquire)) {
+        trackConnection(packet.src_ip, packet.dst_ip, packet.src_port, packet.dst_port, packet.protocol) catch {};
+    }
+    return action;
 }
 
 /// Filter forwarded packet
 pub fn filterForward(packet: *const Packet) Action {
-    if (!filter_enabled) return .ACCEPT;
+    if (!filter_enabled.load(.Acquire)) return .ACCEPT;
     return forward_chain.filterPacket(packet);
 }
 
-/// Add rule to input chain
+/// Add rule to input chain (requires CAP_NET_ADMIN)
 pub fn addInputRule(rule: FilterRule) !void {
-    if (!filter_initialized) init();
+    if (!capabilities.hasCapability(.CAP_NET_ADMIN)) {
+        return error.PermissionDenied;
+    }
+    if (!filter_initialized.load(.Acquire)) init();
     try input_chain.addRule(rule);
 }
 
-/// Add rule to output chain
+/// Add rule to output chain (requires CAP_NET_ADMIN)
 pub fn addOutputRule(rule: FilterRule) !void {
-    if (!filter_initialized) init();
+    if (!capabilities.hasCapability(.CAP_NET_ADMIN)) {
+        return error.PermissionDenied;
+    }
+    if (!filter_initialized.load(.Acquire)) init();
     try output_chain.addRule(rule);
+}
+
+/// Add rule to forward chain (requires CAP_NET_ADMIN)
+pub fn addForwardRule(rule: FilterRule) !void {
+    if (!capabilities.hasCapability(.CAP_NET_ADMIN)) {
+        return error.PermissionDenied;
+    }
+    if (!filter_initialized.load(.Acquire)) init();
+    try forward_chain.addRule(rule);
 }
 
 // ============================================================================
 // Common Rule Presets
 // ============================================================================
 
-/// Block all incoming connections (default deny)
+/// Block all incoming connections (default deny, requires CAP_NET_ADMIN)
 pub fn setDefaultDeny() !void {
-    if (!filter_initialized) init();
+    if (!capabilities.hasCapability(.CAP_NET_ADMIN)) {
+        return error.PermissionDenied;
+    }
+    if (!filter_initialized.load(.Acquire)) init();
 
+    input_chain.lock.acquireWrite();
     input_chain.default_action = .DROP;
+    input_chain.lock.releaseWrite();
+
+    forward_chain.lock.acquireWrite();
     forward_chain.default_action = .DROP;
-    // Keep OUTPUT as ACCEPT to allow outgoing
+    forward_chain.lock.releaseWrite();
 }
 
 /// Allow loopback traffic
@@ -373,17 +490,13 @@ pub fn allowLoopback() !void {
     try addOutputRule(out_rule);
 }
 
-/// Allow established connections (stateful-like)
+/// Enable stateful tracking for established connections (requires CAP_NET_ADMIN)
 pub fn allowEstablished() !void {
-    // In a full implementation, this would check connection state
-    // For now, just allow common response ports
-
-    var rule = FilterRule.init(.ACCEPT, .INPUT);
-    rule.src_port = 80; // HTTP responses
-    rule.protocol = .TCP;
-    rule.priority = 10;
-
-    try addInputRule(rule);
+    if (!capabilities.hasCapability(.CAP_NET_ADMIN)) {
+        return error.PermissionDenied;
+    }
+    if (!filter_initialized.load(.Acquire)) init();
+    allow_established_flag.store(true, .Release);
 }
 
 /// Block port
@@ -393,10 +506,10 @@ pub fn blockPort(port: u16, protocol: Protocol, direction: Direction) !void {
     rule.protocol = protocol;
     rule.priority = 50;
 
-    if (direction == .INPUT) {
-        try addInputRule(rule);
-    } else {
-        try addOutputRule(rule);
+    switch (direction) {
+        .INPUT => try addInputRule(rule),
+        .OUTPUT => try addOutputRule(rule),
+        .FORWARD => try addForwardRule(rule),
     }
 }
 
@@ -407,10 +520,10 @@ pub fn allowPort(port: u16, protocol: Protocol, direction: Direction) !void {
     rule.protocol = protocol;
     rule.priority = 50;
 
-    if (direction == .INPUT) {
-        try addInputRule(rule);
-    } else {
-        try addOutputRule(rule);
+    switch (direction) {
+        .INPUT => try addInputRule(rule),
+        .OUTPUT => try addOutputRule(rule),
+        .FORWARD => try addForwardRule(rule),
     }
 }
 

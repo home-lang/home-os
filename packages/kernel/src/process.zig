@@ -189,11 +189,8 @@ pub const AddressSpace = struct {
         allocator.destroy(self);
     }
 
-    /// Add a VMA to the address space
-    pub fn addVma(self: *AddressSpace, allocator: Basics.Allocator, start: u64, end: u64, flags: VmaFlags) !*Vma {
-        self.lock.acquire();
-        defer self.lock.release();
-
+    /// Add a VMA to the address space (caller must hold self.lock)
+    pub fn addVmaLocked(self: *AddressSpace, allocator: Basics.Allocator, start: u64, end: u64, flags: VmaFlags) !*Vma {
         // Enforce W^X security policy
         try flags.validateWX();
 
@@ -207,6 +204,14 @@ pub const AddressSpace = struct {
 
         self.vma_list = vma;
         return vma;
+    }
+
+    /// Add a VMA to the address space
+    pub fn addVma(self: *AddressSpace, allocator: Basics.Allocator, start: u64, end: u64, flags: VmaFlags) !*Vma {
+        self.lock.acquire();
+        defer self.lock.release();
+
+        return try self.addVmaLocked(allocator, start, end, flags);
     }
 
     /// Change VMA protection flags (like mprotect syscall)

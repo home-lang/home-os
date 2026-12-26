@@ -81,27 +81,27 @@ pub const FileMode = packed struct(u16) {
         return @bitCast(self);
     }
 
-    /// Check if user has read permission
+    /// Check if user has read permission (POSIX exclusive owner -> group -> other)
     pub fn canRead(self: FileMode, uid: u32, gid: u32, file_uid: u32, file_gid: u32) bool {
         if (uid == 0) return true; // Root can read anything
-        if (uid == file_uid and self.owner_read) return true;
-        if (gid == file_gid and self.group_read) return true;
+        if (uid == file_uid) return self.owner_read;
+        if (gid == file_gid) return self.group_read;
         return self.other_read;
     }
 
-    /// Check if user has write permission
+    /// Check if user has write permission (POSIX exclusive owner -> group -> other)
     pub fn canWrite(self: FileMode, uid: u32, gid: u32, file_uid: u32, file_gid: u32) bool {
         if (uid == 0) return true;
-        if (uid == file_uid and self.owner_write) return true;
-        if (gid == file_gid and self.group_write) return true;
+        if (uid == file_uid) return self.owner_write;
+        if (gid == file_gid) return self.group_write;
         return self.other_write;
     }
 
-    /// Check if user has execute permission
+    /// Check if user has execute permission (POSIX exclusive owner -> group -> other)
     pub fn canExecute(self: FileMode, uid: u32, gid: u32, file_uid: u32, file_gid: u32) bool {
         if (uid == 0) return true;
-        if (uid == file_uid and self.owner_exec) return true;
-        if (gid == file_gid and self.group_exec) return true;
+        if (uid == file_uid) return self.owner_exec;
+        if (gid == file_gid) return self.group_exec;
         return self.other_exec;
     }
 };
