@@ -181,8 +181,20 @@ fn semqueue_wake_eligible(wq: *SemWaitQueue, sem: *Semaphore): u32 {
 
     while entry != null {
         var next: *SemWaitEntry = entry.next
-        // Check if this waiter can be satisfied
-        if sem.count >= @intCast(entry.requested, i32) {
+        let req: i32 = @intCast(entry.requested, i32)
+
+        // Atomically claim permits via CAS so concurrent waiters/posters cannot race
+        var claimed: u32 = 0
+        loop {
+            let cur: i32 = sem.count
+            if cur < req { break }
+            if spinlock.atomic_cmpxchg_i32(&sem.count, cur, cur - req) == cur {
+                claimed = 1
+                break
+            }
+        }
+
+        if claimed == 1 {
             // Remove from queue
             if entry.prev != null {
                 entry.prev.next = entry.next
@@ -199,11 +211,9 @@ fn semqueue_wake_eligible(wq: *SemWaitQueue, sem: *Semaphore): u32 {
             entry.prev = null
             if wq.count > 0 { wq.count = wq.count - 1 }
 
-            // Consume permits
-            sem.count = sem.count - @intCast(entry.requested, i32)
-
             // Wake the process (waiter owns and frees entry after observing woken == 1)
-            entry.woken = 1
+            foundation.memory_barrier_release()
+            foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
             scheduler.wake_process(entry.pid)
             woken = woken + 1
         }
@@ -343,12 +353,32 @@ export fn semaphore_wait_n(sem: *Semaphore, n: u32) {
         entry.woken = 0
 
         semqueue_add(&sem.waiters, entry)
+        foundation.memory_barrier()
 
-        while entry.woken == 0 {
+        // Re-check count after enqueueing to close lost-wakeup window
+        if sem.count >= requested {
+            spinlock.spinlock_acquire(&sem.waiters.lock)
+            let already_woken: u32 = foundation.atomic_load_u32(@intFromPtr(&entry.woken))
+            if already_woken == 0 {
+                // Still queued: unlink and retry fast-path CAS
+                if entry.prev != null { entry.prev.next = entry.next } else if sem.waiters.head == entry { sem.waiters.head = entry.next }
+                if entry.next != null { entry.next.prev = entry.prev } else if sem.waiters.tail == entry { sem.waiters.tail = entry.prev }
+                entry.next = null
+                entry.prev = null
+                if sem.waiters.count > 0 { sem.waiters.count = sem.waiters.count - 1 }
+                spinlock.spinlock_release(&sem.waiters.lock)
+                free_sem_entry(entry)
+                continue
+            }
+            spinlock.spinlock_release(&sem.waiters.lock)
+            free_sem_entry(entry)
+            return
+        }
+
+        while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
             scheduler.block_current()
         }
 
-        semqueue_remove(&sem.waiters, entry)
         free_sem_entry(entry)
         return
     }
@@ -356,20 +386,24 @@ export fn semaphore_wait_n(sem: *Semaphore, n: u32) {
 
 // Post (V operation / up / release)
 export fn semaphore_post(sem: *Semaphore) {
-    // Check max count
-    if sem.max_count > 0 {
+    // Atomically increment count while respecting max_count (handling negative count safely)
+    loop {
         var current: i32 = sem.count
-        if @intCast(current, u32) >= sem.max_count {
-            return  // At max
+        if sem.max_count > 0 and current > 0 {
+            if @intCast(current, u32) >= sem.max_count {
+                return  // At max
+            }
+        }
+        if current == 0x7FFFFFFF { return }
+        if spinlock.atomic_cmpxchg_i32(&sem.count, current, current + 1) == current {
+            break
         }
     }
 
-    // Increment count
-    _ = spinlock.atomic_fetch_add_i32(&sem.count, 1)
-
+    foundation.memory_barrier()
     // Wake eligible waiters
     if sem.waiters.count > 0 {
-        semqueue_wake_eligible(&sem.waiters, sem)
+        _ = semqueue_wake_eligible(&sem.waiters, sem)
     }
 }
 
@@ -447,19 +481,33 @@ export fn semaphore_wait_timeout(sem: *Semaphore, timeout_ms: u32): u32 {
     entry.woken = 0
 
     semqueue_add(&sem.waiters, entry)
+    foundation.memory_barrier()
+
+    // Re-check after enqueueing to prevent lost wakeup
+    if sem.count > 0 {
+        _ = semqueue_wake_eligible(&sem.waiters, sem)
+    }
 
     var deadline: u64 = foundation.get_ticks() + @intCast(timeout_ms, u64) * 1000
 
-    while entry.woken == 0 {
+    while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
         if foundation.get_ticks() >= deadline {
-            semqueue_remove(&sem.waiters, entry)
+            spinlock.spinlock_acquire(&sem.waiters.lock)
+            let got_permit: u32 = foundation.atomic_load_u32(@intFromPtr(&entry.woken))
+            if got_permit == 0 {
+                if entry.prev != null { entry.prev.next = entry.next } else if sem.waiters.head == entry { sem.waiters.head = entry.next }
+                if entry.next != null { entry.next.prev = entry.prev } else if sem.waiters.tail == entry { sem.waiters.tail = entry.prev }
+                entry.next = null
+                entry.prev = null
+                if sem.waiters.count > 0 { sem.waiters.count = sem.waiters.count - 1 }
+            }
+            spinlock.spinlock_release(&sem.waiters.lock)
             free_sem_entry(entry)
-            return 0
+            return got_permit
         }
         scheduler.block_current_timeout(1)
     }
 
-    semqueue_remove(&sem.waiters, entry)
     free_sem_entry(entry)
     return 1
 }
@@ -804,17 +852,19 @@ export fn barrier_wait(barrier: *Barrier): u32 {
     if barrier.waiting >= barrier.count {
         // Last thread - release all
         barrier.waiting = 0
-        barrier.generation = barrier.generation + 1
+        foundation.atomic_store_u32(@intFromPtr(&barrier.generation), gen + 1)
 
-        // Wake all waiters
+        // Wake all waiters; each woken waiter owns and frees its own entry (prevents UAF)
         while barrier.waiters.head != null {
             var entry: *SemWaitEntry = barrier.waiters.head
             barrier.waiters.head = entry.next
-            barrier.waiters.count = barrier.waiters.count - 1
+            entry.next = null
+            entry.prev = null
+            if barrier.waiters.count > 0 { barrier.waiters.count = barrier.waiters.count - 1 }
 
-            entry.woken = 1
+            foundation.memory_barrier_release()
+            foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
             scheduler.wake_process(entry.pid)
-            free_sem_entry(entry)
         }
         barrier.waiters.tail = null
 
@@ -826,7 +876,7 @@ export fn barrier_wait(barrier: *Barrier): u32 {
     var entry: *SemWaitEntry = alloc_sem_entry()
     if entry != null {
         entry.pid = get_current_pid()
-        entry.woken = 0
+        foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
         // Add to waiters
         entry.next = null
@@ -841,10 +891,11 @@ export fn barrier_wait(barrier: *Barrier): u32 {
 
         spinlock.spinlock_release(&barrier.lock)
 
-        // Wait until generation changes
-        while entry.woken == 0 and barrier.generation == gen {
+        // Wait until explicitly woken by the releasing thread so freeing entry is always safe
+        while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
             scheduler.block_current()
         }
+        free_sem_entry(entry)
     } else {
         spinlock.spinlock_release(&barrier.lock)
     }
@@ -880,17 +931,19 @@ export fn latch_count_down(latch: *Latch) {
     var old: i32 = spinlock.atomic_fetch_sub_i32(&latch.count, 1)
 
     if old == 1 {
-        // We reached zero - wake all
+        // We reached zero - wake all (each woken waiter frees its own entry; no UAF)
         spinlock.spinlock_acquire(&latch.lock)
 
         while latch.waiters.head != null {
             var entry: *SemWaitEntry = latch.waiters.head
             latch.waiters.head = entry.next
-            latch.waiters.count = latch.waiters.count - 1
+            entry.next = null
+            entry.prev = null
+            if latch.waiters.count > 0 { latch.waiters.count = latch.waiters.count - 1 }
 
-            entry.woken = 1
+            foundation.memory_barrier_release()
+            foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
             scheduler.wake_process(entry.pid)
-            free_sem_entry(entry)
         }
         latch.waiters.tail = null
 
@@ -914,7 +967,7 @@ export fn latch_wait(latch: *Latch) {
     }
 
     entry.pid = get_current_pid()
-    entry.woken = 0
+    foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
     spinlock.spinlock_acquire(&latch.lock)
 
@@ -938,9 +991,10 @@ export fn latch_wait(latch: *Latch) {
 
     spinlock.spinlock_release(&latch.lock)
 
-    while entry.woken == 0 and latch.count > 0 {
+    while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
         scheduler.block_current()
     }
+    free_sem_entry(entry)
 }
 
 // Try wait (non-blocking check)

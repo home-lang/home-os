@@ -52,7 +52,7 @@ fn ebr_exit() {
   }
 }
 
-fn ebr_try_reclaim_locked() {
+fn ebr_collect_reclaim_locked(out_ptrs: *[32]u64): u32 {
   let cur_epoch: u64 = atomic_load_64(@intFromPtr(&ebr_global_epoch))
   var min_active_epoch: u64 = cur_epoch
   var c: u32 = 0
@@ -69,16 +69,30 @@ fn ebr_try_reclaim_locked() {
   if min_active_epoch == cur_epoch {
     atomic_fetch_add_64(@intFromPtr(&ebr_global_epoch), 1)
   }
+  var collected: u32 = 0
   var i: u32 = 0
-  while i < EBR_RETIRE_CAP {
+  while i < EBR_RETIRE_CAP and collected < 32 {
     let idx: u32 = i
     if idx < ebr_retire_ptr.len and idx < ebr_retire_epoch.len {
       let p: u64 = ebr_retire_ptr[idx]
       if p != 0 and ebr_retire_epoch[idx] < min_active_epoch {
         ebr_retire_ptr[idx] = 0
         ebr_retire_epoch[idx] = 0
-        memory.kfree(p)
+        out_ptrs[collected] = p
+        collected = collected + 1
       }
+    }
+    i = i + 1
+  }
+  return collected
+}
+
+fn ebr_free_batch(ptrs: *[32]u64, count: u32) {
+  var i: u32 = 0
+  while i < count and i < 32 {
+    if ptrs[i] != 0 {
+      memory.kfree(ptrs[i])
+      ptrs[i] = 0
     }
     i = i + 1
   }
@@ -87,10 +101,14 @@ fn ebr_try_reclaim_locked() {
 fn ebr_retire(ptr: u64) {
   if ptr == 0 { return }
   ebr_ensure_init()
-  spinlock.spinlock_acquire_irq(&ebr_lock)
-  ebr_try_reclaim_locked()
-  let ep: u64 = atomic_load_64(@intFromPtr(&ebr_global_epoch))
+
+  var to_free: [32]u64 = [0; 32]
+  var to_free_count: u32 = 0
   var stored: u32 = 0
+
+  spinlock.spinlock_acquire_irq(&ebr_lock)
+  to_free_count = ebr_collect_reclaim_locked(&to_free)
+  let ep: u64 = atomic_load_64(@intFromPtr(&ebr_global_epoch))
   var i: u32 = 0
   while i < EBR_RETIRE_CAP {
     let idx: u32 = i
@@ -105,9 +123,8 @@ fn ebr_retire(ptr: u64) {
     i = i + 1
   }
   if stored == 0 {
-    // Advance epoch and attempt one more reclaim; if still full and no readers
-    // are active, free immediately; otherwise leave retired after reclaiming oldest.
-    ebr_try_reclaim_locked()
+    var extra_free: [32]u64 = [0; 32]
+    let extra_cnt: u32 = ebr_collect_reclaim_locked(&extra_free)
     var j: u32 = 0
     while j < EBR_RETIRE_CAP {
       let jdx: u32 = j
@@ -121,8 +138,31 @@ fn ebr_retire(ptr: u64) {
       }
       j = j + 1
     }
+    if stored == 0 and to_free_count < 32 {
+      var oldest_idx: u32 = 0
+      var oldest_ep: u64 = 0xFFFFFFFFFFFFFFFF
+      j = 0
+      while j < EBR_RETIRE_CAP {
+        if ebr_retire_ptr[j] != 0 and ebr_retire_epoch[j] < oldest_ep {
+          oldest_ep = ebr_retire_epoch[j]
+          oldest_idx = j
+        }
+        j = j + 1
+      }
+      to_free[to_free_count] = ebr_retire_ptr[oldest_idx]
+      to_free_count = to_free_count + 1
+      ebr_retire_ptr[oldest_idx] = ptr
+      ebr_retire_epoch[oldest_idx] = ep
+    }
+    spinlock.spinlock_release_irq(&ebr_lock)
+    ebr_free_batch(&to_free, to_free_count)
+    ebr_free_batch(&extra_free, extra_cnt)
+    return
   }
   spinlock.spinlock_release_irq(&ebr_lock)
+
+  // Always call kfree outside the IRQ-disabled spinlock
+  ebr_free_batch(&to_free, to_free_count)
 }
 
 // ABA problem prevention using tagged pointers
@@ -223,8 +263,9 @@ export fn lockfree_queue_init(queue: u64) {
   q.dequeue_retries = 0
 }
 
-// Enqueue element (lock-free)
+// Enqueue element (lock-free, protected by EBR critical section)
 export fn lockfree_queue_enqueue(queue: u64, data: u64): u32 {
+  if queue == 0 { return 1 }
   var q: *LockFreeQueue = @ptrFromInt(queue)
 
   // Allocate new node
@@ -234,6 +275,7 @@ export fn lockfree_queue_enqueue(queue: u64, data: u64): u32 {
   new_node.data = data
   new_node.next = 0
 
+  ebr_enter()
   var retries: u32 = 0
 
   while retries < MAX_CAS_RETRIES {
@@ -256,6 +298,7 @@ export fn lockfree_queue_enqueue(queue: u64, data: u64): u32 {
 
           atomic_fetch_add_64(@ptrFromInt(@addrOf(q.size)), 1)
           atomic_fetch_add_64(@ptrFromInt(@addrOf(q.enqueue_count)), 1)
+          ebr_exit()
           return 0
         }
       } else {
@@ -271,14 +314,17 @@ export fn lockfree_queue_enqueue(queue: u64, data: u64): u32 {
     }
   }
 
+  ebr_exit()
   // Exceeded retry limit — free the node we allocated
   memory.kfree(new_node_addr)
   return 1
 }
 
-// Dequeue element (lock-free)
+// Dequeue element (lock-free, protected by EBR critical section)
 export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
+  if queue == 0 { return 1 }
   var q: *LockFreeQueue = @ptrFromInt(queue)
+  ebr_enter()
   var retries: u32 = 0
 
   while retries < MAX_CAS_RETRIES {
@@ -297,6 +343,7 @@ export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
       if head_ptr == get_ptr_from_tagged(tail_tagged) {
         // Queue is empty or tail is lagging
         if next_ptr == 0 {
+          ebr_exit()
           return 1  // Queue is empty
         }
 
@@ -316,11 +363,12 @@ export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
             unsafe { @as(*u64, @ptrFromInt(data_out)).* = data }
           }
 
-          // Defer reclamation of old dummy node until current epoch drains
-          ebr_retire(head_ptr)
-
           atomic_fetch_sub_64(@ptrFromInt(@addrOf(q.size)), 1)
           atomic_fetch_add_64(@ptrFromInt(@addrOf(q.dequeue_count)), 1)
+          ebr_exit()
+
+          // Defer reclamation of old dummy node until current epoch drains
+          ebr_retire(head_ptr)
           return 0
         }
       }
@@ -332,6 +380,7 @@ export fn lockfree_queue_dequeue(queue: u64, data_out: u64): u32 {
     }
   }
 
+  ebr_exit()
   return 1
 }
 
@@ -540,27 +589,30 @@ export fn lockfree_hashtable_insert(table: u64, key: u64, value: u64): u32 {
   new_node.key = key
   new_node.value = value
 
+  ebr_enter()
   var retries: u32 = 0
   while retries < MAX_CAS_RETRIES {
     var head_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(bucket.head)))
-    var head_ptr: u64 = get_ptr_from_tagged(head_tagged)
+    var head_ptr: u64 = get_ptr_from_tagged(head_tagged) & ~HASH_MARK_BIT
     var head_tag: u16 = get_tag_from_tagged(head_tagged)
 
-    // Check if key already exists
+    // Check if key already exists (mask HASH_MARK_BIT and skip logically deleted nodes)
     var current_ptr: u64 = head_ptr
     while current_ptr != 0 {
       var current_node: *HashNode = @ptrFromInt(current_ptr)
-      if current_node.key == key {
+      var next_tagged: u64 = atomic_load_64(@ptrFromInt(@addrOf(current_node.next)))
+      if (next_tagged & HASH_MARK_BIT) == 0 and current_node.key == key {
         // Key exists - update value atomically
         atomic_store_64(@ptrFromInt(@addrOf(current_node.value)), value)
+        ebr_exit()
         memory.kfree(new_node_addr)  // Free unused node
         return 0
       }
-      current_ptr = get_ptr_from_tagged(atomic_load_64(@ptrFromInt(@addrOf(current_node.next))))
+      current_ptr = get_ptr_from_tagged(next_tagged) & ~HASH_MARK_BIT
     }
 
-    // Insert at head of chain
-    new_node.next = head_tagged
+    // Insert at head of chain (clear mark bit on next pointer)
+    new_node.next = make_tagged_ptr(head_ptr, head_tag)
     var new_head: u64 = make_tagged_ptr(new_node_addr, head_tag + 1)
 
     if atomic_cas_64(@ptrFromInt(@addrOf(bucket.head)), head_tagged, new_head) == 1 {
@@ -569,11 +621,13 @@ export fn lockfree_hashtable_insert(table: u64, key: u64, value: u64): u32 {
       if head_ptr != 0 {
         atomic_fetch_add_64(@ptrFromInt(@addrOf(ht.collision_count)), 1)
       }
+      ebr_exit()
       return 0
     }
     retries = retries + 1
   }
 
+  ebr_exit()
   // Exceeded retry limit — free the node we allocated
   memory.kfree(new_node_addr)
   return 1

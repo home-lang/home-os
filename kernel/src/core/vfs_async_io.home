@@ -82,7 +82,28 @@ export fn aio_submit_write(fd: u32, buffer: u64, length: u64, offset: u64, user_
   return aio_submit(AIO_OP_WRITE, fd, buffer, length, offset, user_data)
 }
 
+const IOV_MAX: u32 = 1024
+var aio_lock_state: u32 = 0
+
+fn aio_lock_acquire() {
+  while foundation.atomic_cas_u32(@intFromPtr(&aio_lock_state), 0, 1) == 0 {}
+  foundation.memory_barrier_acquire()
+}
+
+fn aio_lock_release() {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&aio_lock_state), 0)
+}
+
 export fn aio_submit(op: u32, fd: u32, buffer: u64, length: u64, offset: u64, user_data: u64): u64 {
+  if op != AIO_OP_FSYNC {
+    if length > 0 and buffer == 0 { return 0 }
+    if (op == AIO_OP_READV or op == AIO_OP_WRITEV) and (length == 0 or length > @as(u64, IOV_MAX)) {
+      return 0
+    }
+  }
+
+  aio_lock_acquire()
   // Find free request slot
   var i: u32 = 0
   while i < MAX_AIO_REQUESTS {
@@ -112,13 +133,14 @@ export fn aio_submit(op: u32, fd: u32, buffer: u64, length: u64, offset: u64, us
 
         // Start processing immediately
         aio_process_request(idx)
-
+        aio_lock_release()
         return req_id
       }
     }
     i = i + 1
   }
 
+  aio_lock_release()
   return 0  // No free slots
 }
 
@@ -138,25 +160,30 @@ struct IoVec {
 fn aio_process_readv(idx: u32): i64 {
   if idx >= aio_requests.len { return -1 }
   var iovec_base: u64 = aio_requests[idx].buffer
-  var count: u32 = @truncate(aio_requests[idx].length, u32)
+  var count_u64: u64 = aio_requests[idx].length
+  if iovec_base == 0 or count_u64 == 0 or count_u64 > @as(u64, IOV_MAX) { return -1 }
+  var count: u32 = @truncate(count_u64, u32)
   var offset: u64 = aio_requests[idx].offset
   var total_read: u64 = 0
 
   var i: u32 = 0
   while i < count {
     let iov: IoVec = unsafe { @as(*IoVec, @ptrFromInt(iovec_base + @as(u64, i) * 16)).* }
-    var bytes_read: u64 = filesystem.vfs_pread(
-      aio_requests[idx].fd,
-      iov.base,
-      iov.len,
-      offset
-    )
-    if bytes_read == 0 {
-      break  // EOF or error
+    if iov.len > 0 {
+      if iov.base == 0 or iov.len > 0xFFFFFFFFFFFFFFFF - iov.base { return -1 }
+      var bytes_read: u64 = filesystem.vfs_pread(
+        aio_requests[idx].fd,
+        iov.base,
+        iov.len,
+        offset
+      )
+      if bytes_read == 0 {
+        break  // EOF or error
+      }
+      total_read = total_read + bytes_read
+      offset = offset + bytes_read
+      aio_stats.bytes_read = aio_stats.bytes_read + bytes_read
     }
-    total_read = total_read + bytes_read
-    offset = offset + bytes_read
-    aio_stats.bytes_read = aio_stats.bytes_read + bytes_read
 
     i = i + 1
   }
@@ -167,25 +194,30 @@ fn aio_process_readv(idx: u32): i64 {
 fn aio_process_writev(idx: u32): i64 {
   if idx >= aio_requests.len { return -1 }
   var iovec_base: u64 = aio_requests[idx].buffer
-  var count: u32 = @truncate(aio_requests[idx].length, u32)
+  var count_u64: u64 = aio_requests[idx].length
+  if iovec_base == 0 or count_u64 == 0 or count_u64 > @as(u64, IOV_MAX) { return -1 }
+  var count: u32 = @truncate(count_u64, u32)
   var offset: u64 = aio_requests[idx].offset
   var total_written: u64 = 0
 
   var i: u32 = 0
   while i < count {
     let iov: IoVec = unsafe { @as(*IoVec, @ptrFromInt(iovec_base + @as(u64, i) * 16)).* }
-    var bytes_written: u64 = filesystem.vfs_pwrite(
-      aio_requests[idx].fd,
-      iov.base,
-      iov.len,
-      offset
-    )
-    if bytes_written == 0 {
-      break  // Error
+    if iov.len > 0 {
+      if iov.base == 0 or iov.len > 0xFFFFFFFFFFFFFFFF - iov.base { return -1 }
+      var bytes_written: u64 = filesystem.vfs_pwrite(
+        aio_requests[idx].fd,
+        iov.base,
+        iov.len,
+        offset
+      )
+      if bytes_written == 0 {
+        break  // Error
+      }
+      total_written = total_written + bytes_written
+      offset = offset + bytes_written
+      aio_stats.bytes_written = aio_stats.bytes_written + bytes_written
     }
-    total_written = total_written + bytes_written
-    offset = offset + bytes_written
-    aio_stats.bytes_written = aio_stats.bytes_written + bytes_written
 
     i = i + 1
   }
@@ -285,18 +317,37 @@ fn aio_add_completion(id: u64, result: i64, user_data: u64) {
 }
 
 export fn aio_get_completion(completion: *AioCompletion): u32 {
+  if @intFromPtr(completion) == 0 { return 0 }
   let qsz: u32 = MAX_COMPLETION_QUEUE
   if qsz == 0 { return 0 }
+
+  aio_lock_acquire()
   if completion_head == completion_tail {
+    aio_lock_release()
     return 0  // Queue empty
   }
 
   let head: u32 = completion_head
+  var done_id: u64 = 0
   if head < aio_completions.len {
     *completion = aio_completions[head]
+    done_id = aio_completions[head].id
   }
   completion_head = (head + 1) % qsz
 
+  // Reclaim the completed request slot so 128 completions never permanently exhaust AIO slots
+  var i: u32 = 0
+  while i < MAX_AIO_REQUESTS {
+    if i < aio_requests.len and aio_requests[i].id == done_id {
+      if aio_requests[i].state == AIO_STATE_COMPLETED or aio_requests[i].state == AIO_STATE_ERROR {
+        aio_requests[i].state = AIO_STATE_FREE
+      }
+      break
+    }
+    i = i + 1
+  }
+
+  aio_lock_release()
   return 1  // Got completion
 }
 

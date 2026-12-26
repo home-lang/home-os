@@ -271,7 +271,8 @@ fn find_object(name: [*]const u8, len: u32) u32 {
     while (i < MAX_SHM_OBJECTS and i < shm_objects.len) {
         let ii: u32 = i
         if (ii < shm_objects.len) {
-            if (shm_objects[ii].state != SHM_FREE and name_equals(ii, name, len)) {
+            // Only match active (SHM_ALLOCATED) objects so unlinked names can be recreated immediately
+            if (shm_objects[ii].state == SHM_ALLOCATED and name_equals(ii, name, len)) {
                 return ii
             }
         }
@@ -317,9 +318,17 @@ var shm_posix_lock: spinlock.Spinlock = undefined
 var shm_posix_lock_init: u32 = 0
 
 fn ensure_shm_posix_lock() void {
-    if (shm_posix_lock_init == 0) {
+    if (foundation.atomic_load_u32(@intFromPtr(&shm_posix_lock_init)) == 2) {
+        foundation.memory_barrier_acquire()
+        return
+    }
+    if (spinlock.atomic_cmpxchg_u32(&shm_posix_lock_init, 0, 1) == 0) {
         spinlock.spinlock_init(&shm_posix_lock)
-        shm_posix_lock_init = 1
+        foundation.memory_barrier_release()
+        foundation.atomic_store_u32(@intFromPtr(&shm_posix_lock_init), 2)
+    } else {
+        while (foundation.atomic_load_u32(@intFromPtr(&shm_posix_lock_init)) != 2) {}
+        foundation.memory_barrier_acquire()
     }
 }
 
@@ -348,17 +357,22 @@ fn free_shm_memory(addr: u64, size: u64) void {
     }
 }
 
-fn check_shm_perms(obj_idx: u32, flags: u32, caller_uid: u32) bool {
+fn check_shm_perms(obj_idx: u32, flags: u32, caller_uid: u32, caller_gid: u32) bool {
     if (caller_uid == 0) { return true }
     if (obj_idx >= shm_objects.len) { return false }
     if (obj_idx < shm_objects.len) {
         var obj_mode: u32 = shm_objects[obj_idx].mode
-        var is_owner: bool = (shm_objects[obj_idx].owner_uid == caller_uid)
-        var want_write: bool = ((flags & O_WRONLY) != 0 or (flags & O_RDWR) != 0)
-        var want_read: bool = ((flags & O_WRONLY) == 0)
-        if (is_owner) {
+        var accmode: u32 = flags & 3
+        var want_read: bool = (accmode == 0 or accmode == O_RDWR)
+        var want_write: bool = (accmode == O_WRONLY or accmode == O_RDWR)
+        if (shm_objects[obj_idx].owner_uid == caller_uid) {
             if (want_read and (obj_mode & S_IRUSR) == 0) { return false }
             if (want_write and (obj_mode & S_IWUSR) == 0) { return false }
+            return true
+        }
+        if (shm_objects[obj_idx].owner_gid == caller_gid) {
+            if (want_read and (obj_mode & 0o040) == 0) { return false }
+            if (want_write and (obj_mode & 0o020) == 0) { return false }
             return true
         }
         if (want_read and (obj_mode & 0o004) == 0) { return false }
@@ -430,7 +444,7 @@ export fn shm_open(name: [*]const u8, name_len: u32, flags: u32, mode: u32) i32 
             }
         }
 
-        if (!check_shm_perms(fi, flags, caller_uid)) {
+        if (!check_shm_perms(fi, flags, caller_uid, caller_gid)) {
             spinlock.spinlock_release(&shm_posix_lock)
             return EACCES
         }
@@ -771,7 +785,7 @@ export fn shm_fstat(fd: i32, stat: *ShmStat) i32 {
 // Memory Mapping: mmap() support
 // ============================================================================
 
-export fn shm_get_physical(fd: i32, offset: u64, length: u64) u64 {
+export fn shm_get_physical(fd: i32, offset: u64, length: u64, prot: u32 = 1) u64 {
     if (!initialized or fd < 0) {
         return 0
     }
@@ -786,6 +800,17 @@ export fn shm_get_physical(fd: i32, offset: u64, length: u64) u64 {
     var phys: u64 = 0
     if (handle < handles.len) {
         if (!handles[handle].valid or handles[handle].pid != process.sys_getpid()) {
+            spinlock.spinlock_release(&shm_posix_lock)
+            return 0
+        }
+
+        // Enforce requested mmap protection against handle open flags (O_RDONLY cannot map PROT_WRITE)
+        let accmode: u32 = handles[handle].flags & 3
+        if ((prot & 2) != 0 and accmode != O_RDWR and accmode != O_WRONLY) {
+            spinlock.spinlock_release(&shm_posix_lock)
+            return 0
+        }
+        if ((prot & 1) != 0 and accmode == O_WRONLY) {
             spinlock.spinlock_release(&shm_posix_lock)
             return 0
         }

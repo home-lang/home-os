@@ -5,6 +5,7 @@
 import "foundation.home" as foundation
 import "memory.home" as memory
 import "filesystem.home" as filesystem
+import "process.home" as process
 
 // ============================================================================
 // CONSTANTS
@@ -70,17 +71,60 @@ var dentry_cache: [DentryCacheEntry; 256] = undefined
 var dentry_cache_hits: u64 = 0
 var dentry_cache_misses: u64 = 0
 
-// Current working directory per process (simplified: single global for now)
-var current_working_dir: u32 = 1  // Start at root
-var current_working_path: [u8; 4096] = undefined
-var current_working_path_len: u32 = 1  // "/"
+// Per-process current working directory table (prevents cross-process/container CWD leakage)
+const MAX_PROC_CWDS: u32 = 64
+const CWD_PATH_CAP: u32 = 256
+
+struct ProcCwd {
+    pid: u32,
+    valid: u32,
+    inode: u32,
+    path_len: u32,
+    path: [u8; 256],
+}
+
+var proc_cwds: [ProcCwd; 64] = undefined
+
+fn cwd_slot_for_pid(pid: u32): u32 {
+    var i: u32 = 0
+    while i < MAX_PROC_CWDS and i < proc_cwds.len {
+        if proc_cwds[i].valid == 1 and proc_cwds[i].pid == pid {
+            return i
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < MAX_PROC_CWDS and i < proc_cwds.len {
+        if proc_cwds[i].valid == 0 {
+            proc_cwds[i].pid = pid
+            proc_cwds[i].valid = 1
+            proc_cwds[i].inode = 1
+            proc_cwds[i].path[0] = '/'
+            proc_cwds[i].path[1] = 0
+            proc_cwds[i].path_len = 1
+            return i
+        }
+        i = i + 1
+    }
+    let fallback: u32 = pid & 63
+    proc_cwds[fallback].pid = pid
+    proc_cwds[fallback].valid = 1
+    proc_cwds[fallback].inode = 1
+    proc_cwds[fallback].path[0] = '/'
+    proc_cwds[fallback].path[1] = 0
+    proc_cwds[fallback].path_len = 1
+    return fallback
+}
+
+fn current_cwd_slot(): u32 {
+    return cwd_slot_for_pid(process.process_get_current())
+}
 
 // ============================================================================
 // INITIALIZATION
 // ============================================================================
 
 export fn vfs_path_init() {
-    // Initialize dentry cache
     var i: u32 = 0
     while i < DENTRY_CACHE_SIZE {
         let idx: u32 = i
@@ -92,13 +136,16 @@ export fn vfs_path_init() {
         i = i + 1
     }
 
-    // Set current working directory to root
-    current_working_dir = 1
-    if current_working_path.len >= 2 {
-        current_working_path[0] = '/'
-        current_working_path[1] = 0
+    i = 0
+    while i < MAX_PROC_CWDS and i < proc_cwds.len {
+        proc_cwds[i].pid = 0
+        proc_cwds[i].valid = 0
+        proc_cwds[i].inode = 1
+        proc_cwds[i].path[0] = '/'
+        proc_cwds[i].path[1] = 0
+        proc_cwds[i].path_len = 1
+        i = i + 1
     }
-    current_working_path_len = 1
 
     foundation.serial_write_string("[VFS Path] Initialized\n")
 }
@@ -421,12 +468,11 @@ fn parse_path(path: *u8, components: *[PathComponent; 128], num_components: *u32
 }
 
 // ============================================================================
-// CORE PATH RESOLUTION
+// CORE PATH RESOLUTION (Iterative, heap-backed scratch -> < 512B kernel stack)
 // ============================================================================
 
 // Main path resolution function
 export fn resolve_path(path: u64, ctx: *PathContext, result: *ResolvedPath): u32 {
-    // Initialize result
     result.inode = 0
     result.parent_inode = 0
     result.file_type = 0
@@ -443,7 +489,6 @@ export fn resolve_path(path: u64, ctx: *PathContext, result: *ResolvedPath): u32
     var path_str: *u8 = @ptrFromInt(path)
     let first_ch: u8 = unsafe { @as(*u8, @ptrFromInt(path)).* }
 
-    // Determine starting point
     var current_inode: u32 = ctx.start_inode
     if first_ch == '/' {
         if (ctx.flags & RESOLVE_BENEATH) != 0 {
@@ -453,7 +498,6 @@ export fn resolve_path(path: u64, ctx: *PathContext, result: *ResolvedPath): u32
         current_inode = ctx.root_inode
     }
 
-    // Handle empty path
     if first_ch == 0 {
         result.inode = current_inode
         var inode_ptr = filesystem.inode_get(current_inode)
@@ -464,159 +508,188 @@ export fn resolve_path(path: u64, ctx: *PathContext, result: *ResolvedPath): u32
         return 0
     }
 
-    // Parse path into components
-    var components: [PathComponent; 128]
-    var parsed_count: u32 = 0
-    let num_components: u32 = parse_path(path_str, &components, &parsed_count)
-
-    if num_components == 0 {
-        // Path was just "/" or empty
-        result.inode = current_inode
-        var inode_ptr = filesystem.inode_get(current_inode)
-        if inode_ptr != 0 {
-            var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
-            result.file_type = inode.file_type
-        }
-        return 0
+    // Allocate heap scratch (4KB active path + 4KB symlink splice buffer) so
+    // deep symlink chains never overflow an 8 KB kernel stack.
+    let scratch: u64 = memory.kmalloc(8192)
+    if scratch == 0 {
+        result.error = 12  // ENOMEM
+        return 1
     }
+    let work_buf: u64 = scratch
+    let next_buf: u64 = scratch + 4096
 
-    // Resolve each component
+    var work_len: u32 = 0
+    while work_len < 4095 {
+        let ch: u8 = unsafe { @as(*u8, @ptrFromInt(path + @as(u64, work_len))).* }
+        unsafe { @as(*u8, @ptrFromInt(work_buf + @as(u64, work_len))).* = ch }
+        if ch == 0 { break }
+        work_len = work_len + 1
+    }
+    unsafe { @as(*u8, @ptrFromInt(work_buf + @as(u64, work_len))).* = 0 }
+
     var parent_inode: u32 = current_inode
-    var i: u32 = 0
-    var last_component = if (ctx.flags & RESOLVE_PARENT) != 0 { num_components - 1 } else { num_components }
+    var symlink_depth: u32 = ctx.symlink_depth
+    var pos: u32 = 0
+    var comp: PathComponent = undefined
+    var last_comp_len: u32 = 0
+    var comp_count: u32 = 0
 
-    while i < last_component {
-        let comp_i: u32 = i
-        if comp_i >= components.len { return 1 }
-        var comp = &components[comp_i]
+    loop {
+        while pos < work_len and unsafe { @as(*u8, @ptrFromInt(work_buf + @as(u64, pos))).* } == '/' {
+            pos = pos + 1
+        }
+        if pos >= work_len { break }
 
-        // Handle special entries
-        if comp.name_len == 1 and comp.name[0] == '.' {
-            // "." - stay in current directory
-            i = i + 1
+        let comp_start: u32 = pos
+        while pos < work_len and unsafe { @as(*u8, @ptrFromInt(work_buf + @as(u64, pos))).* } != '/' {
+            pos = pos + 1
+        }
+        let raw_len: u32 = pos - comp_start
+        var clen: u32 = raw_len
+        if clen > 255 { clen = 255 }
+
+        var ci: u32 = 0
+        while ci < clen {
+            comp.name[ci] = unsafe { @as(*u8, @ptrFromInt(work_buf + @as(u64, comp_start + ci))).* }
+            ci = ci + 1
+        }
+        comp.name[clen] = 0
+        comp.name_len = clen
+        comp.inode = 0
+        comp.file_type = 0
+        comp_count = comp_count + 1
+        if comp_count > MAX_PATH_COMPONENTS {
+            memory.kfree(scratch)
+            result.error = 40  // ELOOP
+            return 1
+        }
+
+        var peek: u32 = pos
+        while peek < work_len and unsafe { @as(*u8, @ptrFromInt(work_buf + @as(u64, peek))).* } == '/' {
+            peek = peek + 1
+        }
+        let is_last: u32 = if peek >= work_len { 1 } else { 0 }
+
+        var fj: u32 = 0
+        while fj < clen {
+            result.final_component[fj] = comp.name[fj]
+            fj = fj + 1
+        }
+        result.final_component[clen] = 0
+        last_comp_len = clen
+
+        if is_last == 1 and (ctx.flags & RESOLVE_PARENT) != 0 {
+            parent_inode = current_inode
+            break
+        }
+
+        if clen == 1 and comp.name[0] == '.' {
             continue
         }
 
-        if comp.name_len == 2 and comp.name[0] == '.' and comp.name[1] == '.' {
-            // ".." - go to parent
-            // Refuse escaping the starting directory under RESOLVE_BENEATH.
+        if clen == 2 and comp.name[0] == '.' and comp.name[1] == '.' {
             if (ctx.flags & RESOLVE_BENEATH) != 0 and current_inode == ctx.start_inode {
+                memory.kfree(scratch)
                 result.error = 18  // EXDEV
                 return 1
             }
-            // Check if we're at root
             if current_inode == ctx.root_inode {
-                // At root, stay here
-                i = i + 1
                 continue
             }
-
-            // Look up parent inode (stored in directory entry)
-            var parent_result: PathComponent
+            var parent_result: PathComponent = undefined
             if lookup_in_directory(current_inode, "..".ptr, 2, &parent_result) == 0 {
                 parent_inode = current_inode
                 current_inode = parent_result.inode
             }
-            i = i + 1
             continue
         }
 
-        // Check execute permission on current directory
         var dir_ptr = filesystem.inode_get(current_inode)
         if dir_ptr == 0 {
+            memory.kfree(scratch)
             result.error = 2  // ENOENT
             return 1
         }
 
         var dir: *filesystem.Inode = @ptrFromInt(dir_ptr)
-
-        // Must be a directory to traverse
         if dir.file_type != 2 {
+            memory.kfree(scratch)
             result.error = 20  // ENOTDIR
             return 1
         }
-
-        // Check execute permission (search permission)
         if !has_execute_permission(dir, ctx.uid, ctx.gid) {
+            memory.kfree(scratch)
             result.error = 13  // EACCES
             return 1
         }
 
-        // Look up component
-        if lookup_in_directory(current_inode, &comp.name[0], comp.name_len, comp) != 0 {
-            // Component not found
-            if i == num_components - 1 and (ctx.flags & RESOLVE_CREATE) != 0 {
-                // Last component and CREATE flag - caller will create
+        if lookup_in_directory(current_inode, &comp.name[0], clen, &comp) != 0 {
+            if is_last == 1 and (ctx.flags & RESOLVE_CREATE) != 0 {
                 result.parent_inode = current_inode
-                var j: u32 = 0
-                while j < comp.name_len {
-                    result.final_component[j] = comp.name[j]
-                    j = j + 1
-                }
-                result.final_len = comp.name_len
-                result.error = 2  // ENOENT but with parent set
+                result.final_len = clen
+                result.error = 2
+                memory.kfree(scratch)
                 return 1
             }
+            memory.kfree(scratch)
             result.error = 2  // ENOENT
             return 1
         }
 
-        // Check if this is a symlink
-        if comp.file_type == 3 and (i < num_components - 1 or (ctx.flags & RESOLVE_NO_FOLLOW) == 0) {
-            // Need to follow symlink
-            if ctx.symlink_depth >= MAX_SYMLINK_DEPTH {
+        if comp.file_type == 3 and (is_last == 0 or (ctx.flags & RESOLVE_NO_FOLLOW) == 0) {
+            if symlink_depth >= MAX_SYMLINK_DEPTH {
+                memory.kfree(scratch)
                 result.error = 40  // ELOOP
                 return 1
             }
-
-            // Read symlink target
-            var link_target: [u8; 4096] = [0; 4096]
-            if link_target.len == 0 {
+            let target_len: u32 = read_symlink(comp.inode, @ptrFromInt(next_buf), 4096)
+            if target_len == 0 {
+                memory.kfree(scratch)
                 result.error = 5  // EIO
                 return 1
             }
-            if read_symlink(comp.inode, &link_target[0], 4096) == 0 {
-                result.error = 5  // EIO
-                return 1
-            }
+            symlink_depth = symlink_depth + 1
 
-            // Recursive resolution with incremented depth
-            var new_ctx: PathContext
-            new_ctx.root_inode = ctx.root_inode
-            new_ctx.uid = ctx.uid
-            new_ctx.gid = ctx.gid
-            new_ctx.flags = ctx.flags
-            new_ctx.symlink_depth = ctx.symlink_depth + 1
-
-            if link_target[0] == '/' {
+            let target_first: u8 = unsafe { @as(*u8, @ptrFromInt(next_buf)).* }
+            if target_first == '/' {
                 if (ctx.flags & RESOLVE_BENEATH) != 0 {
+                    memory.kfree(scratch)
                     result.error = 18  // EXDEV
                     return 1
                 }
-                new_ctx.start_inode = ctx.root_inode
-            } else {
-                new_ctx.start_inode = current_inode
+                current_inode = ctx.root_inode
             }
 
-            var link_result: ResolvedPath
-            if resolve_path(@intFromPtr(&link_target[0]), &new_ctx, &link_result) != 0 {
-                result.error = link_result.error
-                return 1
+            var new_len: u32 = target_len
+            if is_last == 0 {
+                if new_len < 4095 {
+                    unsafe { @as(*u8, @ptrFromInt(next_buf + @as(u64, new_len))).* = '/' }
+                    new_len = new_len + 1
+                }
+                var rem_i: u32 = peek
+                while rem_i < work_len and new_len < 4095 {
+                    unsafe { @as(*u8, @ptrFromInt(next_buf + @as(u64, new_len))).* = @as(*u8, @ptrFromInt(work_buf + @as(u64, rem_i))).* }
+                    new_len = new_len + 1
+                    rem_i = rem_i + 1
+                }
             }
+            unsafe { @as(*u8, @ptrFromInt(next_buf + @as(u64, new_len))).* = 0 }
 
-            parent_inode = link_result.parent_inode
-            current_inode = link_result.inode
-        } else {
-            parent_inode = current_inode
-            current_inode = comp.inode
+            memory.memcpy(work_buf, next_buf, @as(u64, new_len + 1))
+            work_len = new_len
+            pos = 0
+            continue
         }
 
-        i = i + 1
+        parent_inode = current_inode
+        current_inode = comp.inode
     }
 
-    // Build result
+    memory.kfree(scratch)
+
     result.inode = current_inode
     result.parent_inode = parent_inode
+    result.final_len = last_comp_len
 
     var final_ptr = filesystem.inode_get(current_inode)
     if final_ptr != 0 {
@@ -624,24 +697,7 @@ export fn resolve_path(path: u64, ctx: *PathContext, result: *ResolvedPath): u32
         result.file_type = final.file_type
     }
 
-    // Copy final component name
-    if num_components > 0 and num_components <= components.len {
-        let last_idx: u32 = num_components - 1
-        var last = &components[last_idx]
-        var flen: u32 = last.name_len
-        if flen > 255 { flen = 255 }
-        var j: u32 = 0
-        while j < flen {
-            result.final_component[j] = last.name[j]
-            j = j + 1
-        }
-        result.final_component[flen] = 0
-        result.final_len = flen
-    }
-
-    // Copy full resolved path
     result.full_len = string_copy(&result.full_path[0], path_str, MAX_PATH_LEN)
-
     return 0
 }
 
@@ -696,86 +752,102 @@ fn read_symlink(inode: u32, buffer: *u8, max_len: u32): u32 {
 
 // High-level lookup: path -> inode
 export fn vfs_lookup(path: u64, uid: u32, gid: u32): u32 {
+    let slot: u32 = current_cwd_slot()
     var ctx: PathContext
-    ctx.start_inode = current_working_dir
+    ctx.start_inode = proc_cwds[slot].inode
     ctx.root_inode = 1  // Root inode
     ctx.uid = uid
     ctx.gid = gid
     ctx.flags = 0
     ctx.symlink_depth = 0
 
-    var result: ResolvedPath
-    if resolve_path(path, &ctx, &result) != 0 {
+    let res_mem: u64 = memory.kmalloc(@sizeOf(ResolvedPath))
+    if res_mem == 0 { return 0 }
+    let res: *ResolvedPath = @ptrFromInt(res_mem)
+    if resolve_path(path, &ctx, res) != 0 {
+        memory.kfree(res_mem)
         return 0
     }
-
-    return result.inode
+    let ino: u32 = res.inode
+    memory.kfree(res_mem)
+    return ino
 }
 
 // Lookup without following final symlink
 export fn vfs_lstat_lookup(path: u64, uid: u32, gid: u32): u32 {
+    let slot: u32 = current_cwd_slot()
     var ctx: PathContext
-    ctx.start_inode = current_working_dir
+    ctx.start_inode = proc_cwds[slot].inode
     ctx.root_inode = 1
     ctx.uid = uid
     ctx.gid = gid
     ctx.flags = RESOLVE_NO_FOLLOW
     ctx.symlink_depth = 0
 
-    var result: ResolvedPath
-    if resolve_path(path, &ctx, &result) != 0 {
+    let res_mem: u64 = memory.kmalloc(@sizeOf(ResolvedPath))
+    if res_mem == 0 { return 0 }
+    let res: *ResolvedPath = @ptrFromInt(res_mem)
+    if resolve_path(path, &ctx, res) != 0 {
+        memory.kfree(res_mem)
         return 0
     }
-
-    return result.inode
+    let ino: u32 = res.inode
+    memory.kfree(res_mem)
+    return ino
 }
 
 // Lookup parent directory and get final component
 export fn vfs_parent_lookup(path: u64, uid: u32, gid: u32, final_name: *u8, final_len: *u32): u32 {
     let out_addr: u64 = @intFromPtr(final_name)
+    let slot: u32 = current_cwd_slot()
     var ctx: PathContext
-    ctx.start_inode = current_working_dir
+    ctx.start_inode = proc_cwds[slot].inode
     ctx.root_inode = 1
     ctx.uid = uid
     ctx.gid = gid
     ctx.flags = RESOLVE_PARENT
     ctx.symlink_depth = 0
 
-    var result: ResolvedPath
-    if resolve_path(path, &ctx, &result) != 0 {
-        if result.parent_inode != 0 {
-            // File doesn't exist but parent does
-            var flen: u32 = result.final_len
+    let res_mem: u64 = memory.kmalloc(@sizeOf(ResolvedPath))
+    if res_mem == 0 { return 0 }
+    let res: *ResolvedPath = @ptrFromInt(res_mem)
+    if resolve_path(path, &ctx, res) != 0 {
+        if res.parent_inode != 0 {
+            var flen: u32 = res.final_len
             if flen > 255 { flen = 255 }
             if out_addr != 0 {
                 var i: u32 = 0
                 while i < flen {
-                    unsafe { @as(*u8, @ptrFromInt(out_addr + @as(u64, i))).* = result.final_component[i] }
+                    unsafe { @as(*u8, @ptrFromInt(out_addr + @as(u64, i))).* = res.final_component[i] }
                     i = i + 1
                 }
             }
             final_len.* = flen
-            return result.parent_inode
+            let p_ino: u32 = res.parent_inode
+            memory.kfree(res_mem)
+            return p_ino
         }
+        memory.kfree(res_mem)
         return 0
     }
 
-    var flen: u32 = result.final_len
+    var flen: u32 = res.final_len
     if flen > 255 { flen = 255 }
     if out_addr != 0 {
         var i: u32 = 0
         while i < flen {
-            unsafe { @as(*u8, @ptrFromInt(out_addr + @as(u64, i))).* = result.final_component[i] }
+            unsafe { @as(*u8, @ptrFromInt(out_addr + @as(u64, i))).* = res.final_component[i] }
             i = i + 1
         }
     }
     final_len.* = flen
-
-    return result.parent_inode
+    let p_ino: u32 = res.parent_inode
+    memory.kfree(res_mem)
+    return p_ino
 }
 
 // ============================================================================
-// WORKING DIRECTORY
+// WORKING DIRECTORY (per-process)
 // ============================================================================
 
 export fn vfs_chdir(path: u64, uid: u32, gid: u32): u32 {
@@ -787,150 +859,86 @@ export fn vfs_chdir(path: u64, uid: u32, gid: u32): u32 {
     if inode_ptr == 0 { return 1 }
 
     var ino: *filesystem.Inode = @ptrFromInt(inode_ptr)
-
-    // Must be a directory
     if ino.file_type != 2 { return 1 }
-
-    // Must have execute permission
     if !has_execute_permission(ino, uid, gid) { return 1 }
 
-    current_working_dir = inode
+    let slot: u32 = current_cwd_slot()
+    proc_cwds[slot].inode = inode
 
-    // Canonicalize path against current_working_path (resolving relative paths,
-    // repeated slashes, "." and "..") before storing into current_working_path.
-    var combined: [u8; 4096] = [0; 4096]
+    let comb_addr: u64 = memory.kmalloc(512)
+    if comb_addr == 0 { return 0 }
     var comb_len: u32 = 0
     let first_ch: u8 = unsafe { @as(*u8, @ptrFromInt(path)).* }
     if first_ch != 47 {
         var ci: u32 = 0
-        while ci < current_working_path_len and ci < 4094 {
-            let idx: u32 = ci
-            if idx < current_working_path.len and idx < combined.len {
-                combined[idx] = current_working_path[idx]
-                comb_len = idx + 1
-            }
+        while ci < proc_cwds[slot].path_len and ci < 509 {
+            unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, ci))).* = proc_cwds[slot].path[ci] }
+            comb_len = ci + 1
             ci = ci + 1
         }
         var need_slash: u32 = 0
         if comb_len == 0 {
             need_slash = 1
-        } else {
-            let prev: u32 = if comb_len > 0 { comb_len - 1 } else { 0 }
-            if prev < combined.len {
-                if combined[prev] != 47 { need_slash = 1 }
-            }
+        } else if unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, comb_len - 1))).* } != 47 {
+            need_slash = 1
         }
-        if need_slash == 1 {
-            let cl: u32 = comb_len
-            if cl < combined.len {
-                combined[cl] = 47
-                comb_len = cl + 1
-            }
+        if need_slash == 1 and comb_len < 510 {
+            unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, comb_len))).* = 47 }
+            comb_len = comb_len + 1
         }
     }
     var pi: u32 = 0
-    while comb_len < 4095 {
+    while comb_len < 511 {
         let ch: u8 = unsafe { @as(*u8, @ptrFromInt(path + @as(u64, pi))).* }
         if ch == 0 { break }
-        let cl: u32 = comb_len
-        if cl < combined.len {
-            combined[cl] = ch
-            comb_len = cl + 1
-        }
+        unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, comb_len))).* = ch }
+        comb_len = comb_len + 1
         pi = pi + 1
     }
-    let cl_end: u32 = comb_len
-    if cl_end < combined.len { combined[cl_end] = 0 }
+    unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, comb_len))).* = 0 }
 
-    // Normalize into current_working_path
-    var out_len: u32 = 0
-    if 0 < current_working_path.len {
-        current_working_path[0] = 47  // '/'
-        out_len = 1
-    }
+    proc_cwds[slot].path[0] = 47
+    var out_len: u32 = 1
     var pos: u32 = 0
     while pos < comb_len {
-        while pos < comb_len {
-            let p: u32 = pos
-            if p < combined.len {
-                if combined[p] != 47 { break }
-            } else {
-                break
-            }
-            pos = p + 1
+        while pos < comb_len and unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, pos))).* } == 47 {
+            pos = pos + 1
         }
         if pos >= comb_len { break }
         let start: u32 = pos
-        while pos < comb_len {
-            let p: u32 = pos
-            if p < combined.len {
-                if combined[p] == 47 { break }
-            } else {
-                break
-            }
-            pos = p + 1
+        while pos < comb_len and unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, pos))).* } != 47 {
+            pos = pos + 1
         }
         let seg_len: u32 = pos - start
-        var is_dot: u32 = 0
-        if seg_len == 1 and start < combined.len {
-            if combined[start] == 46 { is_dot = 1 }
-        }
-        if is_dot == 1 {
+        if seg_len == 1 and unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, start))).* } == 46 {
             continue
         }
-        var is_dotdot: u32 = 0
-        if seg_len == 2 {
-            let s1: u32 = start + 1
-            if start < combined.len and s1 < combined.len {
-                if combined[start] == 46 and combined[s1] == 46 { is_dotdot = 1 }
-            }
-        }
-        if is_dotdot == 1 {
+        if seg_len == 2 and unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, start))).* } == 46 and unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, start + 1))).* } == 46 {
             if out_len > 1 {
                 out_len = out_len - 1
-                while out_len > 1 {
-                    let prev_o: u32 = if out_len > 0 { out_len - 1 } else { 0 }
-                    if prev_o < current_working_path.len {
-                        if current_working_path[prev_o] == 47 { break }
-                    } else {
-                        break
-                    }
-                    out_len = prev_o
+                while out_len > 1 and proc_cwds[slot].path[out_len - 1] != 47 {
+                    out_len = out_len - 1
                 }
-                if out_len > 1 {
-                    let prev_o: u32 = if out_len > 0 { out_len - 1 } else { 0 }
-                    if prev_o < current_working_path.len {
-                        if current_working_path[prev_o] == 47 {
-                            out_len = prev_o
-                        }
-                    }
+                if out_len > 1 and proc_cwds[slot].path[out_len - 1] == 47 {
+                    out_len = out_len - 1
                 }
             }
             continue
         }
-        let cur_o: u32 = out_len
-        if cur_o > 1 and cur_o + 1 < current_working_path.len {
-            current_working_path[cur_o] = 47
-            out_len = cur_o + 1
+        if out_len > 1 and out_len + 1 < CWD_PATH_CAP {
+            proc_cwds[slot].path[out_len] = 47
+            out_len = out_len + 1
         }
         var si: u32 = 0
-        while si < seg_len {
-            let ol: u32 = out_len
-            let src_i: u32 = start + si
-            if ol + 1 < current_working_path.len and src_i < combined.len {
-                current_working_path[ol] = combined[src_i]
-                out_len = ol + 1
-            } else {
-                break
-            }
+        while si < seg_len and out_len + 1 < CWD_PATH_CAP {
+            proc_cwds[slot].path[out_len] = unsafe { @as(*u8, @ptrFromInt(comb_addr + @as(u64, start + si))).* }
+            out_len = out_len + 1
             si = si + 1
         }
     }
-    let ol_end: u32 = out_len
-    if ol_end < current_working_path.len {
-        current_working_path[ol_end] = 0
-    }
-    current_working_path_len = out_len
+    proc_cwds[slot].path[out_len] = 0
+    proc_cwds[slot].path_len = out_len
+    memory.kfree(comb_addr)
 
     return 0
 }
@@ -938,14 +946,12 @@ export fn vfs_chdir(path: u64, uid: u32, gid: u32): u32 {
 export fn vfs_getcwd(buffer: *u8, max_len: u32): u32 {
     let buf_addr: u64 = @intFromPtr(buffer)
     if buf_addr == 0 or max_len == 0 { return 0 }
-    var len: u32 = if current_working_path_len > max_len - 1 { max_len - 1 } else { current_working_path_len }
+    let slot: u32 = current_cwd_slot()
+    var len: u32 = if proc_cwds[slot].path_len > max_len - 1 { max_len - 1 } else { proc_cwds[slot].path_len }
 
     var i: u32 = 0
     while i < len {
-        let idx: u32 = i
-        if idx < current_working_path.len {
-            unsafe { @as(*u8, @ptrFromInt(buf_addr + @as(u64, idx))).* = current_working_path[idx] }
-        }
+        unsafe { @as(*u8, @ptrFromInt(buf_addr + @as(u64, i))).* = proc_cwds[slot].path[i] }
         i = i + 1
     }
     unsafe { @as(*u8, @ptrFromInt(buf_addr + @as(u64, len))).* = 0 }
@@ -954,40 +960,43 @@ export fn vfs_getcwd(buffer: *u8, max_len: u32): u32 {
 }
 
 export fn vfs_get_cwd_inode(): u32 {
-    return current_working_dir
+    let slot: u32 = current_cwd_slot()
+    return proc_cwds[slot].inode
 }
 
 // ============================================================================
 // CANONICAL PATH
 // ============================================================================
 
-// Resolve path and return canonical absolute path
 export fn vfs_realpath(path: u64, resolved: *u8, max_len: u32, uid: u32, gid: u32): u32 {
     let out_addr: u64 = @intFromPtr(resolved)
     if out_addr == 0 or max_len == 0 { return 0 }
+    let slot: u32 = current_cwd_slot()
     var ctx: PathContext
-    ctx.start_inode = current_working_dir
+    ctx.start_inode = proc_cwds[slot].inode
     ctx.root_inode = 1
     ctx.uid = uid
     ctx.gid = gid
     ctx.flags = 0
     ctx.symlink_depth = 0
 
-    var result: ResolvedPath
-    if resolve_path(path, &ctx, &result) != 0 {
+    let res_mem: u64 = memory.kmalloc(@sizeOf(ResolvedPath))
+    if res_mem == 0 { return 0 }
+    let res: *ResolvedPath = @ptrFromInt(res_mem)
+    if resolve_path(path, &ctx, res) != 0 {
+        memory.kfree(res_mem)
         return 0
     }
 
-    // Build canonical path by walking from inode back to root
-    // For now, just copy the resolved path
-    var len: u32 = if result.full_len > max_len - 1 { max_len - 1 } else { result.full_len }
+    var len: u32 = if res.full_len > max_len - 1 { max_len - 1 } else { res.full_len }
     if len > 4095 { len = 4095 }
 
     var i: u32 = 0
     while i < len {
-        unsafe { @as(*u8, @ptrFromInt(out_addr + @as(u64, i))).* = result.full_path[i] }
+        unsafe { @as(*u8, @ptrFromInt(out_addr + @as(u64, i))).* = res.full_path[i] }
         i = i + 1
     }
+    memory.kfree(res_mem)
     unsafe { @as(*u8, @ptrFromInt(out_addr + @as(u64, len))).* = 0 }
 
     return len

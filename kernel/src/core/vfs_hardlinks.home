@@ -11,6 +11,36 @@ import "vfs_permissions.home" as perms
 // ============================================================================
 
 const MAX_LINKS: u32 = 1000  // Maximum hard links to a single inode
+const MAX_TRACKED_INODES: u32 = 4096
+
+// Track open FD references per inode so unlinked files stay alive until last close (prevents UAF)
+var inode_open_counts: [u32; 4096] = [0; 4096]
+
+export fn vfs_hardlink_track_open(ino: u32) {
+  if ino < MAX_TRACKED_INODES and ino < inode_open_counts.len {
+    _ = foundation.atomic_add_u32(@intFromPtr(&inode_open_counts[ino]), 1)
+  }
+}
+
+export fn vfs_hardlink_track_close(ino: u32) {
+  if ino >= MAX_TRACKED_INODES or ino >= inode_open_counts.len { return }
+  var prev: u32 = foundation.atomic_load_u32(@intFromPtr(&inode_open_counts[ino]))
+  while prev > 0 {
+    if foundation.atomic_cas_u32(@intFromPtr(&inode_open_counts[ino]), prev, prev - 1) == 1 {
+      if prev == 1 {
+        let inode_ptr: u64 = filesystem.inode_get(ino)
+        if inode_ptr != 0 {
+          let inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
+          if inode.link_count == 0 {
+            filesystem.inode_free(ino)
+          }
+        }
+      }
+      return
+    }
+    prev = foundation.atomic_load_u32(@intFromPtr(&inode_open_counts[ino]))
+  }
+}
 
 // ============================================================================
 // HARD LINK CREATION
@@ -47,10 +77,18 @@ export fn vfs_link(oldpath: u64, newpath: u64, uid: u32, gid: u32): u32 {
     return 1  // EPERM
   }
 
-  // Check permission to link (need read access to original file)
-  if perms.can_read(inode, uid, gid) == 0 {
-    foundation.serial_write_string("[VFS] Permission denied for hard link\n")
-    return 1  // EACCES
+  // Protected hardlinks: require owner/root OR both read & write permissions on target inode
+  if uid != 0 and uid != inode.uid {
+    if perms.can_read(inode, uid, gid) == 0 or perms.can_write(inode, uid, gid) == 0 {
+      foundation.serial_write_string("[VFS] Permission denied for hard link\n")
+      return 1  // EACCES
+    }
+  }
+
+  // Reject if destination path already exists (EEXIST)
+  if filesystem.inode_lookup(newpath) != 0 {
+    foundation.serial_write_string("[VFS] Hard link target already exists\n")
+    return 1  // EEXIST
   }
 
   // Check link count limit
@@ -132,6 +170,12 @@ export fn vfs_link(oldpath: u64, newpath: u64, uid: u32, gid: u32): u32 {
   }
   var parent_inode: *filesystem.Inode = @ptrFromInt(parent_ptr)
 
+  // Parent must be a directory (ENOTDIR)
+  if parent_inode.file_type != 2 {
+    foundation.serial_write_string("[VFS] Hard link parent is not a directory\n")
+    return 1
+  }
+
   if perms.can_write(parent_inode, uid, gid) == 0 {
     foundation.serial_write_string("[VFS] Permission denied for parent directory\n")
     return 1  // EACCES
@@ -175,10 +219,16 @@ export fn vfs_unlink_hardlink(ino: u32): u32 {
   foundation.serial_write_u64(inode.link_count)
   foundation.serial_write_string(")\n")
 
-  // If link count reaches 0, actually delete the inode and data
+  // Only free the inode when BOTH link_count == 0 and open_count == 0 (prevents UAF on open FDs)
   if inode.link_count == 0 {
-    foundation.serial_write_string("[VFS] No more links, freeing inode\n")
-    filesystem.inode_free(ino)
+    var open_refs: u32 = 0
+    if ino < MAX_TRACKED_INODES and ino < inode_open_counts.len {
+      open_refs = foundation.atomic_load_u32(@intFromPtr(&inode_open_counts[ino]))
+    }
+    if open_refs == 0 {
+      foundation.serial_write_string("[VFS] No more links or open handles, freeing inode\n")
+      filesystem.inode_free(ino)
+    }
     return 0
   }
 
