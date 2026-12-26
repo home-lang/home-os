@@ -44,6 +44,7 @@ pub struct pthread_cond_t {
     pending_signals: u32
     mutex: *pthread_mutex_t
     waiters: u32
+    lock: u32
 }
 
 pub struct pthread_condattr_t {
@@ -210,17 +211,52 @@ fn get_current_thread(): *ThreadData {
         return null
     }
     lock_threads()
+    var free_slot: u32 = 0xFFFFFFFF
     var i: u32 = 0
     while i < thread_count {
         let idx: u32 = i
         if idx < threads.len {
-            if threads[idx].in_use and threads[idx].thread_id == tid {
-                let td = &threads[idx]
-                unlock_threads()
-                return td
+            if threads[idx].in_use {
+                if threads[idx].thread_id == tid {
+                    let td = &threads[idx]
+                    unlock_threads()
+                    return td
+                }
+            } else if free_slot == 0xFFFFFFFF {
+                free_slot = idx
             }
         }
         i = i + 1
+    }
+
+    // Lazily register calling thread (e.g. main thread) so TLS, cleanup handlers,
+    // cancellation state, and per-thread errno work identically for main and worker threads.
+    if free_slot == 0xFFFFFFFF {
+        if thread_count < MAX_THREADS and thread_count < threads.len {
+            free_slot = thread_count
+            thread_count = thread_count + 1
+        }
+    }
+    if free_slot != 0xFFFFFFFF and free_slot < threads.len {
+        let td = &threads[free_slot]
+        td.thread_id = tid
+        td.in_use = true
+        td.exited = false
+        td.detached = false
+        td.stack = null
+        td.stack_size = 0
+        td.retval = null
+        td.cancel_state = PTHREAD_CANCEL_ENABLE
+        td.cancel_type = PTHREAD_CANCEL_DEFERRED
+        td.canceled = false
+        td.errno_val = 0
+        var k: u32 = 0
+        while k < MAX_KEYS {
+            if k < td.tls.len { td.tls[k] = null }
+            k = k + 1
+        }
+        unlock_threads()
+        return td
     }
     unlock_threads()
     return null
@@ -751,6 +787,16 @@ export fn pthread_mutexattr_gettype(attr: *const pthread_mutexattr_t, type: *i32
 // Condition Variable Functions
 // ============================================
 
+fn cond_lock(cond: *pthread_cond_t): void {
+    while basics.atomic_cmpxchg(&cond.lock, 0, 1) != 0 {
+        basics.thread_yield()
+    }
+}
+
+fn cond_unlock(cond: *pthread_cond_t): void {
+    basics.atomic_store(&cond.lock, 0)
+}
+
 export fn pthread_cond_init(cond: *pthread_cond_t, attr: *const pthread_condattr_t): i32 {
     if cond == null {
         return 22  // EINVAL
@@ -760,6 +806,7 @@ export fn pthread_cond_init(cond: *pthread_cond_t, attr: *const pthread_condattr
     cond.pending_signals = 0
     cond.mutex = null
     cond.waiters = 0
+    cond.lock = 0
     return 0
 }
 
@@ -767,20 +814,13 @@ export fn pthread_cond_destroy(cond: *pthread_cond_t): i32 {
     if cond == null {
         return 22  // EINVAL
     }
-    if pthread_load_u32(&cond.waiters) != 0 {
+    cond_lock(cond)
+    let w: u32 = cond.waiters
+    cond_unlock(cond)
+    if w != 0 {
         return 16  // EBUSY
     }
     return 0
-}
-
-fn cond_try_consume_signal(cond: *pthread_cond_t): bool {
-    loop {
-        let p: u32 = pthread_load_u32(&cond.pending_signals)
-        if p == 0 { return false }
-        if basics.atomic_cmpxchg(&cond.pending_signals, p, p - 1) == p {
-            return true
-        }
-    }
 }
 
 export fn pthread_cond_wait(cond: *pthread_cond_t, mutex: *pthread_mutex_t): i32 {
@@ -792,9 +832,11 @@ export fn pthread_cond_wait(cond: *pthread_cond_t, mutex: *pthread_mutex_t): i32
         return 1  // EPERM
     }
 
-    let bseq: u32 = pthread_load_u32(&cond.broadcast_seq)
+    cond_lock(cond)
+    let bseq: u32 = cond.broadcast_seq
     cond.mutex = mutex
-    basics.atomic_fetch_add(&cond.waiters, 1)
+    cond.waiters = cond.waiters + 1
+    cond_unlock(cond)
 
     // Fully release recursive mutex across wait and restore its recursion count on wakeup
     let saved_count: u32 = mutex.count
@@ -802,18 +844,32 @@ export fn pthread_cond_wait(cond: *pthread_cond_t, mutex: *pthread_mutex_t): i32
     let unlock_err = pthread_mutex_unlock(mutex)
     if unlock_err != 0 {
         mutex.count = saved_count
-        basics.atomic_fetch_sub(&cond.waiters, 1)
+        cond_lock(cond)
+        if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+        if cond.pending_signals > cond.waiters { cond.pending_signals = cond.waiters }
+        cond_unlock(cond)
         return unlock_err
     }
 
     // Wait atomically for either a broadcast or a single-waiter signal ticket
     loop {
-        if pthread_load_u32(&cond.broadcast_seq) != bseq { break }
-        if cond_try_consume_signal(cond) { break }
+        cond_lock(cond)
+        if cond.broadcast_seq != bseq {
+            if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+            if cond.pending_signals > cond.waiters { cond.pending_signals = cond.waiters }
+            cond_unlock(cond)
+            break
+        }
+        if cond.pending_signals > 0 {
+            cond.pending_signals = cond.pending_signals - 1
+            if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+            cond_unlock(cond)
+            break
+        }
+        cond_unlock(cond)
         basics.thread_yield()
     }
 
-    basics.atomic_fetch_sub(&cond.waiters, 1)
     let lock_err = pthread_mutex_lock(mutex)
     if lock_err == 0 {
         mutex.count = saved_count
@@ -834,34 +890,68 @@ export fn pthread_cond_timedwait(cond: *pthread_cond_t, mutex: *pthread_mutex_t,
         return 1  // EPERM
     }
 
-    let bseq: u32 = pthread_load_u32(&cond.broadcast_seq)
+    cond_lock(cond)
+    let bseq: u32 = cond.broadcast_seq
     cond.mutex = mutex
-    basics.atomic_fetch_add(&cond.waiters, 1)
+    cond.waiters = cond.waiters + 1
+    cond_unlock(cond)
 
     let saved_count: u32 = mutex.count
     mutex.count = 1
     let unlock_err = pthread_mutex_unlock(mutex)
     if unlock_err != 0 {
         mutex.count = saved_count
-        basics.atomic_fetch_sub(&cond.waiters, 1)
+        cond_lock(cond)
+        if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+        if cond.pending_signals > cond.waiters { cond.pending_signals = cond.waiters }
+        cond_unlock(cond)
         return unlock_err
     }
 
     var now: time.timespec
     var timed_out: bool = false
     loop {
-        if pthread_load_u32(&cond.broadcast_seq) != bseq { break }
-        if cond_try_consume_signal(cond) { break }
+        cond_lock(cond)
+        if cond.broadcast_seq != bseq {
+            if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+            if cond.pending_signals > cond.waiters { cond.pending_signals = cond.waiters }
+            cond_unlock(cond)
+            break
+        }
+        if cond.pending_signals > 0 {
+            cond.pending_signals = cond.pending_signals - 1
+            if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+            cond_unlock(cond)
+            break
+        }
+        cond_unlock(cond)
+
         time.clock_gettime(0, &now)
         if now.tv_sec > abstime.tv_sec or
            (now.tv_sec == abstime.tv_sec and now.tv_nsec >= abstime.tv_nsec) {
+            cond_lock(cond)
+            // Re-check under lock before committing timeout so no signal/broadcast token is orphaned
+            if cond.broadcast_seq != bseq {
+                if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+                if cond.pending_signals > cond.waiters { cond.pending_signals = cond.waiters }
+                cond_unlock(cond)
+                break
+            }
+            if cond.pending_signals > 0 {
+                cond.pending_signals = cond.pending_signals - 1
+                if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+                cond_unlock(cond)
+                break
+            }
+            if cond.waiters > 0 { cond.waiters = cond.waiters - 1 }
+            if cond.pending_signals > cond.waiters { cond.pending_signals = cond.waiters }
+            cond_unlock(cond)
             timed_out = true
             break
         }
         basics.thread_yield()
     }
 
-    basics.atomic_fetch_sub(&cond.waiters, 1)
     let lock_err = pthread_mutex_lock(mutex)
     if lock_err == 0 {
         mutex.count = saved_count
@@ -877,10 +967,12 @@ export fn pthread_cond_signal(cond: *pthread_cond_t): i32 {
     if cond == null {
         return 22  // EINVAL
     }
-    if pthread_load_u32(&cond.waiters) > 0 {
-        basics.atomic_fetch_add(&cond.pending_signals, 1)
-        basics.atomic_fetch_add(&cond.seq, 1)
+    cond_lock(cond)
+    if cond.waiters > 0 and cond.pending_signals < cond.waiters {
+        cond.pending_signals = cond.pending_signals + 1
+        cond.seq = cond.seq + 1
     }
+    cond_unlock(cond)
     return 0
 }
 
@@ -888,8 +980,12 @@ export fn pthread_cond_broadcast(cond: *pthread_cond_t): i32 {
     if cond == null {
         return 22  // EINVAL
     }
-    basics.atomic_fetch_add(&cond.broadcast_seq, 1)
-    basics.atomic_fetch_add(&cond.seq, 1)
+    cond_lock(cond)
+    // Clear pending single-signal tickets when broadcasting so woken waiters don't orphan tokens
+    cond.pending_signals = 0
+    cond.broadcast_seq = cond.broadcast_seq + 1
+    cond.seq = cond.seq + 1
+    cond_unlock(cond)
     return 0
 }
 
