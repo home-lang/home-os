@@ -3,6 +3,7 @@
 
 const Basics = @import("basics");
 const assembly = @import("asm.zig");
+const sync = @import("sync.zig");
 
 // ============================================================================
 // VGA Constants
@@ -179,8 +180,8 @@ pub const VgaBuffer = struct {
 
     /// Print formatted text
     pub fn print(self: *VgaBuffer, comptime fmt: []const u8, args: anytype) void {
-        const writer = self.writer();
-        Basics.fmt.format(writer, fmt, args) catch {};
+        const w = self.writer();
+        Basics.fmt.format(w, fmt, args) catch {};
     }
 
     /// Print with newline
@@ -242,8 +243,9 @@ pub const VgaBuffer = struct {
         self.updateCursor();
     }
 
-    /// Draw a box
+    /// Draw a box (requires w >= 2 and h >= 2 to prevent underflow)
     pub fn drawBox(self: *VgaBuffer, x: usize, y: usize, w: usize, h: usize, color: ColorCode) void {
+        if (w < 2 or h < 2) return;
         const chars = BoxChars.single();
 
         // Top border
@@ -317,9 +319,13 @@ pub const BoxChars = struct {
 // ============================================================================
 
 var global_vga: ?VgaBuffer = null;
+var global_vga_lock = sync.Spinlock.init();
 
 /// Initialize global VGA console
 pub fn initConsole() void {
+    global_vga_lock.acquire();
+    defer global_vga_lock.release();
+
     global_vga = VgaBuffer.init();
     global_vga.?.clear();
 }
@@ -334,6 +340,9 @@ pub fn console() *VgaBuffer {
 
 /// Print to VGA console
 pub fn print(comptime fmt: []const u8, args: anytype) void {
+    global_vga_lock.acquire();
+    defer global_vga_lock.release();
+
     if (global_vga) |*vga| {
         vga.print(fmt, args);
     }
@@ -341,6 +350,9 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
 
 /// Print line to VGA console
 pub fn println(comptime fmt: []const u8, args: anytype) void {
+    global_vga_lock.acquire();
+    defer global_vga_lock.release();
+
     if (global_vga) |*vga| {
         vga.println(fmt, args);
     }
@@ -360,7 +372,7 @@ test "vga char" {
 }
 
 test "vga buffer init" {
-    var vga = VgaBuffer.init();
+    const vga = VgaBuffer.init();
     try Basics.testing.expectEqual(@as(usize, 0), vga.cursor_x);
     try Basics.testing.expectEqual(@as(usize, 0), vga.cursor_y);
     try Basics.testing.expectEqual(VGA_WIDTH, vga.width);

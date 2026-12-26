@@ -1,6 +1,7 @@
 // Home OS Kernel - Procfs (Process Filesystem)
 // Virtual filesystem providing process and system information
 
+const std = @import("std");
 const Basics = @import("basics");
 const vfs = @import("vfs.zig");
 const process = @import("process.zig");
@@ -456,15 +457,31 @@ fn procfsLookupNet(_: *vfs.Inode, name: []const u8) !?*vfs.Dentry {
     return null;
 }
 
+fn canInspectProcess(target_pid: u32) bool {
+    const current = process.getCurrentProcess() orelse return false;
+    if (current.uid == 0 or current.euid == 0) return true;
+    const target = process.findProcess(target_pid) orelse return false;
+    return current.uid == target.uid or current.euid == target.uid;
+}
+
+fn isSensitiveProcEntry(entry_type: ProcfsEntryType) bool {
+    return switch (entry_type) {
+        .ProcEnviron, .ProcMaps, .ProcExe, .ProcCwd, .ProcFd => true,
+        else => false,
+    };
+}
+
 fn createProcfsDentry(parent: *vfs.Inode, name: []const u8, entry_type: ProcfsEntryType, inode_type: vfs.InodeType, pid: u32) !*vfs.Dentry {
     const allocator = parent.sb.allocator;
 
     // Create inode
     const inode = try allocator.create(vfs.Inode);
+    errdefer allocator.destroy(inode);
     inode.* = vfs.Inode.init(parent.sb, allocInodeNum(), inode_type, &procfs_inode_ops);
 
     // Set up inode data
     const inode_data = try allocator.create(ProcfsInodeData);
+    errdefer allocator.destroy(inode_data);
     inode_data.* = ProcfsInodeData.init(allocator, entry_type, pid);
     inode.private_data = inode_data;
 
@@ -477,7 +494,9 @@ fn createProcfsDentry(parent: *vfs.Inode, name: []const u8, entry_type: ProcfsEn
 
     // Create dentry
     const dentry = try allocator.create(vfs.Dentry);
+    errdefer allocator.destroy(dentry);
     const name_copy = try allocator.alloc(u8, name.len);
+    errdefer allocator.free(name_copy);
     @memcpy(name_copy, name);
 
     dentry.* = vfs.Dentry.init(name_copy, inode, null);
@@ -491,21 +510,25 @@ fn createProcfsDentryForProcess(name: []const u8, entry_type: ProcfsEntryType, i
 
     // Create inode
     const inode = try allocator.create(vfs.Inode);
+    errdefer allocator.destroy(inode);
     inode.* = vfs.Inode.init(sb, allocInodeNum(), inode_type, &procfs_inode_ops);
 
     // Set up inode data
     const inode_data = try allocator.create(ProcfsInodeData);
+    errdefer allocator.destroy(inode_data);
     inode_data.* = ProcfsInodeData.init(allocator, entry_type, pid);
     inode.private_data = inode_data;
 
-    // Set permissions based on process ownership
+    // Set permissions based on process ownership (0o400 for sensitive environ/maps/fd)
     const proc = process.findProcess(pid);
     if (proc) |p| {
         inode.uid = p.uid;
         inode.gid = p.gid;
     }
 
-    inode.mode = switch (inode_type) {
+    inode.mode = if (isSensitiveProcEntry(entry_type))
+        vfs.FileMode.fromU16(if (inode_type == .Directory) 0o500 else 0o400)
+    else switch (inode_type) {
         .Directory => vfs.FileMode.fromU16(0o555),
         .Symlink => vfs.FileMode.fromU16(0o777),
         else => vfs.FileMode.fromU16(0o444),
@@ -513,7 +536,9 @@ fn createProcfsDentryForProcess(name: []const u8, entry_type: ProcfsEntryType, i
 
     // Create dentry
     const dentry = try allocator.create(vfs.Dentry);
+    errdefer allocator.destroy(dentry);
     const name_copy = try allocator.alloc(u8, name.len);
+    errdefer allocator.free(name_copy);
     @memcpy(name_copy, name);
 
     dentry.* = vfs.Dentry.init(name_copy, inode, null);
@@ -524,11 +549,15 @@ fn createProcfsDentryForProcess(name: []const u8, entry_type: ProcfsEntryType, i
 fn procfsReadlink(inode: *vfs.Inode, buffer: []u8) anyerror!usize {
     const data: *ProcfsInodeData = @ptrCast(@alignCast(inode.private_data));
 
+    if (isSensitiveProcEntry(data.entry_type) and !canInspectProcess(data.pid)) {
+        return error.PermissionDenied;
+    }
+
+    // Hoist pid_buf outside switch so `target` never dangles past `.SelfLink` block scope
+    var pid_buf: [16]u8 = undefined;
     const target = switch (data.entry_type) {
         .SelfLink => blk: {
-            // /proc/self -> current PID
             const current = process.getCurrentProcess() orelse return error.NoSuchProcess;
-            var pid_buf: [16]u8 = undefined;
             const pid_str = std.fmt.bufPrint(&pid_buf, "{d}", .{current.pid}) catch return error.InvalidFormat;
             break :blk pid_str;
         },
@@ -569,6 +598,11 @@ const procfs_inode_ops = vfs.InodeOperations{
 fn procfsRead(file: *vfs.File, buffer: []u8, offset: u64) anyerror!usize {
     const inode = file.dentry.inode;
     const data: *ProcfsInodeData = @ptrCast(@alignCast(inode.private_data));
+
+    // Enforce UID/owner access control on sensitive per-process files (environ, maps, etc.)
+    if (isSensitiveProcEntry(data.entry_type) and !canInspectProcess(data.pid)) {
+        return error.PermissionDenied;
+    }
 
     // Generate content based on entry type
     const content = try generateContent(data.allocator, data.entry_type, data.pid);
@@ -857,9 +891,6 @@ pub fn init() void {
 pub fn getSuperblock() ?*vfs.Superblock {
     return procfs_superblock;
 }
-
-// Import std for string comparison
-const std = @import("std");
 
 // ============================================================================
 // Tests

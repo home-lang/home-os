@@ -22,10 +22,22 @@ pub const RefCount = struct {
         return self.count.fetchAdd(1, .Acquire);
     }
 
-    /// Release a reference (decrement), returns true if last reference
+    /// Release a reference (decrement with AcqRel + underflow guard), returns true if last reference
     pub fn release(self: *RefCount) bool {
-        const old = self.count.fetchSub(1, .Release);
-        return old == 1;
+        var current = self.count.load(.Acquire);
+        while (current > 0) {
+            if (self.count.compareExchange(
+                current,
+                current - 1,
+                .AcqRel,
+                .Acquire,
+            )) |actual| {
+                current = actual;
+            } else {
+                return current == 1;
+            }
+        }
+        return false;
     }
 
     /// Get current count (for debugging)
@@ -37,10 +49,10 @@ pub const RefCount = struct {
     pub fn tryAcquire(self: *RefCount) bool {
         var current = self.count.load(.Acquire);
         while (current > 0) {
-            const result = self.count.compareAndSwap(
+            const result = self.count.compareExchange(
                 current,
                 current + 1,
-                .Acquire,
+                .AcqRel,
                 .Acquire,
             );
 
@@ -94,7 +106,7 @@ pub const SeqLock = struct {
     /// Validate read (check if sequence changed)
     pub fn readValidate(self: *const SeqLock, seq: u32) bool {
         // Ensure all reads complete before checking sequence
-        atomic.fence(.Acquire);
+        atomic.Barrier.acquire();
         return self.sequence.load(.Acquire) == seq;
     }
 };
@@ -269,37 +281,51 @@ pub const PermissionCache = struct {
         };
     }
 
-    /// Check cached permission
+    /// Check cached permission using SeqLock-style double generation validation
+    /// so torn reads across concurrent `update()` calls can never grant wrong permissions.
     pub fn checkCached(self: *const PermissionCache, uid: u32, required_perm: u32, gen: u64) ?bool {
-        // Verify generation
-        if (self.generation.load(.Acquire) != gen) {
-            return null; // Cache invalid
-        }
-
-        // Check if UID matches
-        if (self.cached_uid.load(.Acquire) != uid) {
+        // Odd generation indicates an in-flight update
+        const g1 = self.generation.load(.Acquire);
+        if ((g1 & 1) != 0 or g1 != gen) {
             return null;
         }
 
-        // Check permission
+        const cached_uid = self.cached_uid.load(.Acquire);
         const perm = self.cached_perm.load(.Acquire);
+
+        // Re-validate generation after reading payload fields
+        atomic.Barrier.acquire();
+        const g2 = self.generation.load(.Acquire);
+        if (g1 != g2) {
+            return null;
+        }
+
+        if (cached_uid != uid) {
+            return null;
+        }
+
         return (perm & required_perm) == required_perm;
     }
 
-    /// Update cache
+    /// Update cache (odd generation during write, even generation on commit)
     pub fn update(self: *PermissionCache, uid: u32, perm: u32) u64 {
         self.lock.acquire();
         defer self.lock.release();
 
+        // Mark update in progress (odd generation)
+        _ = self.generation.fetchAdd(1, .AcqRel);
         self.cached_uid.store(uid, .Release);
         self.cached_perm.store(perm, .Release);
-        const gen = self.generation.fetchAdd(1, .Release) + 1;
+        // Commit update (even generation)
+        const gen = self.generation.fetchAdd(1, .AcqRel) + 1;
         return gen;
     }
 
-    /// Invalidate cache
+    /// Invalidate cache (bump by 2 to preserve even quiescent parity under lock)
     pub fn invalidate(self: *PermissionCache) void {
-        _ = self.generation.fetchAdd(1, .Release);
+        self.lock.acquire();
+        defer self.lock.release();
+        _ = self.generation.fetchAdd(2, .AcqRel);
     }
 };
 

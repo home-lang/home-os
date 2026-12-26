@@ -151,13 +151,23 @@ pub const SerialPort = struct {
         return (assembly.inb(self.port + LINE_STATUS) & DATA_READY) != 0;
     }
 
-    /// Write a single byte
+    /// Maximum UART poll iterations to avoid hanging forever on dead/absent hardware
+    const MAX_UART_WAIT: usize = 1_000_000;
+
+    /// Write a single byte (bounded wait)
     pub fn writeByte(self: SerialPort, byte: u8) void {
-        // Wait for transmit buffer to be empty
-        while (!self.isTransmitEmpty()) {
+        var spins: usize = 0;
+        while (!self.isTransmitEmpty() and spins < MAX_UART_WAIT) : (spins += 1) {
             assembly.pause();
         }
-        assembly.outb(self.port + DATA, byte);
+        if (spins < MAX_UART_WAIT) {
+            assembly.outb(self.port + DATA, byte);
+        }
+    }
+
+    /// Write a single byte (error-union alias for boot.zig compatibility)
+    pub fn write(self: SerialPort, byte: u8) !void {
+        self.writeByte(byte);
     }
 
     /// Read a single byte
@@ -204,7 +214,7 @@ pub const SerialPort = struct {
             self.context.writeString(bytes);
         }
 
-        pub fn writeByte_(self: Writer, byte: u8) Error!void {
+        pub fn writeByte(self: Writer, byte: u8) Error!void {
             self.context.writeByte(byte);
         }
     };
@@ -231,9 +241,10 @@ pub const SerialPort = struct {
         };
     }
 
-    /// Flush transmit buffer
+    /// Flush transmit buffer (bounded wait)
     pub fn flush(self: SerialPort) void {
-        while (!self.isTransmitEmpty()) {
+        var spins: usize = 0;
+        while (!self.isTransmitEmpty() and spins < MAX_UART_WAIT) : (spins += 1) {
             assembly.pause();
         }
     }

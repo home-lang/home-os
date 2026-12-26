@@ -93,17 +93,17 @@ pub inline fn nop() void {
 
 /// Memory fence
 pub inline fn mfence() void {
-    asm volatile ("mfence" ::: "memory");
+    asm volatile ("mfence" ::: .{ .memory = true });
 }
 
 /// Load fence
 pub inline fn lfence() void {
-    asm volatile ("lfence" ::: "memory");
+    asm volatile ("lfence" ::: .{ .memory = true });
 }
 
 /// Store fence
 pub inline fn sfence() void {
-    asm volatile ("sfence" ::: "memory");
+    asm volatile ("sfence" ::: .{ .memory = true });
 }
 
 // ============================================================================
@@ -220,6 +220,7 @@ pub inline fn writeCr0(value: u64) void {
     asm volatile ("mov %[value], %%cr0"
         :
         : [value] "r" (value),
+        : .{ .memory = true }
     );
 }
 
@@ -242,8 +243,13 @@ pub inline fn writeCr3(value: u64) void {
     asm volatile ("mov %[value], %%cr3"
         :
         : [value] "r" (value),
-        : "memory"
+        : .{ .memory = true }
     );
+}
+
+/// Flush entire non-global TLB by reloading CR3
+pub inline fn flushTlb() void {
+    writeCr3(readCr3());
 }
 
 /// Read CR4
@@ -258,6 +264,7 @@ pub inline fn writeCr4(value: u64) void {
     asm volatile ("mov %[value], %%cr4"
         :
         : [value] "r" (value),
+        : .{ .memory = true }
     );
 }
 
@@ -345,6 +352,7 @@ pub fn wrmsr(msr: u32, value: u64) void {
         : [msr] "{ecx}" (msr),
           [eax] "{eax}" (eax),
           [edx] "{edx}" (edx),
+        : .{ .memory = true }
     );
 }
 
@@ -367,12 +375,12 @@ pub const MSR = struct {
 
 /// Enable interrupts
 pub inline fn sti() void {
-    asm volatile ("sti");
+    asm volatile ("sti" ::: .{ .memory = true });
 }
 
 /// Disable interrupts
 pub inline fn cli() void {
-    asm volatile ("cli");
+    asm volatile ("cli" ::: .{ .memory = true });
 }
 
 /// Read interrupt flag
@@ -394,7 +402,7 @@ pub inline fn writeFlags(flags: u64) void {
     asm volatile ("pushq %[flags]; popfq"
         :
         : [flags] "r" (flags),
-        : "cc"
+        : .{ .cc = true, .memory = true }
     );
 }
 
@@ -455,18 +463,18 @@ pub inline fn invlpg(addr: u64) void {
     asm volatile ("invlpg (%[addr])"
         :
         : [addr] "r" (addr),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
 /// Write back and invalidate cache
 pub inline fn wbinvd() void {
-    asm volatile ("wbinvd" ::: "memory");
+    asm volatile ("wbinvd" ::: .{ .memory = true });
 }
 
 /// Invalidate cache
 pub inline fn invd() void {
-    asm volatile ("invd" ::: "memory");
+    asm volatile ("invd" ::: .{ .memory = true });
 }
 
 /// Flush cache line
@@ -474,7 +482,7 @@ pub inline fn clflush(addr: u64) void {
     asm volatile ("clflush (%[addr])"
         :
         : [addr] "r" (addr),
-        : "memory"
+        : .{ .memory = true }
     );
 }
 
@@ -492,6 +500,7 @@ pub inline fn lgdt(gdtr: *const DescriptorTablePointer) void {
     asm volatile ("lgdt (%[gdtr])"
         :
         : [gdtr] "r" (gdtr),
+        : .{ .memory = true }
     );
 }
 
@@ -500,6 +509,8 @@ pub fn sgdt() DescriptorTablePointer {
     var gdtr: DescriptorTablePointer = undefined;
     asm volatile ("sgdt %[gdtr]"
         : [gdtr] "=m" (gdtr),
+        :
+        : .{ .memory = true }
     );
     return gdtr;
 }
@@ -509,6 +520,7 @@ pub inline fn lidt(idtr: *const DescriptorTablePointer) void {
     asm volatile ("lidt (%[idtr])"
         :
         : [idtr] "r" (idtr),
+        : .{ .memory = true }
     );
 }
 
@@ -517,6 +529,8 @@ pub fn sidt() DescriptorTablePointer {
     var idtr: DescriptorTablePointer = undefined;
     asm volatile ("sidt %[idtr]"
         : [idtr] "=m" (idtr),
+        :
+        : .{ .memory = true }
     );
     return idtr;
 }
@@ -526,6 +540,7 @@ pub inline fn ltr(selector: u16) void {
     asm volatile ("ltr %[selector]"
         :
         : [selector] "r" (selector),
+        : .{ .memory = true }
     );
 }
 

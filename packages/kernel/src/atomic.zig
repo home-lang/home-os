@@ -2,6 +2,7 @@
 // Type-safe atomic operations and memory ordering for OS development
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 // ============================================================================
 // Memory Ordering
@@ -27,38 +28,50 @@ pub const MemoryOrder = enum {
 };
 
 // ============================================================================
-// Memory Barriers
+// Memory Barriers (arch-gated with Zig 0.15+ struct clobbers)
 // ============================================================================
 
 pub const Barrier = struct {
-    /// Full memory barrier (mfence)
+    /// Full memory barrier
     pub inline fn full() void {
-        asm volatile ("mfence" ::: "memory");
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("mfence" ::: .{ .memory = true }),
+            .aarch64 => asm volatile ("dmb sy" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        }
     }
 
-    /// Load barrier (lfence)
+    /// Load barrier
     pub inline fn load() void {
-        asm volatile ("lfence" ::: "memory");
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("lfence" ::: .{ .memory = true }),
+            .aarch64 => asm volatile ("dmb ld" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        }
     }
 
-    /// Store barrier (sfence)
+    /// Store barrier
     pub inline fn store() void {
-        asm volatile ("sfence" ::: "memory");
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("sfence" ::: .{ .memory = true }),
+            .aarch64 => asm volatile ("dmb st" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        }
     }
 
     /// Compiler barrier only
     pub inline fn compiler() void {
-        asm volatile ("" ::: "memory");
+        asm volatile ("" ::: .{ .memory = true });
     }
 
-    /// Acquire barrier (load + compiler)
+    /// Acquire barrier
     pub inline fn acquire() void {
-        asm volatile ("lfence" ::: "memory");
+        load();
     }
 
-    /// Release barrier (compiler + store)
+    /// Release barrier
     pub inline fn release() void {
-        asm volatile ("sfence" ::: "memory");
+        store();
     }
 };
 
@@ -299,15 +312,32 @@ pub const AtomicRefCount = struct {
         return .{ .count = AtomicUsize.init(initial) };
     }
 
-    /// Increment reference count
+    /// Increment reference count (saturating CAS guard prevents usize wrap)
     pub fn inc(self: *AtomicRefCount) usize {
-        return self.count.inc(.AcqRel) + 1;
+        var cur = self.count.load(.Acquire);
+        while (true) {
+            if (cur == std.math.maxInt(usize)) return cur;
+            const next = cur + 1;
+            if (self.count.compareExchangeWeak(cur, next, .AcqRel, .Acquire)) |actual| {
+                cur = actual;
+            } else {
+                return next;
+            }
+        }
     }
 
-    /// Decrement reference count, returns true if count reached zero
+    /// Decrement reference count, returns true if count reached zero (guards against underflow)
     pub fn dec(self: *AtomicRefCount) bool {
-        const old = self.count.dec(.AcqRel);
-        return old == 1;
+        var cur = self.count.load(.Acquire);
+        while (true) {
+            if (cur == 0) return false;
+            const next = cur - 1;
+            if (self.count.compareExchangeWeak(cur, next, .AcqRel, .Acquire)) |actual| {
+                cur = actual;
+            } else {
+                return next == 0;
+            }
+        }
     }
 
     /// Get current count
@@ -317,8 +347,25 @@ pub const AtomicRefCount = struct {
 };
 
 // ============================================================================
-// Lock-Free Stack
+// Lock-Free Stack (ABA-safe tagged AtomicUsize pointer)
 // ============================================================================
+
+/// Pack a canonical 48-bit pointer with a 16-bit ABA generation counter into usize
+fn packTaggedPtr(ptr_addr: usize, tag: u16) usize {
+    return (@as(usize, tag) << 48) | (ptr_addr & 0x0000_FFFF_FFFF_FFFF);
+}
+
+fn unpackTaggedTag(tagged: usize) u16 {
+    return @truncate(tagged >> 48);
+}
+
+fn unpackTaggedAddr(tagged: usize) usize {
+    const low48 = tagged & 0x0000_FFFF_FFFF_FFFF;
+    if (low48 == 0) return 0;
+    // Sign-extend bit 47 back to canonical 64-bit address
+    const signed: isize = @bitCast(low48 << 16);
+    return @bitCast(signed >> 16);
+}
 
 pub fn AtomicStack(comptime T: type) type {
     return struct {
@@ -329,25 +376,28 @@ pub fn AtomicStack(comptime T: type) type {
             next: ?*Node,
         };
 
-        head: AtomicPtr(?Node),
+        head: AtomicUsize,
 
         pub fn init() Self {
             return .{
-                .head = AtomicPtr(?Node).init(@ptrCast(&@as(?*Node, null))),
+                .head = AtomicUsize.init(0),
             };
         }
 
         pub fn push(self: *Self, node: *Node) void {
-            var current_head = self.head.load(.Acquire);
+            var current_tagged = self.head.load(.Acquire);
             while (true) {
-                node.next = current_head;
-                if (self.head.compareExchange(
-                    current_head,
-                    @ptrCast(node),
-                    .Release,
+                const cur_addr = unpackTaggedAddr(current_tagged);
+                const next_tag = unpackTaggedTag(current_tagged) +% 1;
+                node.next = if (cur_addr == 0) null else @ptrFromInt(cur_addr);
+                const desired = packTaggedPtr(@intFromPtr(node), next_tag);
+                if (self.head.compareExchangeWeak(
+                    current_tagged,
+                    desired,
+                    .AcqRel,
                     .Acquire,
                 )) |actual| {
-                    current_head = actual;
+                    current_tagged = actual;
                 } else {
                     break;
                 }
@@ -355,21 +405,25 @@ pub fn AtomicStack(comptime T: type) type {
         }
 
         pub fn pop(self: *Self) ?*Node {
-            var current_head = self.head.load(.Acquire);
-            while (current_head) |head| {
-                const next = head.next;
-                if (self.head.compareExchange(
-                    current_head,
-                    @ptrCast(next),
-                    .Release,
+            var current_tagged = self.head.load(.Acquire);
+            while (true) {
+                const cur_addr = unpackTaggedAddr(current_tagged);
+                if (cur_addr == 0) return null;
+                const head_node: *Node = @ptrFromInt(cur_addr);
+                const next_addr: usize = if (head_node.next) |n| @intFromPtr(n) else 0;
+                const next_tag = unpackTaggedTag(current_tagged) +% 1;
+                const desired = packTaggedPtr(next_addr, next_tag);
+                if (self.head.compareExchangeWeak(
+                    current_tagged,
+                    desired,
+                    .AcqRel,
                     .Acquire,
                 )) |actual| {
-                    current_head = actual;
+                    current_tagged = actual;
                 } else {
-                    return head;
+                    head_node.next = null;
+                    return head_node;
                 }
-            } else {
-                return null;
             }
         }
     };
@@ -385,31 +439,35 @@ pub fn AtomicQueue(comptime T: type) type {
 
         pub const Node = struct {
             data: T,
-            next: AtomicPtr(?Node),
+            next: AtomicUsize,
         };
 
-        head: AtomicPtr(?Node),
+        head: AtomicUsize,
         tail: *Node,
 
         pub fn init(stub: *Node) Self {
-            stub.next = AtomicPtr(?Node).init(@ptrCast(&@as(?*Node, null)));
+            stub.next = AtomicUsize.init(0);
             return .{
-                .head = AtomicPtr(?Node).init(@ptrCast(stub)),
+                .head = AtomicUsize.init(@intFromPtr(stub)),
                 .tail = stub,
             };
         }
 
         pub fn enqueue(self: *Self, node: *Node) void {
-            node.next = AtomicPtr(?Node).init(@ptrCast(&@as(?*Node, null)));
-            const prev = self.head.swap(@ptrCast(node), .AcqRel);
-            prev.?.next.store(@ptrCast(node), .Release);
+            node.next.store(0, .Relaxed);
+            const prev_addr = self.head.swap(@intFromPtr(node), .AcqRel);
+            if (prev_addr != 0) {
+                const prev: *Node = @ptrFromInt(prev_addr);
+                prev.next.store(@intFromPtr(node), .Release);
+            }
         }
 
         pub fn dequeue(self: *Self) ?*Node {
-            var tail = self.tail;
-            const next = tail.next.load(.Acquire);
+            const tail = self.tail;
+            const next_addr = tail.next.load(.Acquire);
 
-            if (next) |next_node| {
+            if (next_addr != 0) {
+                const next_node: *Node = @ptrFromInt(next_addr);
                 self.tail = next_node;
                 return next_node;
             }

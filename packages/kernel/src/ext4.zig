@@ -117,6 +117,7 @@ pub const Ext4Superblock = extern struct {
     s_checksum: u32, // Superblock checksum
 
     pub fn getBlockSize(self: *const Ext4Superblock) u32 {
+        if (self.s_log_block_size > 6) return 0; // Valid ext4 block sizes: 1 KiB..64 KiB
         return @as(u32, 1024) << @intCast(self.s_log_block_size);
     }
 
@@ -125,12 +126,18 @@ pub const Ext4Superblock = extern struct {
     }
 
     pub fn getBlockGroupCount(self: *const Ext4Superblock) u32 {
+        if (self.s_blocks_per_group == 0) return 0;
         const total_blocks = self.getTotalBlocks();
-        return @intCast((total_blocks + self.s_blocks_per_group - 1) / self.s_blocks_per_group);
+        const num = total_blocks +| (@as(u64, self.s_blocks_per_group) - 1);
+        const groups = num / @as(u64, self.s_blocks_per_group);
+        return if (groups > Basics.math.maxInt(u32)) Basics.math.maxInt(u32) else @intCast(groups);
     }
 
     pub fn isValid(self: *const Ext4Superblock) bool {
-        return self.s_magic == 0xEF53;
+        if (self.s_magic != 0xEF53) return false;
+        if (self.s_log_block_size > 6) return false;
+        if (self.s_blocks_per_group == 0 or self.s_inodes_per_group == 0 or self.s_inodes_count == 0) return false;
+        return true;
     }
 };
 
@@ -309,23 +316,38 @@ pub const Ext4Filesystem = struct {
         fs.device = device;
         fs.lock = sync.RwLock.init();
 
-        // Read superblock (at byte offset 1024)
+        if (device.block_size == 0) return error.InvalidBlockDevice;
+
+        // Read superblock (at byte offset 1024) into aligned struct via byte copy
         var sb_buffer: [1024]u8 = undefined;
         try device.read(1024 / device.block_size, &sb_buffer);
 
-        fs.superblock = @as(*const Ext4Superblock, @ptrCast(@alignCast(&sb_buffer))).*;
+        fs.superblock = Basics.mem.zeroes(Ext4Superblock);
+        @memcpy(Basics.mem.asBytes(&fs.superblock), &sb_buffer);
 
-        // Validate superblock
+        // Validate superblock geometry invariants
         if (!fs.superblock.isValid()) {
             return error.InvalidFilesystem;
         }
 
-        // Cache important values
-        fs.block_size = fs.superblock.getBlockSize();
-        fs.group_desc_size = if (fs.superblock.s_desc_size > 0) fs.superblock.s_desc_size else 32;
+        const blk_size = fs.superblock.getBlockSize();
+        if (blk_size == 0 or blk_size < device.block_size or (blk_size % device.block_size) != 0) {
+            return error.InvalidFilesystem;
+        }
+
+        const desc_size: u16 = if (fs.superblock.s_desc_size >= 32) fs.superblock.s_desc_size else 32;
+        const inode_size: u16 = if (fs.superblock.s_inode_size >= 128) fs.superblock.s_inode_size else 128;
+        if (desc_size > blk_size or inode_size > blk_size) {
+            return error.InvalidFilesystem;
+        }
+
+        // Cache validated values
+        fs.block_size = blk_size;
+        fs.group_desc_size = desc_size;
         fs.inodes_per_group = fs.superblock.s_inodes_per_group;
-        fs.inode_size = fs.superblock.s_inode_size;
+        fs.inode_size = inode_size;
         fs.groups_count = fs.superblock.getBlockGroupCount();
+        if (fs.groups_count == 0) return error.InvalidFilesystem;
 
         return fs;
     }
@@ -334,16 +356,17 @@ pub const Ext4Filesystem = struct {
         self.allocator.destroy(self);
     }
 
-    /// Read an inode from disk
+    /// Read an inode from disk (validates ino bounds and copies only on-disk inode_size bytes)
     pub fn readInode(self: *Ext4Filesystem, ino: u32) !Ext4Inode {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        if (ino == 0) return error.InvalidInode;
+        if (ino == 0 or ino > self.superblock.s_inodes_count) return error.InvalidInode;
 
         // Calculate which block group the inode is in
         const group = (ino - 1) / self.inodes_per_group;
         const index = (ino - 1) % self.inodes_per_group;
+        if (group >= self.groups_count) return error.InvalidInode;
 
         // Read group descriptor
         const gd = try self.readGroupDescriptor(group);
@@ -351,6 +374,7 @@ pub const Ext4Filesystem = struct {
         // Calculate inode table block and offset
         const inode_table_block = gd.getInodeTable();
         const inodes_per_block = self.block_size / self.inode_size;
+        if (inodes_per_block == 0) return error.InvalidFilesystem;
         const block_offset = index / inodes_per_block;
         const inode_offset = (index % inodes_per_block) * self.inode_size;
 
@@ -360,9 +384,12 @@ pub const Ext4Filesystem = struct {
 
         try self.readBlock(inode_table_block + block_offset, buffer);
 
-        // Extract inode
-        const inode_ptr: *const Ext4Inode = @ptrCast(@alignCast(buffer[inode_offset..].ptr));
-        return inode_ptr.*;
+        // Safely copy on-disk bytes (handles 128-byte ext2/3 inodes without OOB read)
+        var inode = Basics.mem.zeroes(Ext4Inode);
+        const copy_len = @min(@as(usize, self.inode_size), @sizeOf(Ext4Inode));
+        if (inode_offset + copy_len > buffer.len) return error.InvalidInode;
+        @memcpy(Basics.mem.asBytes(&inode)[0..copy_len], buffer[inode_offset..][0..copy_len]);
+        return inode;
     }
 
     /// Read a block from the device
@@ -373,11 +400,13 @@ pub const Ext4Filesystem = struct {
         try self.device.read(start_sector, buffer[0..self.block_size]);
     }
 
-    /// Read a group descriptor
+    /// Read a group descriptor (handles 32-byte and 64-byte descriptors without OOB read)
     fn readGroupDescriptor(self: *Ext4Filesystem, group: u32) !Ext4GroupDesc {
+        if (group >= self.groups_count) return error.InvalidBlockGroup;
         // Group descriptors start at block 1 (or 2 if block_size = 1024)
         const gd_start_block: u64 = if (self.block_size == 1024) 2 else 1;
         const gd_per_block = self.block_size / self.group_desc_size;
+        if (gd_per_block == 0) return error.InvalidFilesystem;
         const gd_block = gd_start_block + (group / gd_per_block);
         const gd_offset = (group % gd_per_block) * self.group_desc_size;
 
@@ -386,8 +415,11 @@ pub const Ext4Filesystem = struct {
 
         try self.readBlock(gd_block, buffer);
 
-        const gd_ptr: *const Ext4GroupDesc = @ptrCast(@alignCast(buffer[gd_offset..].ptr));
-        return gd_ptr.*;
+        var gd = Basics.mem.zeroes(Ext4GroupDesc);
+        const copy_len = @min(@as(usize, self.group_desc_size), @sizeOf(Ext4GroupDesc));
+        if (gd_offset + copy_len > buffer.len) return error.InvalidBlockGroup;
+        @memcpy(Basics.mem.asBytes(&gd)[0..copy_len], buffer[gd_offset..][0..copy_len]);
+        return gd;
     }
 
     /// Read file data using extent tree
@@ -436,16 +468,22 @@ pub const Ext4Filesystem = struct {
         return bytes_read;
     }
 
-    /// Look up physical block from extent tree
+    /// Look up physical block from inline i_block extent tree (max 4 entries in 60-byte i_block)
     fn lookupExtent(self: *Ext4Filesystem, header: *const Ext4ExtentHeader, block_data: *const [15]u32, logical_block: u64) !u64 {
+        _ = self;
         if (header.eh_depth == 0) {
-            // Leaf node - search extents
-            const extents_ptr: [*]const Ext4Extent = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(header)) + @sizeOf(Ext4ExtentHeader)));
-
+            // Inline i_block is 60 bytes: 12B header + at most 4 * 12B extents
+            const max_inline_extents: usize = (@sizeOf(@TypeOf(block_data.*)) - @sizeOf(Ext4ExtentHeader)) / @sizeOf(Ext4Extent);
+            if (header.eh_entries > max_inline_extents) {
+                return error.InvalidExtentHeader;
+            }
+            const raw_bytes = Basics.mem.asBytes(block_data);
             for (0..header.eh_entries) |i| {
-                const ext = extents_ptr[i];
-                const start = ext.ee_block;
-                const len = ext.getLength();
+                const off = @sizeOf(Ext4ExtentHeader) + (i * @sizeOf(Ext4Extent));
+                var ext: Ext4Extent = undefined;
+                @memcpy(Basics.mem.asBytes(&ext), raw_bytes[off..][0..@sizeOf(Ext4Extent)]);
+                const start: u64 = ext.ee_block;
+                const len: u64 = ext.getLength();
 
                 if (logical_block >= start and logical_block < start + len) {
                     const offset = logical_block - start;
@@ -454,9 +492,6 @@ pub const Ext4Filesystem = struct {
             }
             return 0;
         } else {
-            // Internal node - search indices and recurse
-            _ = block_data;
-            // For simplicity, only support depth 0 for now
             return error.UnsupportedExtentDepth;
         }
     }
@@ -607,17 +642,24 @@ pub const Ext4Filesystem = struct {
             if (bytes_read == 0) break;
 
             var pos: usize = 0;
-            while (pos < bytes_read) {
-                const entry: *const Ext4DirEntry = @ptrCast(@alignCast(block_buffer[pos..].ptr));
+            while (pos + @sizeOf(Ext4DirEntry) <= bytes_read) {
+                var entry: Ext4DirEntry = undefined;
+                @memcpy(Basics.mem.asBytes(&entry), block_buffer[pos..][0..@sizeOf(Ext4DirEntry)]);
+
+                if (entry.rec_len < @sizeOf(Ext4DirEntry) or pos + entry.rec_len > bytes_read) {
+                    break;
+                }
 
                 if (entry.inode != 0 and entry.name_len > 0) {
-                    const name = block_buffer[pos + 8 ..][0..entry.name_len];
+                    if (@sizeOf(Ext4DirEntry) + @as(usize, entry.name_len) > entry.rec_len) {
+                        break;
+                    }
+                    const name = block_buffer[pos + @sizeOf(Ext4DirEntry) ..][0..entry.name_len];
                     if (!callback(name, entry.inode, entry.file_type)) {
                         return;
                     }
                 }
 
-                if (entry.rec_len == 0) break;
                 pos += entry.rec_len;
             }
 
@@ -640,8 +682,8 @@ const Ext4InodeData = struct {
 fn ext4Lookup(dir: *vfs.Inode, name: []const u8) anyerror!?*vfs.Dentry {
     const data: *Ext4InodeData = @ptrCast(@alignCast(dir.private_data));
 
-    var found_ino: u32 = 0;
-    var found_type: u8 = 0;
+    const found_ino: u32 = 0;
+    const found_type: u8 = 0;
 
     try data.fs.readDirectory(&data.ext4_inode, struct {
         fn callback(entry_name: []const u8, ino: u32, file_type: u8) bool {
@@ -692,14 +734,15 @@ const ext4_file_ops = vfs.FileOperations{
     .readdir = ext4Readdir,
 };
 
-fn ext4Mount(sb: *vfs.Superblock, source: ?[]const u8, _: ?*anyopaque) anyerror!void {
+fn ext4Mount(sb: *vfs.Superblock, source: ?[]const u8, mount_data: ?*anyopaque) anyerror!void {
     _ = source;
 
-    // Get block device from source
-    // For now, use placeholder
-    const device: *block.BlockDevice = undefined;
+    // Require an explicit valid *block.BlockDevice instead of dereferencing undefined
+    const dev_ptr = mount_data orelse return error.NoBlockDevice;
+    const device: *block.BlockDevice = @ptrCast(@alignCast(dev_ptr));
 
     const fs = try Ext4Filesystem.mount(sb.allocator, device);
+    errdefer fs.unmount();
 
     // Read root inode (always inode 2 in ext4)
     const root_ext4_inode = try fs.readInode(2);

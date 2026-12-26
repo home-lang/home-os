@@ -22,8 +22,17 @@ pub fn hasRdrand() bool {
     return (cpuid_result & (1 << 30)) != 0;
 }
 
-/// Check if RDSEED instruction is available
+/// Check if RDSEED instruction is available (verify max CPUID leaf >= 7 first)
 pub fn hasRdseed() bool {
+    const max_leaf = asm volatile (
+        \\xor %%eax, %%eax
+        \\cpuid
+        : [eax] "={eax}" (-> u32),
+        :
+        : .{ .ebx = true, .ecx = true, .edx = true }
+    );
+    if (max_leaf < 7) return false;
+
     // CPUID.07H:EBX.RDSEED[bit 18]
     const cpuid_result = asm volatile (
         \\mov $7, %%eax
@@ -49,6 +58,8 @@ pub fn rdrand() !u64 {
             \\setc %[success]
             : [value] "=r" (value),
               [success] "=r" (success),
+            :
+            : .{ .cc = true }
         );
 
         if (success != 0) return value;
@@ -70,6 +81,8 @@ pub fn rdseed() !u64 {
             \\setc %[success]
             : [value] "=r" (value),
               [success] "=r" (success),
+            :
+            : .{ .cc = true }
         );
 
         if (success != 0) return value;
@@ -79,45 +92,120 @@ pub fn rdseed() !u64 {
 }
 
 // ============================================================================
-// Entropy Pool (Software Fallback)
+// ChaCha20 CSPRNG / Entropy Pool (Software Fallback)
 // ============================================================================
 
 const POOL_SIZE = 256; // 256 bytes = 2048 bits
 
-var entropy_pool: [POOL_SIZE]u8 = undefined;
+var entropy_pool: [POOL_SIZE]u8 align(8) = @splat(0);
+var drbg_key: [8]u32 = @splat(0);
+var drbg_counter: u64 = 1;
 var pool_position: usize = 0;
 var pool_lock = sync.Spinlock.init();
 var pool_initialized = false;
+
+inline fn rotl32(x: u32, comptime n: u5) u32 {
+    return (x << n) | (x >> (@as(u5, @intCast(32 - @as(u6, n)))));
+}
+
+fn chachaQuarterRound(s: *[16]u32, a: usize, b: usize, c: usize, d: usize) void {
+    s[a] +%= s[b];
+    s[d] ^= s[a];
+    s[d] = rotl32(s[d], 16);
+    s[c] +%= s[d];
+    s[b] ^= s[c];
+    s[b] = rotl32(s[b], 12);
+    s[a] +%= s[b];
+    s[d] ^= s[a];
+    s[d] = rotl32(s[d], 8);
+    s[c] +%= s[d];
+    s[b] ^= s[c];
+    s[b] = rotl32(s[b], 7);
+}
+
+fn chacha20Block(key: [8]u32, counter: u64, nonce: u64) [64]u8 {
+    const init_state = [16]u32{
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        key[0],     key[1],     key[2],     key[3],
+        key[4],     key[5],     key[6],     key[7],
+        @truncate(counter),
+        @truncate(counter >> 32),
+        @truncate(nonce),
+        @truncate(nonce >> 32),
+    };
+    var working = init_state;
+    var r: usize = 0;
+    while (r < 10) : (r += 1) {
+        chachaQuarterRound(&working, 0, 4, 8, 12);
+        chachaQuarterRound(&working, 1, 5, 9, 13);
+        chachaQuarterRound(&working, 2, 6, 10, 14);
+        chachaQuarterRound(&working, 3, 7, 11, 15);
+        chachaQuarterRound(&working, 0, 5, 10, 15);
+        chachaQuarterRound(&working, 1, 6, 11, 12);
+        chachaQuarterRound(&working, 2, 7, 8, 13);
+        chachaQuarterRound(&working, 3, 4, 9, 14);
+    }
+    var out: [64]u8 = undefined;
+    for (0..16) |i| {
+        const word = working[i] +% init_state[i];
+        out[i * 4 + 0] = @truncate(word);
+        out[i * 4 + 1] = @truncate(word >> 8);
+        out[i * 4 + 2] = @truncate(word >> 16);
+        out[i * 4 + 3] = @truncate(word >> 24);
+    }
+    return out;
+}
+
+/// Mix `entropy_pool` and TSC into `drbg_key` via ChaCha20 compression (non-invertible)
+fn mixPoolIntoDrbgLocked() void {
+    const tsc = readTSC();
+    var block_idx: usize = 0;
+    while (block_idx < POOL_SIZE) : (block_idx += 32) {
+        var chunk_key: [8]u32 = drbg_key;
+        for (0..8) |w| {
+            const off = block_idx + w * 4;
+            const v: u32 = @as(u32, entropy_pool[off]) |
+                (@as(u32, entropy_pool[off + 1]) << 8) |
+                (@as(u32, entropy_pool[off + 2]) << 16) |
+                (@as(u32, entropy_pool[off + 3]) << 24);
+            chunk_key[w] ^= v;
+        }
+        const mixed = chacha20Block(chunk_key, drbg_counter, tsc ^ @as(u64, block_idx));
+        drbg_counter +%= 1;
+        for (0..8) |w| {
+            const m: u32 = @as(u32, mixed[w * 4]) |
+                (@as(u32, mixed[w * 4 + 1]) << 8) |
+                (@as(u32, mixed[w * 4 + 2]) << 16) |
+                (@as(u32, mixed[w * 4 + 3]) << 24);
+            drbg_key[w] ^= m;
+        }
+    }
+}
+
+fn initEntropyPoolLocked() void {
+    if (pool_initialized) return;
+
+    const pool_words: *[POOL_SIZE / 8]u64 = @ptrCast(&entropy_pool);
+    if (hasRdrand()) {
+        for (pool_words, 0..) |*word, i| {
+            word.* = rdrand() catch (readTSC() +% @as(u64, i) *% 0x9e3779b97f4a7c15);
+        }
+    } else {
+        for (pool_words, 0..) |*word, i| {
+            word.* = readTSC() +% @as(u64, i) *% 0x9e3779b97f4a7c15;
+        }
+    }
+
+    drbg_counter = 1;
+    mixPoolIntoDrbgLocked();
+    pool_initialized = true;
+}
 
 /// Initialize entropy pool with boot-time entropy
 pub fn initEntropyPool() void {
     pool_lock.acquire();
     defer pool_lock.release();
-
-    if (pool_initialized) return;
-
-    // Seed with hardware RNG if available
-    if (hasRdrand()) {
-        var i: usize = 0;
-        while (i < POOL_SIZE / 8) : (i += 1) {
-            const rand_val = rdrand() catch {
-                // If RDRAND fails, use timestamp
-                const tsc = readTSC();
-                @as(*u64, @ptrCast(@alignCast(&entropy_pool[i * 8]))).* = tsc;
-                continue;
-            };
-            @as(*u64, @ptrCast(@alignCast(&entropy_pool[i * 8]))).* = rand_val;
-        }
-    } else {
-        // Fallback: use timestamp-based entropy
-        var i: usize = 0;
-        while (i < POOL_SIZE / 8) : (i += 1) {
-            const tsc = readTSC();
-            @as(*u64, @ptrCast(@alignCast(&entropy_pool[i * 8]))).* = tsc +% i;
-        }
-    }
-
-    pool_initialized = true;
+    initEntropyPoolLocked();
 }
 
 /// Read CPU timestamp counter for entropy
@@ -134,29 +222,42 @@ fn readTSC() u64 {
     return (@as(u64, high) << 32) | low;
 }
 
-/// Mix new entropy into the pool
+/// Mix new entropy into the pool via cryptographic DRBG rekeying
 pub fn addEntropy(data: []const u8) void {
     pool_lock.acquire();
     defer pool_lock.release();
+    if (!pool_initialized) initEntropyPoolLocked();
 
     for (data) |byte| {
         entropy_pool[pool_position] ^= byte;
         pool_position = (pool_position + 1) % POOL_SIZE;
     }
+    mixPoolIntoDrbgLocked();
 }
 
-/// Get random bytes from entropy pool
+/// Get cryptographically strong random bytes from ChaCha20 DRBG with forward-secret rekey
 fn getEntropyBytes(out: []u8) void {
     pool_lock.acquire();
     defer pool_lock.release();
+    if (!pool_initialized) initEntropyPoolLocked();
 
-    for (out) |*byte| {
-        byte.* = entropy_pool[pool_position];
-        pool_position = (pool_position + 1) % POOL_SIZE;
+    var written: usize = 0;
+    while (written < out.len) {
+        const block = chacha20Block(drbg_key, drbg_counter, readTSC());
+        drbg_counter +%= 1;
 
-        // Mix pool with TSC for forward secrecy
-        const tsc = readTSC();
-        entropy_pool[pool_position] ^= @as(u8, @truncate(tsc));
+        // First 32 bytes for output, second 32 bytes rekey DRBG for backtracking resistance
+        const take = @min(32, out.len - written);
+        @memcpy(out[written .. written + take], block[0..take]);
+        written += take;
+
+        for (0..8) |w| {
+            const off = 32 + w * 4;
+            drbg_key[w] = @as(u32, block[off]) |
+                (@as(u32, block[off + 1]) << 8) |
+                (@as(u32, block[off + 2]) << 16) |
+                (@as(u32, block[off + 3]) << 24);
+        }
     }
 }
 
@@ -238,9 +339,9 @@ pub fn getRandomBytes(out: []u8) void {
 // ASLR Support
 // ============================================================================
 
-/// Generate random offset for ASLR
-/// Returns a page-aligned random offset within reasonable bounds
+/// Generate random offset for ASLR (guards max_offset == 0)
 pub fn getAslrOffset(max_offset: u64) u64 {
+    if (max_offset == 0) return 0;
     const PAGE_SIZE = 4096;
     const rand = getRandom();
 
@@ -249,33 +350,22 @@ pub fn getAslrOffset(max_offset: u64) u64 {
     return offset;
 }
 
-/// Generate random base address for ASLR with specific alignment
+/// Generate random base address for ASLR with specific alignment (guards zero args)
 pub fn getAslrBase(base: u64, max_offset: u64, alignment: u64) u64 {
+    if (max_offset == 0 or alignment == 0) return base;
     const rand = getRandom();
     const offset = (rand % max_offset) & ~(alignment - 1);
-    return base + offset;
+    return base +% offset;
 }
 
 // ============================================================================
 // Entropy Addition (for /dev/random writes)
 // ============================================================================
 
-/// Add user-provided entropy to the pool
-/// This allows userspace to contribute randomness from hardware sources
+/// Mix user-provided entropy through cryptographic DRBG compression so untrusted
+/// input cannot cancel or poison existing entropy state.
 pub fn addUserEntropy(data: []const u8) void {
-    pool_lock.acquire();
-    defer pool_lock.release();
-
-    // Mix the data into the entropy pool using XOR
-    // In a production system, this would use a proper mixing function
-    // like SHA-256 or ChaCha20, but for now we use simple XOR
-    for (data, 0..) |byte, i| {
-        const pool_idx = (pool_position + i) % POOL_SIZE;
-        entropy_pool[pool_idx] ^= byte;
-    }
-
-    // Advance the pool index
-    pool_position = (pool_position + data.len) % POOL_SIZE;
+    addEntropy(data);
 }
 
 // ============================================================================

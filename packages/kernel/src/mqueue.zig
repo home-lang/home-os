@@ -65,13 +65,17 @@ const Message = struct {
 // Message Queue
 // ============================================================================
 
+pub const MAX_MQ_MAXMSG: i32 = 1024;
+pub const MAX_MQ_MSGSIZE: i32 = 65536;
+pub const MAX_MQ_NAME_LEN: usize = 255;
+
 pub const MessageQueue = struct {
     /// Queue name
     name: []const u8,
     /// Queue attributes
     attr: MqAttr,
     /// Lock for queue access
-    lock: sync.SpinLock,
+    lock: sync.Spinlock,
     /// Condition variable for waiting receivers
     recv_cond: sync.ConditionVariable,
     /// Condition variable for waiting senders
@@ -80,7 +84,7 @@ pub const MessageQueue = struct {
     head: ?*Message,
     /// Tail of message list
     tail: ?*Message,
-    /// Number of processes with queue open
+    /// Number of active references (registry + open FDs)
     ref_count: atomic.AtomicU32,
     /// Allocator for messages
     allocator: Basics.Allocator,
@@ -92,16 +96,23 @@ pub const MessageQueue = struct {
     mode: u32,
 
     pub fn init(allocator: Basics.Allocator, name: []const u8, attr: MqAttr, uid: u32, gid: u32, mode: u32) !*MessageQueue {
+        if (attr.mq_maxmsg <= 0 or attr.mq_maxmsg > MAX_MQ_MAXMSG) return error.InvalidArgument;
+        if (attr.mq_msgsize <= 0 or attr.mq_msgsize > MAX_MQ_MSGSIZE) return error.InvalidArgument;
+        if (name.len == 0 or name.len > MAX_MQ_NAME_LEN) return error.InvalidArgument;
+
         const mq = try allocator.create(MessageQueue);
         errdefer allocator.destroy(mq);
 
         const name_copy = try allocator.dupe(u8, name);
         errdefer allocator.free(name_copy);
 
+        var sanitized_attr = attr;
+        sanitized_attr.mq_curmsgs = 0;
+
         mq.* = .{
             .name = name_copy,
-            .attr = attr,
-            .lock = sync.SpinLock.init(),
+            .attr = sanitized_attr,
+            .lock = sync.Spinlock.init(),
             .recv_cond = sync.ConditionVariable.init(),
             .send_cond = sync.ConditionVariable.init(),
             .head = null,
@@ -129,10 +140,29 @@ pub const MessageQueue = struct {
         self.allocator.destroy(self);
     }
 
+    /// Check POSIX read/write permission for uid/gid
+    pub fn checkPermission(self: *const MessageQueue, uid: u32, gid: u32, want_read: bool, want_write: bool) bool {
+        if (uid == 0) return true;
+        const perm_bits: u32 = if (uid == self.uid)
+            (self.mode >> 6) & 0x7
+        else if (gid == self.gid)
+            (self.mode >> 3) & 0x7
+        else
+            self.mode & 0x7;
+        if (want_read and (perm_bits & 0x4) == 0) return false;
+        if (want_write and (perm_bits & 0x2) == 0) return false;
+        return true;
+    }
+
     /// Send a message to the queue
     pub fn send(self: *MessageQueue, data: []const u8, priority: u32, timeout_ns: ?u64) !void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.acquire();
+        defer self.lock.release();
+
+        // Check message size before waiting
+        if (data.len > @as(usize, @intCast(self.attr.mq_msgsize))) {
+            return error.MessageTooLarge;
+        }
 
         const O_NONBLOCK = 0x800;
 
@@ -151,11 +181,6 @@ pub const MessageQueue = struct {
             } else {
                 try self.send_cond.wait(&self.lock);
             }
-        }
-
-        // Check message size
-        if (data.len > @as(usize, @intCast(self.attr.mq_msgsize))) {
-            return error.MessageTooLarge;
         }
 
         // Create message
@@ -199,12 +224,17 @@ pub const MessageQueue = struct {
         self.recv_cond.signal();
     }
 
-    /// Receive a message from the queue
+    /// Receive a message from the queue (validates buffer size BEFORE dequeuing per POSIX EMSGSIZE)
     pub fn receive(self: *MessageQueue, buffer: []u8, priority: ?*u32, timeout_ns: ?u64) !usize {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.acquire();
+        defer self.lock.release();
 
         const O_NONBLOCK = 0x800;
+
+        // POSIX requires msg_len >= mq_msgsize before waiting/dequeuing
+        if (buffer.len < @as(usize, @intCast(self.attr.mq_msgsize))) {
+            return error.BufferTooSmall;
+        }
 
         // Wait for a message
         while (self.head == null) {
@@ -223,21 +253,18 @@ pub const MessageQueue = struct {
             }
         }
 
-        // Remove message from head
+        // Peek head and verify buffer fits BEFORE removing message from queue
         const msg = self.head.?;
-        self.head = msg.next;
+        if (buffer.len < msg.data.len) {
+            return error.BufferTooSmall;
+        }
 
+        // Now safely dequeue message from head
+        self.head = msg.next;
         if (self.head == null) {
             self.tail = null;
         }
-
         self.attr.mq_curmsgs -= 1;
-
-        // Check buffer size
-        if (buffer.len < msg.data.len) {
-            msg.deinit(self.allocator);
-            return error.BufferTooSmall;
-        }
 
         // Copy message data
         @memcpy(buffer[0..msg.data.len], msg.data);
@@ -259,15 +286,15 @@ pub const MessageQueue = struct {
 
     /// Get queue attributes
     pub fn getAttr(self: *MessageQueue) MqAttr {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.acquire();
+        defer self.lock.release();
         return self.attr;
     }
 
     /// Set queue attributes (only mq_flags can be changed)
     pub fn setAttr(self: *MessageQueue, new_attr: *const MqAttr, old_attr: ?*MqAttr) void {
-        self.lock.lock();
-        defer self.lock.unlock();
+        self.lock.acquire();
+        defer self.lock.release();
 
         if (old_attr) |old| {
             old.* = self.attr;
@@ -279,14 +306,13 @@ pub const MessageQueue = struct {
 
     /// Increment reference count
     pub fn ref(self: *MessageQueue) void {
-        _ = self.ref_count.fetchAdd(1, .Monotonic);
+        _ = self.ref_count.fetchAdd(1, .Relaxed);
     }
 
-    /// Decrement reference count and destroy if zero
+    /// Decrement reference count and destroy if zero (AcqRel ensures prior writes are visible before deinit)
     pub fn unref(self: *MessageQueue) void {
-        const old_count = self.ref_count.fetchSub(1, .Release);
+        const old_count = self.ref_count.fetchSub(1, .AcqRel);
         if (old_count == 1) {
-            @atomicStore(u32, &self.ref_count.value, 0, .Acquire);
             self.deinit();
         }
     }
@@ -299,9 +325,9 @@ pub const MessageQueue = struct {
 const MAX_QUEUES = 256;
 
 var mqueue_registry: [MAX_QUEUES]?*MessageQueue = @as([MAX_QUEUES]?*MessageQueue, @splat(null));
-var mqueue_lock = sync.SpinLock.init();
+var mqueue_lock = sync.Spinlock.init();
 
-/// Open or create a message queue
+/// Open or create a message queue (returns a caller-owned reference)
 pub fn mqOpen(
     allocator: Basics.Allocator,
     name: []const u8,
@@ -309,19 +335,31 @@ pub fn mqOpen(
     mode: u32,
     attr: ?*const MqAttr,
 ) !*MessageQueue {
-    const O_CREAT = 0x40;
-    const O_EXCL = 0x80;
+    const O_ACCMODE: i32 = 0x3;
+    const O_WRONLY: i32 = 0x1;
+    const O_RDWR: i32 = 0x2;
+    const O_CREAT: i32 = 0x40;
+    const O_EXCL: i32 = 0x80;
 
-    mqueue_lock.lock();
-    defer mqueue_lock.unlock();
+    if (name.len == 0 or name.len > MAX_MQ_NAME_LEN) return error.InvalidArgument;
+
+    const current = process.getCurrent() orelse return error.NoCurrentProcess;
+    const acc = flags & O_ACCMODE;
+    const want_read = (acc == 0 or acc == O_RDWR);
+    const want_write = (acc == O_WRONLY or acc == O_RDWR);
+
+    mqueue_lock.acquire();
+    defer mqueue_lock.release();
 
     // Look for existing queue
     for (mqueue_registry) |maybe_mq| {
         if (maybe_mq) |mq| {
             if (Basics.mem.eql(u8, mq.name, name)) {
-                // Queue exists
                 if ((flags & O_CREAT) != 0 and (flags & O_EXCL) != 0) {
                     return error.AlreadyExists;
+                }
+                if (!mq.checkPermission(current.uid, current.gid, want_read, want_write)) {
+                    return error.PermissionDenied;
                 }
                 mq.ref();
                 return mq;
@@ -334,10 +372,12 @@ pub fn mqOpen(
         return error.NotFound;
     }
 
-    // Create new queue
-    const current = process.getCurrent() orelse return error.NoCurrentProcess;
-
-    const queue_attr = if (attr) |a| a.* else MqAttr.init(10, 8192); // Default: 10 messages, 8KB each
+    const queue_attr = if (attr) |a| a.* else MqAttr.init(10, 8192);
+    if (queue_attr.mq_maxmsg <= 0 or queue_attr.mq_maxmsg > MAX_MQ_MAXMSG or
+        queue_attr.mq_msgsize <= 0 or queue_attr.mq_msgsize > MAX_MQ_MSGSIZE)
+    {
+        return error.InvalidArgument;
+    }
 
     const mq = try MessageQueue.init(
         allocator,
@@ -348,10 +388,11 @@ pub fn mqOpen(
         mode,
     );
 
-    // Find free slot
+    // Find free slot: registry holds initial ref, add 1 ref for caller
     for (&mqueue_registry) |*slot| {
         if (slot.* == null) {
             slot.* = mq;
+            mq.ref();
             return mq;
         }
     }
@@ -368,12 +409,17 @@ pub fn mqClose(mq: *MessageQueue) void {
 
 /// Unlink (delete) a message queue
 pub fn mqUnlink(name: []const u8) !void {
-    mqueue_lock.lock();
-    defer mqueue_lock.unlock();
+    const current = process.getCurrent() orelse return error.NoCurrentProcess;
+
+    mqueue_lock.acquire();
+    defer mqueue_lock.release();
 
     for (&mqueue_registry) |*slot| {
         if (slot.*) |mq| {
             if (Basics.mem.eql(u8, mq.name, name)) {
+                if (current.uid != 0 and current.uid != mq.uid) {
+                    return error.PermissionDenied;
+                }
                 slot.* = null;
                 mq.unref();
                 return;
@@ -385,47 +431,102 @@ pub fn mqUnlink(name: []const u8) !void {
 }
 
 // ============================================================================
-// File Descriptor Mapping
+// Per-Process File Descriptor Mapping
 // ============================================================================
 
 const MAX_MQ_FDS = 1024;
-var mq_fd_map: [MAX_MQ_FDS]?*MessageQueue = @as([MAX_MQ_FDS]?*MessageQueue, @splat(null));
-var mq_fd_lock = sync.SpinLock.init();
-var next_mq_fd = atomic.AtomicI32.init(1000); // Start at 1000 to avoid conflicts
+const MqFdEntry = struct {
+    fd: i32,
+    owner_pid: u32,
+    open_flags: i32,
+    mq: *MessageQueue,
+};
 
-fn allocateMqFd(mq: *MessageQueue) !i32 {
-    mq_fd_lock.lock();
-    defer mq_fd_lock.unlock();
+var mq_fd_map: [MAX_MQ_FDS]?MqFdEntry = @as([MAX_MQ_FDS]?MqFdEntry, @splat(null));
+var mq_fd_lock = sync.Spinlock.init();
+var next_mq_fd = atomic.AtomicI32.init(1000);
 
-    const fd = next_mq_fd.fetchAdd(1, .Monotonic);
-    const idx = @as(usize, @intCast(fd % MAX_MQ_FDS));
+/// Transfer caller-owned `mq` reference into a per-process FD slot (no duplicate ref)
+fn allocateMqFd(mq: *MessageQueue, owner_pid: u32, open_flags: i32) !i32 {
+    mq_fd_lock.acquire();
+    defer mq_fd_lock.release();
 
-    if (mq_fd_map[idx] == null) {
-        mq.ref();
-        mq_fd_map[idx] = mq;
-        return fd;
+    for (&mq_fd_map) |*slot| {
+        if (slot.* == null) {
+            const fd = next_mq_fd.fetchAdd(1, .Relaxed);
+            if (fd < 0) return error.TooManyOpenFiles;
+            slot.* = .{
+                .fd = fd,
+                .owner_pid = owner_pid,
+                .open_flags = open_flags,
+                .mq = mq,
+            };
+            return fd;
+        }
     }
 
     return error.TooManyOpenFiles;
 }
 
-fn getMqFromFd(fd: i32) ?*MessageQueue {
-    mq_fd_lock.lock();
-    defer mq_fd_lock.unlock();
+fn getMqEntryFromFd(fd: i32, owner_pid: u32) ?MqFdEntry {
+    if (fd < 0) return null;
 
-    const idx = @as(usize, @intCast(fd % MAX_MQ_FDS));
-    return mq_fd_map[idx];
+    mq_fd_lock.acquire();
+    defer mq_fd_lock.release();
+
+    for (mq_fd_map) |maybe_entry| {
+        if (maybe_entry) |entry| {
+            if (entry.fd == fd and entry.owner_pid == owner_pid) {
+                entry.mq.ref();
+                return entry;
+            }
+        }
+    }
+    return null;
 }
 
-fn releaseMqFd(fd: i32) void {
-    mq_fd_lock.lock();
-    defer mq_fd_lock.unlock();
+fn releaseMqFd(fd: i32, owner_pid: u32) !void {
+    if (fd < 0) return error.BadFileDescriptor;
 
-    const idx = @as(usize, @intCast(fd % MAX_MQ_FDS));
-    if (mq_fd_map[idx]) |mq| {
-        mq.unref();
-        mq_fd_map[idx] = null;
+    mq_fd_lock.acquire();
+    defer mq_fd_lock.release();
+
+    for (&mq_fd_map) |*slot| {
+        if (slot.*) |entry| {
+            if (entry.fd == fd and entry.owner_pid == owner_pid) {
+                slot.* = null;
+                entry.mq.unref();
+                return;
+            }
+        }
     }
+    return error.BadFileDescriptor;
+}
+
+// ============================================================================
+// Safe Userspace Pointer Validation Helpers
+// ============================================================================
+
+fn validateUserRange(addr: usize, len: usize) !void {
+    if (addr == 0) return error.BadAddress;
+    // Reject kernel-half addresses on x86-64/aarch64
+    const USER_MAX: usize = 0x0000_7FFF_FFFF_FFFF;
+    if (addr > USER_MAX) return error.BadAddress;
+    const end = Basics.math.add(usize, addr, len) catch return error.BadAddress;
+    if (end > USER_MAX) return error.BadAddress;
+}
+
+fn copyUserName(name_ptr: [*:0]const u8, out_buf: *[MAX_MQ_NAME_LEN + 1]u8) ![]const u8 {
+    const base = @intFromPtr(name_ptr);
+    try validateUserRange(base, 1);
+    var i: usize = 0;
+    while (i < MAX_MQ_NAME_LEN) : (i += 1) {
+        try validateUserRange(base + i, 1);
+        const ch = name_ptr[i];
+        out_buf[i] = ch;
+        if (ch == 0) return out_buf[0..i];
+    }
+    return error.NameTooLong;
 }
 
 // ============================================================================
@@ -440,21 +541,34 @@ pub fn sysMqOpen(
     attr: ?*const MqAttr,
 ) !i32 {
     const allocator = Basics.heap.page_allocator;
+    const current = process.getCurrent() orelse return error.NoCurrentProcess;
 
-    const name_slice = Basics.mem.span(name);
-    const mq = try mqOpen(allocator, name_slice, flags, mode, attr);
+    var name_buf: [MAX_MQ_NAME_LEN + 1]u8 = undefined;
+    const name_slice = try copyUserName(name, &name_buf);
 
-    return try allocateMqFd(mq);
+    var local_attr: MqAttr = undefined;
+    const attr_ptr: ?*const MqAttr = if (attr) |user_attr| blk: {
+        try validateUserRange(@intFromPtr(user_attr), @sizeOf(MqAttr));
+        local_attr = user_attr.*;
+        break :blk &local_attr;
+    } else null;
+
+    const mq = try mqOpen(allocator, name_slice, flags, mode, attr_ptr);
+    errdefer mq.unref();
+
+    return try allocateMqFd(mq, current.pid, flags);
 }
 
 /// Close message queue (mq_close syscall)
 pub fn sysMqClose(mqdes: i32) !void {
-    releaseMqFd(mqdes);
+    const current = process.getCurrent() orelse return error.NoCurrentProcess;
+    try releaseMqFd(mqdes, current.pid);
 }
 
 /// Unlink message queue (mq_unlink syscall)
 pub fn sysMqUnlink(name: [*:0]const u8) !void {
-    const name_slice = Basics.mem.span(name);
+    var name_buf: [MAX_MQ_NAME_LEN + 1]u8 = undefined;
+    const name_slice = try copyUserName(name, &name_buf);
     try mqUnlink(name_slice);
 }
 
@@ -465,9 +579,7 @@ pub fn sysMqSend(
     msg_len: usize,
     msg_prio: u32,
 ) !void {
-    const mq = getMqFromFd(mqdes) orelse return error.BadFileDescriptor;
-    const msg_data = msg_ptr[0..msg_len];
-    try mq.send(msg_data, msg_prio, null);
+    return sysMqTimedsend(mqdes, msg_ptr, msg_len, msg_prio, 0);
 }
 
 /// Send message with timeout (mq_timedsend syscall)
@@ -478,9 +590,21 @@ pub fn sysMqTimedsend(
     msg_prio: u32,
     timeout_ns: u64,
 ) !void {
-    const mq = getMqFromFd(mqdes) orelse return error.BadFileDescriptor;
-    const msg_data = msg_ptr[0..msg_len];
-    try mq.send(msg_data, msg_prio, timeout_ns);
+    const current = process.getCurrent() orelse return error.NoCurrentProcess;
+    const entry = getMqEntryFromFd(mqdes, current.pid) orelse return error.BadFileDescriptor;
+    defer entry.mq.unref();
+
+    const acc = entry.open_flags & 0x3;
+    if (acc == 0) return error.BadFileDescriptor; // Opened O_RDONLY
+    if (msg_len > MAX_MQ_MSGSIZE) return error.MessageTooLarge;
+    if (msg_len > 0) try validateUserRange(@intFromPtr(msg_ptr), msg_len);
+
+    const kbuf = try Basics.heap.page_allocator.alloc(u8, msg_len);
+    defer Basics.heap.page_allocator.free(kbuf);
+    if (msg_len > 0) @memcpy(kbuf, msg_ptr[0..msg_len]);
+
+    const timeout_opt: ?u64 = if (timeout_ns == 0) null else timeout_ns;
+    try entry.mq.send(kbuf, msg_prio, timeout_opt);
 }
 
 /// Receive message (mq_receive syscall)
@@ -490,10 +614,7 @@ pub fn sysMqReceive(
     msg_len: usize,
     msg_prio: ?*u32,
 ) !isize {
-    const mq = getMqFromFd(mqdes) orelse return error.BadFileDescriptor;
-    const buffer = msg_ptr[0..msg_len];
-    const bytes_read = try mq.receive(buffer, msg_prio, null);
-    return @intCast(bytes_read);
+    return sysMqTimedreceive(mqdes, msg_ptr, msg_len, msg_prio, 0);
 }
 
 /// Receive message with timeout (mq_timedreceive syscall)
@@ -504,16 +625,35 @@ pub fn sysMqTimedreceive(
     msg_prio: ?*u32,
     timeout_ns: u64,
 ) !isize {
-    const mq = getMqFromFd(mqdes) orelse return error.BadFileDescriptor;
-    const buffer = msg_ptr[0..msg_len];
-    const bytes_read = try mq.receive(buffer, msg_prio, timeout_ns);
+    const current = process.getCurrent() orelse return error.NoCurrentProcess;
+    const entry = getMqEntryFromFd(mqdes, current.pid) orelse return error.BadFileDescriptor;
+    defer entry.mq.unref();
+
+    const acc = entry.open_flags & 0x3;
+    if (acc == 1) return error.BadFileDescriptor; // Opened O_WRONLY
+    if (msg_len > MAX_MQ_MSGSIZE) return error.InvalidArgument;
+    if (msg_len > 0) try validateUserRange(@intFromPtr(msg_ptr), msg_len);
+    if (msg_prio) |p| try validateUserRange(@intFromPtr(p), @sizeOf(u32));
+
+    const kbuf = try Basics.heap.page_allocator.alloc(u8, msg_len);
+    defer Basics.heap.page_allocator.free(kbuf);
+
+    var local_prio: u32 = 0;
+    const timeout_opt: ?u64 = if (timeout_ns == 0) null else timeout_ns;
+    const bytes_read = try entry.mq.receive(kbuf, &local_prio, timeout_opt);
+
+    if (bytes_read > 0) @memcpy(msg_ptr[0..bytes_read], kbuf[0..bytes_read]);
+    if (msg_prio) |p| p.* = local_prio;
     return @intCast(bytes_read);
 }
 
 /// Get queue attributes (mq_getattr syscall)
 pub fn sysMqGetattr(mqdes: i32, attr: *MqAttr) !void {
-    const mq = getMqFromFd(mqdes) orelse return error.BadFileDescriptor;
-    attr.* = mq.getAttr();
+    const current = process.getCurrent() orelse return error.NoCurrentProcess;
+    try validateUserRange(@intFromPtr(attr), @sizeOf(MqAttr));
+    const entry = getMqEntryFromFd(mqdes, current.pid) orelse return error.BadFileDescriptor;
+    defer entry.mq.unref();
+    attr.* = entry.mq.getAttr();
 }
 
 /// Set queue attributes (mq_setattr syscall)
@@ -522,8 +662,17 @@ pub fn sysMqSetattr(
     new_attr: *const MqAttr,
     old_attr: ?*MqAttr,
 ) !void {
-    const mq = getMqFromFd(mqdes) orelse return error.BadFileDescriptor;
-    mq.setAttr(new_attr, old_attr);
+    const current = process.getCurrent() orelse return error.NoCurrentProcess;
+    try validateUserRange(@intFromPtr(new_attr), @sizeOf(MqAttr));
+    if (old_attr) |old| try validateUserRange(@intFromPtr(old), @sizeOf(MqAttr));
+
+    const entry = getMqEntryFromFd(mqdes, current.pid) orelse return error.BadFileDescriptor;
+    defer entry.mq.unref();
+
+    const local_new = new_attr.*;
+    var local_old: MqAttr = undefined;
+    entry.mq.setAttr(&local_new, &local_old);
+    if (old_attr) |old| old.* = local_old;
 }
 
 // ============================================================================

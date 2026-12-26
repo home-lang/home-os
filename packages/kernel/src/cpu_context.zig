@@ -125,7 +125,7 @@ pub const RFlags = packed struct(u64) {
         asm volatile ("pushq %[val]; popfq"
             :
             : [val] "r" (val),
-            : "cc"
+            : .{ .cc = true, .memory = true }
         );
     }
 };
@@ -133,6 +133,14 @@ pub const RFlags = packed struct(u64) {
 // ============================================================================
 // Stack Frame Walking
 // ============================================================================
+
+fn isValidStackFrameAddr(addr: u64) bool {
+    if (addr < 0x1000) return false;
+    if ((addr & 0x7) != 0) return false; // Must be 8-byte aligned
+    // Canonical x86-64 address check (bits 48..63 must sign-extend bit 47)
+    const top = addr >> 47;
+    return top == 0 or top == 0x1FFFF;
+}
 
 pub const StackFrame = struct {
     rbp: u64,
@@ -143,19 +151,24 @@ pub const StackFrame = struct {
         const rbp = asm volatile ("mov %%rbp, %[result]"
             : [result] "=r" (-> u64),
         );
-        const rip = @returnAddress();
-        return .{ .rbp = rbp, .rip = @intFromPtr(rip) };
+        // @returnAddress() already returns usize
+        const rip: u64 = @intCast(@returnAddress());
+        return .{ .rbp = rbp, .rip = rip };
     }
 
-    /// Get next frame in stack
+    /// Get next frame in stack (validates alignment, canonical form, and monotonic stack growth)
     pub fn next(self: StackFrame) ?StackFrame {
-        if (self.rbp == 0) return null;
+        if (!isValidStackFrameAddr(self.rbp)) return null;
+        if (self.rbp > Basics.math.maxInt(u64) - 16) return null;
 
         const frame_ptr: *const [2]u64 = @ptrFromInt(self.rbp);
         const next_rbp = frame_ptr[0];
         const next_rip = frame_ptr[1];
 
         if (next_rbp == 0 or next_rip == 0) return null;
+        // Stack frames must walk strictly upward within a bounded 1 MiB stack span
+        if (next_rbp <= self.rbp or (next_rbp - self.rbp) > 1024 * 1024) return null;
+        if (!isValidStackFrameAddr(next_rbp)) return null;
 
         return .{ .rbp = next_rbp, .rip = next_rip };
     }
@@ -202,7 +215,7 @@ pub const FpuState = extern struct {
         asm volatile ("fxsave (%[ptr])"
             :
             : [ptr] "r" (&self.data),
-            : "memory"
+            : .{ .memory = true }
         );
     }
 
@@ -211,7 +224,7 @@ pub const FpuState = extern struct {
         asm volatile ("fxrstor (%[ptr])"
             :
             : [ptr] "r" (&self.data),
-            : "memory"
+            : .{ .memory = true }
         );
     }
 };

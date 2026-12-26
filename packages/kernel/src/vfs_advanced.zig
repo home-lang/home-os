@@ -52,44 +52,97 @@ pub const QuotaLimits = struct {
         };
     }
 
-    /// Check if allocation is allowed
+    /// Check if allocation is allowed (overflow-safe)
     pub fn checkAllocation(self: *QuotaLimits, blocks: u64, inodes: u64, current_time: u64) !void {
         const current_blocks = self.blocks_used.load(.Acquire);
         const current_inodes = self.inodes_used.load(.Acquire);
 
+        const next_blocks = Basics.math.add(u64, current_blocks, blocks) catch return error.QuotaExceeded;
+        const next_inodes = Basics.math.add(u64, current_inodes, inodes) catch return error.QuotaExceeded;
+
         // Check hard limits
-        if (current_blocks + blocks > self.blocks_hard) {
+        if (next_blocks > self.blocks_hard or next_inodes > self.inodes_hard) {
             return error.QuotaExceeded;
         }
 
-        if (current_inodes + inodes > self.inodes_hard) {
-            return error.QuotaExceeded;
-        }
-
-        // Check soft limits with grace period
-        if (current_blocks + blocks > self.blocks_soft) {
+        // Check soft limits with grace period (underflow-safe clock delta)
+        if (next_blocks > self.blocks_soft) {
             const exceeded_time = self.soft_exceeded_time.load(.Acquire);
 
             if (exceeded_time == 0) {
-                // First time exceeding soft limit
-                self.soft_exceeded_time.store(current_time, .Release);
-            } else if (current_time - exceeded_time > self.grace_period) {
-                // Grace period expired
+                _ = self.soft_exceeded_time.compareExchange(0, current_time, .AcqRel, .Acquire);
+            } else if (current_time >= exceeded_time and (current_time - exceeded_time) > self.grace_period) {
                 return error.QuotaGracePeriodExpired;
             }
         }
     }
 
-    /// Charge quota
-    pub fn charge(self: *QuotaLimits, blocks: u64, inodes: u64) void {
-        _ = self.blocks_used.fetchAdd(blocks, .Release);
-        _ = self.inodes_used.fetchAdd(inodes, .Release);
+    /// Atomic check-and-charge to prevent quota TOCTOU races
+    pub fn tryCharge(self: *QuotaLimits, blocks: u64, inodes: u64, current_time: u64) !void {
+        // Atomically reserve blocks
+        var cur_blocks = self.blocks_used.load(.Acquire);
+        while (true) {
+            const next_blocks = Basics.math.add(u64, cur_blocks, blocks) catch return error.QuotaExceeded;
+            if (next_blocks > self.blocks_hard) return error.QuotaExceeded;
+            if (next_blocks > self.blocks_soft) {
+                const exceeded_time = self.soft_exceeded_time.load(.Acquire);
+                if (exceeded_time == 0) {
+                    _ = self.soft_exceeded_time.compareExchange(0, current_time, .AcqRel, .Acquire);
+                } else if (current_time >= exceeded_time and (current_time - exceeded_time) > self.grace_period) {
+                    return error.QuotaGracePeriodExpired;
+                }
+            }
+            if (self.blocks_used.compareExchangeWeak(cur_blocks, next_blocks, .AcqRel, .Acquire)) |actual| {
+                cur_blocks = actual;
+            } else {
+                break;
+            }
+        }
+
+        // Atomically reserve inodes (rolling back blocks on failure)
+        var cur_inodes = self.inodes_used.load(.Acquire);
+        while (true) {
+            const next_inodes = Basics.math.add(u64, cur_inodes, inodes) catch {
+                self.release(blocks, 0);
+                return error.QuotaExceeded;
+            };
+            if (next_inodes > self.inodes_hard) {
+                self.release(blocks, 0);
+                return error.QuotaExceeded;
+            }
+            if (self.inodes_used.compareExchangeWeak(cur_inodes, next_inodes, .AcqRel, .Acquire)) |actual| {
+                cur_inodes = actual;
+            } else {
+                break;
+            }
+        }
     }
 
-    /// Release quota
+    /// Charge quota (saturating CAS to avoid wrap)
+    pub fn charge(self: *QuotaLimits, blocks: u64, inodes: u64) void {
+        var cb = self.blocks_used.load(.Acquire);
+        while (self.blocks_used.compareExchangeWeak(cb, cb +| blocks, .AcqRel, .Acquire)) |actual| {
+            cb = actual;
+        }
+        var ci = self.inodes_used.load(.Acquire);
+        while (self.inodes_used.compareExchangeWeak(ci, ci +| inodes, .AcqRel, .Acquire)) |actual| {
+            ci = actual;
+        }
+    }
+
+    /// Release quota (saturating CAS to prevent underflow)
     pub fn release(self: *QuotaLimits, blocks: u64, inodes: u64) void {
-        _ = self.blocks_used.fetchSub(blocks, .Release);
-        _ = self.inodes_used.fetchSub(inodes, .Release);
+        var cb = self.blocks_used.load(.Acquire);
+        while (self.blocks_used.compareExchangeWeak(cb, cb -| blocks, .AcqRel, .Acquire)) |actual| {
+            cb = actual;
+        }
+        var ci = self.inodes_used.load(.Acquire);
+        while (self.inodes_used.compareExchangeWeak(ci, ci -| inodes, .AcqRel, .Acquire)) |actual| {
+            ci = actual;
+        }
+        if (self.blocks_used.load(.Acquire) <= self.blocks_soft) {
+            self.soft_exceeded_time.store(0, .Release);
+        }
     }
 
     /// Get current usage
@@ -161,13 +214,18 @@ pub const Xattr = struct {
         };
     }
 
-    /// Check if caller can write this xattr
-    pub fn canWrite(self: *const Xattr, uid: u32) bool {
+    /// Check if caller can write this xattr (enforcing inode ownership/write permission for .USER)
+    pub fn canWriteForInode(self: *const Xattr, uid: u32, inode_owner_uid: u32, inode_writable: bool) bool {
         return switch (self.namespace) {
-            .USER => true,
+            .USER => uid == 0 or uid == inode_owner_uid or inode_writable,
             .SECURITY, .SYSTEM => capabilities.hasCapability(.CAP_SYS_ADMIN),
             .TRUSTED => uid == 0,
         };
+    }
+
+    /// Check if caller can write this xattr (defaults to owner/root-only for .USER)
+    pub fn canWrite(self: *const Xattr, uid: u32) bool {
+        return self.canWriteForInode(uid, 0, false);
     }
 };
 
@@ -176,6 +234,10 @@ pub const XattrStore = struct {
     attrs: [16]?Xattr,
     /// Attribute count
     count: usize,
+    /// Owning inode UID (for .USER xattr write checks)
+    owner_uid: u32,
+    /// Whether non-owner writes are permitted by inode mode
+    inode_writable: bool,
     /// Lock
     lock: sync.RwLock,
 
@@ -183,18 +245,20 @@ pub const XattrStore = struct {
         return .{
             .attrs = @as([16]?Xattr, @splat(null)),
             .count = 0,
+            .owner_uid = 0,
+            .inode_writable = false,
             .lock = sync.RwLock.init(),
         };
     }
 
     /// Set attribute
     pub fn set(self: *XattrStore, uid: u32, xattr: Xattr) !void {
-        if (!xattr.canWrite(uid)) {
-            return error.PermissionDenied;
-        }
-
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
+
+        if (!xattr.canWriteForInode(uid, self.owner_uid, self.inode_writable)) {
+            return error.PermissionDenied;
+        }
 
         // Check if attribute already exists
         for (&self.attrs) |*maybe_attr| {
@@ -250,7 +314,7 @@ pub const XattrStore = struct {
                 if (attr.namespace == namespace and
                     Basics.mem.eql(u8, attr.name[0..attr.name_len], name))
                 {
-                    if (!attr.canWrite(uid)) {
+                    if (!attr.canWriteForInode(uid, self.owner_uid, self.inode_writable)) {
                         return error.PermissionDenied;
                     }
 
@@ -339,21 +403,60 @@ pub const Acl = struct {
 
         self.entries[self.count] = entry;
         self.count += 1;
+        if (entry.entry_type == .MASK) {
+            self.mask = entry.perms & 0x7;
+        }
     }
 
-    /// Check permissions
+    /// Check permissions in strict POSIX.1e ACL precedence order:
+    /// 1. Named USER entry (masked by effective .MASK)
+    /// 2. Union of all matching GROUP entries (masked by effective .MASK)
+    /// 3. OTHER entry (unmasked)
     pub fn checkPermission(self: *Acl, uid: u32, gid: u32, required_perms: u8) bool {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        // Find matching entry
-        for (self.entries) |maybe_entry| {
+        // Determine effective mask from any explicit .MASK entry or default self.mask
+        var eff_mask: u8 = self.mask & 0x7;
+        for (self.entries[0..self.count]) |maybe_entry| {
             if (maybe_entry) |entry| {
-                if (entry.matches(uid, gid)) {
-                    // Apply mask for non-owner entries
-                    const effective_perms = if (entry.entry_type != .OTHER) entry.perms & self.mask else entry.perms;
+                if (entry.entry_type == .MASK) {
+                    eff_mask = entry.perms & 0x7;
+                }
+            }
+        }
 
-                    return (effective_perms & required_perms) == required_perms;
+        // Pass 1: Matching USER entry takes highest precedence
+        for (self.entries[0..self.count]) |maybe_entry| {
+            if (maybe_entry) |entry| {
+                if (entry.entry_type == .USER and entry.id == uid) {
+                    const eff = entry.perms & eff_mask;
+                    return (eff & required_perms) == required_perms;
+                }
+            }
+        }
+
+        // Pass 2: Union of all matching GROUP entries masked by eff_mask
+        var matched_group = false;
+        var group_perms: u8 = 0;
+        for (self.entries[0..self.count]) |maybe_entry| {
+            if (maybe_entry) |entry| {
+                if (entry.entry_type == .GROUP and entry.id == gid) {
+                    matched_group = true;
+                    group_perms |= entry.perms;
+                }
+            }
+        }
+        if (matched_group) {
+            const eff = group_perms & eff_mask;
+            return (eff & required_perms) == required_perms;
+        }
+
+        // Pass 3: OTHER entry (not restricted by MASK)
+        for (self.entries[0..self.count]) |maybe_entry| {
+            if (maybe_entry) |entry| {
+                if (entry.entry_type == .OTHER) {
+                    return (entry.perms & required_perms) == required_perms;
                 }
             }
         }
@@ -448,31 +551,31 @@ pub const InodeCache = struct {
             }
         }
 
-        // Cache full - evict LRU
+        // Cache full - evict LRU (save old_prev BEFORE overwriting self.entries[tail]!)
         if (self.lru_tail) |tail| {
+            const old_prev = if (self.entries[tail]) |existing| existing.lru_prev else null;
+            const old_head = self.lru_head;
+
             self.entries[tail] = .{
                 .inode_num = inode_num,
                 .refcount = vfs_sync.RefCount.init(1),
                 .access_time = @as(u64, @intCast(@as(u128, @bitCast(Basics.time.nanoTimestamp())))),
                 .lru_prev = null,
-                .lru_next = self.lru_head,
+                .lru_next = if (old_head != null and old_head.? != tail) old_head else null,
             };
 
-            // Move to head
-            self.lru_tail = self.entries[tail].?.lru_prev;
-            if (self.lru_tail) |new_tail| {
-                if (self.entries[new_tail]) |*new_tail_entry| {
-                    new_tail_entry.lru_next = null;
+            if (old_head != null and old_head.? != tail) {
+                self.lru_tail = old_prev;
+                if (old_prev) |new_tail| {
+                    if (self.entries[new_tail]) |*new_tail_entry| {
+                        new_tail_entry.lru_next = null;
+                    }
                 }
-            }
-
-            if (self.lru_head) |head| {
-                if (self.entries[head]) |*head_entry| {
+                if (self.entries[old_head.?]) |*head_entry| {
                     head_entry.lru_prev = tail;
                 }
+                self.lru_head = tail;
             }
-
-            self.lru_head = tail;
 
             return tail;
         }

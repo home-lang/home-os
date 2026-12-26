@@ -17,7 +17,9 @@ pub const Pit = struct {
     const FREQUENCY: u32 = 1193182; // Base frequency in Hz
 
     pub fn init(frequency: u32) void {
-        const divisor: u16 = @intCast(FREQUENCY / frequency);
+        // Clamp requested frequency to [19, FREQUENCY] so divisor fits u16 (1..62799) without div-by-zero
+        const clamped_freq = if (frequency < 19) 19 else if (frequency > FREQUENCY) FREQUENCY else frequency;
+        const divisor: u16 = @intCast(FREQUENCY / clamped_freq);
 
         // Command: Channel 0, lobyte/hibyte, rate generator
         assembly.outb(COMMAND, 0x36);
@@ -177,8 +179,10 @@ pub const Tsc = struct {
         // Read TSC at start
         const tsc_start = assembly.rdtsc();
 
-        // Wait for countdown to complete (gate output goes high)
-        while ((assembly.inb(PIT_GATE) & 0x20) == 0) {
+        // Wait for countdown to complete (gate output goes high) with bounded spin
+        const MAX_PIT_SPINS: u64 = 10_000_000;
+        var spins: u64 = 0;
+        while ((assembly.inb(PIT_GATE) & 0x20) == 0 and spins < MAX_PIT_SPINS) : (spins += 1) {
             assembly.pause();
         }
 
@@ -188,35 +192,49 @@ pub const Tsc = struct {
         // Restore gate
         assembly.outb(PIT_GATE, old_gate);
 
-        // Calculate TSC frequency
-        const tsc_delta = tsc_end - tsc_start;
-        const calibration_ns = (@as(u64, CALIBRATION_TICKS) * 1_000_000_000) / PIT_FREQUENCY;
+        if (spins >= MAX_PIT_SPINS or tsc_end <= tsc_start) {
+            return 2_000_000_000; // Fallback to 2 GHz on dead/emulated PIT
+        }
 
-        // TSC frequency = tsc_delta / (calibration_ns / 1e9)
-        // = tsc_delta * 1e9 / calibration_ns
-        const frequency = (tsc_delta * 1_000_000_000) / calibration_ns;
+        // Calculate TSC frequency in u128 to prevent overflow
+        const tsc_delta: u128 = tsc_end - tsc_start;
+        const calibration_ns: u128 = (@as(u128, CALIBRATION_TICKS) * 1_000_000_000) / PIT_FREQUENCY;
+        if (calibration_ns == 0) return 2_000_000_000;
+
+        const frequency_u128 = (tsc_delta * 1_000_000_000) / calibration_ns;
+        const frequency: u64 = if (frequency_u128 > Basics.math.maxInt(u64))
+            2_000_000_000
+        else
+            @intCast(frequency_u128);
 
         // Round to nearest 100 MHz for cleaner value
-        const rounded = ((frequency + 50_000_000) / 100_000_000) * 100_000_000;
+        const rounded = ((frequency +| 50_000_000) / 100_000_000) * 100_000_000;
 
         return if (rounded > 0) rounded else 2_000_000_000; // Fallback to 2 GHz
     }
 
     pub fn toNanoseconds(self: *const Tsc, tsc_value: u64) u64 {
-        return (tsc_value * 1_000_000_000) / self.frequency_hz;
+        if (self.frequency_hz == 0) return 0;
+        const ns: u128 = (@as(u128, tsc_value) * 1_000_000_000) / @as(u128, self.frequency_hz);
+        return if (ns > Basics.math.maxInt(u64)) Basics.math.maxInt(u64) else @intCast(ns);
     }
 
     pub fn toMicroseconds(self: *const Tsc, tsc_value: u64) u64 {
-        return (tsc_value * 1_000_000) / self.frequency_hz;
+        if (self.frequency_hz == 0) return 0;
+        const us: u128 = (@as(u128, tsc_value) * 1_000_000) / @as(u128, self.frequency_hz);
+        return if (us > Basics.math.maxInt(u64)) Basics.math.maxInt(u64) else @intCast(us);
     }
 
     pub fn toMilliseconds(self: *const Tsc, tsc_value: u64) u64 {
-        return (tsc_value * 1_000) / self.frequency_hz;
+        if (self.frequency_hz == 0) return 0;
+        const ms: u128 = (@as(u128, tsc_value) * 1_000) / @as(u128, self.frequency_hz);
+        return if (ms > Basics.math.maxInt(u64)) Basics.math.maxInt(u64) else @intCast(ms);
     }
 
-    /// Get TSC ticks for a given nanosecond duration
+    /// Get TSC ticks for a given nanosecond duration (computed in u128 to prevent overflow)
     pub fn fromNanoseconds(self: *const Tsc, ns: u64) u64 {
-        return (ns * self.frequency_hz) / 1_000_000_000;
+        const ticks: u128 = (@as(u128, ns) * @as(u128, self.frequency_hz)) / 1_000_000_000;
+        return if (ticks > Basics.math.maxInt(u64)) Basics.math.maxInt(u64) else @intCast(ticks);
     }
 };
 
@@ -255,11 +273,11 @@ pub const TimerManager = struct {
     }
 
     pub fn tick(self: *TimerManager) void {
-        _ = self.ticks.fetchAdd(1, .Monotonic);
+        _ = self.ticks.fetchAdd(1, .Relaxed);
     }
 
     pub fn getTicks(self: *const TimerManager) u64 {
-        return self.ticks.load(.Monotonic);
+        return self.ticks.load(.Relaxed);
     }
 
     pub fn getUptimeMs(self: *const TimerManager) u64 {
