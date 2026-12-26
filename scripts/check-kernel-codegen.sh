@@ -3,12 +3,15 @@
 # kernel/src/**/*.home files. Counts files that compile with --kernel and emit
 # zero `# ERROR` / `# unsupported` codegen markers, and enforces the floor in
 # scripts/kernel-codegen-floor.txt.
+# Uses bounded 2-worker execution (override with HOMEOS_GATE_JOBS=1) for ~2x speedup.
 #
 # Usage: scripts/check-kernel-codegen.sh [--list] [--floor N]
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
 FLOOR_FILE="$REPO_ROOT/scripts/kernel-codegen-floor.txt"
 LIST=0
 FLOOR=""
@@ -21,50 +24,75 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang" "$REPO_ROOT/../lang-ecosystem"; do
-        [ -z "$root" ] && continue
-        if [ -x "$root/zig-out/bin/home" ]; then HOME_COMPILER="$root/zig-out/bin/home"; break; fi
-    done
-fi
-[ -x "$HOME_COMPILER" ] || { echo "error: home compiler not found (set HOME_COMPILER)" >&2; exit 2; }
+resolve_home_compiler "$REPO_ROOT" || exit $?
 
-if [ -z "$FLOOR" ] && [ -f "$FLOOR_FILE" ]; then
-    FLOOR="$(awk '{ sub(/#.*/, ""); gsub(/[^0-9]/, ""); if ($0 != "") { print; exit } }' "$FLOOR_FILE")"
+if [ -z "$FLOOR" ]; then
+    FLOOR="$(read_floor_file "$FLOOR_FILE" 380)"
 fi
-[ -n "$FLOOR" ] || FLOOR=380
+
+JOBS="${HOMEOS_GATE_JOBS:-2}"
+case "$JOBS" in
+    1) JOBS=1 ;;
+    *) JOBS=2 ;;
+esac
 
 tmpdir="$(mktemp -d)"
-trap 'rm -rf "$tmpdir"' EXIT
+worker_pids=()
+cleanup() {
+    for pid in "${worker_pids[@]:-}"; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
+    done
+    rm -rf "$tmpdir"
+}
+trap cleanup EXIT INT TERM
 
 cd "$REPO_ROOT"
+find kernel/src -name '*.home' | sort > "$tmpdir/files.txt"
+total="$(wc -l < "$tmpdir/files.txt" | tr -d ' ')"
 
-total=0
-ok=0
-failed=""
+run_worker() {
+    local shard_file="$1"
+    local out_file="$2"
+    local asm_file="$3"
+    : > "$out_file"
+    while IFS= read -r rel; do
+        [ -z "$rel" ] && continue
+        rm -f "$asm_file"
+        if "$HOME_COMPILER" build "$rel" --kernel -o "$asm_file" >/dev/null 2>&1 \
+           && [ -s "$asm_file" ] \
+           && ! grep -qE '# (ERROR|unsupported)' "$asm_file"; then
+            printf 'PASS %s\n' "$rel" >> "$out_file"
+        else
+            printf 'FAIL %s\n' "$rel" >> "$out_file"
+        fi
+    done < "$shard_file"
+}
 
-while IFS= read -r rel; do
-    [ -z "$rel" ] && continue
-    total=$((total + 1))
-    out="$tmpdir/out.s"
-    rm -f "$out"
-    if "$HOME_COMPILER" build "$rel" --kernel -o "$out" >/dev/null 2>&1 \
-       && [ -s "$out" ] \
-       && ! grep -qE '# (ERROR|unsupported)' "$out"; then
-        ok=$((ok + 1))
-        [ "$LIST" = 1 ] && echo "PASS $rel"
-    else
-        failed="${failed}FAIL $rel"$'\n'
-        [ "$LIST" = 1 ] && echo "FAIL $rel"
-    fi
-done < <(find kernel/src -name '*.home' | sort)
+if [ "$JOBS" -eq 1 ] || [ "$total" -lt 4 ]; then
+    run_worker "$tmpdir/files.txt" "$tmpdir/res.all" "$tmpdir/out.0.s"
+else
+    awk 'NR % 2 == 1' "$tmpdir/files.txt" > "$tmpdir/shard.0"
+    awk 'NR % 2 == 0' "$tmpdir/files.txt" > "$tmpdir/shard.1"
+    run_worker "$tmpdir/shard.0" "$tmpdir/res.0" "$tmpdir/out.0.s" &
+    worker_pids+=("$!")
+    run_worker "$tmpdir/shard.1" "$tmpdir/res.1" "$tmpdir/out.1.s" &
+    worker_pids+=("$!")
+    wait "${worker_pids[0]}"
+    wait "${worker_pids[1]}"
+    worker_pids=()
+    sort -k2 "$tmpdir/res.0" "$tmpdir/res.1" > "$tmpdir/res.all"
+fi
 
+if [ "$LIST" = 1 ]; then
+    cat "$tmpdir/res.all"
+fi
+
+ok="$(grep -c '^PASS ' "$tmpdir/res.all" || true)"
 echo "check-kernel-codegen: $ok/$total kernel/src .home files reach clean x86_64 codegen (floor $FLOOR)"
 
 if [ "$ok" -lt "$FLOOR" ]; then
     echo "RATCHET BROKEN: $ok < floor $FLOOR" >&2
-    [ "$LIST" = 0 ] && printf '%s' "$failed" | head -n 30 >&2
+    [ "$LIST" = 0 ] && grep '^FAIL ' "$tmpdir/res.all" | head -n 30 >&2
     exit 1
 fi
 if [ "$ok" -gt "$FLOOR" ]; then

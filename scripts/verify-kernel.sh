@@ -10,7 +10,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PLAN="$REPO_ROOT/docs/MASTER_PLAN.md"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
 FLOOR_FILE="$REPO_ROOT/scripts/verify-floor.txt"
 
 ALL=0
@@ -26,27 +27,13 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang" "$REPO_ROOT/../lang-ecosystem"; do
-        [ -z "$root" ] && continue
-        if [ -x "$root/zig-out/bin/home" ]; then HOME_COMPILER="$root/zig-out/bin/home"; break; fi
-    done
-fi
-[ -x "$HOME_COMPILER" ] || { echo "error: home compiler not found (set HOME_COMPILER)" >&2; exit 2; }
+resolve_home_compiler "$REPO_ROOT" || exit $?
 cd "$REPO_ROOT"
 if [ "$ALL" = 1 ]; then
     files="$(find kernel/src -name '*.home' | sort)"
     SCOPE_LABEL="kernel/src"
 else
-    [ -f "$PLAN" ] || { echo "error: $PLAN not found" >&2; exit 2; }
-    files="$(awk '
-        /^## Appendix A/ { inapp = 1 }
-        inapp && /^- `kernel\/.*\.home`/ {
-            match($0, /`[^`]+`/)
-            print substr($0, RSTART + 1, RLENGTH - 2)
-        }
-    ' "$PLAN" | sort -u)"
+    files="$(appendix_a_files "$REPO_ROOT")" || exit $?
     SCOPE_LABEL="Appendix A"
 fi
 [ -n "$files" ] || { echo "error: no target files found" >&2; exit 2; }
@@ -69,8 +56,8 @@ done <<< "$files"
 
 echo "verify-kernel: $verified/$total $SCOPE_LABEL files statically VERIFIED (RFC 0002)"
 
-if [ "$ALL" = 0 ] && [ -z "$FLOOR" ] && [ -f "$FLOOR_FILE" ]; then
-    FLOOR="$(awk '{ sub(/#.*/, ""); gsub(/[^0-9]/, ""); if ($0 != "") { print; exit } }' "$FLOOR_FILE")"
+if [ "$ALL" = 0 ] && [ -z "$FLOOR" ]; then
+    FLOOR="$(read_floor_file "$FLOOR_FILE")"
 fi
 
 if [ -n "$FLOOR" ]; then

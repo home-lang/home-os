@@ -7,19 +7,9 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
 STRICT=0
-# Locate the Home compiler: prefer $HOME_COMPILER, then $HOME_REPO layouts
-# (repo root with zig-out, or a nested lang/ checkout).
-HOME_REPO="${HOME_REPO:-}"
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "$HOME_REPO" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-        [ -z "$root" ] && continue
-        for cand in "$root/zig-out/bin/home" "$root/lang/zig-out/bin/home"; do
-            if [ -x "$cand" ]; then HOME_COMPILER="$cand"; break 2; fi
-        done
-    done
-fi
 LIST_ONLY=0
 for arg in "$@"; do
     case "$arg" in
@@ -29,10 +19,7 @@ for arg in "$@"; do
     esac
 done
 
-if [ ! -x "$HOME_COMPILER" ]; then
-    echo "error: home compiler not found at $HOME_COMPILER (set HOME_COMPILER)" >&2
-    exit 2
-fi
+resolve_home_compiler "$REPO_ROOT" || exit $?
 
 total=0
 fail=0

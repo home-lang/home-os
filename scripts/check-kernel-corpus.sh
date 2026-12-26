@@ -3,12 +3,15 @@
 #
 # Runs `home check --kernel` across every .home file under kernel/src/ and
 # fails if the count of zero-error files drops below scripts/kernel-clean-floor.txt.
+# Uses bounded 2-worker execution (override with HOMEOS_GATE_JOBS=1) for ~2x speedup.
 #
 # Usage: scripts/check-kernel-corpus.sh [--list] [--floor N]
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
 FLOOR_FILE="$REPO_ROOT/scripts/kernel-clean-floor.txt"
 
 LIST=0
@@ -22,34 +25,66 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang" "$REPO_ROOT/../lang-ecosystem"; do
-        [ -z "$root" ] && continue
-        if [ -x "$root/zig-out/bin/home" ]; then HOME_COMPILER="$root/zig-out/bin/home"; break; fi
+resolve_home_compiler "$REPO_ROOT" || exit $?
+
+JOBS="${HOMEOS_GATE_JOBS:-2}"
+case "$JOBS" in
+    1) JOBS=1 ;;
+    *) JOBS=2 ;;
+esac
+
+tmpdir="$(mktemp -d)"
+worker_pids=()
+cleanup() {
+    for pid in "${worker_pids[@]:-}"; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null || true
     done
-fi
-[ -x "$HOME_COMPILER" ] || { echo "error: home compiler not found (set HOME_COMPILER)" >&2; exit 2; }
+    rm -rf "$tmpdir"
+}
+trap cleanup EXIT INT TERM
 
 cd "$REPO_ROOT"
-total=0
-clean=0
+find kernel/src -name '*.home' | sort > "$tmpdir/files.txt"
+total="$(wc -l < "$tmpdir/files.txt" | tr -d ' ')"
 
-while IFS= read -r rel; do
-    [ -z "$rel" ] && continue
-    total=$((total + 1))
-    if "$HOME_COMPILER" check --kernel "$rel" >/dev/null 2>&1; then
-        clean=$((clean + 1))
-        [ "$LIST" = 1 ] && echo "CLEAN $rel"
-    elif [ "$LIST" = 1 ]; then
-        echo "OPEN  $rel"
-    fi
-done < <(find kernel/src -name '*.home' | sort)
+run_worker() {
+    local shard_file="$1"
+    local out_file="$2"
+    : > "$out_file"
+    while IFS= read -r rel; do
+        [ -z "$rel" ] && continue
+        if "$HOME_COMPILER" check --kernel "$rel" >/dev/null 2>&1; then
+            printf 'CLEAN %s\n' "$rel" >> "$out_file"
+        else
+            printf 'OPEN  %s\n' "$rel" >> "$out_file"
+        fi
+    done < "$shard_file"
+}
 
+if [ "$JOBS" -eq 1 ] || [ "$total" -lt 4 ]; then
+    run_worker "$tmpdir/files.txt" "$tmpdir/res.all"
+else
+    awk 'NR % 2 == 1' "$tmpdir/files.txt" > "$tmpdir/shard.0"
+    awk 'NR % 2 == 0' "$tmpdir/files.txt" > "$tmpdir/shard.1"
+    run_worker "$tmpdir/shard.0" "$tmpdir/res.0" &
+    worker_pids+=("$!")
+    run_worker "$tmpdir/shard.1" "$tmpdir/res.1" &
+    worker_pids+=("$!")
+    wait "${worker_pids[0]}"
+    wait "${worker_pids[1]}"
+    worker_pids=()
+    sort -k2 "$tmpdir/res.0" "$tmpdir/res.1" > "$tmpdir/res.all"
+fi
+
+if [ "$LIST" = 1 ]; then
+    cat "$tmpdir/res.all"
+fi
+
+clean="$(grep -c '^CLEAN ' "$tmpdir/res.all" || true)"
 echo "check-kernel-corpus: $clean/$total kernel/src .home files pass typecheck with 0 errors"
 
-if [ -z "$FLOOR" ] && [ -f "$FLOOR_FILE" ]; then
-    FLOOR="$(awk '{ sub(/#.*/, ""); gsub(/[^0-9]/, ""); if ($0 != "") { print; exit } }' "$FLOOR_FILE")"
+if [ -z "$FLOOR" ]; then
+    FLOOR="$(read_floor_file "$FLOOR_FILE")"
 fi
 
 if [ -n "$FLOOR" ]; then

@@ -7,6 +7,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
 LIST=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -15,30 +17,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang" "$REPO_ROOT/../lang-ecosystem"; do
-        [ -z "$root" ] && continue
-        if [ -x "$root/zig-out/bin/home" ]; then HOME_COMPILER="$root/zig-out/bin/home"; break; fi
-    done
-fi
-[ -x "$HOME_COMPILER" ] || { echo "error: home compiler not found (set HOME_COMPILER)" >&2; exit 2; }
-
-ZIG="${ZIG:-}"
-if [ -z "$ZIG" ]; then
-    if command -v zig >/dev/null 2>&1; then
-        ZIG="zig"
-    else
-        for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-            [ -z "$root" ] && continue
-            if [ -x "$root/pantry/.bin/zig" ]; then ZIG="$root/pantry/.bin/zig"; break; fi
-        done
-    fi
-fi
-if [ -z "$ZIG" ] || ! command -v "$ZIG" >/dev/null 2>&1; then
-    echo "error: zig assembler not found (set ZIG)" >&2
-    exit 2
-fi
+resolve_home_compiler "$REPO_ROOT" || exit $?
+resolve_zig "$REPO_ROOT" || exit $?
 
 cd "$REPO_ROOT"
 tmpdir="$(mktemp -d)"
