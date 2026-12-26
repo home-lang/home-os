@@ -136,9 +136,11 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
   var inode_ptr: u64 = 0
 
   if (flags & MAP_ANONYMOUS) == 0 {
-    // File-backed mapping
-    // TODO: Get inode from fd
-    ino = fd  // Placeholder
+    // Resolve real inode number from open file descriptor table
+    ino = filesystem.vfs_get_inode(fd)
+    if ino == 0 {
+      return 0xFFFFFFFFFFFFFFFF  // EBADF
+    }
 
     inode_ptr = filesystem.inode_get(ino)
     if inode_ptr == 0 {
@@ -164,6 +166,20 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
     // Strictly validate MAP_FIXED target lies inside user address space
     if vfs_mmap_valid_user_range(virtual_addr, page_aligned_length) == 0 {
       return 0xFFFFFFFFFFFFFFFF  // EINVAL
+    }
+    // Unmap any existing overlapping mappings so MAP_FIXED never leaks or aliases pages
+    let new_end: u64 = virtual_addr + page_aligned_length
+    var ov: u32 = 0
+    while ov < MAX_MAPPINGS {
+      let oidx: u32 = ov
+      if oidx < mappings.len and mappings[oidx].active == 1 {
+        let old_start: u64 = mappings[oidx].virtual_addr
+        let old_end: u64 = old_start + mappings[oidx].length
+        if old_start < new_end and old_end > virtual_addr {
+          let _ = vfs_munmap(old_start, mappings[oidx].length)
+        }
+      }
+      ov = ov + 1
     }
   } else {
     // Kernel chooses address — check for address space overflow
@@ -356,17 +372,48 @@ export fn vfs_msync(addr: u64, length: u64, flags: u32): u32 {
 // ============================================================================
 
 export fn vfs_mprotect(addr: u64, length: u64, prot: u32): u32 {
+  if length == 0 { return 1 }
+  // Enforce W^X policy
+  if (prot & PROT_WRITE) != 0 and (prot & PROT_EXEC) != 0 {
+    return 1  // EACCES
+  }
+  let pg_sz: u64 = @as(u64, PAGE_SIZE)
+  if pg_sz == 0 { return 1 }
+
   // Find mapping
   var i: u32 = 0
   while i < MAX_MAPPINGS {
     let idx: u32 = i
     if idx < mappings.len {
       if mappings[idx].active == 1 and mappings[idx].virtual_addr == addr {
-        // TODO: Check if new protection is compatible with file permissions
+        // Verify new protection is compatible with file permissions for file-backed mappings
+        if (mappings[idx].flags & MAP_ANONYMOUS) == 0 {
+          let inode_ptr: u64 = filesystem.inode_get(mappings[idx].ino)
+          if inode_ptr == 0 { return 1 }
+          let inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
+          if vfs_mmap_check_file_perms(inode, prot, mappings[idx].flags) == 0 {
+            return 1  // EACCES
+          }
+        }
 
         mappings[idx].prot = prot
 
-        // TODO: Update page table permissions
+        // Update PTE permissions and invalidate TLB for every mapped page
+        let new_pte: u64 = vfs_mmap_pte_flags(prot)
+        let num_pages: u64 = mappings[idx].length / pg_sz
+        var p: u64 = 0
+        while p < num_pages {
+          let va: u64 = mappings[idx].virtual_addr + p * pg_sz
+          let pa: u64 = memory.vmm_get_kernel_physical(va)
+          if pa != 0 {
+            if prot == PROT_NONE {
+              memory.vmm_unmap_page(va)
+            } else {
+              let _ = memory.vmm_map_page(va, pa, new_pte)
+            }
+          }
+          p = p + 1
+        }
 
         foundation.serial_write_string("[mprotect] Changed protection to 0x")
         foundation.serial_write_u64(prot)
@@ -388,6 +435,8 @@ export fn vfs_mprotect(addr: u64, length: u64, prot: u32): u32 {
 export fn mmap_handle_page_fault(fault_addr: u64, write_access: u32): u32 {
   let pg_sz: u64 = @as(u64, PAGE_SIZE)
   if pg_sz == 0 { return 1 }
+  let page_va: u64 = fault_addr & ~(pg_sz - 1)
+
   // Find mapping containing fault address
   var i: u32 = 0
   while i < MAX_MAPPINGS {
@@ -404,33 +453,36 @@ export fn mmap_handle_page_fault(fault_addr: u64, write_access: u32): u32 {
             return 1  // Write to read-only mapping
           }
 
+          let pte_flags: u64 = vfs_mmap_pte_flags(mappings[idx].prot)
+
           // Handle copy-on-write for private mappings
           if write_access == 1 and (mappings[idx].flags & MAP_PRIVATE) != 0 {
-            mmap_stats.cow_faults = mmap_stats.cow_faults + 1
-
-            // TODO: Copy page and update mapping
-            foundation.serial_write_string("[mmap] Copy-on-write fault\n")
-            return 0
+            let old_pa: u64 = memory.vmm_get_kernel_physical(page_va)
+            if old_pa != 0 {
+              mmap_stats.cow_faults = mmap_stats.cow_faults + 1
+              let new_pa: u64 = memory.pmm_alloc_page()
+              if new_pa == 0 { return 1 }
+              memory.memcpy(new_pa, old_pa, pg_sz)
+              if memory.vmm_map_page(page_va, new_pa, pte_flags) != 0 {
+                memory.pmm_free_page(new_pa)
+                return 1
+              }
+              memory.pmm_free_page(old_pa)
+              return 0
+            }
           }
 
-          // Allocate physical page and map it
+          // Allocate physical page and map it into the page table
           var phys_addr: u64 = memory.pmm_alloc_page()
           if phys_addr == 0 {
             return 1  // Out of memory
           }
+          memory.memset(phys_addr, 0, pg_sz)
 
-          // If file-backed, read data from file
-          if (mappings[idx].flags & MAP_ANONYMOUS) == 0 {
-            var page_offset: u64 = (fault_addr - mappings[idx].virtual_addr) / pg_sz
-            var file_offset: u64 = mappings[idx].file_offset + (page_offset * pg_sz)
-
-            // TODO: Read page from file
-            memory.memset(phys_addr, 0, pg_sz)
-          } else {
-            memory.memset(phys_addr, 0, pg_sz)
+          if memory.vmm_map_page(page_va, phys_addr, pte_flags) != 0 {
+            memory.pmm_free_page(phys_addr)
+            return 1
           }
-
-          // TODO: Map physical page to virtual address
 
           return 0  // Handled
         }

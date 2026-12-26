@@ -70,6 +70,21 @@ struct DentryCacheEntry {
 var dentry_cache: [DentryCacheEntry; 256] = undefined
 var dentry_cache_hits: u64 = 0
 var dentry_cache_misses: u64 = 0
+var dentry_cache_lock_flag: u32 = 0
+
+fn dentry_cache_lock(): u64 {
+    let flags: u64 = foundation.irq_save()
+    while foundation.atomic_cas_u32(@intFromPtr(&dentry_cache_lock_flag), 0, 1) == 0 {
+        foundation.cpu_pause()
+    }
+    return flags
+}
+
+fn dentry_cache_unlock(flags: u64) {
+    foundation.memory_barrier()
+    foundation.atomic_store_u32(@intFromPtr(&dentry_cache_lock_flag), 0)
+    foundation.irq_restore(flags)
+}
 
 // Per-process current working directory table (prevents cross-process/container CWD leakage)
 const MAX_PROC_CWDS: u32 = 64
@@ -231,6 +246,7 @@ fn dentry_cache_lookup(parent_inode: u32, name: *u8, name_len: u32): u32 {
     var hash = string_hash(name, name_len)
     var idx = hash & 255
 
+    let flags: u64 = dentry_cache_lock()
     // Linear probing
     var tries: u32 = 0
     while tries < 8 {
@@ -239,8 +255,10 @@ fn dentry_cache_lookup(parent_inode: u32, name: *u8, name_len: u32): u32 {
             var entry = &dentry_cache[slot]
             if entry.valid == 1 and entry.parent_inode == parent_inode {
                 if string_equal(&entry.name[0], entry.name_len, name, name_len) == 1 {
+                    let child_ino: u32 = entry.child_inode
                     dentry_cache_hits = dentry_cache_hits + 1
-                    return entry.child_inode
+                    dentry_cache_unlock(flags)
+                    return child_ino
                 }
             }
         }
@@ -248,6 +266,7 @@ fn dentry_cache_lookup(parent_inode: u32, name: *u8, name_len: u32): u32 {
     }
 
     dentry_cache_misses = dentry_cache_misses + 1
+    dentry_cache_unlock(flags)
     return 0
 }
 
@@ -257,6 +276,7 @@ fn dentry_cache_insert(parent_inode: u32, name: *u8, name_len: u32, child_inode:
     var hash = string_hash(name, name_len)
     let idx: u32 = hash & 255
 
+    let flags: u64 = dentry_cache_lock()
     // Find free slot (linear probing)
     var tries: u32 = 0
     while tries < 8 {
@@ -277,6 +297,7 @@ fn dentry_cache_insert(parent_inode: u32, name: *u8, name_len: u32, child_inode:
                 entry.child_inode = child_inode
                 entry.file_type = file_type
                 entry.valid = 1
+                dentry_cache_unlock(flags)
                 return
             }
         }
@@ -300,9 +321,11 @@ fn dentry_cache_insert(parent_inode: u32, name: *u8, name_len: u32, child_inode:
         entry.file_type = file_type
         entry.valid = 1
     }
+    dentry_cache_unlock(flags)
 }
 
 fn dentry_cache_invalidate(inode: u32) {
+    let flags: u64 = dentry_cache_lock()
     var i: u32 = 0
     while i < DENTRY_CACHE_SIZE {
         let idx: u32 = i
@@ -315,6 +338,7 @@ fn dentry_cache_invalidate(inode: u32) {
         }
         i = i + 1
     }
+    dentry_cache_unlock(flags)
 }
 
 // ============================================================================
@@ -358,25 +382,43 @@ fn lookup_in_directory(parent_inode: u32, name: *u8, name_len: u32, result: *Pat
     // Check if parent is a directory
     if parent.file_type != 2 { return 1 }  // Not a directory
 
-    // Read directory data blocks
+    // Read directory data blocks using filesystem.home's variable-length packed format:
+    // [ino: u32][name_len: u32][name: name_len bytes], padded to 4-byte alignment.
     var block_idx: u32 = 0
     while block_idx < 12 {
         var block_addr = parent.data_blocks[block_idx]
-        if block_addr == 0 { break }
+        if block_addr == 0 {
+            block_idx = block_idx + 1
+            continue
+        }
 
-        // Scan directory entries in this block without reading past the 4KB page
         var offset: u32 = 0
-        while offset + 272 <= 4096 {
-            var entry: *DirEntryBlock = @ptrFromInt(block_addr + @as(u64, offset))
-            if entry.inode == 0 { break }
+        while offset + 8 <= 4096 {
+            let entry_addr: u64 = block_addr + @as(u64, offset)
+            let entry_ino: u32 = unsafe { @as(*u32, @ptrFromInt(entry_addr)).* }
+            let entry_name_len: u32 = unsafe { @as(*u32, @ptrFromInt(entry_addr + 4)).* }
 
-            // Compare names
-            if entry.name_len == copy_len {
+            if entry_ino == 0 and entry_name_len == 0 {
+                offset = offset + 8
+                continue
+            }
+
+            if entry_name_len == 0 or entry_name_len > 255 {
+                break
+            }
+
+            let entry_size: u32 = (8 + entry_name_len + 3) & ~@as(u32, 3)
+            if offset + entry_size > 4096 {
+                break
+            }
+
+            if entry_ino != 0 and entry_name_len == copy_len {
                 var matches: u32 = 1
                 var i: u32 = 0
                 while i < copy_len {
+                    let ec: u8 = unsafe { @as(*u8, @ptrFromInt(entry_addr + 8 + @as(u64, i))).* }
                     let nc: u8 = unsafe { @as(*u8, @ptrFromInt(name_base + @as(u64, i))).* }
-                    if entry.name[i] != nc {
+                    if ec != nc {
                         matches = 0
                         break
                     }
@@ -384,7 +426,7 @@ fn lookup_in_directory(parent_inode: u32, name: *u8, name_len: u32, result: *Pat
                 }
 
                 if matches == 1 {
-                    result.inode = entry.inode
+                    result.inode = entry_ino
                     var j: u32 = 0
                     while j < copy_len {
                         result.name[j] = unsafe { @as(*u8, @ptrFromInt(name_base + @as(u64, j))).* }
@@ -393,21 +435,18 @@ fn lookup_in_directory(parent_inode: u32, name: *u8, name_len: u32, result: *Pat
                     result.name[copy_len] = 0
                     result.name_len = copy_len
 
-                    // Get file type
-                    var child_ptr = filesystem.inode_get(entry.inode)
+                    var child_ptr = filesystem.inode_get(entry_ino)
                     if child_ptr != 0 {
                         var child: *filesystem.Inode = @ptrFromInt(child_ptr)
                         result.file_type = child.file_type
                     }
 
-                    // Add to cache
-                    dentry_cache_insert(parent_inode, name, copy_len, entry.inode, result.file_type)
-
+                    dentry_cache_insert(parent_inode, name, copy_len, entry_ino, result.file_type)
                     return 0
                 }
             }
 
-            offset = offset + 272  // Size of directory entry
+            offset = offset + entry_size
         }
 
         block_idx = block_idx + 1
@@ -544,6 +583,11 @@ export fn resolve_path(path: u64, ctx: *PathContext, result: *ResolvedPath): u32
         unsafe { @as(*u8, @ptrFromInt(work_buf + @as(u64, work_len))).* = ch }
         if ch == 0 { break }
         work_len = work_len + 1
+    }
+    if work_len == 4095 and unsafe { @as(*u8, @ptrFromInt(path + 4095)).* } != 0 {
+        memory.kfree(scratch)
+        result.error = 36  // ENAMETOOLONG
+        return 1
     }
     unsafe { @as(*u8, @ptrFromInt(work_buf + @as(u64, work_len))).* = 0 }
 
@@ -682,12 +726,16 @@ export fn resolve_path(path: u64, ctx: *PathContext, result: *ResolvedPath): u32
 
             var new_len: u32 = target_len
             if is_last == 0 {
-                if new_len < 4095 {
-                    unsafe { @as(*u8, @ptrFromInt(next_buf + @as(u64, new_len))).* = '/' }
-                    new_len = new_len + 1
+                let rem_len: u32 = work_len - peek
+                if target_len + 1 + rem_len > 4095 {
+                    memory.kfree(scratch)
+                    result.error = 36  // ENAMETOOLONG (never silently truncate symlink+suffix)
+                    return 1
                 }
+                unsafe { @as(*u8, @ptrFromInt(next_buf + @as(u64, new_len))).* = '/' }
+                new_len = new_len + 1
                 var rem_i: u32 = peek
-                while rem_i < work_len and new_len < 4095 {
+                while rem_i < work_len {
                     unsafe { @as(*u8, @ptrFromInt(next_buf + @as(u64, new_len))).* = @as(*u8, @ptrFromInt(work_buf + @as(u64, rem_i))).* }
                     new_len = new_len + 1
                     rem_i = rem_i + 1

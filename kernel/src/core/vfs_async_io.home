@@ -83,10 +83,14 @@ export fn aio_submit_write(fd: u32, buffer: u64, length: u64, offset: u64, user_
 }
 
 const IOV_MAX: u32 = 1024
+const AIO_USER_MIN: u64 = 0x0000_0000_0001_0000
+const AIO_USER_MAX: u64 = 0x0000_8000_0000_0000
 var aio_lock_state: u32 = 0
 
 fn aio_lock_acquire() {
-  while foundation.atomic_cas_u32(@intFromPtr(&aio_lock_state), 0, 1) == 0 {}
+  while foundation.atomic_cas_u32(@intFromPtr(&aio_lock_state), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
   foundation.memory_barrier_acquire()
 }
 
@@ -95,12 +99,21 @@ fn aio_lock_release() {
   foundation.atomic_store_u32(@intFromPtr(&aio_lock_state), 0)
 }
 
+fn aio_valid_user_buf(addr: u64, len: u64): u32 {
+  if len == 0 { return 1 }
+  if addr < AIO_USER_MIN or addr >= AIO_USER_MAX { return 0 }
+  if len > AIO_USER_MAX - addr { return 0 }
+  return 1
+}
+
 export fn aio_submit(op: u32, fd: u32, buffer: u64, length: u64, offset: u64, user_data: u64): u64 {
-  if op != AIO_OP_FSYNC {
-    if length > 0 and buffer == 0 { return 0 }
-    if (op == AIO_OP_READV or op == AIO_OP_WRITEV) and (length == 0 or length > @as(u64, IOV_MAX)) {
-      return 0
-    }
+  if op == AIO_OP_READ or op == AIO_OP_WRITE {
+    if aio_valid_user_buf(buffer, length) == 0 { return 0 }
+  } else if op == AIO_OP_READV or op == AIO_OP_WRITEV {
+    if length == 0 or length > @as(u64, IOV_MAX) { return 0 }
+    if aio_valid_user_buf(buffer, length * 16) == 0 { return 0 }
+  } else if op != AIO_OP_FSYNC {
+    return 0
   }
 
   aio_lock_acquire()
@@ -161,7 +174,8 @@ fn aio_process_readv(idx: u32): i64 {
   if idx >= aio_requests.len { return -1 }
   var iovec_base: u64 = aio_requests[idx].buffer
   var count_u64: u64 = aio_requests[idx].length
-  if iovec_base == 0 or count_u64 == 0 or count_u64 > @as(u64, IOV_MAX) { return -1 }
+  if count_u64 == 0 or count_u64 > @as(u64, IOV_MAX) { return -1 }
+  if aio_valid_user_buf(iovec_base, count_u64 * 16) == 0 { return -1 }
   var count: u32 = @truncate(count_u64, u32)
   var offset: u64 = aio_requests[idx].offset
   var total_read: u64 = 0
@@ -170,7 +184,7 @@ fn aio_process_readv(idx: u32): i64 {
   while i < count {
     let iov: *IoVec = @ptrFromInt(iovec_base + @as(u64, i) * 16)
     if iov.len > 0 {
-      if iov.base == 0 or iov.len > 0xFFFFFFFFFFFFFFFF - iov.base { return -1 }
+      if aio_valid_user_buf(iov.base, iov.len) == 0 { return -1 }
       var bytes_read: u64 = filesystem.vfs_pread(
         aio_requests[idx].fd,
         iov.base,
@@ -195,7 +209,8 @@ fn aio_process_writev(idx: u32): i64 {
   if idx >= aio_requests.len { return -1 }
   var iovec_base: u64 = aio_requests[idx].buffer
   var count_u64: u64 = aio_requests[idx].length
-  if iovec_base == 0 or count_u64 == 0 or count_u64 > @as(u64, IOV_MAX) { return -1 }
+  if count_u64 == 0 or count_u64 > @as(u64, IOV_MAX) { return -1 }
+  if aio_valid_user_buf(iovec_base, count_u64 * 16) == 0 { return -1 }
   var count: u32 = @truncate(count_u64, u32)
   var offset: u64 = aio_requests[idx].offset
   var total_written: u64 = 0
@@ -204,7 +219,7 @@ fn aio_process_writev(idx: u32): i64 {
   while i < count {
     let iov: *IoVec = @ptrFromInt(iovec_base + @as(u64, i) * 16)
     if iov.len > 0 {
-      if iov.base == 0 or iov.len > 0xFFFFFFFFFFFFFFFF - iov.base { return -1 }
+      if aio_valid_user_buf(iov.base, iov.len) == 0 { return -1 }
       var bytes_written: u64 = filesystem.vfs_pwrite(
         aio_requests[idx].fd,
         iov.base,
@@ -355,10 +370,10 @@ export fn aio_get_completion(completion: *AioCompletion): u32 {
 }
 
 export fn aio_peek_completion(): u32 {
-  if completion_head == completion_tail {
-    return 0  // Queue empty
-  }
-  return 1  // Has completions
+  aio_lock_acquire()
+  let has: u32 = if completion_head == completion_tail { 0 } else { 1 }
+  aio_lock_release()
+  return has
 }
 
 // ============================================================================
@@ -366,24 +381,27 @@ export fn aio_peek_completion(): u32 {
 // ============================================================================
 
 export fn aio_cancel(req_id: u64): u32 {
+  aio_lock_acquire()
   var i: u32 = 0
   while i < MAX_AIO_REQUESTS {
     let idx: u32 = i
     if idx < aio_requests.len {
       if aio_requests[idx].id == req_id {
+        var res: u32 = 2
         if aio_requests[idx].state == AIO_STATE_SUBMITTED {
-          // Can cancel if not started
           aio_requests[idx].state = AIO_STATE_FREE
-          return 0  // Cancelled
+          aio_requests[idx].id = 0
+          res = 0  // Cancelled
         } else if aio_requests[idx].state == AIO_STATE_IN_PROGRESS {
-          // Can't cancel in-progress request
-          return 1  // In progress
+          res = 1  // In progress
         }
-        return 2  // Already completed
+        aio_lock_release()
+        return res
       }
     }
     i = i + 1
   }
+  aio_lock_release()
   return 3  // Not found
 }
 
@@ -392,27 +410,29 @@ export fn aio_cancel(req_id: u64): u32 {
 // ============================================================================
 
 export fn aio_get_status(req_id: u64): u32 {
+  aio_lock_acquire()
   var i: u32 = 0
   while i < MAX_AIO_REQUESTS {
     let idx: u32 = i
     if idx < aio_requests.len {
       if aio_requests[idx].id == req_id {
-        return aio_requests[idx].state
+        let st: u32 = aio_requests[idx].state
+        aio_lock_release()
+        return st
       }
     }
     i = i + 1
   }
+  aio_lock_release()
   return AIO_STATE_FREE  // Not found
 }
 
 export fn aio_wait(req_id: u64): i64 {
-  // Busy wait for request to complete
-  // TODO: Implement proper blocking wait with scheduler
-
   var timeout: u32 = 1000000  // Prevent infinite loop
   var count: u32 = 0
 
   while count < timeout {
+    aio_lock_acquire()
     var i: u32 = 0
     while i < MAX_AIO_REQUESTS {
       let idx: u32 = i
@@ -421,12 +441,17 @@ export fn aio_wait(req_id: u64): i64 {
           if aio_requests[idx].state == AIO_STATE_COMPLETED or aio_requests[idx].state == AIO_STATE_ERROR {
             var result: i64 = aio_requests[idx].result
             aio_requests[idx].state = AIO_STATE_FREE
+            aio_requests[idx].id = 0
+            aio_lock_release()
             return result
           }
+          break
         }
       }
       i = i + 1
     }
+    aio_lock_release()
+    foundation.cpu_pause()
     count = count + 1
   }
 
@@ -438,8 +463,9 @@ export fn aio_wait(req_id: u64): i64 {
 // ============================================================================
 
 export fn aio_submit_batch(requests: *AioRequest, count: u32): u32 {
-  var submitted: u32 = 0
   let base: u64 = @intFromPtr(requests)
+  if base == 0 or count == 0 { return 0 }
+  var submitted: u32 = 0
 
   var i: u32 = 0
   while i < count {
@@ -455,24 +481,29 @@ export fn aio_submit_batch(requests: *AioRequest, count: u32): u32 {
 }
 
 export fn aio_wait_all() {
-  // Wait for all in-flight requests to complete
   var all_done: u32 = 0
+  var spins: u32 = 0
 
-  while all_done == 0 {
+  while all_done == 0 and spins < 1000000 {
     all_done = 1
+    aio_lock_acquire()
     var i: u32 = 0
     while i < MAX_AIO_REQUESTS {
       let idx: u32 = i
       if idx < aio_requests.len {
-        if aio_requests[idx].state == AIO_STATE_SUBMITTED or aio_requests[idx].state == AIO_STATE_IN_PROGRESS {
+        if aio_requests[idx].state == AIO_STATE_SUBMITTED {
           all_done = 0
-          // Process any pending requests
-          if aio_requests[idx].state == AIO_STATE_SUBMITTED {
-            aio_process_request(idx)
-          }
+          aio_process_request(idx)
+        } else if aio_requests[idx].state == AIO_STATE_IN_PROGRESS {
+          all_done = 0
         }
       }
       i = i + 1
+    }
+    aio_lock_release()
+    if all_done == 0 {
+      foundation.cpu_pause()
+      spins = spins + 1
     }
   }
 }

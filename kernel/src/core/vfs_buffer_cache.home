@@ -31,6 +31,7 @@ struct CacheEntry {
   last_access: u64,      // Timestamp for LRU
   ref_count: u32,        // Reference count
   dirty: u32,            // 1 if modified, needs writeback
+  invalidated: u32,      // 1 if invalidated while pinned (free when ref_count hits 0)
   hash_next: u32         // Next entry in hash chain
 }
 
@@ -52,6 +53,21 @@ var cache_hash_table: [u32; 64] = undefined  // Hash table heads
 var cache_initialized: u32 = 0
 var cache_stats: CacheStats = undefined
 var global_timestamp: u64 = 0
+var cache_lock_flag: u32 = 0
+
+fn cache_lock(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&cache_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  return flags
+}
+
+fn cache_unlock(flags: u64) {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&cache_lock_flag), 0)
+  foundation.irq_restore(flags)
+}
 
 // ============================================================================
 // HASH FUNCTION
@@ -241,6 +257,7 @@ fn cache_alloc(ino: u32, block_num: u32): u32 {
     global_timestamp = global_timestamp + 1
     cache_entries[ei].ref_count = 1
     cache_entries[ei].dirty = 0
+    cache_entries[ei].invalidated = 0
 
     // Add to hash table
     let hash: u32 = cache_hash(ino, block_num)
@@ -261,66 +278,68 @@ fn cache_alloc(ino: u32, block_num: u32): u32 {
 
 export fn cache_read_block(ino: u32, block_num: u32, dest: u64): u32 {
   if dest == 0 { return 1 }
+  let flags: u64 = cache_lock()
   cache_stats.total_reads = cache_stats.total_reads + 1
 
   // Check if in cache
   let hit_idx: u32 = cache_lookup(ino, block_num)
 
   if hit_idx != 0xFFFFFFFF and hit_idx < cache_entries.len {
-    if hit_idx < cache_entries.len {
-      // Cache hit - copy from cache
-      memory.memcpy(dest, cache_entries[hit_idx].data, BLOCK_SIZE)
-    }
-    cache_put(hit_idx)
+    // Cache hit - copy from cache
+    memory.memcpy(dest, cache_entries[hit_idx].data, BLOCK_SIZE)
+    cache_put_locked(hit_idx)
+    cache_unlock(flags)
     return 0
   }
 
   // Cache miss - allocate entry
   let ei: u32 = cache_alloc(ino, block_num)
   if ei == 0xFFFFFFFF or ei >= cache_entries.len {
+    cache_unlock(flags)
     return 1  // Failed to allocate cache entry
   }
 
-  if ei < cache_entries.len {
-    // Read from disk into cache when inode maps this block; zero only for sparse/unallocated blocks.
-    memory.memset(cache_entries[ei].data, 0, BLOCK_SIZE)
-    var inode_ptr: u64 = filesystem.inode_get(ino)
-    if inode_ptr != 0 {
-      var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
-      if block_num < 12 and block_num < inode.data_blocks.len {
-        if block_num < inode.data_blocks.len {
-          let phys: u32 = inode.data_blocks[block_num]
-          if phys != 0 {
-            let sector: u64 = @as(u64, phys) * 8
-            if disk_read_sectors(0, sector, 8, cache_entries[ei].data) != 0 {
-              cache_unlink_hash(ei)
-              memory.pmm_free_page(cache_entries[ei].data)
-              cache_entries[ei].data = 0
-              cache_entries[ei].state = CACHE_STATE_FREE
-              cache_entries[ei].ref_count = 0
-              return 1
-            }
-          }
-        }
+  // Inode.data_blocks[] holds RAM page pointers in the in-memory VFS (NOT disk
+  // LBA block numbers — passing RAM addresses as ATA LBAs would corrupt disk 0).
+  // Copy directly from the RAM backing page if mapped; zero for sparse blocks.
+  memory.memset(cache_entries[ei].data, 0, BLOCK_SIZE)
+  var inode_ptr: u64 = filesystem.inode_get(ino)
+  if inode_ptr != 0 {
+    var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
+    if block_num < 12 and block_num < inode.data_blocks.len {
+      let ram_page: u64 = inode.data_blocks[block_num]
+      if ram_page != 0 {
+        memory.memcpy(cache_entries[ei].data, ram_page, BLOCK_SIZE)
       }
     }
-
-    // Copy to destination
-    memory.memcpy(dest, cache_entries[ei].data, BLOCK_SIZE)
-    cache_put(ei)
   }
+
+  // Copy to destination
+  memory.memcpy(dest, cache_entries[ei].data, BLOCK_SIZE)
+  cache_put_locked(ei)
+  cache_unlock(flags)
 
   return 0
 }
 
-// Release a cache entry reference.
-fn cache_put(entry_idx: u32) {
+// Release a cache entry reference (caller holds cache_lock).
+// If invalidated while pinned, free the page now that ref_count reached 0.
+fn cache_put_locked(entry_idx: u32) {
   if entry_idx >= CACHE_ENTRIES or entry_idx >= cache_entries.len { return }
-  if entry_idx < cache_entries.len {
-    let rc: u32 = cache_entries[entry_idx].ref_count
-    if rc > 0 {
-      cache_entries[entry_idx].ref_count = rc - 1
+  let rc: u32 = cache_entries[entry_idx].ref_count
+  if rc > 0 {
+    cache_entries[entry_idx].ref_count = rc - 1
+  }
+  if cache_entries[entry_idx].ref_count == 0 and cache_entries[entry_idx].invalidated == 1 {
+    if cache_entries[entry_idx].data != 0 {
+      memory.pmm_free_page(cache_entries[entry_idx].data)
+      cache_entries[entry_idx].data = 0
     }
+    cache_entries[entry_idx].state = CACHE_STATE_FREE
+    cache_entries[entry_idx].ino = 0
+    cache_entries[entry_idx].block_num = 0
+    cache_entries[entry_idx].dirty = 0
+    cache_entries[entry_idx].invalidated = 0
   }
 }
 
@@ -330,6 +349,7 @@ fn cache_put(entry_idx: u32) {
 
 export fn cache_write_block(ino: u32, block_num: u32, src: u64): u32 {
   if src == 0 { return 1 }
+  let flags: u64 = cache_lock()
   cache_stats.total_writes = cache_stats.total_writes + 1
 
   // Check if in cache
@@ -339,19 +359,22 @@ export fn cache_write_block(ino: u32, block_num: u32, src: u64): u32 {
     // Allocate new cache entry
     entry_idx = cache_alloc(ino, block_num)
     if entry_idx == 0xFFFFFFFF {
+      cache_unlock(flags)
       return 1  // Failed
     }
   }
 
   let ei: u32 = entry_idx
-  if ei >= cache_entries.len { return 1 }
-  if ei < cache_entries.len {
-    // Write to cache
-    memory.memcpy(cache_entries[ei].data, src, BLOCK_SIZE)
-    cache_entries[ei].dirty = 1
-    cache_entries[ei].state = CACHE_STATE_DIRTY
-    cache_put(ei)
+  if ei >= cache_entries.len {
+    cache_unlock(flags)
+    return 1
   }
+  // Write to cache
+  memory.memcpy(cache_entries[ei].data, src, BLOCK_SIZE)
+  cache_entries[ei].dirty = 1
+  cache_entries[ei].state = CACHE_STATE_DIRTY
+  cache_put_locked(ei)
+  cache_unlock(flags)
 
   return 0
 }
@@ -362,59 +385,47 @@ export fn cache_write_block(ino: u32, block_num: u32, src: u64): u32 {
 
 fn cache_writeback(entry_idx: u32) {
   if entry_idx >= cache_entries.len { return }
-  if entry_idx < cache_entries.len {
-    if cache_entries[entry_idx].dirty == 0 {
-      return
-    }
+  if cache_entries[entry_idx].dirty == 0 {
+    return
+  }
 
-    var ino: u32 = cache_entries[entry_idx].ino
-    var block_num: u32 = cache_entries[entry_idx].block_num
-    var write_ok: u32 = 0
-    var inode_ptr: u64 = filesystem.inode_get(ino)
+  var ino: u32 = cache_entries[entry_idx].ino
+  var block_num: u32 = cache_entries[entry_idx].block_num
+  var write_ok: u32 = 0
+  var inode_ptr: u64 = filesystem.inode_get(ino)
 
-    if inode_ptr != 0 {
-      var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
+  if inode_ptr != 0 {
+    var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
 
-      if block_num < 12 and block_num < inode.data_blocks.len {
-        if block_num < inode.data_blocks.len {
-          let phys_block: u32 = inode.data_blocks[block_num]
-          if phys_block != 0 {
-            var sector: u64 = @as(u64, phys_block) * 8
-            var sector_count: u32 = 8
-
-            var result = disk_write_sectors(0, sector, sector_count, cache_entries[entry_idx].data)
-            if result == 0 {
-              write_ok = 1
-            } else {
-              foundation.serial_write_string("[Buffer Cache] Disk write error for block ")
-              foundation.serial_write_u64(block_num)
-              foundation.serial_write_string("\n")
-            }
-          }
-        }
+    if block_num < 12 and block_num < inode.data_blocks.len {
+      let ram_page: u64 = inode.data_blocks[block_num]
+      if ram_page != 0 {
+        // Write back to the inode's RAM backing page (not raw disk 0)
+        memory.memcpy(ram_page, cache_entries[entry_idx].data, BLOCK_SIZE)
+        write_ok = 1
       }
     }
-
-    if write_ok == 1 {
-      cache_entries[entry_idx].dirty = 0
-      cache_entries[entry_idx].state = CACHE_STATE_CLEAN
-    }
-    cache_stats.writebacks = cache_stats.writebacks + 1
   }
+
+  if write_ok == 1 {
+    cache_entries[entry_idx].dirty = 0
+    cache_entries[entry_idx].state = CACHE_STATE_CLEAN
+  }
+  cache_stats.writebacks = cache_stats.writebacks + 1
 }
 
-// Disk I/O helper functions
+// Disk I/O helper functions (strict 28-bit LBA bounds + DRQ/BSY handshakes)
 fn disk_read_sectors(dev_id: u32, sector: u64, count: u32, buffer: u64): u32 {
-  // Issue ATA read command
-  // For now, use PIO mode
+  if buffer == 0 or count == 0 { return 1 }
+  if sector >= 0x10000000 or @as(u64, count) > 0x10000000 - sector { return 1 }
+  let _dev: u32 = dev_id
 
   var lba = sector
   var sectors_left = count
   var buf_ptr = buffer
 
   while sectors_left > 0 {
-    // Wait for drive to be ready
-    wait_for_disk_ready()
+    if wait_for_disk_ready() != 0 { return 1 }
 
     // Select drive and set LBA
     foundation.outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F))  // Drive 0, LBA mode
@@ -424,9 +435,9 @@ fn disk_read_sectors(dev_id: u32, sector: u64, count: u32, buffer: u64): u32 {
     foundation.outb(0x1F5, (lba >> 16) & 0xFF)
     foundation.outb(0x1F7, 0x20)  // READ SECTORS command
 
-    // Wait for data
+    // Wait for DRQ
     if wait_for_disk_data() != 0 {
-      return 1  // Timeout
+      return 1  // Timeout / error
     }
 
     // Read 256 words (512 bytes)
@@ -447,13 +458,16 @@ fn disk_read_sectors(dev_id: u32, sector: u64, count: u32, buffer: u64): u32 {
 }
 
 fn disk_write_sectors(dev_id: u32, sector: u64, count: u32, buffer: u64): u32 {
+  if buffer == 0 or count == 0 { return 1 }
+  if sector >= 0x10000000 or @as(u64, count) > 0x10000000 - sector { return 1 }
+  let _dev: u32 = dev_id
+
   var lba = sector
   var sectors_left = count
   var buf_ptr = buffer
 
   while sectors_left > 0 {
-    // Wait for drive to be ready
-    wait_for_disk_ready()
+    if wait_for_disk_ready() != 0 { return 1 }
 
     // Select drive and set LBA
     foundation.outb(0x1F6, 0xE0 | ((lba >> 24) & 0x0F))
@@ -463,8 +477,8 @@ fn disk_write_sectors(dev_id: u32, sector: u64, count: u32, buffer: u64): u32 {
     foundation.outb(0x1F5, (lba >> 16) & 0xFF)
     foundation.outb(0x1F7, 0x30)  // WRITE SECTORS command
 
-    // Wait for drive ready to accept data
-    if wait_for_disk_ready() != 0 {
+    // Wait for BSY=0 and DRQ=1 BEFORE PIO write
+    if wait_for_disk_data() != 0 {
       return 1
     }
 
@@ -476,8 +490,11 @@ fn disk_write_sectors(dev_id: u32, sector: u64, count: u32, buffer: u64): u32 {
       i = i + 1
     }
 
-    // Flush cache
+    // Flush cache and wait for BSY=0 completion
     foundation.outb(0x1F7, 0xE7)
+    if wait_for_disk_ready() != 0 {
+      return 1
+    }
 
     buf_ptr = buf_ptr + 512
     lba = lba + 1
@@ -504,15 +521,23 @@ fn wait_for_disk_ready(): u32 {
 }
 
 fn wait_for_disk_data(): u32 {
-  var timeout: u32 = 100000
+  // 400ns settle delay before polling BSY/DRQ
+  var d: u32 = 0
+  while d < 4 {
+    let _ = foundation.inb(0x1F7)
+    d = d + 1
+  }
 
+  var timeout: u32 = 100000
   while timeout > 0 {
     var status = foundation.inb(0x1F7)
-    if (status & 0x01) != 0 {  // ERR set
-      return 1
-    }
-    if (status & 0x08) != 0 {  // DRQ set
-      return 0
+    if (status & 0x80) == 0 {  // BSY must be clear before reading ERR/DRQ
+      if (status & 0x21) != 0 {  // ERR or DF set
+        return 1
+      }
+      if (status & 0x08) != 0 {  // DRQ set
+        return 0
+      }
     }
     timeout = timeout - 1
   }
@@ -521,6 +546,7 @@ fn wait_for_disk_data(): u32 {
 }
 
 export fn cache_sync() {
+  let flags: u64 = cache_lock()
   // Writeback all dirty blocks
   var i: u32 = 0
   while i < CACHE_ENTRIES and i < cache_entries.len {
@@ -532,6 +558,7 @@ export fn cache_sync() {
     }
     i = i + 1
   }
+  cache_unlock(flags)
 }
 
 // ============================================================================
@@ -539,6 +566,7 @@ export fn cache_sync() {
 // ============================================================================
 
 export fn cache_invalidate_inode(ino: u32) {
+  let flags: u64 = cache_lock()
   var i: u32 = 0
   while i < CACHE_ENTRIES and i < cache_entries.len {
     let ii: u32 = i
@@ -549,23 +577,30 @@ export fn cache_invalidate_inode(ino: u32) {
           cache_writeback(ii)
         }
 
-        // Unlink from hash bucket BEFORE freeing so future lookups/allocs cannot form cycles or UAF
+        // Unlink from hash bucket immediately so no new lookups find it
         cache_unlink_hash(ii)
 
-        // Free the entry and clear data pointer
-        if cache_entries[ii].data != 0 {
-          memory.pmm_free_page(cache_entries[ii].data)
-          cache_entries[ii].data = 0
+        // Defer freeing pinned entries (ref_count > 0) until cache_put drops refs to 0
+        if cache_entries[ii].ref_count > 0 {
+          cache_entries[ii].invalidated = 1
+          cache_entries[ii].state = CACHE_STATE_LOCKED
+        } else {
+          if cache_entries[ii].data != 0 {
+            memory.pmm_free_page(cache_entries[ii].data)
+            cache_entries[ii].data = 0
+          }
+          cache_entries[ii].state = CACHE_STATE_FREE
+          cache_entries[ii].ino = 0
+          cache_entries[ii].block_num = 0
+          cache_entries[ii].dirty = 0
+          cache_entries[ii].invalidated = 0
+          cache_entries[ii].ref_count = 0
         }
-        cache_entries[ii].state = CACHE_STATE_FREE
-        cache_entries[ii].ino = 0
-        cache_entries[ii].block_num = 0
-        cache_entries[ii].dirty = 0
-        cache_entries[ii].ref_count = 0
       }
     }
     i = i + 1
   }
+  cache_unlock(flags)
 }
 
 // ============================================================================
