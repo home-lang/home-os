@@ -2,7 +2,7 @@
 # home-os Test Runner
 # Runs unit, integration, and system tests
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
@@ -49,8 +49,9 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Create output directory
+# Create output directory and clear stale artifacts from previous runs
 mkdir -p "$OUTPUT_DIR"
+rm -f "$OUTPUT_DIR"/*.status "$OUTPUT_DIR"/*.log "$OUTPUT_DIR/junit-report.xml"
 
 # Color output
 if [ -t 1 ]; then
@@ -214,7 +215,7 @@ if [ "$TEST_SUITE" == "all" ] || [ "$TEST_SUITE" == "system" ]; then
     if [ -f "$test" ]; then
       test_name=$(basename "$test" .sh)
       # System tests run serially due to QEMU resource usage
-      run_test "system-$test_name" "$test"
+      run_test "system-$test_name" "$test" || true
     fi
   done
 fi
@@ -246,7 +247,7 @@ if [ "$TEST_SUITE" == "all" ] || [ "$TEST_SUITE" == "stress" ]; then
     if [ -f "$test" ]; then
       test_name=$(basename "$test" .sh)
       # Stress tests run serially to avoid resource contention
-      run_test "stress-$test_name" "$test"
+      run_test "stress-$test_name" "$test" || true
     fi
   done
 fi
@@ -268,16 +269,23 @@ generate_junit_report() {
   <testsuite name="$TEST_SUITE" tests="$TOTAL_TESTS" failures="$FAILED_TESTS" skipped="$SKIPPED_TESTS" time="$DURATION">
 EOF
 
-  for log_file in "$OUTPUT_DIR"/*.log; do
-    if [ -f "$log_file" ]; then
-      local test_name=$(basename "$log_file" .log)
-      local status="passed"
+  for status_file in "$OUTPUT_DIR"/*.status; do
+    if [ -f "$status_file" ]; then
+      local test_name
+      test_name=$(basename "$status_file" .status)
+      local log_file="$OUTPUT_DIR/${test_name}.log"
+      local status_val
+      status_val="$(cat "$status_file")"
 
-      if grep -q "FAIL" "$log_file"; then
-        status="failed"
+      if [ "$status_val" != "PASS" ]; then
         echo "    <testcase name=\"$test_name\" time=\"0\">" >> "$xml_file"
         echo "      <failure message=\"Test failed\">" >> "$xml_file"
-        cat "$log_file" | sed 's/&/&amp;/g; s/</&lt;/g; s/>/&gt;/g' >> "$xml_file"
+        if [ -f "$log_file" ]; then
+          # Strip ANSI escape sequences and non-XML 1.0 control chars before XML escaping
+          sed -E $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log_file" \
+            | tr -d '\000-\010\013\014\016-\037' \
+            | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' >> "$xml_file"
+        fi
         echo "      </failure>" >> "$xml_file"
         echo "    </testcase>" >> "$xml_file"
       else

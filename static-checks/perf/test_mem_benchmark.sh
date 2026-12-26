@@ -54,7 +54,7 @@ echo ""
 test_pass() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -62,7 +62,7 @@ test_pass() {
 test_fail() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -82,7 +82,7 @@ echo -e "\n${YELLOW}--- Source File Verification ---${NC}"
 verify_source() {
     local file="$1"
     local desc="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$file" ]; then
         test_pass "$desc"
     else
@@ -105,7 +105,7 @@ echo -e "\n${YELLOW}--- Function Verification ---${NC}"
 verify_function() {
     local func="$1"
     local file="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn $func" "$file" 2>/dev/null; then
         test_pass "Function $func"
     else
@@ -130,7 +130,7 @@ echo -e "\n${YELLOW}--- Benchmark Constants ---${NC}"
 
 verify_const() {
     local const="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "const $const:" "$KERNEL_SRC/mm/mem_benchmark.home" 2>/dev/null; then
         test_pass "Constant $const"
     else
@@ -156,7 +156,7 @@ echo -e "\n${YELLOW}--- Data Structure Verification ---${NC}"
 
 verify_struct() {
     local struct="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "struct $struct" "$KERNEL_SRC/mm/mem_benchmark.home" 2>/dev/null; then
         test_pass "Structure $struct"
     else
@@ -180,7 +180,7 @@ verify_function "slab_init" "$KERNEL_SRC/mm/slab.home"
 verify_function "magazine_create" "$KERNEL_SRC/mm/slab.home"
 
 # Check for per-CPU cache support
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if grep -q "CpuCache" "$KERNEL_SRC/mm/slab.home" 2>/dev/null; then
     test_pass "Per-CPU cache support"
 else
@@ -188,7 +188,7 @@ else
 fi
 
 # Check for magazine layer
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if grep -q "Magazine" "$KERNEL_SRC/mm/slab.home" 2>/dev/null; then
     test_pass "Magazine layer support"
 else
@@ -204,7 +204,7 @@ echo -e "\n${YELLOW}--- Pool Allocator Verification ---${NC}"
 verify_function "pool_init" "$KERNEL_SRC/mm/pool.home"
 
 # Check for size classes
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if grep -q "POOL_SIZE_" "$KERNEL_SRC/mm/pool.home" 2>/dev/null; then
     test_pass "Pool size classes defined"
 else
@@ -219,7 +219,7 @@ echo -e "\n${YELLOW}--- Live System Tests ---${NC}"
 
 # Check current memory state
 if [ -f /proc/meminfo ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     TOTAL_KB=$(grep MemTotal /proc/meminfo | awk '{print $2}')
     AVAIL_KB=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
     USED_PCT=$(( (TOTAL_KB - AVAIL_KB) * 100 / TOTAL_KB ))
@@ -229,7 +229,7 @@ fi
 
 # Check for memory fragmentation via buddyinfo
 if [ -f /proc/buddyinfo ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     # Count free pages at each order
     BUDDY_INFO=$(cat /proc/buddyinfo | head -1)
     test_pass "Buddy allocator info available"
@@ -238,14 +238,14 @@ fi
 
 # Check slab info if available
 if [ -f /proc/slabinfo ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     SLAB_COUNT=$(wc -l < /proc/slabinfo)
     test_pass "Slab info available" "$((SLAB_COUNT - 2)) slab caches"
 fi
 
 # Quick allocation stress test
 if command -v stress-ng >/dev/null 2>&1; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     echo "  Running quick allocation stress (5s)..."
 
     if timeout 10 stress-ng --malloc 1 --malloc-bytes 64M -t 5s 2>/dev/null; then
@@ -259,7 +259,7 @@ fi
 
 # Check for OOM events
 if dmesg 2>/dev/null | grep -qi "Out of memory"; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || echo "0")
     if [ "$OOM_COUNT" -eq 0 ]; then
         test_pass "No OOM events"
@@ -267,7 +267,7 @@ if dmesg 2>/dev/null | grep -qi "Out of memory"; then
         test_fail "OOM events detected" "$OOM_COUNT events"
     fi
 else
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     test_pass "No OOM events detected"
 fi
 

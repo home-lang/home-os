@@ -34,6 +34,16 @@ log_fail() { echo -e "${RED}[FAIL]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 
 mkdir -p "$RESULTS_DIR"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-stress.XXXXXX")"
+MONITOR_PID=""
+cleanup_stress() {
+    if [ -n "${MONITOR_PID:-}" ]; then
+        kill "$MONITOR_PID" 2>/dev/null || true
+        wait "$MONITOR_PID" 2>/dev/null || true
+    fi
+    rm -rf "$WORK_DIR"
+}
+trap cleanup_stress EXIT INT TERM
 
 echo ""
 echo -e "${BLUE}========================================${NC}"
@@ -146,7 +156,7 @@ stress_memory() {
         DD_PID=$!
 
         # Create memory pressure
-        local file="/tmp/stress_mem_$$"
+        local file="$WORK_DIR/stress_mem_$$"
         dd if=/dev/zero of="$file" bs=1M count=$test_mb 2>/dev/null || true
         sync
 
@@ -168,7 +178,7 @@ stress_memory() {
 stress_io() {
     log_info "Starting I/O stress test..."
 
-    local test_dir="/tmp/home-os-io-stress"
+    local test_dir="$WORK_DIR/io-stress"
     mkdir -p "$test_dir"
 
     (
@@ -209,20 +219,20 @@ stress_mixed() {
     # Memory operations (background)
     (
         for i in $(seq 1 10); do
-            dd if=/dev/zero of=/tmp/mem_test_$i bs=1M count=10 2>/dev/null || true
+            dd if=/dev/zero of="$WORK_DIR/mem_test_$i" bs=1M count=10 2>/dev/null || true
             sleep 1
         done
-        rm -f /tmp/mem_test_* 2>/dev/null
+        rm -f "$WORK_DIR"/mem_test_* 2>/dev/null
     ) &
     MEM_PID=$!
 
     # I/O operations (background)
     (
         for i in $(seq 1 10); do
-            dd if=/dev/urandom of=/tmp/io_test bs=1M count=1 2>/dev/null || true
+            dd if=/dev/urandom of="$WORK_DIR/io_test" bs=1M count=1 2>/dev/null || true
             sync
-            cat /tmp/io_test > /dev/null 2>/dev/null || true
-            rm -f /tmp/io_test 2>/dev/null
+            cat "$WORK_DIR/io_test" > /dev/null 2>/dev/null || true
+            rm -f "$WORK_DIR/io_test" 2>/dev/null
             sleep 1
         done
     ) &
@@ -304,15 +314,15 @@ fi
 
 # Analyze monitor log
 if [ -f "$RESULTS_DIR/stress_monitor.log" ]; then
-    local max_temp=$(tail -n +2 "$RESULTS_DIR/stress_monitor.log" | cut -d, -f2 | sort -n | tail -1)
-    local min_freq=$(tail -n +2 "$RESULTS_DIR/stress_monitor.log" | cut -d, -f3 | sort -n | head -1)
+    max_temp=$(tail -n +2 "$RESULTS_DIR/stress_monitor.log" | cut -d, -f2 | sort -n | tail -1)
+    min_freq=$(tail -n +2 "$RESULTS_DIR/stress_monitor.log" | cut -d, -f3 | sort -n | head -1)
 
     log_info "Peak temperature: ${max_temp}°C"
     log_info "Minimum frequency: ${min_freq}MHz"
 
-    if [ "$max_temp" != "N/A" ] && [ $max_temp -lt 80 ]; then
+    if [[ "$max_temp" =~ ^[0-9]+$ ]] && [ "$max_temp" -lt 80 ]; then
         log_pass "Temperature stayed below 80°C"
-    elif [ "$max_temp" != "N/A" ]; then
+    elif [[ "$max_temp" =~ ^[0-9]+$ ]]; then
         log_warn "Temperature exceeded 80°C (${max_temp}°C)"
     fi
 fi
@@ -330,12 +340,13 @@ echo -e "Passed: ${GREEN}$TESTS_PASSED${NC}"
 echo -e "Failed: ${RED}$TESTS_FAILED${NC}"
 echo ""
 
+rm -f "$RESULTS_DIR/PASSED" "$RESULTS_DIR/FAILED" "$RESULTS_DIR/stress-PASSED" "$RESULTS_DIR/stress-FAILED"
 if [ $TESTS_FAILED -eq 0 ]; then
-    touch "$RESULTS_DIR/stress-PASSED"
+    touch "$RESULTS_DIR/PASSED" "$RESULTS_DIR/stress-PASSED"
     echo -e "${GREEN}Stress test PASSED${NC}"
     exit 0
 else
-    touch "$RESULTS_DIR/stress-FAILED"
+    touch "$RESULTS_DIR/FAILED" "$RESULTS_DIR/stress-FAILED"
     echo -e "${RED}Stress test FAILED${NC}"
     exit 1
 fi

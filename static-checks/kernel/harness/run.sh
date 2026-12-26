@@ -8,6 +8,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-ZIG="${ZIG:-/opt/homebrew/bin/zig}"
-"$ZIG" cc runner.c -o runner -target native-macos -O2 -Wall -Wextra
-./runner
+ZIG="${ZIG:-$(command -v zig || true)}"
+if [ -z "$ZIG" ]; then
+  echo "error: zig not found in PATH (set ZIG)" >&2
+  exit 2
+fi
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/homeos-kernel-harness.XXXXXX")"
+trap 'rm -rf "$workdir"' EXIT INT TERM
+
+"$ZIG" cc runner.c -o "$workdir/runner" -O2 -Wall -Wextra
+"$workdir/runner"

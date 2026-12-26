@@ -47,7 +47,7 @@ echo ""
 test_pass() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -55,7 +55,7 @@ test_pass() {
 test_fail() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -63,7 +63,7 @@ test_fail() {
 test_skip() {
     local test_name="$1"
     local reason="$2"
-    ((TESTS_SKIPPED++))
+    TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
     echo -e "  ${YELLOW}[SKIP]${NC} $test_name - $reason"
 }
 
@@ -71,7 +71,7 @@ test_skip() {
 verify_driver() {
     local driver="$1"
     local desc="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$DRIVERS_DIR/$driver" ]; then
         test_pass "$desc"
         return 0
@@ -85,7 +85,7 @@ verify_driver() {
 verify_driver_function() {
     local driver="$1"
     local func="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn $func" "$DRIVERS_DIR/$driver" 2>/dev/null; then
         test_pass "Function $func"
         return 0
@@ -102,7 +102,7 @@ verify_driver_function() {
 verify_driver_const() {
     local driver="$1"
     local const="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "const $const" "$DRIVERS_DIR/$driver" 2>/dev/null; then
         test_pass "Constant $const"
         return 0
@@ -116,7 +116,7 @@ verify_driver_const() {
 verify_driver_struct() {
     local driver="$1"
     local struct="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "struct $struct" "$DRIVERS_DIR/$driver" 2>/dev/null; then
         test_pass "Structure $struct"
         return 0
@@ -519,10 +519,10 @@ echo -e "\n${YELLOW}--- Raspberry Pi Drivers ---${NC}"
 
 # RP1 Southbridge (Pi 5)
 RPI_DIR="$KERNEL_SRC/rpi"
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$RPI_DIR/rp1.home" ]; then
     test_pass "RP1 Southbridge driver"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn rp1_init" "$RPI_DIR/rp1.home" 2>/dev/null; then
         test_pass "Function rp1_init"
     else
@@ -534,10 +534,10 @@ fi
 
 # GIC-600 (Pi 5)
 ARCH_DIR="$KERNEL_SRC/arch/arm64"
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$ARCH_DIR/gic600.home" ]; then
     test_pass "GIC-600 interrupt controller"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn gic600_init" "$ARCH_DIR/gic600.home" 2>/dev/null; then
         test_pass "Function gic600_init"
     else
@@ -548,10 +548,10 @@ else
 fi
 
 # GIC-400 (Pi 4)
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$ARCH_DIR/gic400.home" ]; then
     test_pass "GIC-400 interrupt controller"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn gic400_init" "$ARCH_DIR/gic400.home" 2>/dev/null; then
         test_pass "Function gic400_init"
     else
@@ -568,12 +568,12 @@ fi
 echo -e "\n${YELLOW}--- Driver Initialization Module ---${NC}"
 
 DRIVER_INIT="$KERNEL_SRC/core/driver_init.home"
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$DRIVER_INIT" ]; then
     test_pass "Driver initialization module"
 
     # Check parallel init
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "driver_init_parallel" "$DRIVER_INIT" 2>/dev/null; then
         test_pass "Parallel driver initialization"
     else
@@ -581,7 +581,7 @@ if [ -f "$DRIVER_INIT" ]; then
     fi
 
     # Check driver registry
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "struct Driver" "$DRIVER_INIT" 2>/dev/null; then
         test_pass "Driver registry structure"
     else

@@ -60,7 +60,7 @@ echo ""
 test_pass() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -68,7 +68,7 @@ test_pass() {
 test_fail() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -88,7 +88,7 @@ echo -e "\n${YELLOW}--- Source File Verification ---${NC}"
 verify_source() {
     local file="$1"
     local desc="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$file" ]; then
         test_pass "$desc"
     else
@@ -110,7 +110,7 @@ echo -e "\n${YELLOW}--- Tuning Profile Verification ---${NC}"
 
 verify_profile() {
     local profile="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "PROFILE_$profile:" "$KERNEL_SRC/mm/zram_tuning.home" 2>/dev/null || \
        grep -q "const PROFILE_$profile" "$KERNEL_SRC/mm/zram_tuning.home" 2>/dev/null; then
         test_pass "Profile $profile defined"
@@ -170,7 +170,7 @@ echo -e "\n${YELLOW}--- Function Verification ---${NC}"
 verify_function() {
     local func="$1"
     local file="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn $func" "$file" 2>/dev/null; then
         test_pass "Function $func"
     else
@@ -194,7 +194,7 @@ echo -e "\n${YELLOW}--- Stress Test Types ---${NC}"
 verify_const() {
     local const="$1"
     local file="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "const $const:" "$file" 2>/dev/null; then
         test_pass "Constant $const"
     else
@@ -215,7 +215,7 @@ echo -e "\n${YELLOW}--- Live System Tests ---${NC}"
 
 # Check if ZRAM is available on the system
 if [ -e /sys/block/zram0 ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     ZRAM_SIZE=$(cat /sys/block/zram0/disksize 2>/dev/null || echo "0")
     ZRAM_SIZE_MB=$((ZRAM_SIZE / 1024 / 1024))
 
@@ -224,7 +224,7 @@ if [ -e /sys/block/zram0 ]; then
 
         # Check compression stats if available
         if [ -f /sys/block/zram0/mm_stat ]; then
-            ((TESTS_TOTAL++))
+            TESTS_TOTAL=$((TESTS_TOTAL + 1))
             MM_STAT=$(cat /sys/block/zram0/mm_stat 2>/dev/null)
             ORIG_SIZE=$(echo "$MM_STAT" | awk '{print $1}')
             COMPR_SIZE=$(echo "$MM_STAT" | awk '{print $2}')
@@ -245,7 +245,7 @@ fi
 
 # Check swap configuration
 if [ -f /proc/swaps ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     SWAP_ENTRIES=$(grep -c "^/" /proc/swaps 2>/dev/null || echo "0")
     ZRAM_SWAP=$(grep -c "zram" /proc/swaps 2>/dev/null || echo "0")
 
@@ -260,7 +260,7 @@ fi
 
 # Check swappiness
 if [ -f /proc/sys/vm/swappiness ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     SWAPPINESS=$(cat /proc/sys/vm/swappiness)
     TARGET=${SWAPPINESS_TARGET[$PLATFORM]:-60}
 
@@ -269,7 +269,7 @@ fi
 
 # Memory pressure test (quick)
 if [ -f /proc/meminfo ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     TOTAL_KB=$(grep MemTotal /proc/meminfo | awk '{print $2}')
     AVAIL_KB=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
     USED_PCT=$(( (TOTAL_KB - AVAIL_KB) * 100 / TOTAL_KB ))
@@ -286,7 +286,7 @@ if [ "$QUICK_TEST" = "1" ] || [ "${ZRAM_RUN_STRESS:-0}" = "1" ]; then
 
     # Simple memory stress using dd
     if command -v dd >/dev/null 2>&1; then
-        ((TESTS_TOTAL++))
+        TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
         echo "  Running memory stress test..."
 
@@ -315,7 +315,7 @@ if [ "$QUICK_TEST" = "1" ] || [ "${ZRAM_RUN_STRESS:-0}" = "1" ]; then
 
     # Check for OOM events during test
     if dmesg 2>/dev/null | grep -qi "Out of memory"; then
-        ((TESTS_TOTAL++))
+        TESTS_TOTAL=$((TESTS_TOTAL + 1))
         OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || echo "0")
         if [ "$OOM_COUNT" -eq 0 ]; then
             test_pass "No OOM events"

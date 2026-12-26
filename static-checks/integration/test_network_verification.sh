@@ -44,7 +44,7 @@ echo ""
 test_pass() {
     local test_name="$1"
     local detail="$2"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
     [ -n "$detail" ] && echo "        $detail"
 }
@@ -52,7 +52,7 @@ test_pass() {
 test_fail() {
     local test_name="$1"
     local detail="$2"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
     [ -n "$detail" ] && echo "        $detail"
 }
@@ -73,7 +73,7 @@ echo -e "\n${YELLOW}--- Source File Verification ---${NC}"
 verify_source_file() {
     local file="$1"
     local desc="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if [ -f "$file" ]; then
         test_pass "$desc exists"
@@ -99,7 +99,7 @@ echo -e "\n${YELLOW}--- Syntax Verification ---${NC}"
 verify_syntax() {
     local file="$1"
     local name="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if [ ! -f "$file" ]; then
         test_skip "$name syntax" "File not found"
@@ -129,7 +129,7 @@ echo -e "\n${YELLOW}--- Function Verification ---${NC}"
 verify_function() {
     local file="$1"
     local func="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if [ ! -f "$file" ]; then
         test_skip "Function $func" "File not found"
@@ -191,7 +191,7 @@ echo -e "\n${YELLOW}--- Data Structure Verification ---${NC}"
 verify_struct() {
     local file="$1"
     local struct="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if grep -q "struct $struct" "$file" 2>/dev/null; then
         test_pass "Struct $struct defined"
@@ -213,7 +213,7 @@ echo -e "\n${YELLOW}--- Error Code Verification ---${NC}"
 verify_const() {
     local file="$1"
     local const="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if grep -q "const $const:" "$file" 2>/dev/null; then
         test_pass "Constant $const defined"
@@ -254,7 +254,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     echo "Network connectivity detected, running live tests..."
 
     # DNS resolution test
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if host example.com >/dev/null 2>&1 || nslookup example.com >/dev/null 2>&1; then
         test_pass "Live DNS resolution"
     else
@@ -262,7 +262,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     fi
 
     # HTTP test
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if curl -s -o /dev/null -w "%{http_code}" http://example.com/ | grep -q "200\|301\|302"; then
         test_pass "Live HTTP GET"
     else
@@ -270,7 +270,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     fi
 
     # HTTPS test
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if curl -s -o /dev/null -w "%{http_code}" https://example.com/ | grep -q "200\|301\|302"; then
         test_pass "Live HTTPS GET"
     else
@@ -278,7 +278,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     fi
 
     # Ping test
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if ping -c 3 -W 2 8.8.8.8 >/dev/null 2>&1; then
         RTT=$(ping -c 3 -W 2 8.8.8.8 2>/dev/null | tail -1 | cut -d'/' -f5 || echo "N/A")
         test_pass "Live ICMP ping" "RTT: ${RTT}ms"

@@ -56,7 +56,7 @@ test_pass() {
     local measured="$2"
     local target="$3"
     local unit="$4"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name: $measured $unit (target: $target $unit)"
 }
 
@@ -66,9 +66,9 @@ test_fail() {
     local target="$3"
     local unit="$4"
     local critical="$5"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     if [ "$critical" = "1" ]; then
-        ((CRITICAL_FAILED++))
+        CRITICAL_FAILED=$((CRITICAL_FAILED + 1))
         echo -e "  ${RED}[FAIL]${NC} $test_name: $measured $unit (target: $target $unit) [CRITICAL]"
     else
         echo -e "  ${YELLOW}[WARN]${NC} $test_name: $measured $unit (target: $target $unit)"
@@ -120,7 +120,7 @@ echo -e "\n${YELLOW}--- Source File Verification ---${NC}"
 verify_source() {
     local file="$1"
     local desc="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$file" ]; then
         test_pass "$desc" "exists" "-" ""
     else
@@ -143,7 +143,7 @@ TARGETS_FILE="$KERNEL_SRC/perf/targets.home"
 
 verify_const() {
     local const="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "const $const:" "$TARGETS_FILE" 2>/dev/null; then
         test_pass "Constant $const" "defined" "-" ""
     else
@@ -184,7 +184,7 @@ echo -e "\n${YELLOW}--- Function Verification ---${NC}"
 
 verify_function() {
     local func="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn $func" "$TARGETS_FILE" 2>/dev/null; then
         test_pass "Function $func" "exists" "-" ""
     else
@@ -207,7 +207,7 @@ echo -e "\n${YELLOW}--- Live Performance Measurements ---${NC}"
 
 # Boot time (from systemd-analyze if available)
 if command -v systemd-analyze >/dev/null 2>&1; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     BOOT_MS=$(systemd-analyze 2>/dev/null | grep -oP 'kernel\) = \K[\d.]+' | head -1 || echo "0")
     if [ -n "$BOOT_MS" ] && [ "$BOOT_MS" != "0" ]; then
         BOOT_MS_INT=$(echo "$BOOT_MS * 1000" | bc 2>/dev/null | cut -d. -f1 || echo "0")
@@ -224,7 +224,7 @@ fi
 
 # Memory usage
 if [ -f /proc/meminfo ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     TOTAL_KB=$(grep MemTotal /proc/meminfo | awk '{print $2}')
     AVAIL_KB=$(grep MemAvailable /proc/meminfo | awk '{print $2}')
     USED_KB=$((TOTAL_KB - AVAIL_KB))
@@ -239,7 +239,7 @@ fi
 
 # SD card read speed (if on Pi)
 if [[ "$PLATFORM" == pi* ]] && [ -b /dev/mmcblk0 ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     # Quick read test
     SPEED_OUTPUT=$(dd if=/dev/mmcblk0 of=/dev/null bs=4M count=25 iflag=direct 2>&1 || echo "")
     SPEED_MBS=$(echo "$SPEED_OUTPUT" | grep -oP '[\d.]+ MB/s' | grep -oP '[\d.]+' || echo "0")
@@ -260,7 +260,7 @@ fi
 
 # Network throughput (if eth0 available)
 if ip link show eth0 >/dev/null 2>&1; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     # Get link speed
     SPEED=$(cat /sys/class/net/eth0/speed 2>/dev/null || echo "0")
     SPEED_KBPS=$((SPEED * 1000))
@@ -277,7 +277,7 @@ fi
 
 # CPU temperature (Pi specific)
 if [ -f /sys/class/thermal/thermal_zone0/temp ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     TEMP_MC=$(cat /sys/class/thermal/thermal_zone0/temp)
     TEMP_C=$((TEMP_MC / 1000))
     # Target: below 80°C (throttling threshold)
@@ -296,7 +296,7 @@ echo -e "\n${YELLOW}--- Stability Checks ---${NC}"
 
 # Uptime
 if [ -f /proc/uptime ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     UPTIME_SEC=$(awk '{print int($1)}' /proc/uptime)
     UPTIME_HOURS=$((UPTIME_SEC / 3600))
     # For testing, we just check it's running (target is 168 hours for full validation)
@@ -305,7 +305,7 @@ fi
 
 # Check for OOM kills
 if dmesg 2>/dev/null | grep -qi "Out of memory"; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     OOM_COUNT=$(dmesg 2>/dev/null | grep -ci "Out of memory" || echo "0")
     if [ "$OOM_COUNT" -eq 0 ]; then
         test_pass "OOM kills" "$OOM_COUNT" "0" "count"
@@ -313,17 +313,17 @@ if dmesg 2>/dev/null | grep -qi "Out of memory"; then
         test_fail "OOM kills" "$OOM_COUNT" "0" "count" "1"
     fi
 else
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     test_pass "OOM kills" "0" "0" "count"
 fi
 
 # Check for kernel panics/oops
 if dmesg 2>/dev/null | grep -qiE "panic|oops"; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     PANIC_COUNT=$(dmesg 2>/dev/null | grep -ciE "panic|oops" || echo "0")
     test_fail "Kernel panics/oops" "$PANIC_COUNT" "0" "count" "1"
 else
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     test_pass "Kernel panics/oops" "0" "0" "count"
 fi
 

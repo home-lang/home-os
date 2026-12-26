@@ -48,7 +48,7 @@ echo ""
 test_pass() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -56,7 +56,7 @@ test_pass() {
 test_fail() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -64,7 +64,7 @@ test_fail() {
 test_skip() {
     local test_name="$1"
     local reason="$2"
-    ((TESTS_SKIPPED++))
+    TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
     echo -e "  ${YELLOW}[SKIP]${NC} $test_name - $reason"
 }
 
@@ -73,7 +73,7 @@ verify_module() {
     local module="$1"
     local desc="$2"
     local dir="${3:-$NET_DIR}"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$dir/$module" ]; then
         test_pass "$desc"
         return 0
@@ -88,7 +88,7 @@ verify_function() {
     local module="$1"
     local func="$2"
     local dir="${3:-$NET_DIR}"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn $func" "$dir/$module" 2>/dev/null; then
         test_pass "Function $func"
         return 0
@@ -106,7 +106,7 @@ verify_const() {
     local module="$1"
     local const="$2"
     local dir="${3:-$NET_DIR}"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "const $const" "$dir/$module" 2>/dev/null; then
         test_pass "Constant $const"
         return 0
@@ -121,7 +121,7 @@ verify_struct() {
     local module="$1"
     local struct="$2"
     local dir="${3:-$NET_DIR}"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "struct $struct" "$dir/$module" 2>/dev/null; then
         test_pass "Structure $struct"
         return 0
@@ -371,7 +371,7 @@ echo -e "\n${YELLOW}--- Network Core ---${NC}"
 
 # Check network core modules
 for module in ethernet.home ip.home routing.home interface.home bridge.home; do
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$NETWORK_DIR/$module" ]; then
         test_pass "Network core: $module"
     else
@@ -390,7 +390,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     echo "  Network connectivity detected, running live tests..."
 
     # Ping test
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if ping -c 3 -W 2 8.8.8.8 >/dev/null 2>&1; then
         RTT=$(ping -c 3 -W 2 8.8.8.8 2>/dev/null | tail -1 | cut -d'/' -f5 || echo "N/A")
         test_pass "ICMP ping to 8.8.8.8" "RTT: ${RTT}ms"
@@ -399,7 +399,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     fi
 
     # DNS resolution
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if host example.com >/dev/null 2>&1 || nslookup example.com >/dev/null 2>&1; then
         test_pass "DNS resolution (example.com)"
     else
@@ -407,7 +407,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     fi
 
     # HTTP GET
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if curl -s -o /dev/null -w "%{http_code}" --max-time 10 http://example.com/ 2>/dev/null | grep -qE "200|301|302"; then
         test_pass "HTTP GET (example.com)"
     else
@@ -415,7 +415,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     fi
 
     # HTTPS GET
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if curl -s -o /dev/null -w "%{http_code}" --max-time 10 https://example.com/ 2>/dev/null | grep -qE "200|301|302"; then
         test_pass "HTTPS GET (example.com)"
     else
@@ -423,7 +423,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     fi
 
     # TCP port check
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if timeout 5 bash -c "</dev/tcp/example.com/80" 2>/dev/null; then
         test_pass "TCP connect to port 80"
     else
@@ -431,7 +431,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
     fi
 
     # IPv6 test (if available)
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if ping6 -c 1 -W 2 2001:4860:4860::8888 >/dev/null 2>&1; then
         test_pass "IPv6 connectivity"
     else

@@ -46,7 +46,7 @@ echo ""
 test_pass() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -54,7 +54,7 @@ test_pass() {
 test_fail() {
     local test_name="$1"
     local details="$2"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
     [ -n "$details" ] && echo -e "        $details"
 }
@@ -62,7 +62,7 @@ test_fail() {
 test_skip() {
     local test_name="$1"
     local reason="$2"
-    ((TESTS_SKIPPED++))
+    TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
     echo -e "  ${YELLOW}[SKIP]${NC} $test_name - $reason"
 }
 
@@ -70,7 +70,7 @@ test_skip() {
 verify_app() {
     local app="$1"
     local desc="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$APPS_DIR/$app" ]; then
         test_pass "$desc"
         return 0
@@ -84,7 +84,7 @@ verify_app() {
 verify_function() {
     local app="$1"
     local func="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "export fn $func" "$APPS_DIR/$app" 2>/dev/null; then
         test_pass "Function $func"
         return 0
@@ -100,7 +100,7 @@ verify_function() {
 # Verify app has proper imports
 verify_imports() {
     local app="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "^import " "$APPS_DIR/$app" 2>/dev/null; then
         local import_count=$(grep -c "^import " "$APPS_DIR/$app" 2>/dev/null || echo "0")
         test_pass "Imports in $app" "$import_count imports"
@@ -114,7 +114,7 @@ verify_imports() {
 # Verify app uses syscalls library
 verify_syscalls() {
     local app="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "syscalls" "$APPS_DIR/$app" 2>/dev/null; then
         test_pass "Syscalls usage in $app"
         return 0
@@ -138,7 +138,7 @@ if verify_app "shell.home" "Shell application"; then
     verify_function "shell.home" "execute_command"
 
     # Check shell parser
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$APPS_DIR/shell_parser.home" ]; then
         test_pass "Shell parser module"
         verify_function "shell_parser.home" "parse_command"
@@ -166,7 +166,7 @@ if verify_app "sysmon.home" "System Monitor"; then
     verify_function "sysmon.home" "sysmon_init"
 
     # Check sysmon display
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$APPS_DIR/sysmon_display.home" ]; then
         test_pass "System Monitor display module"
     else
@@ -186,7 +186,7 @@ if verify_app "filemanager.home" "File Manager"; then
     verify_function "filemanager.home" "filemanager_init"
 
     # Check file manager operations
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$APPS_DIR/filemanager_ops.home" ]; then
         test_pass "File Manager operations module"
         verify_function "filemanager_ops.home" "copy_file"
@@ -197,7 +197,7 @@ if verify_app "filemanager.home" "File Manager"; then
     fi
 
     # Check file manager preview
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f "$APPS_DIR/filemanager_preview.home" ]; then
         test_pass "File Manager preview module"
     else
@@ -306,10 +306,10 @@ fi
 echo -e "\n${YELLOW}--- Games ---${NC}"
 
 # Snake
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$APPS_DIR/games/snake.home" ]; then
     test_pass "Snake game"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn snake_init\|fn game_init" "$APPS_DIR/games/snake.home" 2>/dev/null; then
         test_pass "Snake init function"
     else
@@ -320,10 +320,10 @@ else
 fi
 
 # Tetris
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$APPS_DIR/games/tetris.home" ]; then
     test_pass "Tetris game"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn tetris_init\|fn game_init" "$APPS_DIR/games/tetris.home" 2>/dev/null; then
         test_pass "Tetris init function"
     else
@@ -334,10 +334,10 @@ else
 fi
 
 # Pong
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$APPS_DIR/games/pong.home" ]; then
     test_pass "Pong game"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn pong_init\|fn game_init" "$APPS_DIR/games/pong.home" 2>/dev/null; then
         test_pass "Pong init function"
     else
@@ -354,56 +354,56 @@ fi
 echo -e "\n${YELLOW}--- App Library ---${NC}"
 
 # Syscalls library
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$APPS_DIR/lib/syscalls.home" ]; then
     test_pass "Syscalls library"
 
     # Verify core syscalls
     SYSCALLS_FILE="$APPS_DIR/lib/syscalls.home"
 
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn sys_read\|export fn sys_read" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_read syscall"
     else
         test_fail "sys_read syscall" "Not defined"
     fi
 
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn sys_write\|export fn sys_write" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_write syscall"
     else
         test_fail "sys_write syscall" "Not defined"
     fi
 
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn sys_open\|export fn sys_open" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_open syscall"
     else
         test_fail "sys_open syscall" "Not defined"
     fi
 
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn sys_close\|export fn sys_close" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_close syscall"
     else
         test_fail "sys_close syscall" "Not defined"
     fi
 
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn sys_exit\|export fn sys_exit" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_exit syscall"
     else
         test_fail "sys_exit syscall" "Not defined"
     fi
 
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn sys_fork\|export fn sys_fork" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_fork syscall"
     else
         test_fail "sys_fork syscall" "Not defined"
     fi
 
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if grep -q "fn sys_exec\|export fn sys_exec" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_exec syscall"
     else
@@ -419,13 +419,13 @@ fi
 
 echo -e "\n${YELLOW}--- Init System ---${NC}"
 
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -d "$APPS_DIR/init" ]; then
     test_pass "Init system directory"
 
     # Check for init files
     INIT_FILES=$(ls "$APPS_DIR/init/"*.home 2>/dev/null | wc -l)
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ "$INIT_FILES" -gt 0 ]; then
         test_pass "Init modules" "$INIT_FILES module(s)"
     else
@@ -441,13 +441,13 @@ fi
 
 echo -e "\n${YELLOW}--- Package Manager ---${NC}"
 
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -d "$APPS_DIR/package_manager" ]; then
     test_pass "Package Manager directory"
 
     # Check for package manager files
     PKG_FILES=$(ls "$APPS_DIR/package_manager/"*.home 2>/dev/null | wc -l)
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ "$PKG_FILES" -gt 0 ]; then
         test_pass "Package Manager modules" "$PKG_FILES module(s)"
     else
@@ -465,12 +465,12 @@ echo -e "\n${YELLOW}--- App Structure Verification ---${NC}"
 
 # Count total apps
 TOTAL_APPS=$(ls "$APPS_DIR/"*.home 2>/dev/null | wc -l)
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 test_pass "Total app modules" "$TOTAL_APPS .home files"
 
 # Count total game apps
 GAME_APPS=$(ls "$APPS_DIR/games/"*.home 2>/dev/null | wc -l || echo "0")
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 test_pass "Total game modules" "$GAME_APPS .home files"
 
 # Verify no syntax errors (basic check for matching braces)
@@ -483,13 +483,13 @@ for app in "$APPS_DIR"/*.home; do
         CLOSE_BRACES=$(grep -o '}' "$app" 2>/dev/null | wc -l)
 
         if [ "$OPEN_BRACES" -ne "$CLOSE_BRACES" ]; then
-            ((SYNTAX_ERRORS++))
+            SYNTAX_ERRORS=$((SYNTAX_ERRORS + 1))
             echo -e "    ${RED}Warning:${NC} $(basename $app) has mismatched braces ({:$OPEN_BRACES, }:$CLOSE_BRACES)"
         fi
     fi
 done
 
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ "$SYNTAX_ERRORS" -eq 0 ]; then
     test_pass "Brace matching in apps"
 else

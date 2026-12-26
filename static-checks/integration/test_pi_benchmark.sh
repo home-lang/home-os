@@ -71,7 +71,7 @@ echo ""
 test_pass() {
     local test_name="$1"
     local detail="$2"
-    ((TESTS_PASSED++))
+    TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
     [ -n "$detail" ] && echo "        $detail"
 }
@@ -79,7 +79,7 @@ test_pass() {
 test_fail() {
     local test_name="$1"
     local detail="$2"
-    ((TESTS_FAILED++))
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
     [ -n "$detail" ] && echo "        $detail"
 }
@@ -100,7 +100,7 @@ echo -e "\n${YELLOW}--- Source File Verification ---${NC}"
 verify_source_file() {
     local file="$1"
     local desc="$2"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if [ -f "$file" ]; then
         test_pass "$desc exists"
@@ -124,7 +124,7 @@ BENCH_FILE="$KERNEL_SRC/perf/pi_benchmark.home"
 # Verify core functions
 verify_function() {
     local func="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if grep -q "export fn $func" "$BENCH_FILE" 2>/dev/null; then
         test_pass "Function $func exists"
@@ -169,7 +169,7 @@ echo -e "\n${YELLOW}--- Platform Constants Verification ---${NC}"
 
 verify_const() {
     local const="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if grep -q "const $const:" "$BENCH_FILE" 2>/dev/null; then
         test_pass "Constant $const defined"
@@ -229,7 +229,7 @@ echo -e "\n${YELLOW}--- Data Structure Verification ---${NC}"
 
 verify_struct() {
     local struct="$1"
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
 
     if grep -q "struct $struct" "$BENCH_FILE" 2>/dev/null; then
         test_pass "Struct $struct defined"
@@ -264,7 +264,7 @@ if [[ "$PLATFORM" == pi* ]]; then
     echo "Running on Raspberry Pi, executing live performance tests..."
 
     # Memory test
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f /proc/meminfo ]; then
         FREE_MB=$(($(grep MemAvailable /proc/meminfo | awk '{print $2}') / 1024))
         USED_MB=$((MEMORY_MB - FREE_MB))
@@ -274,7 +274,7 @@ if [[ "$PLATFORM" == pi* ]]; then
     fi
 
     # CPU frequency test
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ]; then
         CUR_FREQ=$(($(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq) / 1000))
         test_pass "CPU frequency" "Current: ${CUR_FREQ}MHz"
@@ -283,7 +283,7 @@ if [[ "$PLATFORM" == pi* ]]; then
     fi
 
     # Temperature test (Pi specific)
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f /sys/class/thermal/thermal_zone0/temp ]; then
         TEMP_MC=$(cat /sys/class/thermal/thermal_zone0/temp)
         TEMP_C=$((TEMP_MC / 1000))
@@ -297,7 +297,7 @@ if [[ "$PLATFORM" == pi* ]]; then
     fi
 
     # SD card speed test (simple)
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -b /dev/mmcblk0 ]; then
         # Read speed test
         SPEED=$(dd if=/dev/mmcblk0 of=/dev/null bs=4M count=100 iflag=direct 2>&1 | grep -oP '\d+\.?\d* [MG]B/s' || echo "N/A")
@@ -311,7 +311,7 @@ if [[ "$PLATFORM" == pi* ]]; then
     fi
 
     # Simple CPU benchmark
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     START_TIME=$(date +%s%N)
     # Count to 10 million
     seq 1 10000000 > /dev/null
@@ -330,7 +330,7 @@ fi
 echo -e "\n${YELLOW}--- Boot Time Analysis ---${NC}"
 
 if command -v systemd-analyze >/dev/null 2>&1; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     BOOT_TIME=$(systemd-analyze 2>/dev/null | grep "Startup finished" | grep -oP '\d+\.\d+s' | head -1 || echo "N/A")
     if [ "$BOOT_TIME" != "N/A" ]; then
         test_pass "Boot time measurement" "$BOOT_TIME"
@@ -338,7 +338,7 @@ if command -v systemd-analyze >/dev/null 2>&1; then
         test_skip "Boot time measurement" "Could not parse systemd-analyze"
     fi
 elif [ -f /proc/uptime ]; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     UPTIME=$(awk '{print $1}' /proc/uptime)
     test_pass "System uptime" "${UPTIME}s"
 else
@@ -347,7 +347,7 @@ fi
 
 # Check kernel boot messages for timing
 if dmesg 2>/dev/null | grep -q "Freeing unused kernel"; then
-    ((TESTS_TOTAL++))
+    TESTS_TOTAL=$((TESTS_TOTAL + 1))
     KERNEL_BOOT=$(dmesg 2>/dev/null | grep "Freeing unused kernel" | head -1 | grep -oP '^\[\s*\d+\.\d+\]' | tr -d '[]' | xargs || echo "N/A")
     if [ "$KERNEL_BOOT" != "N/A" ]; then
         test_pass "Kernel boot time" "${KERNEL_BOOT}s to init"
@@ -363,7 +363,7 @@ fi
 echo -e "\n${YELLOW}--- CI/CD Integration Check ---${NC}"
 
 # Check for JSON output capability
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if grep -q "pi_benchmark_to_json" "$BENCH_FILE" 2>/dev/null; then
     test_pass "JSON output support"
 else
@@ -371,7 +371,7 @@ else
 fi
 
 # Check for procfs integration
-((TESTS_TOTAL++))
+TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if grep -q "pi_benchmark_proc_read" "$BENCH_FILE" 2>/dev/null; then
     test_pass "Procfs integration"
 else

@@ -296,12 +296,13 @@ echo -e "Passed: ${GREEN}$TESTS_PASSED${NC}"
 echo -e "Failed: ${RED}$TESTS_FAILED${NC}"
 echo ""
 
+rm -f "$RESULTS_DIR/PASSED" "$RESULTS_DIR/FAILED" "$RESULTS_DIR/display-PASSED" "$RESULTS_DIR/display-FAILED"
 if [ $TESTS_FAILED -eq 0 ]; then
-    touch "$RESULTS_DIR/display-PASSED"
+    touch "$RESULTS_DIR/PASSED" "$RESULTS_DIR/display-PASSED"
     echo -e "${GREEN}Display test PASSED${NC}"
     exit 0
 else
-    touch "$RESULTS_DIR/display-FAILED"
+    touch "$RESULTS_DIR/FAILED" "$RESULTS_DIR/display-FAILED"
     echo -e "${RED}Display test FAILED${NC}"
     exit 1
 fi

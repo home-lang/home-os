@@ -1,21 +1,42 @@
 #!/bin/bash
 # System test: Boot in QEMU Raspberry Pi 4
 
-set -e
+set -euo pipefail
 
 TEST_NAME="QEMU Raspberry Pi 4 Boot Test"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 KERNEL="$REPO_ROOT/kernel/build/home-kernel.elf"
-SERIAL_LOG="/tmp/home-os-raspi4-test.log"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-raspi4.XXXXXX")"
+SERIAL_LOG="$WORK_DIR/serial.log"
+QEMU_PID=""
+BOOT_TIMEOUT_SECS="${BOOT_TIMEOUT_SECS:-30}"
+
+cleanup() {
+  if [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    kill "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+  fi
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT INT TERM
 
 echo "Running $TEST_NAME..."
 
-# Clean up old log
-rm -f "$SERIAL_LOG"
+if ! command -v qemu-system-aarch64 >/dev/null 2>&1; then
+  echo "FAIL: qemu-system-aarch64 not found in PATH"
+  exit 1
+fi
 
-# Run QEMU with timeout
+if [ ! -f "$KERNEL" ]; then
+  echo "FAIL: Kernel ELF not found at $KERNEL"
+  exit 1
+fi
+
+: > "$SERIAL_LOG"
+
+# Run QEMU directly with a portable deadline loop (no GNU-only `timeout`)
 echo "[1/3] Booting kernel in QEMU (raspi4b)..."
-timeout 30s qemu-system-aarch64 \
+qemu-system-aarch64 \
   -M raspi4b \
   -m 1G \
   -kernel "$KERNEL" \
@@ -24,20 +45,35 @@ timeout 30s qemu-system-aarch64 \
 
 QEMU_PID=$!
 
-# Wait for boot
-sleep 5
+# Poll for up to BOOT_TIMEOUT_SECS until boot markers appear (after a minimum warm-up)
+deadline=$(( $(date +%s) + BOOT_TIMEOUT_SECS ))
+boot_ready=0
+elapsed=0
+while [ "$(date +%s)" -lt "$deadline" ]; do
+  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+    echo "FAIL: QEMU exited prematurely"
+    cat "$SERIAL_LOG"
+    exit 1
+  fi
+  if [ "$elapsed" -ge 5 ] && grep -qi "home-os" "$SERIAL_LOG" && grep -qi "kernel" "$SERIAL_LOG"; then
+    boot_ready=1
+    break
+  fi
+  sleep 1
+  elapsed=$((elapsed + 1))
+done
 
-# Check if QEMU is still running
-if ! kill -0 $QEMU_PID 2>/dev/null; then
-  echo "FAIL: QEMU exited prematurely"
+if [ "$boot_ready" -eq 0 ] && ! kill -0 "$QEMU_PID" 2>/dev/null; then
+  echo "FAIL: QEMU exited before boot completed"
   cat "$SERIAL_LOG"
   exit 1
 fi
 echo "PASS: QEMU booted successfully"
 
-# Kill QEMU
-kill $QEMU_PID 2>/dev/null || true
-wait $QEMU_PID 2>/dev/null || true
+# Stop QEMU before inspecting the complete serial log
+kill "$QEMU_PID" 2>/dev/null || true
+wait "$QEMU_PID" 2>/dev/null || true
+QEMU_PID=""
 
 # Verify boot log
 echo "[2/3] Verifying boot log..."

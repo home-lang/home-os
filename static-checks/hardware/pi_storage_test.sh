@@ -32,6 +32,8 @@ log_fail() { echo -e "${RED}[FAIL]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 
 mkdir -p "$RESULTS_DIR"
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-storage.XXXXXX")"
+trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
 
 echo ""
 echo -e "${BLUE}========================================${NC}"
@@ -161,7 +163,7 @@ test_nvme() {
 test_disk_io() {
     log_info "Testing disk I/O performance..."
 
-    local test_file="/tmp/home-os-io-test"
+    local test_file="$WORK_DIR/io-test"
 
     # Write test
     log_info "Write test (1MB)..."
@@ -198,7 +200,7 @@ test_disk_io() {
 test_filesystem_ops() {
     log_info "Testing filesystem operations..."
 
-    local test_dir="/tmp/home-os-fs-test"
+    local test_dir="$WORK_DIR/fs-test"
     mkdir -p "$test_dir"
 
     # Create files
@@ -240,7 +242,7 @@ test_filesystem_ops() {
 test_symlinks() {
     log_info "Testing symbolic links..."
 
-    local test_dir="/tmp/home-os-symlink-test"
+    local test_dir="$WORK_DIR/symlink-test"
     mkdir -p "$test_dir"
 
     echo "target content" > "$test_dir/target.txt"
@@ -332,12 +334,13 @@ echo -e "Passed: ${GREEN}$TESTS_PASSED${NC}"
 echo -e "Failed: ${RED}$TESTS_FAILED${NC}"
 echo ""
 
+rm -f "$RESULTS_DIR/PASSED" "$RESULTS_DIR/FAILED" "$RESULTS_DIR/storage-PASSED" "$RESULTS_DIR/storage-FAILED"
 if [ $TESTS_FAILED -eq 0 ]; then
-    touch "$RESULTS_DIR/storage-PASSED"
+    touch "$RESULTS_DIR/PASSED" "$RESULTS_DIR/storage-PASSED"
     echo -e "${GREEN}Storage test PASSED${NC}"
     exit 0
 else
-    touch "$RESULTS_DIR/storage-FAILED"
+    touch "$RESULTS_DIR/FAILED" "$RESULTS_DIR/storage-FAILED"
     echo -e "${RED}Storage test FAILED${NC}"
     exit 1
 fi
