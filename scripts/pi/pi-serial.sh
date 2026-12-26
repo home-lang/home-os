@@ -37,7 +37,7 @@ if [[ -e "$env_file" ]]; then
     done < "$env_file"
 fi
 
-export PI_SERIAL_DEV="${PI_SERIAL_DEV:-}"
-export PI_SERIAL_BAUD="${PI_SERIAL_BAUD:-}"
-export PI_ARTIFACT_DIR="${PI_ARTIFACT_DIR:-}"
+[[ -n "${PI_SERIAL_DEV:-}" ]] && export PI_SERIAL_DEV
+[[ -n "${PI_SERIAL_BAUD:-}" ]] && export PI_SERIAL_BAUD
+[[ -n "${PI_ARTIFACT_DIR:-}" ]] && export PI_ARTIFACT_DIR
 exec python3 "$reader" "$@"
