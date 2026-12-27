@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 
 // =============================================================================
 // Key Constants
@@ -29,7 +30,7 @@ export const KEY_PERM_WRITE: u32 = 0x04
 export const KEY_PERM_SEARCH: u32 = 0x08
 export const KEY_PERM_LINK: u32 = 0x10
 export const KEY_PERM_SETATTR: u32 = 0x20
-export const KEY_PERM_DEFAULT_USER: u32 = 0x3F030000
+export const KEY_PERM_DEFAULT_USER: u32 = 0x3F3F0000
 
 const MAX_KEYS: usize = 64
 const MAX_KEY_DESC: usize = 128
@@ -93,6 +94,67 @@ var KEYRING: KeyringSystem = KeyringSystem {
     keys: [empty_key(); MAX_KEYS],
     next_serial: 1,
     key_count: 0,
+}
+
+var keyring_lock: spinlock.Spinlock = spinlock.Spinlock {
+    locked: 0,
+    owner_cpu: 0xFFFFFFFF,
+    irq_flags: 0,
+    lock_count: 0,
+    contention_count: 0,
+}
+
+fn keyring_now_sec(): i64 {
+    return @as(i64, foundation.timer_get_ticks() / 100)
+}
+
+// Resolve effective caller GID without conflating UID with GID.
+fn keyring_resolve_gid(caller_uid: u32, caller_gid: u32): u32 {
+    if caller_gid != 0xFFFFFFFF { return caller_gid }
+    let cur_pid: u32 = process.process_get_current()
+    if cur_pid != 0 {
+        return process.process_get_gid(cur_pid)
+    }
+    if caller_uid == 0 { return 0 }
+    return 0xFFFFFFFE
+}
+
+// Check key expiry against kernel clock and volatile-zero payload if expired.
+fn key_is_expired_locked(idx: usize, now_sec: i64): bool {
+    if idx >= MAX_KEYS { return true }
+    if KEYRING.keys[idx].expiry > 0 and now_sec > KEYRING.keys[idx].expiry {
+        KEYRING.keys[idx].state = KEY_STATE_EXPIRED
+        secure_zero_payload(idx)
+        return true
+    }
+    return false
+}
+
+// Remove `target_serial` from every parent keyring's children[] array.
+fn unlink_from_all_keyrings_locked(target_serial: i32) {
+    var i: usize = 0
+    while i < MAX_KEYS {
+        if KEYRING.keys[i].active and KEYRING.keys[i].key_type == KEY_TYPE_KEYRING {
+            var count: usize = KEYRING.keys[i].child_count
+            if count > MAX_KEY_LINKS { count = MAX_KEY_LINKS }
+            var j: usize = 0
+            while j < count {
+                if KEYRING.keys[i].children[j] == target_serial {
+                    var k: usize = j
+                    while k + 1 < count {
+                        KEYRING.keys[i].children[k] = KEYRING.keys[i].children[k + 1]
+                        k += 1
+                    }
+                    count -= 1
+                    KEYRING.keys[i].children[count] = 0
+                    KEYRING.keys[i].child_count = count
+                } else {
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
 }
 
 // =============================================================================
@@ -159,16 +221,22 @@ fn desc_matches(idx: usize, name: *u8, name_len: usize): bool {
 // =============================================================================
 
 export fn keyring_init() {
+    if process.process_get_current() != 0 { return }
+    spinlock.spinlock_acquire_irq(&keyring_lock)
     var i: usize = 0
     while i < MAX_KEYS {
         let idx: usize = i
         if idx < MAX_KEYS {
+            if KEYRING.keys[idx].active {
+                secure_zero_payload(idx)
+            }
             KEYRING.keys[idx] = empty_key()
         }
         i += 1
     }
     KEYRING.next_serial = 1
     KEYRING.key_count = 0
+    spinlock.spinlock_release_irq(&keyring_lock)
     foundation.serial_write_string("[Keyring] Subsystem initialized\n")
 }
 
@@ -184,6 +252,13 @@ export fn key_create(
     if @intFromPtr(desc) == 0 or desc_len == 0 { return -1 }
     if payload_len > MAX_KEY_PAYLOAD { return -1 }
     if payload_len > 0 and @intFromPtr(payload) == 0 { return -1 }
+    if key_type == KEY_TYPE_KEYRING and payload_len > 0 { return -1 }
+
+    spinlock.spinlock_acquire_irq(&keyring_lock)
+    if KEYRING.next_serial <= 0 or KEYRING.next_serial >= 0x7FFFFFFF {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
 
     var i: usize = 0
     while i < MAX_KEYS {
@@ -229,22 +304,45 @@ export fn key_create(
                 }
 
                 KEYRING.key_count += 1
+                spinlock.spinlock_release_irq(&keyring_lock)
                 return serial
             }
         }
         i += 1
     }
+    spinlock.spinlock_release_irq(&keyring_lock)
     return -1
 }
 
 export fn key_update_payload(serial: i32, payload: *u8, payload_len: usize, caller_uid: u32, caller_gid: u32 = 0xFFFFFFFF): i32 {
-    let idx: usize = find_slot_by_serial(serial)
-    if idx >= MAX_KEYS { return -1 }
-    if KEYRING.keys[idx].state != KEY_STATE_VALID { return -1 }
-    let eff_gid: u32 = if caller_gid == 0xFFFFFFFF { caller_uid } else { caller_gid }
-    if !key_perm_allowed(idx, caller_uid, eff_gid, KEY_PERM_WRITE) { return -13 }
     if payload_len > MAX_KEY_PAYLOAD { return -1 }
     if payload_len > 0 and @intFromPtr(payload) == 0 { return -1 }
+
+    let eff_gid: u32 = keyring_resolve_gid(caller_uid, caller_gid)
+    let now_sec: i64 = keyring_now_sec()
+
+    spinlock.spinlock_acquire_irq(&keyring_lock)
+    let idx: usize = find_slot_by_serial(serial)
+    if idx >= MAX_KEYS {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    if KEYRING.keys[idx].key_type == KEY_TYPE_KEYRING {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    if KEYRING.keys[idx].state != KEY_STATE_VALID {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    if key_is_expired_locked(idx, now_sec) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -127
+    }
+    if !key_perm_allowed(idx, caller_uid, eff_gid, KEY_PERM_WRITE) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -13
+    }
 
     // Always wipe previous payload before writing so shorter updates never leave residual secret bytes
     secure_zero_payload(idx)
@@ -260,21 +358,38 @@ export fn key_update_payload(serial: i32, payload: *u8, payload_len: usize, call
         }
         KEYRING.keys[idx].payload_len = payload_len
     }
+    spinlock.spinlock_release_irq(&keyring_lock)
     return 0
 }
 
 export fn key_read_payload(serial: i32, out_buf: *u8, out_cap: usize, caller_uid: u32, now_sec: i64, caller_gid: u32 = 0xFFFFFFFF): i32 {
     if @intFromPtr(out_buf) == 0 { return -1 }
-    let idx: usize = find_slot_by_serial(serial)
-    if idx >= MAX_KEYS { return -1 }
-    if KEYRING.keys[idx].state != KEY_STATE_VALID { return -1 }
+    let eff_gid: u32 = keyring_resolve_gid(caller_uid, caller_gid)
+    let real_now: i64 = keyring_now_sec()
+    let eff_now: i64 = if real_now > now_sec { real_now } else { now_sec }
 
-    // LOGON keys must never be readable
-    if KEYRING.keys[idx].key_type == KEY_TYPE_LOGON { return -13 }
-    let eff_gid: u32 = if caller_gid == 0xFFFFFFFF { caller_uid } else { caller_gid }
-    if !key_perm_allowed(idx, caller_uid, eff_gid, KEY_PERM_READ) { return -13 }
-    if KEYRING.keys[idx].expiry > 0 and now_sec > KEYRING.keys[idx].expiry {
-        KEYRING.keys[idx].state = KEY_STATE_EXPIRED
+    spinlock.spinlock_acquire_irq(&keyring_lock)
+    let idx: usize = find_slot_by_serial(serial)
+    if idx >= MAX_KEYS {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    if KEYRING.keys[idx].state != KEY_STATE_VALID {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+
+    // LOGON keys and keyrings must never be payload-readable
+    if KEYRING.keys[idx].key_type == KEY_TYPE_LOGON or KEYRING.keys[idx].key_type == KEY_TYPE_KEYRING {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -13
+    }
+    if !key_perm_allowed(idx, caller_uid, eff_gid, KEY_PERM_READ) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -13
+    }
+    if key_is_expired_locked(idx, eff_now) {
+        spinlock.spinlock_release_irq(&keyring_lock)
         return -127
     }
 
@@ -292,30 +407,48 @@ export fn key_read_payload(serial: i32, out_buf: *u8, out_cap: usize, caller_uid
         }
         i += 1
     }
+    spinlock.spinlock_release_irq(&keyring_lock)
     return @as(i32, copy_len)
 }
 
 export fn key_revoke(serial: i32, caller_uid: u32, caller_gid: u32 = 0xFFFFFFFF): i32 {
+    let eff_gid: u32 = keyring_resolve_gid(caller_uid, caller_gid)
+    spinlock.spinlock_acquire_irq(&keyring_lock)
     let idx: usize = find_slot_by_serial(serial)
-    if idx >= MAX_KEYS { return -1 }
-    let eff_gid: u32 = if caller_gid == 0xFFFFFFFF { caller_uid } else { caller_gid }
-    if !key_perm_allowed(idx, caller_uid, eff_gid, KEY_PERM_SETATTR) { return -13 }
+    if idx >= MAX_KEYS {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    if !key_perm_allowed(idx, caller_uid, eff_gid, KEY_PERM_SETATTR) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -13
+    }
 
     KEYRING.keys[idx].state = KEY_STATE_REVOKED
     secure_zero_payload(idx)
+    spinlock.spinlock_release_irq(&keyring_lock)
     return 0
 }
 
 export fn key_invalidate(serial: i32, caller_uid: u32, caller_gid: u32 = 0xFFFFFFFF): i32 {
+    let eff_gid: u32 = keyring_resolve_gid(caller_uid, caller_gid)
+    spinlock.spinlock_acquire_irq(&keyring_lock)
     let idx: usize = find_slot_by_serial(serial)
-    if idx >= MAX_KEYS { return -1 }
-    let eff_gid: u32 = if caller_gid == 0xFFFFFFFF { caller_uid } else { caller_gid }
-    if !key_perm_allowed(idx, caller_uid, eff_gid, KEY_PERM_SETATTR) { return -13 }
+    if idx >= MAX_KEYS {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    if !key_perm_allowed(idx, caller_uid, eff_gid, KEY_PERM_SETATTR) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -13
+    }
 
+    unlink_from_all_keyrings_locked(serial)
     KEYRING.keys[idx].state = KEY_STATE_DEAD
     KEYRING.keys[idx].active = false
     secure_zero_payload(idx)
     if KEYRING.key_count > 0 { KEYRING.key_count -= 1 }
+    spinlock.spinlock_release_irq(&keyring_lock)
     return 0
 }
 
@@ -342,35 +475,50 @@ fn keyring_reaches(start_serial: i32, target_serial: i32, depth: u32): bool {
 
 export fn keyring_link(keyring_serial: i32, key_serial: i32, caller_uid: u32 = 0xFFFFFFFF, caller_gid: u32 = 0xFFFFFFFF): i32 {
     if keyring_serial == key_serial { return -1 }  // Prevent trivial self-cycle
-    let kr_idx: usize = find_slot_by_serial(keyring_serial)
-    let k_idx: usize = find_slot_by_serial(key_serial)
-    if kr_idx >= MAX_KEYS or k_idx >= MAX_KEYS { return -1 }
-    if KEYRING.keys[kr_idx].key_type != KEY_TYPE_KEYRING { return -1 }
-    // Refuse linking revoked/expired/dead keyrings or keys
-    if KEYRING.keys[kr_idx].state != KEY_STATE_VALID or KEYRING.keys[k_idx].state != KEY_STATE_VALID {
-        return -1
-    }
-    // Reject multi-hop cycles (e.g. A -> B -> A) that would cause exponential search DoS
-    if KEYRING.keys[k_idx].key_type == KEY_TYPE_KEYRING and keyring_reaches(key_serial, keyring_serial, 0) {
-        return -40  // ELOOP
-    }
 
     let cur_pid: u32 = process.process_get_current()
     var eff_uid: u32 = caller_uid
-    var eff_gid: u32 = caller_gid
     if caller_uid == 0xFFFFFFFF {
         eff_uid = if cur_pid == 0 { 0 } else { process.process_get_uid(cur_pid) }
-        if caller_gid == 0xFFFFFFFF {
-            eff_gid = if cur_pid == 0 { 0 } else { process.process_get_gid(cur_pid) }
-        }
-    } else if caller_gid == 0xFFFFFFFF {
-        // Never silently grant root GID 0 when caller passed an explicit non-root UID
-        eff_gid = caller_uid
+    }
+    let eff_gid: u32 = keyring_resolve_gid(eff_uid, caller_gid)
+    let now_sec: i64 = keyring_now_sec()
+
+    spinlock.spinlock_acquire_irq(&keyring_lock)
+    let kr_idx: usize = find_slot_by_serial(keyring_serial)
+    let k_idx: usize = find_slot_by_serial(key_serial)
+    if kr_idx >= MAX_KEYS or k_idx >= MAX_KEYS {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    if KEYRING.keys[kr_idx].key_type != KEY_TYPE_KEYRING {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    // Refuse linking revoked/expired/dead keyrings or keys
+    if KEYRING.keys[kr_idx].state != KEY_STATE_VALID or KEYRING.keys[k_idx].state != KEY_STATE_VALID {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
+    if key_is_expired_locked(kr_idx, now_sec) or key_is_expired_locked(k_idx, now_sec) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -127
+    }
+    // Reject multi-hop cycles (e.g. A -> B -> A) that would cause exponential search DoS
+    if KEYRING.keys[k_idx].key_type == KEY_TYPE_KEYRING and keyring_reaches(key_serial, keyring_serial, 0) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -40  // ELOOP
     }
 
     // Require WRITE on target keyring and LINK on the key being linked
-    if !key_perm_allowed(kr_idx, eff_uid, eff_gid, KEY_PERM_WRITE) { return -13 }
-    if !key_perm_allowed(k_idx, eff_uid, eff_gid, KEY_PERM_LINK) { return -13 }
+    if !key_perm_allowed(kr_idx, eff_uid, eff_gid, KEY_PERM_WRITE) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -13
+    }
+    if !key_perm_allowed(k_idx, eff_uid, eff_gid, KEY_PERM_LINK) {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -13
+    }
 
     // Deduplicate existing link
     var limit: usize = KEYRING.keys[kr_idx].child_count
@@ -379,22 +527,31 @@ export fn keyring_link(keyring_serial: i32, key_serial: i32, caller_uid: u32 = 0
     while i < limit {
         let ci: usize = i
         if ci < MAX_KEY_LINKS {
-            if KEYRING.keys[kr_idx].children[ci] == key_serial { return 0 }
+            if KEYRING.keys[kr_idx].children[ci] == key_serial {
+                spinlock.spinlock_release_irq(&keyring_lock)
+                return 0
+            }
         }
         i += 1
     }
 
     let slot: usize = KEYRING.keys[kr_idx].child_count
-    if slot >= MAX_KEY_LINKS { return -1 }
+    if slot >= MAX_KEY_LINKS {
+        spinlock.spinlock_release_irq(&keyring_lock)
+        return -1
+    }
     KEYRING.keys[kr_idx].children[slot] = key_serial
     KEYRING.keys[kr_idx].child_count = slot + 1
+    spinlock.spinlock_release_irq(&keyring_lock)
     return 0
 }
 
-fn search_keyring_depth(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize, depth: u32, caller_uid: u32, caller_gid: u32): i32 {
+fn search_keyring_depth_locked(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize, depth: u32, caller_uid: u32, caller_gid: u32, now_sec: i64): i32 {
     if depth >= MAX_SEARCH_DEPTH { return -1 }
     let kr_idx: usize = find_slot_by_serial(kr_serial)
     if kr_idx >= MAX_KEYS or KEYRING.keys[kr_idx].state != KEY_STATE_VALID { return -1 }
+    if KEYRING.keys[kr_idx].key_type != KEY_TYPE_KEYRING { return -1 }
+    if key_is_expired_locked(kr_idx, now_sec) { return -1 }
     if !key_perm_allowed(kr_idx, caller_uid, caller_gid, KEY_PERM_SEARCH) { return -13 }
 
     var limit: usize = KEYRING.keys[kr_idx].child_count
@@ -405,14 +562,14 @@ fn search_keyring_depth(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize
         if ci < MAX_KEY_LINKS {
             let child_serial: i32 = KEYRING.keys[kr_idx].children[ci]
             let c_idx: usize = find_slot_by_serial(child_serial)
-            if c_idx < MAX_KEYS and KEYRING.keys[c_idx].state == KEY_STATE_VALID {
+            if c_idx < MAX_KEYS and KEYRING.keys[c_idx].state == KEY_STATE_VALID and !key_is_expired_locked(c_idx, now_sec) {
                 if KEYRING.keys[c_idx].key_type == key_type and desc_matches(c_idx, desc, desc_len) {
                     if key_perm_allowed(c_idx, caller_uid, caller_gid, KEY_PERM_SEARCH) {
                         return child_serial
                     }
                 }
                 if KEYRING.keys[c_idx].key_type == KEY_TYPE_KEYRING {
-                    let found: i32 = search_keyring_depth(child_serial, key_type, desc, desc_len, depth + 1, caller_uid, caller_gid)
+                    let found: i32 = search_keyring_depth_locked(child_serial, key_type, desc, desc_len, depth + 1, caller_uid, caller_gid, now_sec)
                     if found > 0 { return found }
                 }
             }
@@ -423,20 +580,24 @@ fn search_keyring_depth(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize
 }
 
 export fn keyring_search(kr_serial: i32, key_type: u8, desc: *u8, desc_len: usize, caller_uid: u32 = 0xFFFFFFFF, caller_gid: u32 = 0xFFFFFFFF): i32 {
+    if @intFromPtr(desc) == 0 or desc_len == 0 { return -1 }
     let cur_pid: u32 = process.process_get_current()
     var eff_uid: u32 = caller_uid
-    var eff_gid: u32 = caller_gid
     if caller_uid == 0xFFFFFFFF {
         eff_uid = if cur_pid == 0 { 0 } else { process.process_get_uid(cur_pid) }
-        if caller_gid == 0xFFFFFFFF {
-            eff_gid = if cur_pid == 0 { 0 } else { process.process_get_gid(cur_pid) }
-        }
-    } else if caller_gid == 0xFFFFFFFF {
-        eff_gid = caller_uid
     }
-    return search_keyring_depth(kr_serial, key_type, desc, desc_len, 0, eff_uid, eff_gid)
+    let eff_gid: u32 = keyring_resolve_gid(eff_uid, caller_gid)
+    let now_sec: i64 = keyring_now_sec()
+
+    spinlock.spinlock_acquire_irq(&keyring_lock)
+    let res: i32 = search_keyring_depth_locked(kr_serial, key_type, desc, desc_len, 0, eff_uid, eff_gid, now_sec)
+    spinlock.spinlock_release_irq(&keyring_lock)
+    return res
 }
 
 export fn keyring_get_count(): usize {
-    return KEYRING.key_count
+    spinlock.spinlock_acquire_irq(&keyring_lock)
+    let c: usize = KEYRING.key_count
+    spinlock.spinlock_release_irq(&keyring_lock)
+    return c
 }

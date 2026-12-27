@@ -2,6 +2,8 @@
 // Prevent kernel memory corruption via copy_to/from_user
 
 import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 
 // =============================================================================
 // Usercopy Protection Constants
@@ -45,7 +47,9 @@ const MAX_CPUS: usize = 256
 const MAX_WHITELIST: usize = 256
 const MAX_ADDR_U64: u64 = 0xFFFFFFFFFFFFFFFF
 const KERNEL_SPACE_START: u64 = 0xFFFF800000000000
-const USER_SPACE_LIMIT: u64 = 0x0000800000000000
+const USER_ADDR_MIN: u64 = 0x0000000040000000
+const USER_ADDR_MAX: u64 = 0x0000000050000000
+const MAX_USERCOPY_SIZE: u64 = 0x7FFFFFFF
 
 // =============================================================================
 // Memory Region Tracking
@@ -137,39 +141,19 @@ var stats: UsercopyStats = UsercopyStats {
     heap_overflow_caught: 0,
 }
 
+var usercopy_lock: spinlock.Spinlock = spinlock.Spinlock {
+    locked: 0,
+    owner_cpu: 0xFFFFFFFF,
+    irq_flags: 0,
+    lock_count: 0,
+    contention_count: 0,
+}
+
 // =============================================================================
 // Initialization
 // =============================================================================
 
-export fn usercopy_init(
-    text_start: u64,
-    text_end: u64,
-    rodata_start: u64,
-    rodata_end: u64,
-    data_start: u64,
-    data_end: u64,
-    bss_start: u64,
-    bss_end: u64
-) {
-    kernel_text_start = text_start
-    kernel_text_end = text_end
-    kernel_rodata_start = rodata_start
-    kernel_rodata_end = rodata_end
-    kernel_data_start = data_start
-    kernel_data_end = data_end
-    kernel_bss_start = bss_start
-    kernel_bss_end = bss_end
-
-    region_count = 0
-    register_region(text_start, text_end, REGION_KERNEL_TEXT, 0)
-    register_region(rodata_start, rodata_end, REGION_KERNEL_RODATA, USERCOPY_ALLOW_READ)
-    // Do NOT grant blanket USERCOPY_ALLOW_READ over kernel .data/.bss (contains
-    // crypto keys, CSPRNG state, credentials); require explicit whitelist_add().
-    register_region(data_start, data_end, REGION_KERNEL_DATA, 0)
-    register_region(bss_start, bss_end, REGION_KERNEL_BSS, 0)
-}
-
-export fn register_region(start: u64, end: u64, rtype: u8, flags: u32): i32 {
+fn register_region_locked(start: u64, end: u64, rtype: u8, flags: u32): i32 {
     let slot: usize = region_count
     if slot >= kernel_regions.len { return -1 }
     if end < start { return -1 }
@@ -185,6 +169,43 @@ export fn register_region(start: u64, end: u64, rtype: u8, flags: u32): i32 {
     return 0
 }
 
+export fn usercopy_init(
+    text_start: u64,
+    text_end: u64,
+    rodata_start: u64,
+    rodata_end: u64,
+    data_start: u64,
+    data_end: u64,
+    bss_start: u64,
+    bss_end: u64
+) {
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
+    kernel_text_start = text_start
+    kernel_text_end = text_end
+    kernel_rodata_start = rodata_start
+    kernel_rodata_end = rodata_end
+    kernel_data_start = data_start
+    kernel_data_end = data_end
+    kernel_bss_start = bss_start
+    kernel_bss_end = bss_end
+
+    region_count = 0
+    _ = register_region_locked(text_start, text_end, REGION_KERNEL_TEXT, 0)
+    _ = register_region_locked(rodata_start, rodata_end, REGION_KERNEL_RODATA, USERCOPY_ALLOW_READ)
+    // Do NOT grant blanket USERCOPY_ALLOW_READ over kernel .data/.bss (contains
+    // crypto keys, CSPRNG state, credentials); require explicit whitelist_add().
+    _ = register_region_locked(data_start, data_end, REGION_KERNEL_DATA, 0)
+    _ = register_region_locked(bss_start, bss_end, REGION_KERNEL_BSS, 0)
+    spinlock.spinlock_release_irq(&usercopy_lock)
+}
+
+export fn register_region(start: u64, end: u64, rtype: u8, flags: u32): i32 {
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
+    let rc: i32 = register_region_locked(start, end, rtype, flags)
+    spinlock.spinlock_release_irq(&usercopy_lock)
+    return rc
+}
+
 // =============================================================================
 // Address Validation
 // =============================================================================
@@ -194,10 +215,10 @@ export fn is_kernel_address(addr: u64): bool {
 }
 
 export fn is_user_address(addr: u64): bool {
-    return addr < USER_SPACE_LIMIT
+    return addr >= USER_ADDR_MIN and addr < USER_ADDR_MAX
 }
 
-export fn get_region_type(addr: u64): u8 {
+fn get_region_type_locked(addr: u64): u8 {
     var limit: usize = region_count
     if limit > 64 { limit = 64 }
     var i: usize = 0
@@ -219,83 +240,120 @@ export fn get_region_type(addr: u64): u8 {
     return REGION_UNKNOWN
 }
 
+export fn get_region_type(addr: u64): u8 {
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
+    let rtype: u8 = get_region_type_locked(addr)
+    spinlock.spinlock_release_irq(&usercopy_lock)
+    return rtype
+}
+
+fn report_violation_locked(err: i32, addr: u64, size: u64) {
+    let _ = addr
+    let _ = size
+    stats.violations_caught += 1
+    if err == ERR_STACK_OVERFLOW {
+        stats.stack_overflow_caught += 1
+    } else if err == ERR_HEAP_OVERFLOW {
+        stats.heap_overflow_caught += 1
+    }
+}
+
 export fn check_kernel_buffer(ptr: u64, size: u64, write: bool): i32 {
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
     if ptr == 0 {
-        report_violation(ERR_NULL_POINTER, ptr, size)
+        report_violation_locked(ERR_NULL_POINTER, ptr, size)
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return ERR_NULL_POINTER
     }
 
-    // Overflow-safe bounds check
-    if size > MAX_ADDR_U64 - ptr {
-        report_violation(ERR_SIZE_OVERFLOW, ptr, size)
+    if size > MAX_USERCOPY_SIZE or size > MAX_ADDR_U64 - ptr {
+        report_violation_locked(ERR_SIZE_OVERFLOW, ptr, size)
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return ERR_SIZE_OVERFLOW
     }
 
     if !is_kernel_address(ptr) {
-        report_violation(ERR_BAD_KERNEL_ADDR, ptr, size)
+        report_violation_locked(ERR_BAD_KERNEL_ADDR, ptr, size)
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return ERR_BAD_KERNEL_ADDR
     }
 
-    let rtype: u8 = get_region_type(ptr)
+    let rtype: u8 = get_region_type_locked(ptr)
 
     if rtype == REGION_KERNEL_TEXT or rtype == REGION_MODULE_TEXT {
-        report_violation(ERR_KERNEL_TEXT_ACCESS, ptr, size)
+        report_violation_locked(ERR_KERNEL_TEXT_ACCESS, ptr, size)
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return ERR_KERNEL_TEXT_ACCESS
     }
 
     if rtype == REGION_KERNEL_RODATA {
         if write {
-            report_violation(ERR_KERNEL_RODATA_WRITE, ptr, size)
+            report_violation_locked(ERR_KERNEL_RODATA_WRITE, ptr, size)
+            spinlock.spinlock_release_irq(&usercopy_lock)
             return ERR_KERNEL_RODATA_WRITE
         }
-        // Ensure the entire read stays within the rodata region (no overrun into adjacent sections)
         if kernel_rodata_end > 0 and ptr >= kernel_rodata_start and ptr < kernel_rodata_end {
             if ptr + size > kernel_rodata_end {
-                report_violation(ERR_CROSS_OBJECT_COPY, ptr, size)
+                report_violation_locked(ERR_CROSS_OBJECT_COPY, ptr, size)
+                spinlock.spinlock_release_irq(&usercopy_lock)
                 return ERR_CROSS_OBJECT_COPY
             }
+            spinlock.spinlock_release_irq(&usercopy_lock)
             return USERCOPY_OK
         }
-        if !is_region_allowed(ptr, size, false) {
-            report_violation(ERR_CROSS_OBJECT_COPY, ptr, size)
+        if !is_region_allowed_locked(ptr, size, false) {
+            report_violation_locked(ERR_CROSS_OBJECT_COPY, ptr, size)
+            spinlock.spinlock_release_irq(&usercopy_lock)
             return ERR_CROSS_OBJECT_COPY
         }
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return USERCOPY_OK
     }
 
     if rtype == REGION_KERNEL_STACK {
-        let rc: i32 = check_stack_bounds(ptr, size)
+        let rc: i32 = check_stack_bounds_locked(ptr, size)
         if rc != USERCOPY_OK {
-            report_violation(rc, ptr, size)
+            report_violation_locked(rc, ptr, size)
         }
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return rc
     }
 
     if rtype == REGION_PAGE_TABLE {
-        report_violation(ERR_BAD_KERNEL_ADDR, ptr, size)
+        report_violation_locked(ERR_BAD_KERNEL_ADDR, ptr, size)
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return ERR_BAD_KERNEL_ADDR
     }
 
     if rtype == REGION_UNKNOWN {
-        if !is_whitelisted(ptr, size, write) {
-            report_violation(ERR_NOT_WHITELISTED, ptr, size)
+        if !is_whitelisted_locked(ptr, size, write) {
+            report_violation_locked(ERR_NOT_WHITELISTED, ptr, size)
+            spinlock.spinlock_release_irq(&usercopy_lock)
             return ERR_NOT_WHITELISTED
         }
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return USERCOPY_OK
     }
 
-    if !is_region_allowed(ptr, size, write) {
-        report_violation(ERR_NOT_WHITELISTED, ptr, size)
+    if !is_region_allowed_locked(ptr, size, write) {
+        report_violation_locked(ERR_NOT_WHITELISTED, ptr, size)
+        spinlock.spinlock_release_irq(&usercopy_lock)
         return ERR_NOT_WHITELISTED
     }
 
+    spinlock.spinlock_release_irq(&usercopy_lock)
     return USERCOPY_OK
 }
 
-export fn check_user_buffer(ptr: u64, size: u64): i32 {
+fn check_user_buffer_rw(ptr: u64, size: u64, require_write: u32): i32 {
     if ptr == 0 {
         report_violation(ERR_NULL_POINTER, ptr, size)
         return ERR_NULL_POINTER
+    }
+
+    if size > MAX_USERCOPY_SIZE or size > MAX_ADDR_U64 - ptr {
+        report_violation(ERR_SIZE_OVERFLOW, ptr, size)
+        return ERR_SIZE_OVERFLOW
     }
 
     if size == 0 {
@@ -304,11 +362,6 @@ export fn check_user_buffer(ptr: u64, size: u64): i32 {
             return ERR_BAD_USER_ADDR
         }
         return USERCOPY_OK
-    }
-
-    if size > MAX_ADDR_U64 - ptr {
-        report_violation(ERR_SIZE_OVERFLOW, ptr, size)
-        return ERR_SIZE_OVERFLOW
     }
 
     if !is_user_address(ptr) {
@@ -323,7 +376,60 @@ export fn check_user_buffer(ptr: u64, size: u64): i32 {
         return ERR_BAD_USER_ADDR
     }
 
+    // Walk active page tables to verify every page is present, user-accessible (PTE_USER),
+    // and writable when require_write != 0.
+    let end: u64 = ptr + size
+    var page: u64 = ptr & ~@as(u64, 4095)
+    if @targetIs("x86_64") {
+        let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+        if cr3 == 0 {
+            report_violation(ERR_BAD_USER_ADDR, ptr, size)
+            return ERR_BAD_USER_ADDR
+        }
+        while page < end {
+            if memory.vmm_space_check_page(cr3, page, require_write) == 0 {
+                report_violation(ERR_BAD_USER_ADDR, page, size)
+                return ERR_BAD_USER_ADDR
+            }
+            if page > 0xFFFFFFFFFFFFF000 { break }
+            page = page + 4096
+        }
+    } else if @targetIs("aarch64") {
+        while page < end {
+            var par: u64 = 1
+            if require_write != 0 {
+                asm volatile (
+                    "at s1e0w, %[va]\n"
+                    "isb\n"
+                    "mrs %[par], par_el1\n"
+                    : [par] "=r" (par)
+                    : [va] "r" (page)
+                    : "memory"
+                )
+            } else {
+                asm volatile (
+                    "at s1e0r, %[va]\n"
+                    "isb\n"
+                    "mrs %[par], par_el1\n"
+                    : [par] "=r" (par)
+                    : [va] "r" (page)
+                    : "memory"
+                )
+            }
+            if (par & 1) != 0 {
+                report_violation(ERR_BAD_USER_ADDR, page, size)
+                return ERR_BAD_USER_ADDR
+            }
+            if page > 0xFFFFFFFFFFFFF000 { break }
+            page = page + 4096
+        }
+    }
+
     return USERCOPY_OK
+}
+
+export fn check_user_buffer(ptr: u64, size: u64): i32 {
+    return check_user_buffer_rw(ptr, size, 0)
 }
 
 // =============================================================================
@@ -334,23 +440,27 @@ export fn register_cpu_stack(cpu: u32, base: u64, size: u64) {
     let idx: usize = @as(usize, cpu)
     if idx >= cpu_stacks.len { return }
     if size > MAX_ADDR_U64 - base { return }
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
     cpu_stacks[idx].stack_base = base
     cpu_stacks[idx].stack_end = base + size
+    spinlock.spinlock_release_irq(&usercopy_lock)
 }
 
 export fn register_irq_stack(cpu: u32, base: u64, size: u64) {
     let idx: usize = @as(usize, cpu)
     if idx >= cpu_stacks.len { return }
     if size > MAX_ADDR_U64 - base { return }
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
     cpu_stacks[idx].irq_stack_base = base
     cpu_stacks[idx].irq_stack_end = base + size
+    spinlock.spinlock_release_irq(&usercopy_lock)
 }
 
 fn get_current_cpu(): u32 {
     return foundation.get_cpu_id()
 }
 
-fn check_stack_bounds(ptr: u64, size: u64): i32 {
+fn check_stack_bounds_locked(ptr: u64, size: u64): i32 {
     let cpu: usize = @as(usize, get_current_cpu())
     // Fail closed on out-of-range CPU ID rather than returning USERCOPY_OK
     if cpu >= cpu_stacks.len { return ERR_BAD_KERNEL_ADDR }
@@ -380,9 +490,13 @@ fn check_stack_bounds(ptr: u64, size: u64): i32 {
 // =============================================================================
 
 export fn whitelist_add(start: u64, size: u64, allow_read: bool, allow_write: bool): i32 {
-    let slot: usize = whitelist_count
-    if slot >= whitelist.len { return ERR_WHITELIST_FULL }
     if size > MAX_ADDR_U64 - start { return ERR_SIZE_OVERFLOW }
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
+    let slot: usize = whitelist_count
+    if slot >= whitelist.len {
+        spinlock.spinlock_release_irq(&usercopy_lock)
+        return ERR_WHITELIST_FULL
+    }
 
     whitelist[slot] = WhitelistEntry {
         start: start,
@@ -391,10 +505,12 @@ export fn whitelist_add(start: u64, size: u64, allow_read: bool, allow_write: bo
         allow_write: allow_write,
     }
     whitelist_count = slot + 1
+    spinlock.spinlock_release_irq(&usercopy_lock)
     return USERCOPY_OK
 }
 
 export fn whitelist_remove(start: u64) {
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
     var limit: usize = whitelist_count
     if limit > 256 { limit = 256 }
 
@@ -415,14 +531,16 @@ export fn whitelist_remove(start: u64) {
                 if limit > 0 {
                     whitelist_count = limit - 1
                 }
+                spinlock.spinlock_release_irq(&usercopy_lock)
                 return
             }
         }
         i += 1
     }
+    spinlock.spinlock_release_irq(&usercopy_lock)
 }
 
-fn is_whitelisted(ptr: u64, size: u64, write: bool): bool {
+fn is_whitelisted_locked(ptr: u64, size: u64, write: bool): bool {
     if size > MAX_ADDR_U64 - ptr { return false }
     let end_ptr: u64 = ptr + size
 
@@ -450,7 +568,7 @@ fn is_whitelisted(ptr: u64, size: u64, write: bool): bool {
     return false
 }
 
-fn is_region_allowed(ptr: u64, size: u64, write: bool): bool {
+fn is_region_allowed_locked(ptr: u64, size: u64, write: bool): bool {
     if size > MAX_ADDR_U64 - ptr { return false }
     let end_ptr: u64 = ptr + size
 
@@ -471,7 +589,7 @@ fn is_region_allowed(ptr: u64, size: u64, write: bool): bool {
         i += 1
     }
 
-    return is_whitelisted(ptr, size, write)
+    return is_whitelisted_locked(ptr, size, write)
 }
 
 // =============================================================================
@@ -479,12 +597,14 @@ fn is_region_allowed(ptr: u64, size: u64, write: bool): bool {
 // =============================================================================
 
 export fn copy_from_user(kernel_dst: u64, user_src: u64, size: u64): i64 {
+    if size > MAX_USERCOPY_SIZE { return @as(i64, ERR_SIZE_OVERFLOW) }
     let krc: i32 = check_kernel_buffer(kernel_dst, size, true)
     if krc != USERCOPY_OK { return @as(i64, krc) }
 
-    let urc: i32 = check_user_buffer(user_src, size)
+    let urc: i32 = check_user_buffer_rw(user_src, size, 0)
     if urc != USERCOPY_OK { return @as(i64, urc) }
 
+    foundation.asm_stac()
     var copied: u64 = 0
     while copied < size {
         unsafe {
@@ -493,19 +613,24 @@ export fn copy_from_user(kernel_dst: u64, user_src: u64, size: u64): i64 {
         }
         copied += 1
     }
+    foundation.asm_clac()
 
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
     stats.copy_from_user_count += 1
     stats.copy_from_user_bytes += copied
+    spinlock.spinlock_release_irq(&usercopy_lock)
     return @as(i64, copied)
 }
 
 export fn copy_to_user(user_dst: u64, kernel_src: u64, size: u64): i64 {
-    let urc: i32 = check_user_buffer(user_dst, size)
+    if size > MAX_USERCOPY_SIZE { return @as(i64, ERR_SIZE_OVERFLOW) }
+    let urc: i32 = check_user_buffer_rw(user_dst, size, 1)
     if urc != USERCOPY_OK { return @as(i64, urc) }
 
     let krc: i32 = check_kernel_buffer(kernel_src, size, false)
     if krc != USERCOPY_OK { return @as(i64, krc) }
 
+    foundation.asm_stac()
     var copied: u64 = 0
     while copied < size {
         unsafe {
@@ -514,13 +639,17 @@ export fn copy_to_user(user_dst: u64, kernel_src: u64, size: u64): i64 {
         }
         copied += 1
     }
+    foundation.asm_clac()
 
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
     stats.copy_to_user_count += 1
     stats.copy_to_user_bytes += copied
+    spinlock.spinlock_release_irq(&usercopy_lock)
     return @as(i64, copied)
 }
 
 export fn strncpy_from_user(kernel_dst: u64, user_src: u64, max_len: u64): i64 {
+    if max_len > MAX_USERCOPY_SIZE { return @as(i64, ERR_SIZE_OVERFLOW) }
     let krc: i32 = check_kernel_buffer(kernel_dst, max_len, true)
     if krc != USERCOPY_OK { return @as(i64, krc) }
 
@@ -533,10 +662,12 @@ export fn strncpy_from_user(kernel_dst: u64, user_src: u64, max_len: u64): i64 {
         let remaining: u64 = max_len - len
         if bytes_in_page > remaining { bytes_in_page = remaining }
 
-        let urc: i32 = check_user_buffer(cur_addr, bytes_in_page)
+        let urc: i32 = check_user_buffer_rw(cur_addr, bytes_in_page, 0)
         if urc != USERCOPY_OK { return @as(i64, urc) }
 
+        foundation.asm_stac()
         var i: u64 = 0
+        var hit_nul: u32 = 0
         while i < bytes_in_page {
             var c: u8 = 0
             unsafe {
@@ -544,24 +675,36 @@ export fn strncpy_from_user(kernel_dst: u64, user_src: u64, max_len: u64): i64 {
                 @as(*u8, @ptrFromInt(kernel_dst + len + i)).* = c
             }
             if c == 0 {
-                stats.copy_from_user_count += 1
-                stats.copy_from_user_bytes += len + i
-                return @as(i64, len + i)
+                hit_nul = 1
+                break
             }
             i += 1
+        }
+        foundation.asm_clac()
+
+        if hit_nul != 0 {
+            spinlock.spinlock_acquire_irq(&usercopy_lock)
+            stats.copy_from_user_count += 1
+            stats.copy_from_user_bytes += len + i
+            spinlock.spinlock_release_irq(&usercopy_lock)
+            return @as(i64, len + i)
         }
         len += bytes_in_page
     }
 
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
     stats.copy_from_user_count += 1
     stats.copy_from_user_bytes += len
+    spinlock.spinlock_release_irq(&usercopy_lock)
     return @as(i64, len)
 }
 
 export fn clear_user(user_dst: u64, size: u64): i64 {
-    let urc: i32 = check_user_buffer(user_dst, size)
+    if size > MAX_USERCOPY_SIZE { return @as(i64, ERR_SIZE_OVERFLOW) }
+    let urc: i32 = check_user_buffer_rw(user_dst, size, 1)
     if urc != USERCOPY_OK { return @as(i64, urc) }
 
+    foundation.asm_stac()
     var cleared: u64 = 0
     while cleared < size {
         unsafe {
@@ -569,6 +712,7 @@ export fn clear_user(user_dst: u64, size: u64): i64 {
         }
         cleared += 1
     }
+    foundation.asm_clac()
 
     return @as(i64, cleared)
 }
@@ -578,18 +722,16 @@ export fn clear_user(user_dst: u64, size: u64): i64 {
 // =============================================================================
 
 export fn usercopy_get_stats(): UsercopyStats {
-    return stats
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
+    let snap: UsercopyStats = stats
+    spinlock.spinlock_release_irq(&usercopy_lock)
+    return snap
 }
 
 export fn report_violation(err: i32, addr: u64, size: u64) {
-    let _ = addr
-    let _ = size
-    stats.violations_caught += 1
-    if err == ERR_STACK_OVERFLOW {
-        stats.stack_overflow_caught += 1
-    } else if err == ERR_HEAP_OVERFLOW {
-        stats.heap_overflow_caught += 1
-    }
+    spinlock.spinlock_acquire_irq(&usercopy_lock)
+    report_violation_locked(err, addr, size)
+    spinlock.spinlock_release_irq(&usercopy_lock)
 }
 
 export fn format_u64_into(buf: *u8, buf_len: usize, value: u64): usize {

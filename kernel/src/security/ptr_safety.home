@@ -21,11 +21,52 @@ const USER_END: u64 = 0x0000000050000000      // User space exclusive end (USER_
 const MMIO_START: u64 = 0xFE000000            // MMIO region start (Pi)
 const MMIO_END: u64 = 0xFF000000              // MMIO region end
 
-// Heap bounds (set during init)
+// Heap, stack, and protected kernel read-only section bounds (set during init)
 var heap_start: u64 = 0
 var heap_end: u64 = 0
 var stack_start: u64 = 0
 var stack_end: u64 = 0
+var ktext_start: u64 = 0
+var ktext_end: u64 = 0
+var krodata_start: u64 = 0
+var krodata_end: u64 = 0
+
+export fn ptr_safety_set_kernel_sections(text_s: u64, text_e: u64, rodata_s: u64, rodata_e: u64) void {
+    ktext_start = text_s
+    ktext_end = text_e
+    krodata_start = rodata_s
+    krodata_end = rodata_e
+}
+
+fn ptr_overlaps_ro_kernel_section(ptr: u64, size: u64): u32 {
+    if size == 0 or size > 0xFFFFFFFFFFFFFFFF - ptr { return 1 }
+    let end: u64 = ptr + size
+    if ktext_end > ktext_start {
+        if ptr < ktext_end and end > ktext_start { return 1 }
+    }
+    if krodata_end > krodata_start {
+        if ptr < krodata_end and end > krodata_start { return 1 }
+    }
+    // Check live page-table write bits for every page in [ptr, end)
+    var page: u64 = ptr & ~@as(u64, 0xFFF)
+    while page < end {
+        let pte: u64 = memory.memory_get_pte(page)
+        if @targetIs("x86_64") {
+            // If mapped (Present=1) and Read-Only (RW=0), forbid write
+            if (pte & 0x1) != 0 and (pte & 0x2) == 0 {
+                return 1
+            }
+        } else if @targetIs("aarch64") {
+            // If valid and AP_RO (bit 7) is set, forbid write
+            if (pte & 0x3) != 0 and (pte & (1 << 7)) != 0 {
+                return 1
+            }
+        }
+        if page > 0xFFFFFFFFFFFFF000 { break }
+        page = page + 4096
+    }
+    return 0
+}
 
 // Safety statistics
 var null_ptr_checks: u64 = 0
@@ -190,18 +231,21 @@ export fn ptr_check_user_range(ptr: u64, size: u64, require_write: u32) u32 {
         return 0
     }
     if @targetIs("x86_64") {
-        // Mask CR3 with 0x000FFFFFFFFFF000 to strip both low PCID/flags and upper reserved bits
+        // Mask CR3 with 0x000FFFFFFFFFF000 to strip both low PCID/flags and upper reserved bits.
+        // Fail closed when CR3 is unset (never accept arbitrary user pointers unverified).
         let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
-        if cr3 != 0 {
-            var page: u64 = ptr & ~@as(u64, 0xFFF)
-            while page < end {
-                if memory.vmm_space_check_page(cr3, page, require_write) == 0 {
-                    violations_caught += 1
-                    return 0
-                }
-                if page > 0xFFFFFFFFFFFFF000 { break }
-                page = page + 4096
+        if cr3 == 0 {
+            violations_caught += 1
+            return 0
+        }
+        var page: u64 = ptr & ~@as(u64, 0xFFF)
+        while page < end {
+            if memory.vmm_space_check_page(cr3, page, require_write) == 0 {
+                violations_caught += 1
+                return 0
             }
+            if page > 0xFFFFFFFFFFFFF000 { break }
+            page = page + 4096
         }
     } else {
         // ARM64: probe EL0 read/write translation via AT S1E0R / AT S1E0W and PAR_EL1.F
@@ -253,8 +297,12 @@ export fn ptr_check_range_rw(ptr: u64, size: u64, require_write: u32) u32 {
         return 0
     }
 
-    // Check if entirely within kernel space
+    // Check if entirely within kernel space (enforce section write permissions for .text/.rodata)
     if (ptr >= KERNEL_START and (ptr + size) <= KERNEL_END) {
+        if (require_write != 0 and ptr_overlaps_ro_kernel_section(ptr, size) != 0) {
+            violations_caught += 1
+            return 0
+        }
         return 1
     }
 
@@ -282,9 +330,13 @@ export fn ptr_check_range(ptr: u64, size: u64) u32 {
 // Alignment Checking
 // ============================================================================
 
-// Check pointer alignment
+// Check pointer alignment (rejects alignment == 0 and non-power-of-two alignments)
 export fn ptr_is_aligned(ptr: u64, alignment: u64) u32 {
     alignment_checks += 1
+    if (alignment == 0 or (alignment & (alignment - 1)) != 0) {
+        violations_caught += 1
+        return 0
+    }
     if ((ptr & (alignment - 1)) == 0) {
         return 1
     }
@@ -329,12 +381,15 @@ export fn ptr_safe_memcpy(dest: u64, src: u64, size: u64) u32 {
         return 1
     }
 
+    let touches_user: u32 = if (ptr_is_user(dest) == 1 or ptr_is_user(src) == 1) { 1 } else { 0 }
+    if (touches_user != 0) { foundation.asm_stac() }
     var i: u64 = 0
     while (i < size) {
         let b: u8 = unsafe { @as(*u8, @ptrFromInt(src + i)).* }
         unsafe { @as(*u8, @ptrFromInt(dest + i)).* = b }
         i += 1
     }
+    if (touches_user != 0) { foundation.asm_clac() }
 
     return 0
 }
@@ -412,56 +467,68 @@ export fn ptr_safe_strlen(str: u64, max_len: u64) u64 {
 // User/Kernel Boundary Safety
 // ============================================================================
 
-// Copy from user space with validation
+// Copy from user space with validation, overflow checks, and SMAP/PAN bracketing
 export fn ptr_copy_from_user(kernel_dest: u64, user_src: u64, size: u64) u32 {
-    // Validate user pointer
-    if (ptr_is_user(user_src) == 0) {
-        serial.write_string("[PTR_SAFETY] copy_from_user: invalid user address\n")
+    if (size == 0) { return 0 }
+    // Validate user pointer and overflow-safe user range
+    if (ptr_is_user(user_src) == 0 or size > USER_END - user_src) {
+        serial.write_string("[PTR_SAFETY] copy_from_user: invalid user address or range\n")
         violations_caught += 1
         return 1
     }
 
-    // Validate kernel pointer
-    if (ptr_is_kernel(kernel_dest) == 0 and ptr_is_heap(kernel_dest) == 0) {
-        serial.write_string("[PTR_SAFETY] copy_from_user: invalid kernel address\n")
+    // Validate kernel pointer and overflow-safe kernel range
+    if ((ptr_is_kernel(kernel_dest) == 0 and ptr_is_heap(kernel_dest) == 0) or size > 0xFFFFFFFFFFFFFFFF - kernel_dest) {
+        serial.write_string("[PTR_SAFETY] copy_from_user: invalid kernel address or overflow\n")
         violations_caught += 1
         return 1
     }
 
-    // Check range doesn't overflow
-    if (user_src + size < user_src or user_src + size > USER_END) {
-        serial.write_string("[PTR_SAFETY] copy_from_user: range overflow\n")
-        violations_caught += 1
+    if (ptr_check_user_range(user_src, size, 0) == 0 or ptr_check_range_rw(kernel_dest, size, 1) == 0) {
         return 1
     }
 
-    return ptr_safe_memcpy(kernel_dest, user_src, size)
+    foundation.asm_stac()
+    var i: u64 = 0
+    while (i < size) {
+        let b: u8 = unsafe { @as(*u8, @ptrFromInt(user_src + i)).* }
+        unsafe { @as(*u8, @ptrFromInt(kernel_dest + i)).* = b }
+        i += 1
+    }
+    foundation.asm_clac()
+    return 0
 }
 
-// Copy to user space with validation
+// Copy to user space with validation, overflow checks, and SMAP/PAN bracketing
 export fn ptr_copy_to_user(user_dest: u64, kernel_src: u64, size: u64) u32 {
-    // Validate user pointer
-    if (ptr_is_user(user_dest) == 0) {
-        serial.write_string("[PTR_SAFETY] copy_to_user: invalid user address\n")
+    if (size == 0) { return 0 }
+    // Validate user pointer and overflow-safe user range
+    if (ptr_is_user(user_dest) == 0 or size > USER_END - user_dest) {
+        serial.write_string("[PTR_SAFETY] copy_to_user: invalid user address or range\n")
         violations_caught += 1
         return 1
     }
 
-    // Validate kernel pointer
-    if (ptr_is_kernel(kernel_src) == 0 and ptr_is_heap(kernel_src) == 0) {
-        serial.write_string("[PTR_SAFETY] copy_to_user: invalid kernel address\n")
+    // Validate kernel pointer and overflow-safe kernel range
+    if ((ptr_is_kernel(kernel_src) == 0 and ptr_is_heap(kernel_src) == 0) or size > 0xFFFFFFFFFFFFFFFF - kernel_src) {
+        serial.write_string("[PTR_SAFETY] copy_to_user: invalid kernel address or overflow\n")
         violations_caught += 1
         return 1
     }
 
-    // Check range doesn't overflow
-    if (user_dest + size < user_dest or user_dest + size > USER_END) {
-        serial.write_string("[PTR_SAFETY] copy_to_user: range overflow\n")
-        violations_caught += 1
+    if (ptr_check_user_range(user_dest, size, 1) == 0 or ptr_check_range_rw(kernel_src, size, 0) == 0) {
         return 1
     }
 
-    return ptr_safe_memcpy(user_dest, kernel_src, size)
+    foundation.asm_stac()
+    var i: u64 = 0
+    while (i < size) {
+        let b: u8 = unsafe { @as(*u8, @ptrFromInt(kernel_src + i)).* }
+        unsafe { @as(*u8, @ptrFromInt(user_dest + i)).* = b }
+        i += 1
+    }
+    foundation.asm_clac()
+    return 0
 }
 
 // ============================================================================
@@ -622,9 +689,9 @@ export fn ptr_validate_access_pattern(ptr: u64, size: u64, is_write: u32) u32 {
         serial.write_string("[PTR_SAFETY] WARNING: unaligned 8-byte access\n")
     }
 
-    // Check range
-    if (ptr_check_range(ptr, size) == 0) {
-        serial.write_string("[PTR_SAFETY] VIOLATION: out-of-bounds access\n")
+    // Check range with caller-specified read/write permission
+    if (ptr_check_range_rw(ptr, size, is_write) == 0) {
+        serial.write_string("[PTR_SAFETY] VIOLATION: out-of-bounds or disallowed access\n")
         return 0
     }
 

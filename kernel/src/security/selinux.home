@@ -4,6 +4,7 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "capabilities.home" as capabilities
 
 const CAP_MAC_ADMIN_BIT: u64 = 1 << 33
@@ -195,6 +196,13 @@ struct SELinuxState {
 
 // Global state
 var selinux_state: SELinuxState = undefined
+var selinux_lock: spinlock.Spinlock = spinlock.Spinlock {
+    locked: 0,
+    owner_cpu: 0xFFFFFFFF,
+    irq_flags: 0,
+    lock_count: 0,
+    contention_count: 0
+}
 
 // String comparison
 fn str_equals(a: [*]u8, b: [*]u8): u32 {
@@ -368,38 +376,48 @@ fn compute_av(ssid: u32, tsid: u32, tclass: u32): u32 {
 
 // Check access (main entry point)
 export fn selinux_check_access(ssid: u32, tsid: u32, tclass: u32, requested: u32): u32 {
+    spinlock.spinlock_acquire_irq(&selinux_lock)
     if selinux_state.mode == SELINUX_DISABLED {
+        spinlock.spinlock_release_irq(&selinux_lock)
         return 0  // Allow all
+    }
+
+    // Reject empty permission masks and invalid/out-of-range SIDs (never grant requested == 0)
+    if requested == 0 or ssid == 0 or tsid == 0 or
+       ssid >= selinux_state.next_sid or tsid >= selinux_state.next_sid or
+       ssid >= selinux_state.sids.len or tsid >= selinux_state.sids.len {
+        selinux_state.denials = selinux_state.denials + 1
+        spinlock.spinlock_release_irq(&selinux_lock)
+        return 1
     }
 
     // Check AVC cache
     var allowed: u32 = 0
     if avc_lookup(ssid, tsid, tclass, &allowed) == 0 {
-        // Cache hit
         if (requested & allowed) == requested {
             selinux_state.grants = selinux_state.grants + 1
+            spinlock.spinlock_release_irq(&selinux_lock)
             return 0
         }
     } else {
-        // Cache miss - compute decision
         allowed = compute_av(ssid, tsid, tclass)
         var denied: u32 = requested & ~allowed
         avc_insert(ssid, tsid, tclass, allowed, denied)
     }
 
-    // Check if all requested permissions are allowed
     if (requested & allowed) == requested {
         selinux_state.grants = selinux_state.grants + 1
+        spinlock.spinlock_release_irq(&selinux_lock)
         return 0
     }
 
     // Denied
     selinux_state.denials = selinux_state.denials + 1
+    let cur_mode: u32 = selinux_state.mode
+    spinlock.spinlock_release_irq(&selinux_lock)
 
-    // Log denial
-    foundation.serial_write_string("[SELinux] avc: denied { ")
-    // Would log permission names
-    foundation.serial_write_string("} for ssid=")
+    // Log denial outside IRQ-off lock
+    foundation.serial_write_string("[SELinux] avc: denied { } for ssid=")
     foundation.serial_write_dec(ssid)
     foundation.serial_write_string(" tsid=")
     foundation.serial_write_dec(tsid)
@@ -407,7 +425,7 @@ export fn selinux_check_access(ssid: u32, tsid: u32, tclass: u32, requested: u32
     foundation.serial_write_dec(tclass)
     foundation.serial_write_string("\n")
 
-    if selinux_state.mode == SELINUX_PERMISSIVE {
+    if cur_mode == SELINUX_PERMISSIVE {
         return 0  // Log but don't deny
     }
 
@@ -431,9 +449,11 @@ export fn selinux_process_permission(task_sid: u32, target_sid: u32, requested: 
 
 // Create new file SID
 export fn selinux_create_file_sid(task_sid: u32, parent_sid: u32): u32 {
+    spinlock.spinlock_acquire_irq(&selinux_lock)
     if task_sid == 0 or parent_sid == 0 or
        task_sid >= selinux_state.next_sid or parent_sid >= selinux_state.next_sid or
        task_sid >= selinux_state.sids.len or parent_sid >= selinux_state.sids.len {
+        spinlock.spinlock_release_irq(&selinux_lock)
         return parent_sid
     }
     // Check for type transition
@@ -446,7 +466,6 @@ export fn selinux_create_file_sid(task_sid: u32, parent_sid: u32): u32 {
         if trans.valid != 0 and trans.tclass == SECCLASS_FILE {
             if str_equals(&trans.source_type[0], &scontext.type_[0]) != 0 and
                str_equals(&trans.target_type[0], &pcontext.type_[0]) != 0 {
-                // Apply transition
                 var new_ctx: SecurityContext = undefined
                 memory.memset(@intFromPtr(&new_ctx), 0, @sizeOf(SecurityContext))
                 str_copy(&new_ctx.user[0], &scontext.user[0])
@@ -455,6 +474,7 @@ export fn selinux_create_file_sid(task_sid: u32, parent_sid: u32): u32 {
                 str_copy(&new_ctx.level[0], &scontext.level[0])
                 new_ctx.valid = 1
                 let sid: u32 = context_to_sid(&new_ctx)
+                spinlock.spinlock_release_irq(&selinux_lock)
                 if sid == 0 { return parent_sid }
                 return sid
             }
@@ -462,15 +482,17 @@ export fn selinux_create_file_sid(task_sid: u32, parent_sid: u32): u32 {
         i = i + 1
     }
 
-    // Default: inherit from parent
+    spinlock.spinlock_release_irq(&selinux_lock)
     return parent_sid
 }
 
 // Execute transition
 export fn selinux_compute_exec_sid(task_sid: u32, file_sid: u32): u32 {
+    spinlock.spinlock_acquire_irq(&selinux_lock)
     if task_sid == 0 or file_sid == 0 or
        task_sid >= selinux_state.next_sid or file_sid >= selinux_state.next_sid or
        task_sid >= selinux_state.sids.len or file_sid >= selinux_state.sids.len {
+        spinlock.spinlock_release_irq(&selinux_lock)
         return task_sid
     }
     var scontext: *SecurityContext = &selinux_state.sids[task_sid].context
@@ -490,6 +512,7 @@ export fn selinux_compute_exec_sid(task_sid: u32, file_sid: u32): u32 {
                 str_copy(&new_ctx.level[0], &scontext.level[0])
                 new_ctx.valid = 1
                 let sid: u32 = context_to_sid(&new_ctx)
+                spinlock.spinlock_release_irq(&selinux_lock)
                 if sid == 0 { return task_sid }
                 return sid
             }
@@ -497,7 +520,7 @@ export fn selinux_compute_exec_sid(task_sid: u32, file_sid: u32): u32 {
         i = i + 1
     }
 
-    // No transition, stay in current domain
+    spinlock.spinlock_release_irq(&selinux_lock)
     return task_sid
 }
 
@@ -507,93 +530,7 @@ fn selinux_caller_has_mac_admin(): u32 {
     return capabilities.cap_has_capability(caller, CAP_MAC_ADMIN_BIT)
 }
 
-// Add policy rule (requires CAP_MAC_ADMIN)
-export fn selinux_add_rule(source: [*]u8, target: [*]u8, tclass: u32, allowed: u32): u32 {
-    if selinux_caller_has_mac_admin() == 0 {
-        return 1
-    }
-    if selinux_state.rule_count >= MAX_RULES {
-        return 1
-    }
-
-    var rule: *TERule = &selinux_state.rules[selinux_state.rule_count]
-    str_copy(&rule.source_type[0], source)
-    str_copy(&rule.target_type[0], target)
-    rule.tclass = tclass
-    rule.allowed = allowed
-    rule.valid = 1
-
-    selinux_state.rule_count = selinux_state.rule_count + 1
-    // Invalidate AVC so cached access decisions reflect the updated policy
-    selinux_avc_reset()
-    return 0
-}
-
-// Add type transition (requires CAP_MAC_ADMIN)
-export fn selinux_add_transition(source: [*]u8, target: [*]u8, tclass: u32, new_type: [*]u8): u32 {
-    if selinux_caller_has_mac_admin() == 0 {
-        return 1
-    }
-    if selinux_state.transition_count >= MAX_TRANSITIONS {
-        return 1
-    }
-
-    var trans: *TypeTransition = &selinux_state.transitions[selinux_state.transition_count]
-    str_copy(&trans.source_type[0], source)
-    str_copy(&trans.target_type[0], target)
-    trans.tclass = tclass
-    str_copy(&trans.new_type[0], new_type)
-    trans.valid = 1
-
-    selinux_state.transition_count = selinux_state.transition_count + 1
-    selinux_avc_reset()
-    return 0
-}
-
-// Set/get boolean (mutation requires CAP_MAC_ADMIN)
-export fn selinux_set_boolean(name: [*]u8, value: u32): u32 {
-    if selinux_caller_has_mac_admin() == 0 {
-        return 1
-    }
-    var i: u32 = 0
-    while i < selinux_state.boolean_count {
-        if str_equals(&selinux_state.booleans[i].name[0], name) != 0 {
-            selinux_state.booleans[i].pending = value
-            return 0
-        }
-        i = i + 1
-    }
-    return 1
-}
-
-export fn selinux_get_boolean(name: [*]u8): u32 {
-    var i: u32 = 0
-    while i < selinux_state.boolean_count {
-        if str_equals(&selinux_state.booleans[i].name[0], name) != 0 {
-            return selinux_state.booleans[i].value
-        }
-        i = i + 1
-    }
-    return 0
-}
-
-// Commit pending booleans (requires CAP_MAC_ADMIN)
-export fn selinux_commit_booleans() {
-    if selinux_caller_has_mac_admin() == 0 {
-        return
-    }
-    var i: u32 = 0
-    while i < selinux_state.boolean_count {
-        selinux_state.booleans[i].value = selinux_state.booleans[i].pending
-        i = i + 1
-    }
-
-    // Invalidate AVC
-    selinux_avc_reset()
-}
-
-// Reset AVC (zeroes valid flag and cached permission masks completely)
-export fn selinux_avc_reset() {
+fn selinux_avc_reset_locked() {
     var i: u32 = 0
     while i < 512 {
         selinux_state.avc[i].valid = 0
@@ -610,21 +547,132 @@ export fn selinux_avc_reset() {
     }
 }
 
+fn selinux_add_rule_locked(source: [*]u8, target: [*]u8, tclass: u32, allowed: u32): u32 {
+    if selinux_state.rule_count >= MAX_RULES {
+        return 1
+    }
+    var rule: *TERule = &selinux_state.rules[selinux_state.rule_count]
+    str_copy(&rule.source_type[0], source)
+    str_copy(&rule.target_type[0], target)
+    rule.tclass = tclass
+    rule.allowed = allowed
+    rule.valid = 1
+    selinux_state.rule_count = selinux_state.rule_count + 1
+    selinux_avc_reset_locked()
+    return 0
+}
+
+fn selinux_add_transition_locked(source: [*]u8, target: [*]u8, tclass: u32, new_type: [*]u8): u32 {
+    if selinux_state.transition_count >= MAX_TRANSITIONS {
+        return 1
+    }
+    var trans: *TypeTransition = &selinux_state.transitions[selinux_state.transition_count]
+    str_copy(&trans.source_type[0], source)
+    str_copy(&trans.target_type[0], target)
+    trans.tclass = tclass
+    str_copy(&trans.new_type[0], new_type)
+    trans.valid = 1
+    selinux_state.transition_count = selinux_state.transition_count + 1
+    selinux_avc_reset_locked()
+    return 0
+}
+
+// Add policy rule (requires CAP_MAC_ADMIN)
+export fn selinux_add_rule(source: [*]u8, target: [*]u8, tclass: u32, allowed: u32): u32 {
+    if selinux_caller_has_mac_admin() == 0 {
+        return 1
+    }
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    let rc: u32 = selinux_add_rule_locked(source, target, tclass, allowed)
+    spinlock.spinlock_release_irq(&selinux_lock)
+    return rc
+}
+
+// Add type transition (requires CAP_MAC_ADMIN)
+export fn selinux_add_transition(source: [*]u8, target: [*]u8, tclass: u32, new_type: [*]u8): u32 {
+    if selinux_caller_has_mac_admin() == 0 {
+        return 1
+    }
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    let rc: u32 = selinux_add_transition_locked(source, target, tclass, new_type)
+    spinlock.spinlock_release_irq(&selinux_lock)
+    return rc
+}
+
+// Set/get boolean (mutation requires CAP_MAC_ADMIN)
+export fn selinux_set_boolean(name: [*]u8, value: u32): u32 {
+    if selinux_caller_has_mac_admin() == 0 {
+        return 1
+    }
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    var i: u32 = 0
+    while i < selinux_state.boolean_count {
+        if str_equals(&selinux_state.booleans[i].name[0], name) != 0 {
+            selinux_state.booleans[i].pending = value
+            spinlock.spinlock_release_irq(&selinux_lock)
+            return 0
+        }
+        i = i + 1
+    }
+    spinlock.spinlock_release_irq(&selinux_lock)
+    return 1
+}
+
+export fn selinux_get_boolean(name: [*]u8): u32 {
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    var i: u32 = 0
+    while i < selinux_state.boolean_count {
+        if str_equals(&selinux_state.booleans[i].name[0], name) != 0 {
+            let v: u32 = selinux_state.booleans[i].value
+            spinlock.spinlock_release_irq(&selinux_lock)
+            return v
+        }
+        i = i + 1
+    }
+    spinlock.spinlock_release_irq(&selinux_lock)
+    return 0
+}
+
+// Commit pending booleans (requires CAP_MAC_ADMIN)
+export fn selinux_commit_booleans() {
+    if selinux_caller_has_mac_admin() == 0 {
+        return
+    }
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    var i: u32 = 0
+    while i < selinux_state.boolean_count {
+        selinux_state.booleans[i].value = selinux_state.booleans[i].pending
+        i = i + 1
+    }
+    selinux_avc_reset_locked()
+    spinlock.spinlock_release_irq(&selinux_lock)
+}
+
+// Reset AVC (requires CAP_MAC_ADMIN; zeroes valid flag and cached permission masks)
+export fn selinux_avc_reset() {
+    if selinux_caller_has_mac_admin() == 0 {
+        return
+    }
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    selinux_avc_reset_locked()
+    spinlock.spinlock_release_irq(&selinux_lock)
+}
+
 // Set mode (requires CAP_MAC_ADMIN for non-kernel callers)
 export fn selinux_set_mode(mode: u32) {
     if mode > SELINUX_ENFORCING {
         return
     }
 
-    let caller: u32 = process.process_get_current()
-    if caller != 0 and capabilities.cap_has_capability(caller, CAP_MAC_ADMIN_BIT) == 0 {
+    if selinux_caller_has_mac_admin() == 0 {
         foundation.serial_write_string("[SELinux] Denied selinux_set_mode: caller lacks CAP_MAC_ADMIN\n")
         return
     }
 
-    var old_mode: u32 = selinux_state.mode
+    spinlock.spinlock_acquire_irq(&selinux_lock)
     selinux_state.mode = mode
-    selinux_avc_reset()
+    selinux_avc_reset_locked()
+    spinlock.spinlock_release_irq(&selinux_lock)
 
     var mode_str: [*]u8 = "disabled"
     if mode == SELINUX_PERMISSIVE {
@@ -640,7 +688,10 @@ export fn selinux_set_mode(mode: u32) {
 
 // Get mode
 export fn selinux_get_mode(): u32 {
-    return selinux_state.mode
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    let m: u32 = selinux_state.mode
+    spinlock.spinlock_release_irq(&selinux_lock)
+    return m
 }
 
 // Create initial SIDs
@@ -691,32 +742,34 @@ fn create_initial_sids() {
     selinux_state.security_sid = alloc_sid(&security_ctx)
 }
 
-// Load default policy
-fn load_default_policy() {
-    // Allow kernel to do everything
-    selinux_add_rule("kernel_t", "file_t", SECCLASS_FILE, 0xFFFFFFFF)
-    selinux_add_rule("kernel_t", "kernel_t", SECCLASS_PROCESS, 0xFFFFFFFF)
+// Load default policy (caller holds selinux_lock)
+fn load_default_policy_locked() {
+    _ = selinux_add_rule_locked("kernel_t", "file_t", SECCLASS_FILE, 0xFFFFFFFF)
+    _ = selinux_add_rule_locked("kernel_t", "kernel_t", SECCLASS_PROCESS, 0xFFFFFFFF)
 
-    // Allow init basic operations
-    selinux_add_rule("init_t", "file_t", SECCLASS_FILE,
+    _ = selinux_add_rule_locked("init_t", "file_t", SECCLASS_FILE,
                      FILE_PERM_READ | FILE_PERM_WRITE | FILE_PERM_EXECUTE |
                      FILE_PERM_GETATTR | FILE_PERM_CREATE | FILE_PERM_UNLINK)
-    selinux_add_rule("init_t", "init_t", SECCLASS_PROCESS,
+    _ = selinux_add_rule_locked("init_t", "init_t", SECCLASS_PROCESS,
                      PROC_PERM_FORK | PROC_PERM_SIGNAL | PROC_PERM_GETATTR)
 
-    // Transition init to shell on shell exec
-    selinux_add_transition("init_t", "shell_exec_t", SECCLASS_PROCESS, "shell_t")
+    _ = selinux_add_transition_locked("init_t", "shell_exec_t", SECCLASS_PROCESS, "shell_t")
 
     selinux_state.policy_loaded = 1
 }
 
-// Initialize SELinux
+// Initialize SELinux (requires CAP_MAC_ADMIN and is one-shot so policy cannot be wiped/downgraded)
 export fn selinux_init() {
-    foundation.serial_write_string("[SELinux] Initializing...\n")
+    if selinux_caller_has_mac_admin() == 0 {
+        return
+    }
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    if selinux_state.initialized == 1 {
+        spinlock.spinlock_release_irq(&selinux_lock)
+        return
+    }
 
-    // Clear state
     selinux_state.mode = SELINUX_PERMISSIVE
-    selinux_state.initialized = 0
     selinux_state.policy_loaded = 0
     selinux_state.next_sid = 1  // 0 is invalid
     selinux_state.rule_count = 0
@@ -727,22 +780,20 @@ export fn selinux_init() {
     selinux_state.avc_hits = 0
     selinux_state.avc_misses = 0
 
-    // Clear AVC
-    selinux_avc_reset()
-
-    // Create initial SIDs
+    selinux_avc_reset_locked()
     create_initial_sids()
-
-    // Load default policy
-    load_default_policy()
-
+    load_default_policy_locked()
     selinux_state.initialized = 1
+
+    let k_sid: u32 = selinux_state.kernel_sid
+    let i_sid: u32 = selinux_state.init_sid
+    spinlock.spinlock_release_irq(&selinux_lock)
 
     foundation.serial_write_string("[SELinux] Initialized in permissive mode\n")
     foundation.serial_write_string("[SELinux] Kernel SID=")
-    foundation.serial_write_dec(selinux_state.kernel_sid)
+    foundation.serial_write_dec(k_sid)
     foundation.serial_write_string(" Init SID=")
-    foundation.serial_write_dec(selinux_state.init_sid)
+    foundation.serial_write_dec(i_sid)
     foundation.serial_write_string("\n")
 }
 
@@ -763,10 +814,12 @@ export fn selinux_file_sid(): u32 {
 
 // Get statistics
 export fn selinux_get_stats(grants: *u64, denials: *u64, avc_hits: *u64, avc_misses: *u64) {
-    @ptrDeref(grants) = selinux_state.grants
-    @ptrDeref(denials) = selinux_state.denials
-    @ptrDeref(avc_hits) = selinux_state.avc_hits
-    @ptrDeref(avc_misses) = selinux_state.avc_misses
+    spinlock.spinlock_acquire_irq(&selinux_lock)
+    if @intFromPtr(grants) != 0 { @ptrDeref(grants) = selinux_state.grants }
+    if @intFromPtr(denials) != 0 { @ptrDeref(denials) = selinux_state.denials }
+    if @intFromPtr(avc_hits) != 0 { @ptrDeref(avc_hits) = selinux_state.avc_hits }
+    if @intFromPtr(avc_misses) != 0 { @ptrDeref(avc_misses) = selinux_state.avc_misses }
+    spinlock.spinlock_release_irq(&selinux_lock)
 }
 
 // Validate context string
@@ -849,7 +902,7 @@ export fn selinux_string_to_context(str: [*]u8, ctx: *SecurityContext): u32 {
 // Context to string
 export fn selinux_context_to_string(ctx: *SecurityContext, str: [*]u8, max_len: u32) {
     let db: u64 = @intFromPtr(str)
-    if db == 0 { return }
+    if @intFromPtr(ctx) == 0 or db == 0 { return }
     if max_len < 5 {
         if max_len > 0 { unsafe { @as(*u8, @ptrFromInt(db)).* = 0 } }
         return

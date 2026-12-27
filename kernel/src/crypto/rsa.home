@@ -20,6 +20,9 @@ const MAX_RSA_BYTES: u32 = 512  // Support up to 4096-bit
 // Standard public exponent
 const DEFAULT_E: u32 = 65537
 
+// Magic tag set exclusively by rsa_import_*_key_kat for 512-bit boot KAT vectors
+const RSA_KAT_MAGIC: u32 = 0x4B415435
+
 // ============================================================================
 // BIG INTEGER (for RSA operations)
 // ============================================================================
@@ -41,7 +44,8 @@ export struct BigInt {
 export struct RsaPublicKey {
   n: BigInt,           // Modulus
   e: u32,              // Public exponent
-  bits: u32            // Key size in bits
+  bits: u32,           // Key size in bits
+  kat_tag: u32         // RSA_KAT_MAGIC only for boot self-test keys
 }
 
 export struct RsaPrivateKey {
@@ -53,24 +57,8 @@ export struct RsaPrivateKey {
   dp: BigInt,          // d mod (p-1)
   dq: BigInt,          // d mod (q-1)
   qinv: BigInt,        // q^-1 mod p
-  bits: u32            // Key size in bits
-}
-
-// Compute actual bit length of a BigInt (ignores leading zero bytes/limbs)
-fn bigint_bit_length(a: *BigInt): u32 {
-  if a.len == 0 { return 0 }
-  var top_idx: u32 = a.len
-  while top_idx > 0 and a.limbs[top_idx - 1] == 0 {
-    top_idx = top_idx - 1
-  }
-  if top_idx == 0 { return 0 }
-  var top: u32 = a.limbs[top_idx - 1]
-  var bits: u32 = (top_idx - 1) * 32
-  while top != 0 {
-    bits = bits + 1
-    top = top >> 1
-  }
-  return bits
+  bits: u32,           // Key size in bits
+  kat_tag: u32         // RSA_KAT_MAGIC only for boot self-test keys
 }
 
 export fn rsa_clear_private_key(key: *RsaPrivateKey) {
@@ -84,6 +72,7 @@ export fn rsa_clear_private_key(key: *RsaPrivateKey) {
   bigint_wipe(&key.qinv)
   key.e = 0
   key.bits = 0
+  key.kat_tag = 0
 }
 
 // ============================================================================
@@ -400,6 +389,7 @@ fn bigint_mod(result: *BigInt, a: *BigInt, m: *BigInt) {
   }
 
   bigint_copy(result, &remainder)
+  bigint_wipe(&remainder)
 }
 
 // Shift right by one bit, in place.
@@ -448,6 +438,7 @@ fn bigint_divmod(quotient: *BigInt, rem_out: *BigInt, a: *BigInt, m: *BigInt) {
     }
   }
   bigint_copy(rem_out, &remainder)
+  bigint_wipe(&remainder)
 }
 
 // Extended GCD using binary long division (O(k^2), never hangs on 2048/4096-bit inputs).
@@ -528,22 +519,244 @@ fn bigint_mod_exp_public(result: *BigInt, base: *BigInt, e: *BigInt, mod: *BigIn
   mod_exp_width(result, base, e, mod, e.len)
 }
 
-// Fixed-width constant-time modular multiplication helper (runs over full mod.len
-// limbs with branchless conditional subtraction to eliminate variable-time leaks).
+// Compute -mod[0]^-1 mod 2^32 for odd modulus using 5 Newton iterations.
+fn bigint_mont_n0inv(mod: *BigInt): u32 {
+  let n0: u64 = @as(u64, mod.limbs[0])
+  var inv: u64 = 1
+  var i: u32 = 0
+  while i < 5 {
+    let prod: u64 = (n0 * inv) & 0xFFFFFFFF
+    let term: u64 = (0x100000002 - prod) & 0xFFFFFFFF
+    inv = (inv * term) & 0xFFFFFFFF
+    i = i + 1
+  }
+  let inv32: u32 = @intCast(inv & 0xFFFFFFFF)
+  if inv32 == 0 { return 0 }
+  return (0xFFFFFFFF - inv32) + 1
+}
+
+// Constant-time CIOS Montgomery multiplication: result = a * b * R^-1 mod mod,
+// where R = 2^(32 * width) and width <= MAX_LIMBS / 2 (128 limbs = 4096 bits).
+// Performs fixed-width loops and branchless conditional subtraction, then
+// volatile-zeros all stack temporaries.
+fn bigint_mont_mul_ct(result: *BigInt, a: *BigInt, b: *BigInt, mod: *BigInt, width: u32, n0inv: u32) {
+  if width == 0 or width > MAX_LIMBS / 2 {
+    bigint_zero(result)
+    return
+  }
+  var t: [u32; 130] = [0; 130]
+  var diff: [u32; 128] = [0; 128]
+  let top: u32 = width
+  let top1: u32 = width + 1
+  let topm1: u32 = width - 1
+
+  var i: u32 = 0
+  while i < top {
+    var carry: u64 = 0
+    let bi: u64 = @as(u64, b.limbs[i])
+    var j: u32 = 0
+    while j < top {
+      let acc: u64 = @as(u64, t[j]) + @as(u64, a.limbs[j]) * bi + carry
+      t[j] = @intCast(acc & 0xFFFFFFFF)
+      carry = acc >> 32
+      j = j + 1
+    }
+    let sum_hi: u64 = @as(u64, t[top]) + carry
+    t[top] = @intCast(sum_hi & 0xFFFFFFFF)
+    t[top1] = @intCast(sum_hi >> 32)
+
+    let m: u64 = (@as(u64, t[0]) * @as(u64, n0inv)) & 0xFFFFFFFF
+    let low: u64 = @as(u64, t[0]) + m * @as(u64, mod.limbs[0])
+    carry = low >> 32
+
+    j = 1
+    while j < top {
+      let acc: u64 = @as(u64, t[j]) + m * @as(u64, mod.limbs[j]) + carry
+      t[j - 1] = @intCast(acc & 0xFFFFFFFF)
+      carry = acc >> 32
+      j = j + 1
+    }
+    let hi: u64 = @as(u64, t[top]) + carry
+    t[topm1] = @intCast(hi & 0xFFFFFFFF)
+    t[top] = @intCast(@as(u64, t[top1]) + (hi >> 32))
+    i = i + 1
+  }
+
+  // Branchless conditional subtraction: diff = t - mod
+  var borrow: u64 = 0
+  var k: u32 = 0
+  while k < top {
+    let a_limb: u64 = @as(u64, t[k])
+    let b_limb: u64 = @as(u64, mod.limbs[k]) + borrow
+    let d_val: u64 = (a_limb + 0x100000000) - b_limb
+    diff[k] = @intCast(d_val & 0xFFFFFFFF)
+    borrow = 1 - ((d_val >> 32) & 1)
+    k = k + 1
+  }
+
+  // Subtract iff t[top] != 0 or borrow == 0 (branchless mask, no wrapping operator)
+  let top_u64: u64 = @as(u64, t[top])
+  let neg_top: u64 = (0x100000000 - top_u64) & 0xFFFFFFFF
+  let top_nz: u32 = @intCast(((top_u64 | neg_top) >> 31) & 1)
+  let no_borrow: u32 = @intCast((1 - (borrow & 1)) & 1)
+  let sub_bit: u32 = (top_nz | no_borrow) & 1
+  let mask: u32 = sub_bit * 0xFFFFFFFF
+  let inv_mask: u32 = ~mask
+
+  k = 0
+  while k < top {
+    result.limbs[k] = (diff[k] & mask) | (t[k] & inv_mask)
+    k = k + 1
+  }
+  while k < MAX_LIMBS {
+    result.limbs[k] = 0
+    k = k + 1
+  }
+  result.len = top
+
+  rsa_wipe_bytes(@intFromPtr(&t), 130 * 4)
+  rsa_wipe_bytes(@intFromPtr(&diff), 128 * 4)
+}
+
+// Compute R^2 mod mod where R = 2^(32 * width) using branchless conditional subtraction.
+fn bigint_mont_r2_ct(out: *BigInt, mod: *BigInt, width: u32) {
+  bigint_from_u32(out, 1)
+  if width == 0 or width > MAX_LIMBS / 2 {
+    bigint_zero(out)
+    return
+  }
+  var diff: [u32; 128] = [0; 128]
+  var step: u32 = 0
+  let total_bits: u32 = width * 64
+  while step < total_bits {
+    var carry: u32 = 0
+    var j: u32 = 0
+    while j < width {
+      let next: u32 = out.limbs[j] >> 31
+      out.limbs[j] = (out.limbs[j] << 1) | carry
+      carry = next
+      j = j + 1
+    }
+    var borrow: u64 = 0
+    j = 0
+    while j < width {
+      let a_limb: u64 = @as(u64, out.limbs[j])
+      let b_limb: u64 = @as(u64, mod.limbs[j]) + borrow
+      let d_val: u64 = (a_limb + 0x100000000) - b_limb
+      diff[j] = @intCast(d_val & 0xFFFFFFFF)
+      borrow = 1 - ((d_val >> 32) & 1)
+      j = j + 1
+    }
+    let no_borrow: u32 = @intCast((1 - (borrow & 1)) & 1)
+    let sub_bit: u32 = (carry | no_borrow) & 1
+    let mask: u32 = sub_bit * 0xFFFFFFFF
+    let inv_mask: u32 = ~mask
+    j = 0
+    while j < width {
+      out.limbs[j] = (diff[j] & mask) | (out.limbs[j] & inv_mask)
+      j = j + 1
+    }
+    step = step + 1
+  }
+  out.len = width
+  rsa_wipe_bytes(@intFromPtr(&diff), 128 * 4)
+}
+
+// Constant-time modular reduction for non-Montgomery fallback (even moduli):
+// fixed-width bit scan with branchless conditional subtraction and stack wipe.
+fn bigint_mod_ct(result: *BigInt, a: *BigInt, mod: *BigInt, width: u32) {
+  if bigint_is_zero(mod) != 0 or width == 0 or width > MAX_LIMBS / 2 {
+    bigint_zero(result)
+    return
+  }
+  var rem: BigInt = undefined
+  var diff: [u32; 128] = [0; 128]
+  bigint_zero(&rem)
+
+  var bit_idx: u32 = width * 64
+  while bit_idx > 0 {
+    bit_idx = bit_idx - 1
+    let in_bit: u32 = bigint_bit(a, bit_idx)
+    var carry: u32 = in_bit
+    var j: u32 = 0
+    while j < width {
+      let next: u32 = rem.limbs[j] >> 31
+      rem.limbs[j] = (rem.limbs[j] << 1) | carry
+      carry = next
+      j = j + 1
+    }
+    var borrow: u64 = 0
+    j = 0
+    while j < width {
+      let a_limb: u64 = @as(u64, rem.limbs[j])
+      let b_limb: u64 = @as(u64, mod.limbs[j]) + borrow
+      let d_val: u64 = (a_limb + 0x100000000) - b_limb
+      diff[j] = @intCast(d_val & 0xFFFFFFFF)
+      borrow = 1 - ((d_val >> 32) & 1)
+      j = j + 1
+    }
+    let no_borrow: u32 = @intCast((1 - (borrow & 1)) & 1)
+    let sub_bit: u32 = (carry | no_borrow) & 1
+    let mask: u32 = sub_bit * 0xFFFFFFFF
+    let inv_mask: u32 = ~mask
+    j = 0
+    while j < width {
+      rem.limbs[j] = (diff[j] & mask) | (rem.limbs[j] & inv_mask)
+      j = j + 1
+    }
+  }
+  rem.len = width
+  while rem.len > 0 and rem.limbs[rem.len - 1] == 0 {
+    rem.len = rem.len - 1
+  }
+  bigint_copy(result, &rem)
+  bigint_wipe(&rem)
+  rsa_wipe_bytes(@intFromPtr(&diff), 128 * 4)
+}
+
+// Constant-time modular multiplication using Montgomery reduction for odd moduli
+// (all RSA moduli) and constant-time bit reduction otherwise, wiping all stack temporaries.
 fn bigint_mul_mod_ct(result: *BigInt, a: *BigInt, b: *BigInt, mod: *BigInt) {
+  var width: u32 = mod.len
+  if width == 0 or width > MAX_LIMBS / 2 {
+    bigint_zero(result)
+    return
+  }
+
+  if (mod.limbs[0] & 1) == 1 {
+    let n0inv: u32 = bigint_mont_n0inv(mod)
+    var r2: BigInt = undefined
+    var a_red: BigInt = undefined
+    var b_red: BigInt = undefined
+    var a_mont: BigInt = undefined
+    var prod: BigInt = undefined
+    bigint_mont_r2_ct(&r2, mod, width)
+    bigint_mod_ct(&a_red, a, mod, width)
+    bigint_mod_ct(&b_red, b, mod, width)
+    bigint_mont_mul_ct(&a_mont, &a_red, &r2, mod, width, n0inv)
+    bigint_mont_mul_ct(&prod, &a_mont, &b_red, mod, width, n0inv)
+    while prod.len > 0 and prod.limbs[prod.len - 1] == 0 {
+      prod.len = prod.len - 1
+    }
+    bigint_copy(result, &prod)
+    bigint_wipe(&r2)
+    bigint_wipe(&a_red)
+    bigint_wipe(&b_red)
+    bigint_wipe(&a_mont)
+    bigint_wipe(&prod)
+    return
+  }
+
   var prod: BigInt = undefined
   bigint_zero(&prod)
-  var width: u32 = mod.len
-  if width > MAX_LIMBS / 2 { width = MAX_LIMBS / 2 }
-
   var i: u32 = 0
   while i < width {
     var carry: u64 = 0
-    let ai: u64 = if i < a.len { @as(u64, a.limbs[i]) } else { 0 }
+    let ai: u64 = @as(u64, a.limbs[i])
     var j: u32 = 0
     while j < width {
       let pos: u32 = i + j
-      let bj: u64 = if j < b.len { @as(u64, b.limbs[j]) } else { 0 }
+      let bj: u64 = @as(u64, b.limbs[j])
       let acc: u64 = @as(u64, prod.limbs[pos]) + ai * bj + carry
       prod.limbs[pos] = @intCast(acc & 0xFFFFFFFF)
       carry = acc >> 32
@@ -555,23 +768,79 @@ fn bigint_mul_mod_ct(result: *BigInt, a: *BigInt, b: *BigInt, mod: *BigInt) {
     i = i + 1
   }
   prod.len = width * 2
-  while prod.len > 0 and prod.limbs[prod.len - 1] == 0 {
-    prod.len = prod.len - 1
-  }
-  bigint_mod(result, &prod, mod)
+  bigint_mod_ct(result, &prod, mod, width)
   bigint_wipe(&prod)
 }
 
 fn mod_exp_width(result: *BigInt, base: *BigInt, exp: *BigInt, mod: *BigInt, limbs: u32) {
+  if bigint_is_zero(mod) != 0 {
+    bigint_zero(result)
+    return
+  }
+  var mod_width: u32 = mod.len
+  if mod_width > MAX_LIMBS / 2 { mod_width = MAX_LIMBS / 2 }
+  var width: u32 = limbs
+  if width > MAX_LIMBS { width = MAX_LIMBS }
+
+  // Fast constant-time Montgomery ladder for odd moduli (all RSA operations)
+  if mod_width > 0 and (mod.limbs[0] & 1) == 1 {
+    let n0inv: u32 = bigint_mont_n0inv(mod)
+    var r2: BigInt = undefined
+    var one: BigInt = undefined
+    var base_red: BigInt = undefined
+    var temp_base: BigInt = undefined
+    var temp_result: BigInt = undefined
+    var dummy_result: BigInt = undefined
+
+    bigint_mont_r2_ct(&r2, mod, mod_width)
+    bigint_from_u32(&one, 1)
+    bigint_mod_ct(&base_red, base, mod, mod_width)
+    bigint_mont_mul_ct(&temp_base, &base_red, &r2, mod, mod_width, n0inv)
+    bigint_mont_mul_ct(&temp_result, &one, &r2, mod, mod_width, n0inv)
+
+    var i: u32 = 0
+    while i < width {
+      var limb: u32 = if i < exp.len { exp.limbs[i] } else { 0 }
+      var bit: u32 = 0
+      while bit < 32 {
+        bigint_mont_mul_ct(&dummy_result, &temp_result, &temp_base, mod, mod_width, n0inv)
+
+        let mask: u32 = (limb & 1) * 0xFFFFFFFF
+        let inv_mask: u32 = ~mask
+        var j: u32 = 0
+        while j < mod_width {
+          temp_result.limbs[j] = (dummy_result.limbs[j] & mask) | (temp_result.limbs[j] & inv_mask)
+          j = j + 1
+        }
+        temp_result.len = mod_width
+
+        bigint_mont_mul_ct(&dummy_result, &temp_base, &temp_base, mod, mod_width, n0inv)
+        bigint_copy(&temp_base, &dummy_result)
+        limb = limb >> 1
+        bit = bit + 1
+      }
+      i = i + 1
+    }
+
+    bigint_mont_mul_ct(result, &temp_result, &one, mod, mod_width, n0inv)
+    while result.len > 0 and result.limbs[result.len - 1] == 0 {
+      result.len = result.len - 1
+    }
+    bigint_wipe(&r2)
+    bigint_wipe(&one)
+    bigint_wipe(&base_red)
+    bigint_wipe(&temp_base)
+    bigint_wipe(&temp_result)
+    bigint_wipe(&dummy_result)
+    return
+  }
+
   var temp_base: BigInt = undefined
   var temp_result: BigInt = undefined
   var dummy_result: BigInt = undefined  // Always-multiply target for bit=0
 
   bigint_from_u32(&temp_result, 1)
-  bigint_mod(&temp_base, base, mod)
-
-  var width: u32 = limbs
-  if width > MAX_LIMBS { width = MAX_LIMBS }
+  bigint_mod_ct(&temp_base, base, mod, mod_width)
 
   var i: u32 = 0
   while i < width {
@@ -582,7 +851,7 @@ fn mod_exp_width(result: *BigInt, base: *BigInt, exp: *BigInt, mod: *BigInt, lim
       bigint_mul_mod_ct(&dummy_result, &temp_result, &temp_base, mod)
 
       // Constant-time conditional copy: if bit is set, use the result
-      var mask: u32 = @as(u32, 0) -% (limb & 1)  // 0xFFFFFFFF if bit set, 0x00000000 if not
+      var mask: u32 = (limb & 1) * 0xFFFFFFFF  // 0xFFFFFFFF if bit set, 0x00000000 if not
       var j: u32 = 0
       while j < MAX_LIMBS {
         temp_result.limbs[j] = (dummy_result.limbs[j] & mask) | (temp_result.limbs[j] & ~mask)
@@ -682,19 +951,29 @@ fn is_probably_prime(n: *BigInt, rounds: u32): u32 {
 
   // Fast filter against small primes
   var small_primes: [u32; 16] = [3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59]
+  var divisor: BigInt = undefined
+  var rem: BigInt = undefined
   var i: u32 = 0
   while i < 16 {
     let pi: u32 = i
     if pi < small_primes.len {
-      var divisor: BigInt = undefined
       bigint_from_u32(&divisor, small_primes[pi])
-      if bigint_compare(n, &divisor) == 0 { return 1 }
-      var rem: BigInt = undefined
+      if bigint_compare(n, &divisor) == 0 {
+        bigint_wipe(&divisor)
+        bigint_wipe(&rem)
+        return 1
+      }
       bigint_mod(&rem, n, &divisor)
-      if bigint_is_zero(&rem) != 0 { return 0 }
+      if bigint_is_zero(&rem) != 0 {
+        bigint_wipe(&divisor)
+        bigint_wipe(&rem)
+        return 0
+      }
     }
     i = i + 1
   }
+  bigint_wipe(&divisor)
+  bigint_wipe(&rem)
 
   // Write n - 1 = d * 2^s with d odd
   var one: BigInt = undefined
@@ -724,6 +1003,7 @@ fn is_probably_prime(n: *BigInt, rounds: u32): u32 {
   bigint_from_u32(&three, 3)
   bigint_sub(&n_minus_3, n, &three)
 
+  var is_prime: u32 = 1
   var r: u32 = 0
   while r < target_rounds {
     // Sample full-range random witness a in [2, n - 2] using CSPRNG
@@ -760,16 +1040,30 @@ fn is_probably_prime(n: *BigInt, rounds: u32): u32 {
           break
         }
         if bigint_compare(&x, &one) == 0 {
-          return 0
+          is_prime = 0
+          break
         }
         step = step + 1
       }
-      if witness_passed == 0 { return 0 }
+      if witness_passed == 0 {
+        is_prime = 0
+        break
+      }
     }
     r = r + 1
   }
 
-  return 1
+  // Volatile-zero all prime-testing stack temporaries before returning
+  bigint_wipe(&one)
+  bigint_wipe(&two)
+  bigint_wipe(&three)
+  bigint_wipe(&n_minus_1)
+  bigint_wipe(&n_minus_3)
+  bigint_wipe(&d)
+  bigint_wipe(&a)
+  bigint_wipe(&x)
+  bigint_wipe(&sq)
+  return is_prime
 }
 
 fn generate_prime(result: *BigInt, bits: u32) {
@@ -857,8 +1151,10 @@ export fn rsa_generate_keypair(public_key: *RsaPublicKey, private_key: *RsaPriva
   // e = 65537
   public_key.e = DEFAULT_E
   public_key.bits = bits
+  public_key.kat_tag = 0
   private_key.e = DEFAULT_E
   private_key.bits = bits
+  private_key.kat_tag = 0
 
   // d = e^-1 mod phi (using extended Euclidean algorithm)
   var e_big: BigInt = undefined
@@ -1008,7 +1304,7 @@ fn pkcs1_unpad(msg: *u8, msg_len: *u32, max_len: u32, padded: *u8, padded_len: u
 
   // Fully branchless masked copy bounded by max_len (eliminates Bleichenbacher timing branch)
   let bad_nz: u32 = if bad != 0 { @as(u32, 1) } else { @as(u32, 0) }
-  let good_mask: u32 = @as(u32, 0) -% (1 - bad_nz)
+  let good_mask: u32 = (1 - bad_nz) * 0xFFFFFFFF
   let copy_limit: u32 = if padded_len < max_len { padded_len } else { max_len }
   i = 0
   while i < copy_limit {
@@ -1018,7 +1314,7 @@ fn pkcs1_unpad(msg: *u8, msg_len: *u32, max_len: u32, padded: *u8, padded_len: u
     let src_b: u8 = unsafe { @as(*u8, @ptrFromInt(@intFromPtr(padded) + @as(u64, clamped_pos))).* }
     let dst_ptr: *u8 = @ptrFromInt(@intFromPtr(msg) + @as(u64, i))
     let cur_b: u8 = unsafe { dst_ptr.* }
-    let wmask8: u8 = @truncate((good_mask & (@as(u32, 0) -% in_range)) & 0xFF, u8)
+    let wmask8: u8 = @truncate((good_mask & (in_range * 0xFFFFFFFF)) & 0xFF, u8)
     unsafe { dst_ptr.* = (src_b & wmask8) | (cur_b & ~wmask8) }
     i = i + 1
   }
@@ -1037,8 +1333,13 @@ export fn rsa_encrypt(plaintext: *u8, plaintext_len: u32, ciphertext: *u8, publi
   if public_key.e < 3 or (public_key.e & 1) == 0 { return 0 }
   if bigint_is_zero(&public_key.n) != 0 or (public_key.n.limbs[0] & 1) == 0 { return 0 }
 
+  let min_bits: u32 = if public_key.kat_tag == RSA_KAT_MAGIC { 512 } else { RSA_2048_BITS }
+  let actual_bits: u32 = bigint_bit_length(&public_key.n)
+  if public_key.bits < min_bits or public_key.bits > RSA_4096_BITS { return 0 }
+  if actual_bits < min_bits or actual_bits > public_key.bits { return 0 }
+
   var key_bytes: u32 = public_key.bits / 8
-  if key_bytes < 64 or key_bytes > MAX_RSA_BYTES { return 0 }
+  if key_bytes < (min_bits / 8) or key_bytes > MAX_RSA_BYTES { return 0 }
 
   // PKCS#1 v1.5 padding
   var padded: [u8; 512] = [0; 512]
@@ -1074,9 +1375,17 @@ export fn rsa_decrypt(ciphertext: *u8, ciphertext_len: u32, plaintext: *u8, priv
   if @intFromPtr(ciphertext) == 0 or @intFromPtr(plaintext) == 0 or @intFromPtr(private_key) == 0 { return 0 }
   if out_cap == 0 { return 0 }
   if (private_key.bits % 8) != 0 { return 0 }
+  if private_key.e < 3 or (private_key.e & 1) == 0 { return 0 }
+  if bigint_is_zero(&private_key.n) != 0 or (private_key.n.limbs[0] & 1) == 0 { return 0 }
+  if bigint_is_zero(&private_key.d) != 0 or bigint_compare(&private_key.d, &private_key.n) >= 0 { return 0 }
+
+  let min_bits: u32 = if private_key.kat_tag == RSA_KAT_MAGIC { 512 } else { RSA_2048_BITS }
+  let actual_bits: u32 = bigint_bit_length(&private_key.n)
+  if private_key.bits < min_bits or private_key.bits > RSA_4096_BITS { return 0 }
+  if actual_bits < min_bits or actual_bits > private_key.bits { return 0 }
 
   var key_bytes: u32 = private_key.bits / 8
-  if key_bytes < 64 or key_bytes > MAX_RSA_BYTES { return 0 }
+  if key_bytes < (min_bits / 8) or key_bytes > MAX_RSA_BYTES { return 0 }
   if ciphertext_len != key_bytes { return 0 }
 
   // Convert to bigint and verify c < n (RFC 8017 §5.1.2)
@@ -1119,9 +1428,17 @@ export fn rsa_sign(message: *u8, message_len: u32, signature: *u8, private_key: 
   if rsa_initialized == 0 { return 0 }
   if (message_len > 0 and @intFromPtr(message) == 0) or @intFromPtr(signature) == 0 or @intFromPtr(private_key) == 0 { return 0 }
   if (private_key.bits % 8) != 0 { return 0 }
+  if private_key.e < 3 or (private_key.e & 1) == 0 { return 0 }
+  if bigint_is_zero(&private_key.n) != 0 or (private_key.n.limbs[0] & 1) == 0 { return 0 }
+  if bigint_is_zero(&private_key.d) != 0 or bigint_compare(&private_key.d, &private_key.n) >= 0 { return 0 }
+
+  let min_bits: u32 = if private_key.kat_tag == RSA_KAT_MAGIC { 512 } else { RSA_2048_BITS }
+  let actual_bits: u32 = bigint_bit_length(&private_key.n)
+  if private_key.bits < min_bits or private_key.bits > RSA_4096_BITS { return 0 }
+  if actual_bits < min_bits or actual_bits > private_key.bits { return 0 }
 
   var key_bytes: u32 = private_key.bits / 8
-  if key_bytes < 64 or key_bytes > MAX_RSA_BYTES { return 0 }
+  if key_bytes < (min_bits / 8) or key_bytes > MAX_RSA_BYTES { return 0 }
 
   // Hash the message with SHA-256
   var hash: [u8; 32] = [0; 32]
@@ -1191,8 +1508,13 @@ export fn rsa_verify(message: *u8, message_len: u32, signature: *u8, signature_l
   if public_key.e < 3 or (public_key.e & 1) == 0 { return 0 }
   if bigint_is_zero(&public_key.n) != 0 or (public_key.n.limbs[0] & 1) == 0 { return 0 }
 
+  let min_bits: u32 = if public_key.kat_tag == RSA_KAT_MAGIC { 512 } else { RSA_2048_BITS }
+  let actual_bits: u32 = bigint_bit_length(&public_key.n)
+  if public_key.bits < min_bits or public_key.bits > RSA_4096_BITS { return 0 }
+  if actual_bits < min_bits or actual_bits > public_key.bits { return 0 }
+
   var key_bytes: u32 = public_key.bits / 8
-  if key_bytes < 64 or key_bytes > MAX_RSA_BYTES { return 0 }
+  if key_bytes < (min_bits / 8) or key_bytes > MAX_RSA_BYTES { return 0 }
   if signature_len != key_bytes { return 0 }
 
   // Convert signature to bigint
@@ -1260,11 +1582,13 @@ export fn rsa_verify(message: *u8, message_len: u32, signature: *u8, signature_l
 // KEY IMPORT/EXPORT
 // ============================================================================
 
-// Production RSA key import requires non-null pointers, odd modulus, and true bit length >= 2048.
+// Production RSA key import requires non-null pointers, odd modulus, odd pub_e >= 3,
+// and true bit length >= 2048.
 export fn rsa_import_private_key(key: *RsaPrivateKey, n: *u8, n_len: u32,
-                                 d: *u8, d_len: u32): u32 {
+                                 d: *u8, d_len: u32, pub_e: u32 = DEFAULT_E): u32 {
   if @intFromPtr(key) == 0 or @intFromPtr(n) == 0 or @intFromPtr(d) == 0 { return 1 }
   if n_len < 256 or n_len > 512 or d_len == 0 or d_len > 512 { return 1 }
+  if pub_e < 3 or (pub_e & 1) == 0 { return 1 }
   bigint_from_bytes(&key.n, n, n_len)
   if bigint_bit_length(&key.n) < 2048 or (key.n.limbs[0] & 1) == 0 {
     bigint_zero(&key.n)
@@ -1275,13 +1599,14 @@ export fn rsa_import_private_key(key: *RsaPrivateKey, n: *u8, n_len: u32,
     rsa_clear_private_key(key)
     return 1
   }
-  key.e = DEFAULT_E
+  key.e = pub_e
   bigint_zero(&key.p)
   bigint_zero(&key.q)
   bigint_zero(&key.dp)
   bigint_zero(&key.dq)
   bigint_zero(&key.qinv)
   key.bits = n_len * 8
+  key.kat_tag = 0
   return 0
 }
 
@@ -1295,23 +1620,34 @@ export fn rsa_import_public_key(key: *RsaPublicKey, n: *u8, n_len: u32, e: u32):
   }
   key.e = e
   key.bits = n_len * 8
+  key.kat_tag = 0
   return 0
 }
 
 // Explicit KAT-only helpers for compact boot self-test vectors (never use for production keys).
 export fn rsa_import_private_key_kat(key: *RsaPrivateKey, n: *u8, n_len: u32,
-                                     d: *u8, d_len: u32): u32 {
+                                     d: *u8, d_len: u32, pub_e: u32 = DEFAULT_E): u32 {
   if @intFromPtr(key) == 0 or @intFromPtr(n) == 0 or @intFromPtr(d) == 0 { return 1 }
   if n_len < 64 or n_len > 512 or d_len == 0 or d_len > 512 { return 1 }
+  if pub_e < 3 or (pub_e & 1) == 0 { return 1 }
   bigint_from_bytes(&key.n, n, n_len)
+  if bigint_bit_length(&key.n) < 512 or (key.n.limbs[0] & 1) == 0 {
+    bigint_zero(&key.n)
+    return 1
+  }
   bigint_from_bytes(&key.d, d, d_len)
-  key.e = DEFAULT_E
+  if bigint_is_zero(&key.d) != 0 or bigint_compare(&key.d, &key.n) >= 0 {
+    rsa_clear_private_key(key)
+    return 1
+  }
+  key.e = pub_e
   bigint_zero(&key.p)
   bigint_zero(&key.q)
   bigint_zero(&key.dp)
   bigint_zero(&key.dq)
   bigint_zero(&key.qinv)
   key.bits = n_len * 8
+  key.kat_tag = RSA_KAT_MAGIC
   return 0
 }
 
@@ -1319,8 +1655,13 @@ export fn rsa_import_public_key_kat(key: *RsaPublicKey, n: *u8, n_len: u32, e: u
   if @intFromPtr(key) == 0 or @intFromPtr(n) == 0 { return 1 }
   if n_len < 64 or n_len > 512 or e < 3 or (e & 1) == 0 { return 1 }
   bigint_from_bytes(&key.n, n, n_len)
+  if bigint_bit_length(&key.n) < 512 or (key.n.limbs[0] & 1) == 0 {
+    bigint_zero(&key.n)
+    return 1
+  }
   key.e = e
   key.bits = n_len * 8
+  key.kat_tag = RSA_KAT_MAGIC
   return 0
 }
 

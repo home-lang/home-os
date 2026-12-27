@@ -5,6 +5,7 @@
 import "../core/foundation.home" as foundation
 import "../core/process.home" as process
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 import "seccomp.home" as seccomp
 import "capabilities.home" as capabilities
 
@@ -140,6 +141,78 @@ var sandboxes: [Sandbox; 64] = undefined
 var sandbox_count: u32 = 0
 var next_sandbox_id: u32 = 1
 var sandbox_initialized: u32 = 0
+var sandbox_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+const SB_USER_MIN: u64 = 0x0000_0000_0000_1000
+const SB_USER_MAX: u64 = 0x0000_8000_0000_0000
+
+fn sandbox_copy_str_in(src: u64, dst: *u8, max_bytes: u32): u32 {
+  if src == 0 or @intFromPtr(dst) == 0 or max_bytes == 0 { return 0 }
+  let caller: u32 = process.process_get_current()
+  let is_user_src: u32 = if caller != 0 or src < SB_USER_MAX { 1 } else { 0 }
+  if caller != 0 {
+    if src < SB_USER_MIN or src >= SB_USER_MAX { return 0 }
+    if @as(u64, max_bytes) > SB_USER_MAX - src { return 0 }
+    let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+    if cr3 == 0 { return 0 }
+    var page: u64 = src & ~@as(u64, 4095)
+    let end: u64 = src + @as(u64, max_bytes)
+    while page < end {
+      if memory.vmm_space_check_page(cr3, page, 0) == 0 { return 0 }
+      if page > 0xFFFFFFFFFFFFF000 { break }
+      page = page + 4096
+    }
+  }
+  var i: u32 = 0
+  while i < max_bytes - 1 {
+    if is_user_src != 0 { foundation.asm_stac() }
+    let c: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+    if is_user_src != 0 { foundation.asm_clac() }
+    unsafe { @as(*u8, @ptrFromInt(@intFromPtr(dst) + @as(u64, i))).* = c }
+    if c == 0 { return 1 }
+    i = i + 1
+  }
+  unsafe { @as(*u8, @ptrFromInt(@intFromPtr(dst) + @as(u64, max_bytes - 1))).* = 0 }
+  return 1
+}
+
+fn sandbox_copy_str_out(src: *u8, dst: u64, max_bytes: u32): u32 {
+  if dst == 0 or @intFromPtr(src) == 0 or max_bytes == 0 { return 0 }
+  let caller: u32 = process.process_get_current()
+  let is_user_dst: u32 = if caller != 0 or dst < SB_USER_MAX { 1 } else { 0 }
+  if caller != 0 {
+    if dst < SB_USER_MIN or dst >= SB_USER_MAX { return 0 }
+    if @as(u64, max_bytes) > SB_USER_MAX - dst { return 0 }
+    let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+    if cr3 == 0 { return 0 }
+    var page: u64 = dst & ~@as(u64, 4095)
+    let end: u64 = dst + @as(u64, max_bytes)
+    while page < end {
+      if memory.vmm_space_check_page(cr3, page, 1) == 0 { return 0 }
+      if page > 0xFFFFFFFFFFFFF000 { break }
+      page = page + 4096
+    }
+  }
+  var i: u32 = 0
+  while i < max_bytes - 1 and i < 63 {
+    let c: u8 = unsafe { @as(*u8, @ptrFromInt(@intFromPtr(src) + @as(u64, i))).* }
+    if is_user_dst != 0 { foundation.asm_stac() }
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = c }
+    if is_user_dst != 0 { foundation.asm_clac() }
+    if c == 0 { return i }
+    i = i + 1
+  }
+  if is_user_dst != 0 { foundation.asm_stac() }
+  unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = 0 }
+  if is_user_dst != 0 { foundation.asm_clac() }
+  return i
+}
 
 // ============================================================================
 // Initialization
@@ -224,37 +297,61 @@ fn sandbox_zero(sb: *Sandbox) {
   }
 }
 
-fn sandbox_teardown(idx: u32) {
+fn sandbox_teardown_locked(idx: u32, kill_list: *[128]u32, kill_count: *u32) {
   if idx >= sandboxes.len { return }
   if sandboxes[idx].active == 0 { return }
-  // Best-effort teardown: kill the owning pid and reset state.
-  // Integrators can extend this with real namespace/cgroup cleanup.
-  if sandboxes[idx].owner_pid != 0 {
-    process.process_kill(sandboxes[idx].owner_pid, 9)
+  var kc: u32 = 0
+  var owner: u32 = sandboxes[idx].owner_pid
+  var owner_seen: u32 = 0
+  var m: u32 = 0
+  while m < MAX_SANDBOX_MEMBERS {
+    let mpid: u32 = sandboxes[idx].member_pids[m]
+    if mpid != 0 {
+      if mpid == owner { owner_seen = 1 }
+      if kc < MAX_SANDBOX_MEMBERS {
+        kill_list[kc] = mpid
+        kc = kc + 1
+      }
+    }
+    m = m + 1
   }
+  if owner != 0 and owner_seen == 0 and kc < MAX_SANDBOX_MEMBERS {
+    kill_list[kc] = owner
+    kc = kc + 1
+  }
+  kill_count.* = kc
   sandbox_zero(&sandboxes[idx])
 }
 
-export fn sandbox_init() {
-  if sandbox_initialized == 1 {
-    var j: u32 = 0
-    while j < MAX_SANDBOXES {
-      let ji: u32 = j
-      if ji < sandboxes.len {
-        if sandboxes[ji].active == 1 {
-          sandbox_teardown(ji)
-        }
-      }
-      j = j + 1
+fn sandbox_teardown(idx: u32) {
+  var kill_list: [128]u32 = [0; 128]
+  var kill_count: u32 = 0
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  sandbox_teardown_locked(idx, &kill_list, &kill_count)
+  spinlock.spinlock_release_irq(&sandbox_lock)
+  var k: u32 = 0
+  while k < kill_count {
+    if kill_list[k] != 0 {
+      process.process_kill(kill_list[k], 9)
     }
+    k = k + 1
+  }
+}
+
+export fn sandbox_init() {
+  // Kernel-only and one-shot so unprivileged callers cannot wipe active sandboxes.
+  if process.process_get_current() != 0 { return }
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  if sandbox_initialized == 1 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return
   }
 
   var i: u32 = 0
   while i < MAX_SANDBOXES {
     let ii: u32 = i
     if ii < sandboxes.len {
-      sandboxes[ii].active = 0
-      sandboxes[ii].id = 0
+      sandbox_zero(&sandboxes[ii])
     }
     i = i + 1
   }
@@ -262,6 +359,7 @@ export fn sandbox_init() {
   sandbox_count = 0
   next_sandbox_id = 1
   sandbox_initialized = 1
+  spinlock.spinlock_release_irq(&sandbox_lock)
 
   foundation.serial_write_string("[Sandbox] Container sandbox system initialized\n")
 }
@@ -270,10 +368,8 @@ export fn sandbox_init() {
 // Sandbox Creation
 // ============================================================================
 
-// Create a new sandbox with specified namespaces
-export fn sandbox_create(ns_flags: u32): u32 {
+fn sandbox_create_locked(ns_flags: u32): u32 {
   if sandbox_count >= MAX_SANDBOXES {
-    foundation.serial_write_string("[Sandbox] Maximum sandbox limit reached\n")
     return 0
   }
 
@@ -290,10 +386,7 @@ export fn sandbox_create(ns_flags: u32): u32 {
   }
 
   let sidx: u32 = slot
-  if sidx >= MAX_SANDBOXES {
-    return 0
-  }
-  if sidx >= sandboxes.len {
+  if sidx >= MAX_SANDBOXES or sidx >= sandboxes.len {
     return 0
   }
 
@@ -306,14 +399,14 @@ export fn sandbox_create(ns_flags: u32): u32 {
   sb.id = next_sandbox_id
   next_sandbox_id = next_sandbox_id + 1
   sb.active = 1
-  sb.owner_pid = 0  // Will be set when process enters
+  sb.owner_pid = 0
   sb.ns_flags = ns_flags
 
   // Initialize namespaces
   if (ns_flags & NS_PID) != 0 {
     sb.pid_ns.id = sb.id
     sb.pid_ns.parent_ns = 0
-    sb.pid_ns.pid_offset = sb.id * 1000  // Simple PID offset
+    sb.pid_ns.pid_offset = sb.id * 1000
     sb.pid_ns.next_pid = 1
     sb.pid_ns.max_pids = 1000
   }
@@ -341,7 +434,6 @@ export fn sandbox_create(ns_flags: u32): u32 {
 
   if (ns_flags & NS_UTS) != 0 {
     sb.uts_ns.id = sb.id
-    // Set default hostname
     sb.uts_ns.hostname[0] = 's'
     sb.uts_ns.hostname[1] = 'a'
     sb.uts_ns.hostname[2] = 'n'
@@ -353,13 +445,13 @@ export fn sandbox_create(ns_flags: u32): u32 {
   }
 
   // Set default resource limits
-  sb.limits.memory_limit_bytes = 256 * 1024 * 1024  // 256MB
+  sb.limits.memory_limit_bytes = 256 * 1024 * 1024
   sb.limits.memory_soft_limit_bytes = 128 * 1024 * 1024
   sb.limits.swap_limit_bytes = 0
   sb.limits.cpu_shares = 1024
-  sb.limits.cpu_quota_us = 100000  // 100% of one CPU
+  sb.limits.cpu_quota_us = 100000
   sb.limits.cpu_period_us = 100000
-  sb.limits.io_read_bps = 0       // No limit
+  sb.limits.io_read_bps = 0
   sb.limits.io_write_bps = 0
   sb.limits.io_read_iops = 0
   sb.limits.io_write_iops = 0
@@ -367,43 +459,61 @@ export fn sandbox_create(ns_flags: u32): u32 {
   sb.limits.max_files = 1024
   sb.limits.max_threads = 256
 
-  // Initialize usage counters
   sb.memory_usage = 0
   sb.cpu_usage_us = 0
   sb.io_read_bytes = 0
   sb.io_write_bytes = 0
   sb.process_count = 0
 
-  // Default security: apply standard seccomp profile
-  sb.seccomp_profile = 3  // Standard profile
-  sb.capability_mask = 0  // No special capabilities
+  sb.seccomp_profile = 3
+  sb.capability_mask = 0
 
   sandbox_count = sandbox_count + 1
+  return sb.id
+}
+
+// Create a new sandbox with specified namespaces
+export fn sandbox_create(ns_flags: u32): u32 {
+  if sandbox_caller_is_admin() == 0 { return 0 }
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  let id: u32 = sandbox_create_locked(ns_flags)
+  spinlock.spinlock_release_irq(&sandbox_lock)
+  if id == 0 {
+    foundation.serial_write_string("[Sandbox] Maximum sandbox limit reached\n")
+    return 0
+  }
 
   foundation.serial_write_string("[Sandbox] Created sandbox ")
-  foundation.serial_write_hex(sb.id)
+  foundation.serial_write_hex(id)
   foundation.serial_write_string(" with ns_flags=0x")
   foundation.serial_write_hex(ns_flags)
   foundation.serial_write_string("\n")
 
-  return sb.id
+  return id
 }
 
 // ============================================================================
 // Sandbox Entry
 // ============================================================================
 
-// Enter a sandbox (called from fork/clone)
+// Enter a sandbox (called from fork/clone; requires admin or kernel context)
 export fn sandbox_enter(sandbox_id: u32, pid: u32): u32 {
   if pid == 0 { return 0 }
+  if sandbox_caller_is_admin() == 0 { return 0 }
+
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 0 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   // Reject duplicate membership and find a free member slot
   var free_slot: u32 = 0xFFFFFFFF
   var i: u32 = 0
   while i < MAX_SANDBOX_MEMBERS {
     if sb.member_pids[i] == pid {
+      spinlock.spinlock_release_irq(&sandbox_lock)
       return 1  // Already a member
     }
     if sb.member_pids[i] == 0 and free_slot == 0xFFFFFFFF {
@@ -414,49 +524,63 @@ export fn sandbox_enter(sandbox_id: u32, pid: u32): u32 {
 
   // Check process limit and member tracking capacity
   if sb.process_count >= sb.limits.max_pids or free_slot == 0xFFFFFFFF {
+    spinlock.spinlock_release_irq(&sandbox_lock)
     foundation.serial_write_string("[Sandbox] Process limit reached for sandbox ")
     foundation.serial_write_hex(sandbox_id)
     foundation.serial_write_string("\n")
     return 0
   }
 
+  let profile: u32 = sb.seccomp_profile
+  let cap_lo: u64 = sb.capability_mask
+  let cap_hi: u64 = sb.capability_mask_high
+  // Reserve slot while installing seccomp/capabilities
+  sb.member_pids[free_slot] = pid
+  sb.process_count = sb.process_count + 1
+  let set_owner: u32 = if sb.owner_pid == 0 { 1 } else { 0 }
+  if set_owner != 0 {
+    sb.owner_pid = pid
+  }
+  spinlock.spinlock_release_irq(&sandbox_lock)
+
   // Apply seccomp profile — abort sandbox entry if profile installation fails
   var seccomp_ok: u32 = 1
-  if sb.seccomp_profile == 1 {
+  if profile == 1 {
     seccomp_ok = seccomp.seccomp_apply_minimal_profile(pid)
-  } else if sb.seccomp_profile == 2 {
+  } else if profile == 2 {
     seccomp_ok = seccomp.seccomp_apply_compute_profile(pid)
-  } else if sb.seccomp_profile == 3 {
+  } else if profile == 3 {
     seccomp_ok = seccomp.seccomp_apply_standard_profile(pid)
-  } else if sb.seccomp_profile == 4 {
+  } else if profile == 4 {
     seccomp_ok = seccomp.seccomp_apply_filesystem_profile(pid)
   }
-  if seccomp_ok == 0 {
-    foundation.serial_write_string("[Sandbox] Seccomp profile failed for PID ")
-    foundation.serial_write_hex(pid)
-    foundation.serial_write_string("\n")
-    return 0
-  }
 
-  // Set capability mask (check all cap_set_* returns and abort entry on error)
-  if sb.capability_mask != 0xFFFFFFFFFFFFFFFF or sb.capability_mask_high != 0xFFFFFFFFFFFFFFFF {
-    let eff_mask: u64 = sb.capability_mask
-    if capabilities.cap_set_bounding(pid, eff_mask) == 0 or
-       capabilities.cap_set_permitted(pid, eff_mask) == 0 or
-       capabilities.cap_set_inheritable(pid, eff_mask) == 0 or
-       capabilities.cap_set_effective(pid, eff_mask) == 0 {
-      foundation.serial_write_string("[Sandbox] Capability drop failed for PID ")
-      foundation.serial_write_hex(pid)
-      foundation.serial_write_string("\n")
-      return 0
+  var cap_ok: u32 = 1
+  if seccomp_ok != 0 and (cap_lo != 0xFFFFFFFFFFFFFFFF or cap_hi != 0xFFFFFFFFFFFFFFFF) {
+    if capabilities.cap_set_bounding(pid, cap_lo) == 0 or
+       capabilities.cap_set_permitted(pid, cap_lo) == 0 or
+       capabilities.cap_set_inheritable(pid, cap_lo) == 0 or
+       capabilities.cap_set_effective(pid, cap_lo) == 0 {
+      cap_ok = 0
     }
   }
 
-  sb.member_pids[free_slot] = pid
-  sb.process_count = sb.process_count + 1
-
-  if sb.owner_pid == 0 {
-    sb.owner_pid = pid
+  if seccomp_ok == 0 or cap_ok == 0 {
+    // Roll back reservation on failure
+    spinlock.spinlock_acquire_irq(&sandbox_lock)
+    var sb2: *Sandbox = sandbox_find(sandbox_id)
+    if sb2 != 0 {
+      if free_slot < MAX_SANDBOX_MEMBERS and sb2.member_pids[free_slot] == pid {
+        sb2.member_pids[free_slot] = 0
+        if sb2.process_count > 0 { sb2.process_count = sb2.process_count - 1 }
+        if set_owner != 0 and sb2.owner_pid == pid { sb2.owner_pid = 0 }
+      }
+    }
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    foundation.serial_write_string("[Sandbox] Security policy install failed for PID ")
+    foundation.serial_write_hex(pid)
+    foundation.serial_write_string("\n")
+    return 0
   }
 
   foundation.serial_write_string("[Sandbox] PID ")
@@ -468,11 +592,21 @@ export fn sandbox_enter(sandbox_id: u32, pid: u32): u32 {
   return 1
 }
 
-// Exit a sandbox (called on process exit)
+// Exit a sandbox (called on process exit; requires kernel/admin context)
 export fn sandbox_exit(sandbox_id: u32, pid: u32) {
   if pid == 0 { return }
+  if sandbox_caller_is_admin() == 0 { return }
+
+  var kill_list: [128]u32 = [0; 128]
+  var kill_count: u32 = 0
+  var destroyed: u32 = 0
+
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return
+  }
 
   // Verify PID is actually a member of this sandbox before decrementing count
   var found: u32 = 0
@@ -485,7 +619,10 @@ export fn sandbox_exit(sandbox_id: u32, pid: u32) {
     }
     i = i + 1
   }
-  if found == 0 { return }
+  if found == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return
+  }
 
   if sb.owner_pid == pid {
     sb.owner_pid = 0
@@ -496,7 +633,22 @@ export fn sandbox_exit(sandbox_id: u32, pid: u32) {
 
   // If last process, clean up sandbox internally
   if sb.process_count == 0 {
-    sandbox_destroy_internal(sb, sandbox_id)
+    sandbox_destroy_locked(sb, &kill_list, &kill_count)
+    destroyed = 1
+  }
+  spinlock.spinlock_release_irq(&sandbox_lock)
+
+  var k: u32 = 0
+  while k < kill_count {
+    if kill_list[k] != 0 {
+      process.process_kill(kill_list[k], 9)
+    }
+    k = k + 1
+  }
+  if destroyed != 0 {
+    foundation.serial_write_string("[Sandbox] Destroyed sandbox ")
+    foundation.serial_write_hex(sandbox_id)
+    foundation.serial_write_string("\n")
   }
 }
 
@@ -506,24 +658,31 @@ export fn sandbox_exit(sandbox_id: u32, pid: u32) {
 
 // Check and enforce memory limit
 export fn sandbox_check_memory(sandbox_id: u32, requested_bytes: u64): u32 {
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 1 }  // No sandbox, allow
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 1  // No sandbox, allow
+  }
 
-  // Detect overflow on `memory_usage + requested_bytes`. A crafted
-  // allocation near u64 max would wrap `new_usage` to a small value
-  // and slip past the limit check below.
-  if requested_bytes > 0xFFFFFFFFFFFFFFFF - sb.memory_usage { return 0 }
+  // Detect overflow on `memory_usage + requested_bytes`.
+  if requested_bytes > 0xFFFFFFFFFFFFFFFF - sb.memory_usage {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
   var new_usage: u64 = sb.memory_usage + requested_bytes
+  let hard_exceeded: u32 = if new_usage > sb.limits.memory_limit_bytes { 1 } else { 0 }
+  let soft_exceeded: u32 = if new_usage > sb.limits.memory_soft_limit_bytes { 1 } else { 0 }
+  spinlock.spinlock_release_irq(&sandbox_lock)
 
-  if new_usage > sb.limits.memory_limit_bytes {
+  if hard_exceeded != 0 {
     foundation.serial_write_string("[Sandbox] Memory limit exceeded for sandbox ")
     foundation.serial_write_hex(sandbox_id)
     foundation.serial_write_string("\n")
     return 0  // Deny
   }
 
-  // Soft limit warning
-  if new_usage > sb.limits.memory_soft_limit_bytes {
+  if soft_exceeded != 0 {
     foundation.serial_write_string("[Sandbox] Memory soft limit warning for sandbox ")
     foundation.serial_write_hex(sandbox_id)
     foundation.serial_write_string("\n")
@@ -534,8 +693,12 @@ export fn sandbox_check_memory(sandbox_id: u32, requested_bytes: u64): u32 {
 
 // Update memory usage (saturating arithmetic prevents u64 wrap-to-zero bypass)
 export fn sandbox_update_memory(sandbox_id: u32, delta: i64) {
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return
+  }
 
   if delta > 0 {
     let add: u64 = @bitCast(delta, u64)
@@ -545,9 +708,9 @@ export fn sandbox_update_memory(sandbox_id: u32, delta: i64) {
       sb.memory_usage = sb.memory_usage + add
     }
   } else if delta < 0 {
-    // Guard i64::MIN before negating.
     if delta == -9223372036854775807 - 1 {
       sb.memory_usage = 0
+      spinlock.spinlock_release_irq(&sandbox_lock)
       return
     }
     var neg: u64 = @bitCast(-delta, u64)
@@ -557,19 +720,33 @@ export fn sandbox_update_memory(sandbox_id: u32, delta: i64) {
       sb.memory_usage = 0
     }
   }
+  spinlock.spinlock_release_irq(&sandbox_lock)
 }
 
 // Check CPU quota with per-period wall-clock window reset
 export fn sandbox_check_cpu(sandbox_id: u32, used_us: u64): u32 {
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 1 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 1
+  }
 
-  if sb.limits.cpu_quota_us == 0 { return 1 }  // No limit
-  if sb.limits.cpu_period_us == 0 { return 0 }  // Invalid zero period: fail closed
+  if sb.limits.cpu_quota_us == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 1
+  }
+  if sb.limits.cpu_period_us == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   let now_us: u64 = foundation.timer_get_ticks() * 10000
   let period_us: u64 = @as(u64, sb.limits.cpu_period_us)
-  if period_us == 0 { return 0 }
+  if period_us == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
   if sb.cpu_period_start_us == 0 {
     sb.cpu_period_start_us = now_us
     sb.cpu_usage_us = 0
@@ -580,15 +757,19 @@ export fn sandbox_check_cpu(sandbox_id: u32, used_us: u64): u32 {
   }
 
   let quota_us: u64 = @as(u64, sb.limits.cpu_quota_us)
-  if used_us > quota_us { return 0 }
-  if used_us > 0xFFFFFFFFFFFFFFFF - sb.cpu_usage_us { return 0 }
+  if used_us > quota_us or used_us > 0xFFFFFFFFFFFFFFFF - sb.cpu_usage_us {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
   var new_usage: u64 = sb.cpu_usage_us + used_us
 
   if new_usage > quota_us {
+    spinlock.spinlock_release_irq(&sandbox_lock)
     return 0  // Throttle
   }
 
   sb.cpu_usage_us = new_usage
+  spinlock.spinlock_release_irq(&sandbox_lock)
   return 1
 }
 
@@ -609,39 +790,61 @@ fn sandbox_advance_io_window(sb: *Sandbox) {
 
 // Check I/O read BPS limit (returns 0 when window budget exceeded)
 export fn sandbox_check_io_read(sandbox_id: u32, bytes: u64): u32 {
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 1 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 1
+  }
 
-  if sb.limits.io_read_bps == 0 { return 1 }
+  if sb.limits.io_read_bps == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 1
+  }
 
   sandbox_advance_io_window(sb)
-  if bytes > sb.limits.io_read_bps { return 0 }
-  if bytes > 0xFFFFFFFFFFFFFFFF - sb.io_read_window_bytes { return 0 }
+  if bytes > sb.limits.io_read_bps or bytes > 0xFFFFFFFFFFFFFFFF - sb.io_read_window_bytes {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
   if sb.io_read_window_bytes + bytes > sb.limits.io_read_bps {
+    spinlock.spinlock_release_irq(&sandbox_lock)
     return 0
   }
 
   sb.io_read_window_bytes = sb.io_read_window_bytes + bytes
   sb.io_read_bytes = sb.io_read_bytes + bytes
+  spinlock.spinlock_release_irq(&sandbox_lock)
   return 1
 }
 
 // Check I/O write BPS limit (returns 0 when window budget exceeded)
 export fn sandbox_check_io_write(sandbox_id: u32, bytes: u64): u32 {
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 1 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 1
+  }
 
-  if sb.limits.io_write_bps == 0 { return 1 }
+  if sb.limits.io_write_bps == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 1
+  }
 
   sandbox_advance_io_window(sb)
-  if bytes > sb.limits.io_write_bps { return 0 }
-  if bytes > 0xFFFFFFFFFFFFFFFF - sb.io_write_window_bytes { return 0 }
+  if bytes > sb.limits.io_write_bps or bytes > 0xFFFFFFFFFFFFFFFF - sb.io_write_window_bytes {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
   if sb.io_write_window_bytes + bytes > sb.limits.io_write_bps {
+    spinlock.spinlock_release_irq(&sandbox_lock)
     return 0
   }
 
   sb.io_write_window_bytes = sb.io_write_window_bytes + bytes
   sb.io_write_bytes = sb.io_write_bytes + bytes
+  spinlock.spinlock_release_irq(&sandbox_lock)
   return 1
 }
 
@@ -651,70 +854,110 @@ export fn sandbox_check_io_write(sandbox_id: u32, bytes: u64): u32 {
 
 // Translate PID from sandbox namespace to host namespace
 export fn sandbox_translate_pid_to_host(sandbox_id: u32, sandbox_pid: u32): u32 {
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return sandbox_pid }
+  if sb == 0 or (sb.ns_flags & NS_PID) == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return sandbox_pid
+  }
 
-  if (sb.ns_flags & NS_PID) == 0 { return sandbox_pid }
+  if sandbox_pid == 0 or sandbox_pid >= sb.pid_ns.max_pids or sb.pid_ns.pid_offset > 0xFFFFFFFF - sandbox_pid {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
-  // Reject out-of-range sandbox PIDs and u32 addition overflow
-  if sandbox_pid == 0 or sandbox_pid >= sb.pid_ns.max_pids { return 0 }
-  if sb.pid_ns.pid_offset > 0xFFFFFFFF - sandbox_pid { return 0 }
-
-  return sandbox_pid + sb.pid_ns.pid_offset
+  let res: u32 = sandbox_pid + sb.pid_ns.pid_offset
+  spinlock.spinlock_release_irq(&sandbox_lock)
+  return res
 }
 
 // Translate PID from host namespace to sandbox namespace
 export fn sandbox_translate_pid_from_host(sandbox_id: u32, host_pid: u32): u32 {
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return host_pid }
+  if sb == 0 or (sb.ns_flags & NS_PID) == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return host_pid
+  }
 
-  if (sb.ns_flags & NS_PID) == 0 { return host_pid }
-
-  if host_pid <= sb.pid_ns.pid_offset { return 0 }
+  if host_pid <= sb.pid_ns.pid_offset {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
   let local_pid: u32 = host_pid - sb.pid_ns.pid_offset
-  if local_pid >= sb.pid_ns.max_pids { return 0 }
+  if local_pid >= sb.pid_ns.max_pids {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
+  spinlock.spinlock_release_irq(&sandbox_lock)
   return local_pid
 }
 
-// Set hostname for UTS namespace
+// Set hostname for UTS namespace (requires admin auth + SMAP-safe copy)
 export fn sandbox_set_hostname(sandbox_id: u32, hostname: u64): u32 {
   if hostname == 0 { return 0 }
-  var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 0 }
+  if sandbox_caller_is_admin() == 0 { return 0 }
 
-  if (sb.ns_flags & NS_UTS) == 0 { return 0 }
+  var tmp: [64]u8 = [0; 64]
+  if sandbox_copy_str_in(hostname, &tmp[0], 64) == 0 { return 0 }
+
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  var sb: *Sandbox = sandbox_find(sandbox_id)
+  if sb == 0 or (sb.ns_flags & NS_UTS) == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   var i: u32 = 0
-  while i < 63 {
-    var c: u8 = unsafe { @as(*u8, @ptrFromInt(hostname + i)).* }
-    sb.uts_ns.hostname[i] = c
-    if c == 0 { break }
+  while i < 64 {
+    sb.uts_ns.hostname[i] = tmp[i]
     i = i + 1
   }
   sb.uts_ns.hostname[63] = 0
+  spinlock.spinlock_release_irq(&sandbox_lock)
 
   return 1
 }
 
-// Get hostname for UTS namespace
+// Get hostname for UTS namespace (requires admin or sandbox member + SMAP-safe copy)
 export fn sandbox_get_hostname(sandbox_id: u32, buffer: u64, max_len: u32): u32 {
   if buffer == 0 or max_len == 0 { return 0 }
-  var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 0 }
+  let is_admin: u32 = sandbox_caller_is_admin()
+  let caller: u32 = process.process_get_current()
 
-  if (sb.ns_flags & NS_UTS) == 0 { return 0 }
+  var tmp: [64]u8 = [0; 64]
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  var sb: *Sandbox = sandbox_find(sandbox_id)
+  if sb == 0 or (sb.ns_flags & NS_UTS) == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
+
+  if is_admin == 0 {
+    var member: u32 = 0
+    var m: u32 = 0
+    while m < MAX_SANDBOX_MEMBERS {
+      if sb.member_pids[m] == caller {
+        member = 1
+        break
+      }
+      m = m + 1
+    }
+    if member == 0 {
+      spinlock.spinlock_release_irq(&sandbox_lock)
+      return 0
+    }
+  }
 
   var i: u32 = 0
-  while i < max_len - 1 and i < 63 {
-    var c: u8 = sb.uts_ns.hostname[i]
-    unsafe { @as(*u8, @ptrFromInt(buffer + i)).* = c }
-    if c == 0 { break }
+  while i < 64 {
+    tmp[i] = sb.uts_ns.hostname[i]
     i = i + 1
   }
-  unsafe { @as(*u8, @ptrFromInt(buffer + i)).* = 0 }
+  spinlock.spinlock_release_irq(&sandbox_lock)
 
-  return i
+  return sandbox_copy_str_out(&tmp[0], buffer, max_len)
 }
 
 // ============================================================================
@@ -731,41 +974,61 @@ fn sandbox_caller_is_admin(): u32 {
 
 export fn sandbox_set_memory_limit(sandbox_id: u32, limit_bytes: u64): u32 {
   if sandbox_caller_is_admin() == 0 { return 0 }
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 0 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   sb.limits.memory_limit_bytes = limit_bytes
+  spinlock.spinlock_release_irq(&sandbox_lock)
   return 1
 }
 
 export fn sandbox_set_cpu_quota(sandbox_id: u32, quota_us: u32, period_us: u32): u32 {
   if sandbox_caller_is_admin() == 0 { return 0 }
-  var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 0 }
   if period_us == 0 { return 0 }
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  var sb: *Sandbox = sandbox_find(sandbox_id)
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   sb.limits.cpu_quota_us = quota_us
   sb.limits.cpu_period_us = period_us
   sb.cpu_period_start_us = foundation.timer_get_ticks() * 10000
   sb.cpu_usage_us = 0
+  spinlock.spinlock_release_irq(&sandbox_lock)
   return 1
 }
 
 export fn sandbox_set_max_pids(sandbox_id: u32, max_pids: u32): u32 {
   if sandbox_caller_is_admin() == 0 { return 0 }
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 0 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   sb.limits.max_pids = max_pids
+  spinlock.spinlock_release_irq(&sandbox_lock)
   return 1
 }
 
 export fn sandbox_set_seccomp_profile(sandbox_id: u32, profile: u32): u32 {
   if sandbox_caller_is_admin() == 0 { return 0 }
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
   var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 0 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   sb.seccomp_profile = profile
+  spinlock.spinlock_release_irq(&sandbox_lock)
   return 1
 }
 
@@ -773,35 +1036,60 @@ export fn sandbox_set_seccomp_profile(sandbox_id: u32, profile: u32): u32 {
 // Sandbox Lifecycle
 // ============================================================================
 
-fn sandbox_destroy_internal(sb: *Sandbox, sandbox_id: u32) {
-  // Terminate every still-live member PID so destroying a sandbox cannot let
-  // trapped processes escape limits (sandbox_check_* returning ALLOW).
+fn sandbox_destroy_locked(sb: *Sandbox, kill_list: *[128]u32, kill_count: *u32) {
+  var kc: u32 = 0
+  var owner: u32 = sb.owner_pid
+  var owner_seen: u32 = 0
   var i: u32 = 0
   while i < MAX_SANDBOX_MEMBERS {
     let mpid: u32 = sb.member_pids[i]
     if mpid != 0 {
-      process.process_kill(mpid, 9)
+      if mpid == owner { owner_seen = 1 }
+      if kc < MAX_SANDBOX_MEMBERS {
+        kill_list[kc] = mpid
+        kc = kc + 1
+      }
       sb.member_pids[i] = 0
     }
     i = i + 1
   }
+  if owner != 0 and owner_seen == 0 and kc < MAX_SANDBOX_MEMBERS {
+    kill_list[kc] = owner
+    kc = kc + 1
+  }
+  kill_count.* = kc
   sandbox_zero(sb)
 
   if sandbox_count > 0 {
     sandbox_count = sandbox_count - 1
   }
-
-  foundation.serial_write_string("[Sandbox] Destroyed sandbox ")
-  foundation.serial_write_hex(sandbox_id)
-  foundation.serial_write_string("\n")
 }
 
 export fn sandbox_destroy(sandbox_id: u32): u32 {
   if sandbox_caller_is_admin() == 0 { return 0 }
-  var sb: *Sandbox = sandbox_find(sandbox_id)
-  if sb == 0 { return 0 }
+  var kill_list: [128]u32 = [0; 128]
+  var kill_count: u32 = 0
 
-  sandbox_destroy_internal(sb, sandbox_id)
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  var sb: *Sandbox = sandbox_find(sandbox_id)
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
+  sandbox_destroy_locked(sb, &kill_list, &kill_count)
+  spinlock.spinlock_release_irq(&sandbox_lock)
+
+  var k: u32 = 0
+  while k < kill_count {
+    if kill_list[k] != 0 {
+      process.process_kill(kill_list[k], 9)
+    }
+    k = k + 1
+  }
+
+  foundation.serial_write_string("[Sandbox] Destroyed sandbox ")
+  foundation.serial_write_hex(sandbox_id)
+  foundation.serial_write_string("\n")
   return 1
 }
 
@@ -893,26 +1181,35 @@ export fn sandbox_list() {
 // Create a minimal sandbox (like a Docker container)
 export fn sandbox_create_container(rootfs: u64): u32 {
   if rootfs == 0 { return 0 }
-  var id: u32 = sandbox_create(NS_ALL)
-  if id == 0 { return 0 }
+  if sandbox_caller_is_admin() == 0 { return 0 }
+
+  var tmp_root: [256]u8 = [0; 256]
+  if sandbox_copy_str_in(rootfs, &tmp_root[0], 256) == 0 { return 0 }
+
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  var id: u32 = sandbox_create_locked(NS_ALL)
+  if id == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   var sb: *Sandbox = sandbox_find(id)
-  if sb == 0 { return 0 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
-  // Copy rootfs path
   var i: u32 = 0
-  while i < 255 {
-    var c: u8 = unsafe { @as(*u8, @ptrFromInt(rootfs + i)).* }
-    sb.rootfs_path[i] = c
-    if c == 0 { break }
+  while i < 256 {
+    sb.rootfs_path[i] = tmp_root[i]
     i = i + 1
   }
   sb.rootfs_path[255] = 0
 
-  // Set restrictive defaults
   sb.limits.memory_limit_bytes = 512 * 1024 * 1024  // 512MB
   sb.limits.max_pids = 50
   sb.seccomp_profile = 3  // Standard profile
+  spinlock.spinlock_release_irq(&sandbox_lock)
 
   foundation.serial_write_string("[Sandbox] Created container ")
   foundation.serial_write_hex(id)
@@ -923,17 +1220,24 @@ export fn sandbox_create_container(rootfs: u64): u32 {
 
 // Create a lightweight sandbox (less isolation)
 export fn sandbox_create_light(): u32 {
-  // Only PID and resource limits, shared network and mounts
-  var id: u32 = sandbox_create(NS_PID)
-  if id == 0 { return 0 }
+  if sandbox_caller_is_admin() == 0 { return 0 }
+  spinlock.spinlock_acquire_irq(&sandbox_lock)
+  var id: u32 = sandbox_create_locked(NS_PID)
+  if id == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
   var sb: *Sandbox = sandbox_find(id)
-  if sb == 0 { return 0 }
+  if sb == 0 {
+    spinlock.spinlock_release_irq(&sandbox_lock)
+    return 0
+  }
 
-  // More permissive limits
   sb.limits.memory_limit_bytes = 1024 * 1024 * 1024  // 1GB
   sb.limits.max_pids = 200
   sb.seccomp_profile = 0  // No seccomp filtering
+  spinlock.spinlock_release_irq(&sandbox_lock)
 
   return id
 }

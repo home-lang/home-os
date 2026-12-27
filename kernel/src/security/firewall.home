@@ -67,17 +67,22 @@ var connections: [Connection; 10000] = undefined
 var connection_count: u32 = 0
 var firewall_enabled: u32 = 1
 var firewall_initialized: u32 = 0
-var firewall_lock: spinlock.Spinlock = undefined
-var firewall_lock_init: u32 = 0
+var firewall_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 var packets_accepted: u64 = 0
 var packets_dropped: u64 = 0
 var packets_rejected: u64 = 0
 
-fn ensure_firewall_lock() {
-  if firewall_lock_init == 0 {
-    spinlock.spinlock_init(&firewall_lock)
-    firewall_lock_init = 1
-  }
+const CONN_TIMEOUT_MS: u64 = 300000  // 5 minutes in milliseconds
+
+fn firewall_conn_is_expired(ts_ticks: u64, now_ms: u64): bool {
+  let ts_ms: u64 = ts_ticks * 10
+  return ts_ms > now_ms or (now_ms - ts_ms) > CONN_TIMEOUT_MS
 }
 
 fn firewall_caller_has_net_admin(): u32 {
@@ -92,15 +97,14 @@ fn firewall_caller_has_net_admin(): u32 {
 
 export fn firewall_init() {
   if firewall_initialized == 1 { return }
-  ensure_firewall_lock()
-  
+
   rule_count = 0
   connection_count = 0
   firewall_enabled = 1
-  
+
   // Add default rules
   firewall_add_default_rules()
-  
+
   firewall_initialized = 1
   foundation.serial_write_string("[Firewall] Initialized with ")
   foundation.serial_write_hex(rule_count)
@@ -155,7 +159,7 @@ fn firewall_add_default_rules() {
 
 export fn firewall_add_rule(rule: FirewallRule): u32 {
   if firewall_caller_has_net_admin() == 0 { return 0xFFFFFFFF }
-  ensure_firewall_lock()
+  if rule.action > FW_LOG { return 0xFFFFFFFF }
   spinlock.spinlock_acquire_irq(&firewall_lock)
   let slot: u32 = rule_count
   if slot >= MAX_RULES or slot >= rules.len {
@@ -172,7 +176,6 @@ export fn firewall_add_rule(rule: FirewallRule): u32 {
 
 export fn firewall_remove_rule(index: u32): u32 {
   if firewall_caller_has_net_admin() == 0 { return 0 }
-  ensure_firewall_lock()
   spinlock.spinlock_acquire_irq(&firewall_lock)
   if rule_count == 0 or index >= rule_count {
     spinlock.spinlock_release_irq(&firewall_lock)
@@ -201,7 +204,6 @@ export fn firewall_remove_rule(index: u32): u32 {
 export fn firewall_check_packet(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8): u32 {
   if firewall_enabled == 0 { return FW_ACCEPT }
 
-  ensure_firewall_lock()
   spinlock.spinlock_acquire_irq(&firewall_lock)
 
   // Drop martian loopback packets where only one endpoint is in 127.0.0.0/8
@@ -315,11 +317,20 @@ fn firewall_match_rule(rule: FirewallRule, src_ip: u32, dst_ip: u32, src_port: u
 }
 
 fn firewall_get_connection_state(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8): u32 {
-  // Look for existing connection matching either forward or reverse 5-tuple
+  let now_ms: u64 = foundation.timer_get_ticks() * 10
+  // Look for existing connection matching either forward or reverse 5-tuple;
+  // expire timed-out connections inline so stale flows never stay STATE_ESTABLISHED.
   var i: u32 = 0
   while i < connection_count {
     let idx: u32 = i
     if idx < connections.len {
+      if firewall_conn_is_expired(connections[idx].timestamp, now_ms) {
+        connection_count = connection_count - 1
+        if idx < connection_count and connection_count < connections.len {
+          connections[idx] = connections[connection_count]
+        }
+        continue
+      }
       if connections[idx].protocol == protocol {
         let forward_match: bool =
           connections[idx].src_ip == src_ip and
@@ -354,6 +365,8 @@ fn firewall_get_connection_state(src_ip: u32, dst_ip: u32, src_port: u16, dst_po
 }
 
 fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8, state: u32) {
+  let now_ticks: u64 = foundation.timer_get_ticks()
+  let now_ms: u64 = now_ticks * 10
   // Find existing connection (forward or reverse tuple)
   var i: u32 = 0
   while i < connection_count {
@@ -371,8 +384,19 @@ fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: 
           connections[idx].src_port == dst_port and
           connections[idx].dst_port == src_port
         if forward_match or reverse_match {
+          if firewall_conn_is_expired(connections[idx].timestamp, now_ms) {
+            connections[idx].src_ip = src_ip
+            connections[idx].dst_ip = dst_ip
+            connections[idx].src_port = src_port
+            connections[idx].dst_port = dst_port
+            connections[idx].state = STATE_NEW
+            connections[idx].packets = 1
+            connections[idx].bytes = 0
+            connections[idx].timestamp = now_ticks
+            return
+          }
           connections[idx].packets = connections[idx].packets + 1
-          connections[idx].timestamp = foundation.timer_get_ticks()
+          connections[idx].timestamp = now_ticks
 
           // Promote STATE_NEW -> STATE_ESTABLISHED only once a reverse reply packet arrives
           if reverse_match and connections[idx].state == STATE_NEW {
@@ -404,7 +428,7 @@ fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: 
       connections[slot].state = STATE_NEW
       connections[slot].packets = 1
       connections[slot].bytes = 0
-      connections[slot].timestamp = foundation.timer_get_ticks()
+      connections[slot].timestamp = now_ticks
       connection_count = slot + 1
     }
   }
@@ -479,7 +503,6 @@ export fn firewall_get_stats(accepted: u64, dropped: u64, rejected: u64) {
 
 export fn firewall_clear_rules() {
   if firewall_caller_has_net_admin() == 0 { return }
-  ensure_firewall_lock()
   spinlock.spinlock_acquire_irq(&firewall_lock)
   rule_count = 0
   spinlock.spinlock_release_irq(&firewall_lock)
@@ -488,7 +511,6 @@ export fn firewall_clear_rules() {
 
 export fn firewall_clear_connections() {
   if firewall_caller_has_net_admin() == 0 { return }
-  ensure_firewall_lock()
   spinlock.spinlock_acquire_irq(&firewall_lock)
   connection_count = 0
   spinlock.spinlock_release_irq(&firewall_lock)
@@ -509,7 +531,6 @@ var rate_limit_count: u32 = 0
 
 export fn firewall_check_rate_limit(ip: u32, max_packets: u32, window_ms: u64): u32 {
   if max_packets == 0 { return 0 }
-  ensure_firewall_lock()
   spinlock.spinlock_acquire_irq(&firewall_lock)
   // Convert 100 Hz ticks to milliseconds (10 ms/tick)
   var now_ms: u64 = foundation.timer_get_ticks() * 10
@@ -522,7 +543,10 @@ export fn firewall_check_rate_limit(ip: u32, max_packets: u32, window_ms: u64): 
       if rate_limits[idx].ip == ip {
         let ts_ms: u64 = rate_limits[idx].timestamp
         if now_ms >= ts_ms and (now_ms - ts_ms) < window_ms {
-          rate_limits[idx].packets = rate_limits[idx].packets + 1
+          // Saturate packet counter so u32 wraparound can never re-allow floods
+          if rate_limits[idx].packets < 0xFFFFFFFF {
+            rate_limits[idx].packets = rate_limits[idx].packets + 1
+          }
 
           if rate_limits[idx].packets > max_packets {
             spinlock.spinlock_release_irq(&firewall_lock)

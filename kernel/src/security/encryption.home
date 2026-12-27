@@ -3,10 +3,15 @@
 
 import "../core/foundation.home" as foundation
 import "../core/filesystem.home" as filesystem
+import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "../crypto/aes.home" as aes
 import "../crypto/chacha20.home" as chacha20
 import "../crypto/sha256.home" as sha256
+import "capabilities.home" as capabilities
 import "random.home" as random
+
+const CAP_SYS_ADMIN_ENC: u64 = 1 << 21
 
 // Encryption algorithms
 const ENCRYPT_NONE: u32 = 0
@@ -21,6 +26,14 @@ const KEY_SIZE_256: u32 = 32
 const BLOCK_SIZE: u32 = 16
 
 const MAX_ENCRYPTED_FILES: u32 = 1000
+const MAX_BLOCK_GENS: u32 = 4096
+
+struct BlockGenEntry {
+  active: u32,
+  inode: u32,
+  block_num: u64,
+  gen: u64
+}
 
 struct EncryptedFile {
   inode: u32,
@@ -33,6 +46,7 @@ struct EncryptedFile {
 }
 
 var encrypted_files: [EncryptedFile; 1000] = undefined
+var block_gens: [BlockGenEntry; 4096] = undefined
 var staged_wrap_keys: [1000][40]u8 = undefined
 var staged_wrap_mask: [u8; 1000] = undefined
 var encrypted_file_count: u32 = 0
@@ -40,14 +54,41 @@ var encryption_initialized: u32 = 0
 var master_key: [u8; 32] = undefined   // HKDF-derived 256-bit KEK
 var master_key_set: u32 = 0
 var master_key_version: u32 = 0
+var encryption_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+fn encryption_caller_is_admin(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_ENC)
+}
 
 export fn encryption_init() {
-  if encryption_initialized == 1 { return }
-  
+  if encryption_caller_is_admin() == 0 { return }
+  spinlock.spinlock_acquire_irq(&encryption_lock)
+  if encryption_initialized == 1 {
+    spinlock.spinlock_release_irq(&encryption_lock)
+    return
+  }
+
   encrypted_file_count = 0
   master_key_set = 0
-  
+  var bi: u32 = 0
+  while bi < MAX_BLOCK_GENS {
+    block_gens[bi].active = 0
+    block_gens[bi].inode = 0
+    block_gens[bi].block_num = 0
+    block_gens[bi].gen = 0
+    bi = bi + 1
+  }
+
   encryption_initialized = 1
+  spinlock.spinlock_release_irq(&encryption_lock)
   foundation.serial_write_string("[Encryption] Initialized\n")
 }
 
@@ -219,11 +260,13 @@ fn aes_key_unwrap_32(kek: u64, in40: u64, plain32: u64): u32 {
 }
 
 export fn encryption_set_master_key(key: u64, size: u32): u32 {
+  if encryption_caller_is_admin() == 0 { return 0 }
   if key == 0 { return 0 }
   if size != ENCRYPTION_KEY_SIZE_128 and size != ENCRYPTION_KEY_SIZE_256 {
     return 0
   }
 
+  spinlock.spinlock_acquire_irq(&encryption_lock)
   var new_kek: [u8; 32] = [0; 32]
   encryption_derive_kek(key, size, @intFromPtr(&new_kek[0]))
 
@@ -284,6 +327,7 @@ export fn encryption_set_master_key(key: u64, size: u32): u32 {
       f = f + 1
     }
     encryption_secure_zero(@intFromPtr(&new_kek[0]), 32)
+    spinlock.spinlock_release_irq(&encryption_lock)
     return 0
   }
 
@@ -319,6 +363,7 @@ export fn encryption_set_master_key(key: u64, size: u32): u32 {
 
   master_key_set = 1
   master_key_version = next_version
+  spinlock.spinlock_release_irq(&encryption_lock)
   foundation.serial_write_string("[Encryption] Master key set (RFC 3394 KEK derived)\n")
   return 1
 }
@@ -356,27 +401,130 @@ fn encryption_unwrap_file_key(slot: u32, dst: u64): u32 {
   return 1
 }
 
-// Derive a unique per-block 16-byte IV/nonce from (base_iv, inode, block_num)
-// so two blocks of the same file never reuse the same CBC IV or ChaCha20 nonce.
-fn encryption_derive_block_iv(base_iv: u64, inode: u32, block_num: u64, out_iv: u64) {
+// ESSIV IV derivation for AES-256-CBC: IV = AES-256(SHA-256(file_key), LE64(block_num) || LE32(inode) || base_iv[12..16])
+// Produces unpredictable per-block CBC IVs resistant to watermarking/chosen-plaintext attacks.
+fn encryption_derive_cbc_essiv_iv(file_key: u64, base_iv: u64, inode: u32, block_num: u64, out_iv: u64): u32 {
+  var essiv_key: [u8; 32] = [0; 32]
+  sha256.sha256_hash(@ptrFromInt(file_key), 32, @ptrFromInt(@intFromPtr(&essiv_key[0])))
+
+  var aes_ctx_buf: [256]u8 = [0; 256]
+  let ctx_addr: u64 = @intFromPtr(&aes_ctx_buf[0])
+  if aes.aes_set_key(@ptrFromInt(ctx_addr), @ptrFromInt(@intFromPtr(&essiv_key[0])), 32) != 0 {
+    encryption_secure_zero(@intFromPtr(&essiv_key[0]), 32)
+    return 0
+  }
+
+  var salt: [u8; 16] = [0; 16]
   var i: u32 = 0
+  while i < 8 {
+    let shift: u6 = @truncate(i * 8, u6)
+    salt[i] = @truncate((block_num >> shift) & 0xFF, u8)
+    i = i + 1
+  }
+  i = 0
+  while i < 4 {
+    let shift: u5 = @truncate(i * 8, u5)
+    salt[8 + i] = @truncate((inode >> shift) & 0xFF, u8)
+    i = i + 1
+  }
+  i = 12
   while i < 16 {
-    var b: u8 = unsafe { @as(*u8, @ptrFromInt(base_iv + @as(u64, i))).* }
-    if i < 8 {
-      let shift: u6 = @truncate(i * 8, u6)
-      b = b ^ @truncate((block_num >> shift) & 0xFF, u8)
-    } else if i < 12 {
-      let shift: u5 = @truncate((i - 8) * 8, u5)
-      b = b ^ @truncate((inode >> shift) & 0xFF, u8)
+    salt[i] = unsafe { @as(*u8, @ptrFromInt(base_iv + @as(u64, i))).* }
+    i = i + 1
+  }
+
+  aes.aes_encrypt_block(@ptrFromInt(ctx_addr), @ptrFromInt(@intFromPtr(&salt[0])), @ptrFromInt(out_iv))
+  encryption_secure_zero(@intFromPtr(&essiv_key[0]), 32)
+  encryption_secure_zero(ctx_addr, 256)
+  encryption_secure_zero(@intFromPtr(&salt[0]), 16)
+  return 1
+}
+
+// Monotonic per-block generation counter for ChaCha20 / ChaCha20-Poly1305.
+// Every rewrite of (inode, block_num) strictly advances gen so no nonce is ever reused.
+fn encryption_next_block_gen_locked(inode: u32, block_num: u64): u64 {
+  var free_slot: u32 = 0xFFFFFFFF
+  var i: u32 = 0
+  while i < MAX_BLOCK_GENS {
+    if block_gens[i].active == 1 and block_gens[i].inode == inode and block_gens[i].block_num == block_num {
+      if block_gens[i].gen == 0xFFFFFFFFFFFFFFFF { return 0 }  // Never wrap
+      block_gens[i].gen = block_gens[i].gen + 1
+      return block_gens[i].gen
     }
-    unsafe { @as(*u8, @ptrFromInt(out_iv + @as(u64, i))).* = b }
+    if block_gens[i].active == 0 and free_slot == 0xFFFFFFFF {
+      free_slot = i
+    }
+    i = i + 1
+  }
+  if free_slot == 0xFFFFFFFF { return 0 }  // Fail closed rather than reuse nonce
+  block_gens[free_slot].active = 1
+  block_gens[free_slot].inode = inode
+  block_gens[free_slot].block_num = block_num
+  block_gens[free_slot].gen = 1
+  return 1
+}
+
+fn encryption_get_block_gen_locked(inode: u32, block_num: u64): u64 {
+  var i: u32 = 0
+  while i < MAX_BLOCK_GENS {
+    if block_gens[i].active == 1 and block_gens[i].inode == inode and block_gens[i].block_num == block_num {
+      return block_gens[i].gen
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+fn encryption_clear_inode_gens_locked(inode: u32) {
+  var i: u32 = 0
+  while i < MAX_BLOCK_GENS {
+    if block_gens[i].active == 1 and block_gens[i].inode == inode {
+      block_gens[i].active = 0
+      block_gens[i].inode = 0
+      block_gens[i].block_num = 0
+      block_gens[i].gen = 0
+    }
     i = i + 1
   }
 }
 
+// Derive unique 12-byte ChaCha20 nonce from (file_key, base_iv, inode, block_num, gen) via HMAC-SHA256.
+fn encryption_derive_chacha_nonce(file_key: u64, base_iv: u64, inode: u32, block_num: u64, gen: u64, out_nonce12: u64) {
+  var msg: [u8; 36] = [0; 36]
+  var i: u32 = 0
+  while i < 16 {
+    msg[i] = unsafe { @as(*u8, @ptrFromInt(base_iv + @as(u64, i))).* }
+    i = i + 1
+  }
+  i = 0
+  while i < 4 {
+    let shift: u5 = @truncate(i * 8, u5)
+    msg[16 + i] = @truncate((inode >> shift) & 0xFF, u8)
+    i = i + 1
+  }
+  i = 0
+  while i < 8 {
+    let shift: u6 = @truncate(i * 8, u6)
+    msg[20 + i] = @truncate((block_num >> shift) & 0xFF, u8)
+    msg[28 + i] = @truncate((gen >> shift) & 0xFF, u8)
+    i = i + 1
+  }
+  var digest: [u8; 32] = [0; 32]
+  sha256.hmac_sha256(@ptrFromInt(file_key), 32, @ptrFromInt(@intFromPtr(&msg[0])), 36, @ptrFromInt(@intFromPtr(&digest[0])))
+  i = 0
+  while i < 12 {
+    unsafe { @as(*u8, @ptrFromInt(out_nonce12 + @as(u64, i))).* = digest[i] }
+    i = i + 1
+  }
+  encryption_secure_zero(@intFromPtr(&digest[0]), 32)
+  encryption_secure_zero(@intFromPtr(&msg[0]), 36)
+}
+
 export fn encryption_add_file(inode: u32, algorithm: u32): u32 {
+  if encryption_caller_is_admin() == 0 { return 0xFFFFFFFF }
   if algorithm != ENCRYPT_AES256 and algorithm != ENCRYPT_CHACHA20 { return 0xFFFFFFFF }
 
+  spinlock.spinlock_acquire_irq(&encryption_lock)
   // Reuse a disabled slot or reject duplicate active inode
   var target: u32 = 0xFFFFFFFF
   var s: u32 = 0
@@ -384,6 +532,7 @@ export fn encryption_add_file(inode: u32, algorithm: u32): u32 {
     let si: u32 = s
     if si < encrypted_files.len {
       if encrypted_files[si].enabled == 1 and encrypted_files[si].inode == inode {
+        spinlock.spinlock_release_irq(&encryption_lock)
         return 0xFFFFFFFF
       }
       if target == 0xFFFFFFFF and encrypted_files[si].enabled == 0 {
@@ -395,12 +544,18 @@ export fn encryption_add_file(inode: u32, algorithm: u32): u32 {
     s = s + 1
   }
   if target == 0xFFFFFFFF {
-    if encrypted_file_count >= MAX_ENCRYPTED_FILES or encrypted_file_count >= encrypted_files.len { return 0xFFFFFFFF }
+    if encrypted_file_count >= MAX_ENCRYPTED_FILES or encrypted_file_count >= encrypted_files.len {
+      spinlock.spinlock_release_irq(&encryption_lock)
+      return 0xFFFFFFFF
+    }
     target = encrypted_file_count
   }
 
   let slot: u32 = target
-  if slot >= encrypted_files.len { return 0xFFFFFFFF }
+  if slot >= encrypted_files.len {
+    spinlock.spinlock_release_irq(&encryption_lock)
+    return 0xFFFFFFFF
+  }
 
   var key: [u8; 32] = [0; 32]
   var iv: [u8; 16] = [0; 16]
@@ -416,6 +571,7 @@ export fn encryption_add_file(inode: u32, algorithm: u32): u32 {
     if aes_key_wrap_32(@intFromPtr(&master_key[0]), @intFromPtr(&key[0]), @intFromPtr(&encrypted_files[slot].key[0])) == 0 {
       encryption_secure_zero(@intFromPtr(&key[0]), 32)
       encryption_secure_zero(@intFromPtr(&iv[0]), 16)
+      spinlock.spinlock_release_irq(&encryption_lock)
       return 0xFFFFFFFF
     }
     encrypted_files[slot].key_wrapped = 1
@@ -448,6 +604,7 @@ export fn encryption_add_file(inode: u32, algorithm: u32): u32 {
   if slot == encrypted_file_count {
     encrypted_file_count = encrypted_file_count + 1
   }
+  spinlock.spinlock_release_irq(&encryption_lock)
 
   foundation.serial_write_string("[Encryption] Added file inode ")
   foundation.serial_write_hex(inode)
@@ -460,6 +617,8 @@ export fn encryption_add_file(inode: u32, algorithm: u32): u32 {
 // concurrent reader that's mid-operation bails out rather than
 // racing against an all-zeros key.
 export fn encryption_remove_file(inode: u32): u32 {
+  if encryption_caller_is_admin() == 0 { return 0 }
+  spinlock.spinlock_acquire_irq(&encryption_lock)
   var i: u32 = 0
   while i < encrypted_file_count {
     let idx: u32 = i
@@ -470,6 +629,8 @@ export fn encryption_remove_file(inode: u32): u32 {
         encrypted_files[idx].key_version = 0
         encryption_secure_zero(@intFromPtr(&encrypted_files[idx].key[0]), 40)
         encryption_secure_zero(@intFromPtr(&encrypted_files[idx].iv[0]), 16)
+        encryption_clear_inode_gens_locked(inode)
+        spinlock.spinlock_release_irq(&encryption_lock)
         return 1
       }
     } else {
@@ -477,16 +638,18 @@ export fn encryption_remove_file(inode: u32): u32 {
     }
     i = i + 1
   }
-  
+  spinlock.spinlock_release_irq(&encryption_lock)
   return 0
 }
 
 export fn encryption_is_encrypted(inode: u32): u32 {
+  spinlock.spinlock_acquire_irq(&encryption_lock)
   var i: u32 = 0
   while i < encrypted_file_count {
     let idx: u32 = i
     if idx < encrypted_files.len {
       if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
+        spinlock.spinlock_release_irq(&encryption_lock)
         return 1
       }
     } else {
@@ -494,98 +657,118 @@ export fn encryption_is_encrypted(inode: u32): u32 {
     }
     i = i + 1
   }
-  
+  spinlock.spinlock_release_irq(&encryption_lock)
   return 0
 }
 
 export fn encryption_encrypt_block_at(inode: u32, block_num: u64, block_in: u64, block_out: u64, size: u32): u32 {
   if block_in == 0 or block_out == 0 or size == 0 { return 0 }
-  var i: u32 = 0
-  while i < encrypted_file_count {
-    let idx: u32 = i
-    if idx < encrypted_files.len {
-      if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
-        var plain_key: [u8; 32] = [0; 32]
-        var block_iv: [u8; 16] = [0; 16]
-        if encryption_unwrap_file_key(idx, @intFromPtr(&plain_key[0])) == 0 {
-          return 0
-        }
-        encryption_derive_block_iv(@intFromPtr(&encrypted_files[idx].iv[0]), inode, block_num, @intFromPtr(&block_iv[0]))
+  var plain_key: [u8; 32] = [0; 32]
+  var base_iv: [u8; 16] = [0; 16]
+  var algo: u32 = ENCRYPT_NONE
+  var gen: u64 = 0
 
-        var res: u32 = 0
-        if encrypted_files[idx].algorithm == ENCRYPT_AES256 {
-          res = encryption_aes256_encrypt(
-            @intFromPtr(&plain_key[0]),
-            @intFromPtr(&block_iv[0]),
-            block_in,
-            block_out,
-            size
-          )
-        } else if encrypted_files[idx].algorithm == ENCRYPT_CHACHA20 {
-          res = encryption_chacha20_encrypt(
-            @intFromPtr(&plain_key[0]),
-            @intFromPtr(&block_iv[0]),
-            block_in,
-            block_out,
-            size
-          )
+  spinlock.spinlock_acquire_irq(&encryption_lock)
+  var found: u32 = 0
+  var i: u32 = 0
+  while i < encrypted_file_count and i < encrypted_files.len {
+    if encrypted_files[i].inode == inode and encrypted_files[i].enabled == 1 {
+      if encryption_unwrap_file_key(i, @intFromPtr(&plain_key[0])) != 0 {
+        algo = encrypted_files[i].algorithm
+        var k: u32 = 0
+        while k < 16 { base_iv[k] = encrypted_files[i].iv[k]; k = k + 1 }
+        if algo == ENCRYPT_CHACHA20 {
+          gen = encryption_next_block_gen_locked(inode, block_num)
+          if gen != 0 { found = 1 }
+        } else {
+          found = 1
         }
-        encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
-        encryption_secure_zero(@intFromPtr(&block_iv[0]), 16)
-        return res
       }
+      break
     }
     i = i + 1
   }
+  spinlock.spinlock_release_irq(&encryption_lock)
 
-  return 0
+  if found == 0 {
+    encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+    encryption_secure_zero(@intFromPtr(&base_iv[0]), 16)
+    return 0
+  }
+
+  var res: u32 = 0
+  if algo == ENCRYPT_AES256 {
+    var essiv_iv: [u8; 16] = [0; 16]
+    if encryption_derive_cbc_essiv_iv(@intFromPtr(&plain_key[0]), @intFromPtr(&base_iv[0]), inode, block_num, @intFromPtr(&essiv_iv[0])) != 0 {
+      res = encryption_aes256_encrypt(@intFromPtr(&plain_key[0]), @intFromPtr(&essiv_iv[0]), block_in, block_out, size)
+    }
+    encryption_secure_zero(@intFromPtr(&essiv_iv[0]), 16)
+  } else if algo == ENCRYPT_CHACHA20 {
+    var nonce12: [u8; 12] = [0; 12]
+    encryption_derive_chacha_nonce(@intFromPtr(&plain_key[0]), @intFromPtr(&base_iv[0]), inode, block_num, gen, @intFromPtr(&nonce12[0]))
+    res = encryption_chacha20_encrypt(@intFromPtr(&plain_key[0]), @intFromPtr(&nonce12[0]), block_in, block_out, size)
+    encryption_secure_zero(@intFromPtr(&nonce12[0]), 12)
+  }
+  encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+  encryption_secure_zero(@intFromPtr(&base_iv[0]), 16)
+  return res
 }
 
 export fn encryption_decrypt_block_at(inode: u32, block_num: u64, block_in: u64, block_out: u64, size: u32): u32 {
   if block_in == 0 or block_out == 0 or size == 0 { return 0 }
-  var i: u32 = 0
-  while i < encrypted_file_count {
-    let idx: u32 = i
-    if idx < encrypted_files.len {
-      if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
-        var plain_key: [u8; 32] = [0; 32]
-        var block_iv: [u8; 16] = [0; 16]
-        if encryption_unwrap_file_key(idx, @intFromPtr(&plain_key[0])) == 0 {
-          return 0
-        }
-        encryption_derive_block_iv(@intFromPtr(&encrypted_files[idx].iv[0]), inode, block_num, @intFromPtr(&block_iv[0]))
+  var plain_key: [u8; 32] = [0; 32]
+  var base_iv: [u8; 16] = [0; 16]
+  var algo: u32 = ENCRYPT_NONE
+  var gen: u64 = 0
 
-        var res: u32 = 0
-        if encrypted_files[idx].algorithm == ENCRYPT_AES256 {
-          res = encryption_aes256_decrypt(
-            @intFromPtr(&plain_key[0]),
-            @intFromPtr(&block_iv[0]),
-            block_in,
-            block_out,
-            size
-          )
-        } else if encrypted_files[idx].algorithm == ENCRYPT_CHACHA20 {
-          res = encryption_chacha20_decrypt(
-            @intFromPtr(&plain_key[0]),
-            @intFromPtr(&block_iv[0]),
-            block_in,
-            block_out,
-            size
-          )
+  spinlock.spinlock_acquire_irq(&encryption_lock)
+  var found: u32 = 0
+  var i: u32 = 0
+  while i < encrypted_file_count and i < encrypted_files.len {
+    if encrypted_files[i].inode == inode and encrypted_files[i].enabled == 1 {
+      if encryption_unwrap_file_key(i, @intFromPtr(&plain_key[0])) != 0 {
+        algo = encrypted_files[i].algorithm
+        var k: u32 = 0
+        while k < 16 { base_iv[k] = encrypted_files[i].iv[k]; k = k + 1 }
+        if algo == ENCRYPT_CHACHA20 {
+          gen = encryption_get_block_gen_locked(inode, block_num)
+          if gen != 0 { found = 1 }
+        } else {
+          found = 1
         }
-        encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
-        encryption_secure_zero(@intFromPtr(&block_iv[0]), 16)
-        return res
       }
+      break
     }
     i = i + 1
   }
+  spinlock.spinlock_release_irq(&encryption_lock)
 
-  return 0
+  if found == 0 {
+    encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+    encryption_secure_zero(@intFromPtr(&base_iv[0]), 16)
+    return 0
+  }
+
+  var res: u32 = 0
+  if algo == ENCRYPT_AES256 {
+    var essiv_iv: [u8; 16] = [0; 16]
+    if encryption_derive_cbc_essiv_iv(@intFromPtr(&plain_key[0]), @intFromPtr(&base_iv[0]), inode, block_num, @intFromPtr(&essiv_iv[0])) != 0 {
+      res = encryption_aes256_decrypt(@intFromPtr(&plain_key[0]), @intFromPtr(&essiv_iv[0]), block_in, block_out, size)
+    }
+    encryption_secure_zero(@intFromPtr(&essiv_iv[0]), 16)
+  } else if algo == ENCRYPT_CHACHA20 {
+    var nonce12: [u8; 12] = [0; 12]
+    encryption_derive_chacha_nonce(@intFromPtr(&plain_key[0]), @intFromPtr(&base_iv[0]), inode, block_num, gen, @intFromPtr(&nonce12[0]))
+    res = encryption_chacha20_decrypt(@intFromPtr(&plain_key[0]), @intFromPtr(&nonce12[0]), block_in, block_out, size)
+    encryption_secure_zero(@intFromPtr(&nonce12[0]), 12)
+  }
+  encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+  encryption_secure_zero(@intFromPtr(&base_iv[0]), 16)
+  return res
 }
 
-// Build 12-byte AAD binding (inode, block_num) to prevent cross-block/cross-file swaps.
-fn encryption_build_block_aad(inode: u32, block_num: u64, aad_out: u64) {
+// Build 20-byte AAD binding (inode, block_num, gen) to prevent cross-block/replay swaps.
+fn encryption_build_block_aad(inode: u32, block_num: u64, gen: u64, aad_out: u64) {
   var i: u32 = 0
   while i < 4 {
     let shift: u5 = @truncate(i * 8, u5)
@@ -596,83 +779,122 @@ fn encryption_build_block_aad(inode: u32, block_num: u64, aad_out: u64) {
   while i < 8 {
     let shift: u6 = @truncate(i * 8, u6)
     unsafe { @as(*u8, @ptrFromInt(aad_out + 4 + @as(u64, i))).* = @truncate((block_num >> shift) & 0xFF, u8) }
+    unsafe { @as(*u8, @ptrFromInt(aad_out + 12 + @as(u64, i))).* = @truncate((gen >> shift) & 0xFF, u8) }
     i = i + 1
   }
 }
 
-// Authenticated per-block encryption (ChaCha20-Poly1305 AEAD, 16-byte tag).
+// Authenticated per-block encryption (ChaCha20-Poly1305 AEAD, 16-byte tag, unique per-write nonce).
 export fn encryption_encrypt_block_aead(inode: u32, block_num: u64, block_in: u64, block_out: u64, size: u32, tag_out: u64): u32 {
   if block_in == 0 or block_out == 0 or tag_out == 0 or size == 0 { return 0 }
+  var plain_key: [u8; 32] = [0; 32]
+  var base_iv: [u8; 16] = [0; 16]
+  var gen: u64 = 0
+  var found: u32 = 0
+
+  spinlock.spinlock_acquire_irq(&encryption_lock)
   var i: u32 = 0
   while i < encrypted_file_count and i < encrypted_files.len {
-    let idx: u32 = i
-    if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
-      if encrypted_files[idx].algorithm != ENCRYPT_CHACHA20 { return 0 }
-      var plain_key: [u8; 32] = [0; 32]
-      var block_iv: [u8; 16] = [0; 16]
-      var aad: [u8; 12] = [0; 12]
-      if encryption_unwrap_file_key(idx, @intFromPtr(&plain_key[0])) == 0 {
-        return 0
+    if encrypted_files[i].inode == inode and encrypted_files[i].enabled == 1 {
+      if encrypted_files[i].algorithm == ENCRYPT_CHACHA20 {
+        if encryption_unwrap_file_key(i, @intFromPtr(&plain_key[0])) != 0 {
+          gen = encryption_next_block_gen_locked(inode, block_num)
+          if gen != 0 {
+            var k: u32 = 0
+            while k < 16 { base_iv[k] = encrypted_files[i].iv[k]; k = k + 1 }
+            found = 1
+          }
+        }
       }
-      encryption_derive_block_iv(@intFromPtr(&encrypted_files[idx].iv[0]), inode, block_num, @intFromPtr(&block_iv[0]))
-      encryption_build_block_aad(inode, block_num, @intFromPtr(&aad[0]))
-
-      let rc: u32 = chacha20.chacha20_poly1305_encrypt(
-        @intFromPtr(&plain_key[0]),
-        @intFromPtr(&block_iv[0]),
-        @intFromPtr(&aad[0]),
-        12,
-        block_in,
-        size,
-        block_out,
-        tag_out
-      )
-      encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
-      encryption_secure_zero(@intFromPtr(&block_iv[0]), 16)
-      return if rc == 0 { 1 } else { 0 }
+      break
     }
     i = i + 1
   }
-  return 0
+  spinlock.spinlock_release_irq(&encryption_lock)
+
+  if found == 0 {
+    encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+    encryption_secure_zero(@intFromPtr(&base_iv[0]), 16)
+    return 0
+  }
+
+  var nonce12: [u8; 12] = [0; 12]
+  var aad: [u8; 20] = [0; 20]
+  encryption_derive_chacha_nonce(@intFromPtr(&plain_key[0]), @intFromPtr(&base_iv[0]), inode, block_num, gen, @intFromPtr(&nonce12[0]))
+  encryption_build_block_aad(inode, block_num, gen, @intFromPtr(&aad[0]))
+
+  let rc: u32 = chacha20.chacha20_poly1305_encrypt(
+    @intFromPtr(&plain_key[0]),
+    @intFromPtr(&nonce12[0]),
+    @intFromPtr(&aad[0]),
+    20,
+    block_in,
+    size,
+    block_out,
+    tag_out
+  )
+  encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+  encryption_secure_zero(@intFromPtr(&base_iv[0]), 16)
+  encryption_secure_zero(@intFromPtr(&nonce12[0]), 12)
+  return if rc == 0 { 1 } else { 0 }
 }
 
 // Authenticated per-block decryption (ChaCha20-Poly1305 AEAD, verifies 16-byte tag before release).
 export fn encryption_decrypt_block_aead(inode: u32, block_num: u64, block_in: u64, block_out: u64, size: u32, tag_in: u64): u32 {
   if block_in == 0 or block_out == 0 or tag_in == 0 or size == 0 { return 0 }
+  var plain_key: [u8; 32] = [0; 32]
+  var base_iv: [u8; 16] = [0; 16]
+  var gen: u64 = 0
+  var found: u32 = 0
+
+  spinlock.spinlock_acquire_irq(&encryption_lock)
   var i: u32 = 0
   while i < encrypted_file_count and i < encrypted_files.len {
-    let idx: u32 = i
-    if encrypted_files[idx].inode == inode and encrypted_files[idx].enabled == 1 {
-      if encrypted_files[idx].algorithm != ENCRYPT_CHACHA20 { return 0 }
-      var plain_key: [u8; 32] = [0; 32]
-      var block_iv: [u8; 16] = [0; 16]
-      var aad: [u8; 12] = [0; 12]
-      if encryption_unwrap_file_key(idx, @intFromPtr(&plain_key[0])) == 0 {
-        return 0
+    if encrypted_files[i].inode == inode and encrypted_files[i].enabled == 1 {
+      if encrypted_files[i].algorithm == ENCRYPT_CHACHA20 {
+        if encryption_unwrap_file_key(i, @intFromPtr(&plain_key[0])) != 0 {
+          gen = encryption_get_block_gen_locked(inode, block_num)
+          if gen != 0 {
+            var k: u32 = 0
+            while k < 16 { base_iv[k] = encrypted_files[i].iv[k]; k = k + 1 }
+            found = 1
+          }
+        }
       }
-      encryption_derive_block_iv(@intFromPtr(&encrypted_files[idx].iv[0]), inode, block_num, @intFromPtr(&block_iv[0]))
-      encryption_build_block_aad(inode, block_num, @intFromPtr(&aad[0]))
-
-      let rc: u32 = chacha20.chacha20_poly1305_decrypt(
-        @intFromPtr(&plain_key[0]),
-        @intFromPtr(&block_iv[0]),
-        @intFromPtr(&aad[0]),
-        12,
-        block_in,
-        size,
-        tag_in,
-        block_out
-      )
-      if rc != 0 {
-        encryption_secure_zero(block_out, size)
-      }
-      encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
-      encryption_secure_zero(@intFromPtr(&block_iv[0]), 16)
-      return if rc == 0 { 1 } else { 0 }
+      break
     }
     i = i + 1
   }
-  return 0
+  spinlock.spinlock_release_irq(&encryption_lock)
+
+  if found == 0 {
+    encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+    encryption_secure_zero(@intFromPtr(&base_iv[0]), 16)
+    return 0
+  }
+
+  var nonce12: [u8; 12] = [0; 12]
+  var aad: [u8; 20] = [0; 20]
+  encryption_derive_chacha_nonce(@intFromPtr(&plain_key[0]), @intFromPtr(&base_iv[0]), inode, block_num, gen, @intFromPtr(&nonce12[0]))
+  encryption_build_block_aad(inode, block_num, gen, @intFromPtr(&aad[0]))
+
+  let rc: u32 = chacha20.chacha20_poly1305_decrypt(
+    @intFromPtr(&plain_key[0]),
+    @intFromPtr(&nonce12[0]),
+    @intFromPtr(&aad[0]),
+    20,
+    block_in,
+    size,
+    tag_in,
+    block_out
+  )
+  if rc != 0 {
+    encryption_secure_zero(block_out, size)
+  }
+  encryption_secure_zero(@intFromPtr(&plain_key[0]), 32)
+  encryption_secure_zero(@intFromPtr(&base_iv[0]), 16)
+  encryption_secure_zero(@intFromPtr(&nonce12[0]), 12)
+  return if rc == 0 { 1 } else { 0 }
 }
 
 // Legacy wrappers without block_num fail closed to prevent catastrophic IV/nonce reuse across blocks.
@@ -737,7 +959,7 @@ fn encryption_aes256_encrypt(key: u64, iv: u64, input: u64, output: u64, size: u
     }
 
     // Encrypt the XOR'd block in-place
-    aes.aes_encrypt_block(ctx_addr, output + @as(u64, offset), output + @as(u64, offset))
+    aes.aes_encrypt_block(@ptrFromInt(ctx_addr), @ptrFromInt(output + @as(u64, offset)), @ptrFromInt(output + @as(u64, offset)))
 
     // Save ciphertext as prev_block for next iteration
     i = 0
@@ -791,7 +1013,7 @@ fn encryption_aes256_decrypt(key: u64, iv: u64, input: u64, output: u64, size: u
     }
 
     // Decrypt the block
-    aes.aes_decrypt_block(ctx_addr, input + @as(u64, offset), output + @as(u64, offset))
+    aes.aes_decrypt_block(@ptrFromInt(ctx_addr), @ptrFromInt(input + @as(u64, offset)), @ptrFromInt(output + @as(u64, offset)))
 
     // XOR with previous ciphertext (or IV) to get plaintext
     i = 0

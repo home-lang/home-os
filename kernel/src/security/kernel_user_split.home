@@ -4,6 +4,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 import "../arch/arm64/mmu.home" as mmu
 
 // Address space layout
@@ -50,6 +51,29 @@ struct ProcessASID {
 }
 
 var process_asids: [MAX_PROCESSES]ProcessASID = undefined
+var cpu_saved_user_ttbr0: [256]u64 = [0; 256]
+var kpti_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+fn kpti_cpu_slot(): u32 {
+  let cid: u32 = foundation.get_cpu_id()
+  if cid < 256 { return cid }
+  return 0
+}
+
+fn get_ttbr0(): u64 {
+  if @targetIs("aarch64") {
+    var cur: u64 = 0
+    asm volatile ("mrs %[cur], ttbr0_el1" : [cur] "=r" (cur))
+    return cur
+  }
+  return 0
+}
 
 // Initialize kernel/user address separation
 export fn kpti_init(): u32 {
@@ -210,6 +234,16 @@ export fn validate_address_space(addr: u64, is_kernel: u32): u32 {
 export fn switch_to_kernel_pagetables() {
   if KPTI_ENABLED == 0 { return }
 
+  // Preserve the outgoing user TTBR0_EL1 per CPU so validated usercopy can
+  // temporarily re-map user pages without faulting on kernel_zero_pgd.
+  if @targetIs("aarch64") {
+    let cur_ttbr0: u64 = get_ttbr0()
+    let cur_base: u64 = cur_ttbr0 & 0x0000_FFFF_FFFF_FFFF
+    if cur_base != 0 and cur_base != (addr_sep.kernel_zero_pgd & 0x0000_FFFF_FFFF_FFFF) {
+      cpu_saved_user_ttbr0[kpti_cpu_slot()] = cur_ttbr0
+    }
+  }
+
   set_ttbr1(addr_sep.kernel_pgd)
   if addr_sep.kernel_zero_pgd != 0 {
     let ttbr0_kern: u64 = (@as(u64, ASID_KERNEL) << 48) | (addr_sep.kernel_zero_pgd & 0x0000_FFFF_FFFF_FFFF)
@@ -230,6 +264,7 @@ export fn switch_to_user_pagetables(user_pgd: u64, pid: u32) {
   // Allocate ASID for process and encode it in TTBR0_EL1[63:48]
   let asid: u32 = allocate_asid(pid)
   let ttbr0_val: u64 = (@as(u64, asid & 0xFFFF) << 48) | (user_pgd & 0x0000_FFFF_FFFF_FFFF)
+  cpu_saved_user_ttbr0[kpti_cpu_slot()] = ttbr0_val
   set_ttbr0(ttbr0_val)
 
   // Switch TTBR1_EL1 to the minimal trampoline template (unmaps kernel data/text from EL0)
@@ -244,35 +279,41 @@ export fn switch_to_user_pagetables(user_pgd: u64, pid: u32) {
   addr_sep.tlb_flushes = addr_sep.tlb_flushes + 1
 }
 
-// Allocate ASID for process
+// Allocate ASID for process (IRQ-locked to prevent SMP cross-process TLB poisoning
+// and triggers generation rollover if process_asids[] is full to prevent ASID leaks).
 fn allocate_asid(pid: u32): u32 {
-  // Find existing ASID for this PID
+  spinlock.spinlock_acquire_irq(&kpti_lock)
+
+  // Find existing ASID for this PID and track first free slot
+  var free_slot: u32 = MAX_PROCESSES
   var i: u32 = 0
   loop {
     if i >= MAX_PROCESSES { break }
 
     let idx: u32 = i
     if idx < process_asids.len {
-      if process_asids[idx].active == 1 && process_asids[idx].pid == pid {
-        if process_asids[idx].generation == addr_sep.asid_generation {
-          return process_asids[idx].asid
+      if process_asids[idx].active == 1 {
+        if process_asids[idx].pid == pid and process_asids[idx].generation == addr_sep.asid_generation {
+          let existing: u32 = process_asids[idx].asid
+          spinlock.spinlock_release_irq(&kpti_lock)
+          return existing
         }
+      } else if free_slot == MAX_PROCESSES {
+        free_slot = idx
       }
     }
 
     i = i + 1
   }
 
-  // Handle ASID rollover before issuing a new ASID so MAX_ASIDS is never returned
-  if addr_sep.current_asid >= MAX_ASIDS {
-    // ASID rollover - flush all TLBs and start new generation
+  // Handle ASID rollover OR full tracking table before issuing a new ASID
+  if addr_sep.current_asid >= MAX_ASIDS or free_slot >= MAX_PROCESSES {
     addr_sep.current_asid = ASID_USER_BASE
     addr_sep.asid_generation = addr_sep.asid_generation + 1
 
     flush_all_tlbs()
     addr_sep.tlb_flushes = addr_sep.tlb_flushes + 1
 
-    // Invalidate all process ASIDs
     i = 0
     loop {
       if i >= MAX_PROCESSES { break }
@@ -282,31 +323,21 @@ fn allocate_asid(pid: u32): u32 {
       }
       i = i + 1
     }
+    free_slot = 0
   }
 
-  // Allocate new ASID
+  // Allocate new ASID and record in free_slot
   let new_asid: u32 = addr_sep.current_asid
   addr_sep.current_asid = addr_sep.current_asid + 1
 
-  // Store new ASID
-  i = 0
-  loop {
-    if i >= MAX_PROCESSES { break }
-
-    let idx: u32 = i
-    if idx < process_asids.len {
-      if process_asids[idx].active == 0 {
-        process_asids[idx].pid = pid
-        process_asids[idx].asid = new_asid
-        process_asids[idx].generation = addr_sep.asid_generation
-        process_asids[idx].active = 1
-        break
-      }
-    }
-
-    i = i + 1
+  if free_slot < process_asids.len {
+    process_asids[free_slot].pid = pid
+    process_asids[free_slot].asid = new_asid
+    process_asids[free_slot].generation = addr_sep.asid_generation
+    process_asids[free_slot].active = 1
   }
 
+  spinlock.spinlock_release_irq(&kpti_lock)
   return new_asid
 }
 
@@ -442,7 +473,28 @@ fn kpti_check_user_pages(user_addr: u64, size: u64, require_write: u32): u32 {
   }
 }
 
-// Copy data from user space (with overflow-safe range check, PTE walk, and PAN/SMAP bracketing)
+// Temporarily activate saved user TTBR0 on ARM64 when KPTI has swapped in kernel_zero_pgd.
+// Returns previous TTBR0 value to restore after usercopy (or 0 if no swap needed).
+fn kpti_enter_usercopy_ttbr0(): u64 {
+  if !@targetIs("aarch64") or KPTI_ENABLED == 0 { return 0 }
+  let saved_user: u64 = cpu_saved_user_ttbr0[kpti_cpu_slot()]
+  let cur_ttbr0: u64 = get_ttbr0()
+  let cur_base: u64 = cur_ttbr0 & 0x0000_FFFF_FFFF_FFFF
+  let zero_base: u64 = addr_sep.kernel_zero_pgd & 0x0000_FFFF_FFFF_FFFF
+  if zero_base != 0 and cur_base == zero_base {
+    if saved_user == 0 { return 0xFFFFFFFFFFFFFFFF }  // Signal no user PGD available
+    set_ttbr0(saved_user)
+    return cur_ttbr0
+  }
+  return 0
+}
+
+fn kpti_leave_usercopy_ttbr0(prev_ttbr0: u64) {
+  if !@targetIs("aarch64") or prev_ttbr0 == 0 or prev_ttbr0 == 0xFFFFFFFFFFFFFFFF { return }
+  set_ttbr0(prev_ttbr0)
+}
+
+// Copy data from user space (with kernel/user bounds validation, temporary user_pgd restore, and PAN/SMAP bracketing)
 export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
   if size == 0 { return 0 }
   if kernel_dest == null or user_src == 0 {
@@ -450,14 +502,29 @@ export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
     return 1
   }
 
+  // Validate kernel destination buffer stays within kernel address space without overflow
+  let kdst_addr: u64 = @intFromPtr(kernel_dest)
+  if kdst_addr < KERNEL_SPACE_START or size > (0xFFFFFFFFFFFFFFFF - kdst_addr) {
+    foundation.serial_write_string("[KPTI] copy_from_user: invalid or overflowing kernel buffer\n")
+    addr_sep.protection_faults = addr_sep.protection_faults + 1
+    return 1
+  }
+
   // Overflow-safe check that [user_src, user_src + size) lies strictly within user space
-  if user_src > USER_SPACE_END or size > (USER_SPACE_END - user_src) {
+  if user_src < 0x1000 or user_src > USER_SPACE_END or size > (USER_SPACE_END - user_src) {
     foundation.serial_write_string("[KPTI] copy_from_user: invalid or overflowing user range\n")
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
 
+  let prev_ttbr0: u64 = kpti_enter_usercopy_ttbr0()
+  if prev_ttbr0 == 0xFFFFFFFFFFFFFFFF {
+    addr_sep.protection_faults = addr_sep.protection_faults + 1
+    return 1
+  }
+
   if kpti_check_user_pages(user_src, size, 0) == 0 {
+    kpti_leave_usercopy_ttbr0(prev_ttbr0)
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
@@ -469,16 +536,17 @@ export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
     if offset >= size { break }
 
     let byte: u8 = memory.read_u8(user_src + offset)
-    memory.write_u8(kernel_dest as u64 + offset, byte)
+    memory.write_u8(kdst_addr + offset, byte)
 
     offset = offset + 1
   }
   foundation.asm_clac()
+  kpti_leave_usercopy_ttbr0(prev_ttbr0)
 
   return 0
 }
 
-// Copy data to user space (with overflow-safe range check, PTE walk, and PAN/SMAP bracketing)
+// Copy data to user space (with kernel/user bounds validation, temporary user_pgd restore, and PAN/SMAP bracketing)
 export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
   if size == 0 { return 0 }
   if kernel_src == null or user_dest == 0 {
@@ -486,14 +554,29 @@ export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
     return 1
   }
 
+  // Validate kernel source buffer stays within kernel address space without overflow
+  let ksrc_addr: u64 = @intFromPtr(kernel_src)
+  if ksrc_addr < KERNEL_SPACE_START or size > (0xFFFFFFFFFFFFFFFF - ksrc_addr) {
+    foundation.serial_write_string("[KPTI] copy_to_user: invalid or overflowing kernel buffer\n")
+    addr_sep.protection_faults = addr_sep.protection_faults + 1
+    return 1
+  }
+
   // Overflow-safe check that [user_dest, user_dest + size) lies strictly within user space
-  if user_dest > USER_SPACE_END or size > (USER_SPACE_END - user_dest) {
+  if user_dest < 0x1000 or user_dest > USER_SPACE_END or size > (USER_SPACE_END - user_dest) {
     foundation.serial_write_string("[KPTI] copy_to_user: invalid or overflowing user range\n")
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
 
+  let prev_ttbr0: u64 = kpti_enter_usercopy_ttbr0()
+  if prev_ttbr0 == 0xFFFFFFFFFFFFFFFF {
+    addr_sep.protection_faults = addr_sep.protection_faults + 1
+    return 1
+  }
+
   if kpti_check_user_pages(user_dest, size, 1) == 0 {
+    kpti_leave_usercopy_ttbr0(prev_ttbr0)
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
@@ -504,12 +587,13 @@ export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
   loop {
     if offset >= size { break }
 
-    let byte: u8 = memory.read_u8(kernel_src as u64 + offset)
+    let byte: u8 = memory.read_u8(ksrc_addr + offset)
     memory.write_u8(user_dest + offset, byte)
 
     offset = offset + 1
   }
   foundation.asm_clac()
+  kpti_leave_usercopy_ttbr0(prev_ttbr0)
 
   return 0
 }
