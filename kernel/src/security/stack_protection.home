@@ -4,8 +4,17 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "../arch/x86_64/apic.home" as apic
 import "random.home" as random
+
+var stack_prot_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 const IPI_TLB_SHOOTDOWN_VEC: u32 = 0xFD
 
@@ -57,13 +66,24 @@ fn generate_safe_canary(): u64 {
 }
 
 export fn stack_protection_init() {
-  if stack_protection_initialized == 1 { return }
+  if process.process_get_current() != 0 { return }
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  if stack_protection_initialized == 1 {
+    spinlock.spinlock_release_irq(&stack_prot_lock)
+    return
+  }
+  spinlock.spinlock_release_irq(&stack_prot_lock)
 
   // Initialize random number generator
   random.random_init()
+  let initial_canary: u64 = generate_safe_canary()
 
-  // Generate random stack canary
-  stack_canary = generate_safe_canary()
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  if stack_protection_initialized == 1 {
+    spinlock.spinlock_release_irq(&stack_prot_lock)
+    return
+  }
+  stack_canary = initial_canary
 
   // Clear per-process and per-thread canary tables.
   var i: u32 = 0
@@ -90,37 +110,47 @@ export fn stack_protection_init() {
   }
 
   stack_protection_initialized = 1
+  spinlock.spinlock_release_irq(&stack_prot_lock)
 
   foundation.serial_write_string("[StackProtection] Initialized\n")
 }
 
-// Called on process creation to install a private canary.
+// Called on process creation to install a private canary (kernel-only).
 export fn stack_protection_init_process(pid: u32) {
+  if process.process_get_current() != 0 { return }
   if pid >= MAX_PROCESSES or pid >= per_process_canary.len or pid >= per_process_valid.len { return }
-  per_process_canary[pid] = generate_safe_canary()
+  let c: u64 = generate_safe_canary()
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  per_process_canary[pid] = c
   per_process_valid[pid] = 1
+  spinlock.spinlock_release_irq(&stack_prot_lock)
 }
 
-// Retrieve this process's canary (falls back to the global canary
-// if the process's canary hasn't been initialized — e.g. during
-// early-boot or for kernel threads).
+// Retrieve this process's canary (locked + init-guarded).
 export fn stack_protection_get_process_canary(pid: u32): u64 {
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
   if stack_protection_initialized == 0 {
-    stack_protection_init()
+    let fallback: u64 = stack_canary
+    spinlock.spinlock_release_irq(&stack_prot_lock)
+    return fallback
   }
   if pid < MAX_PROCESSES and pid < per_process_valid.len and pid < per_process_canary.len {
     if per_process_valid[pid] == 1 {
-      return per_process_canary[pid]
+      let c: u64 = per_process_canary[pid]
+      spinlock.spinlock_release_irq(&stack_prot_lock)
+      return c
     }
   }
-  return stack_canary
+  let g: u64 = stack_canary
+  spinlock.spinlock_release_irq(&stack_prot_lock)
+  return g
 }
 
 export fn stack_protection_get_canary(): u64 {
-  if stack_protection_initialized == 0 {
-    stack_protection_init()
-  }
-  return stack_canary
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  let g: u64 = stack_canary
+  spinlock.spinlock_release_irq(&stack_prot_lock)
+  return g
 }
 
 export fn stack_protection_check_canary(canary_value: u64): u32 {
@@ -153,8 +183,9 @@ export fn stack_protection_verify_canary(stack_ptr: u64) {
   stack_protection_check_canary(canary_value)
 }
 
-// Stack guard pages (unified convention: stack_top is the high address, stack_bottom = stack_top - stack_size)
+// Stack guard pages (kernel-only; unified convention: stack_top is high address)
 export fn stack_protection_setup_guard_page(stack_top: u64, stack_size: u64): u32 {
+  if process.process_get_current() != 0 { return 0 }
   if STACK_GUARD_PAGE_ENABLED == 0 { return 1 }
   if stack_size == 0 or stack_top < stack_size or stack_top - stack_size < 4096 { return 0 }
 
@@ -176,8 +207,9 @@ export fn stack_protection_setup_guard_page(stack_top: u64, stack_size: u64): u3
   return 0
 }
 
-// Setup guard pages for user-mode stack
+// Setup guard pages for user-mode stack (kernel-only)
 export fn stack_protection_setup_user_guard(pid: u32, stack_top: u64, stack_size: u64): u32 {
+  if process.process_get_current() != 0 { return 0 }
   if STACK_GUARD_PAGE_ENABLED == 0 { return 1 }
   if stack_size == 0 or stack_top < stack_size or stack_top - stack_size < 4096 { return 0 }
   if stack_top > 0xFFFFFFFFFFFFF000 { return 0 }
@@ -206,55 +238,48 @@ export fn stack_protection_setup_user_guard(pid: u32, stack_top: u64, stack_size
 const PHYS_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
 const PTE_HUGE_PAGE: u64 = 1 << 7
 
+var tlb_shootdown_ack_count: u32 = 0
+
+export fn stack_protection_tlb_shootdown_ack() {
+  _ = foundation.atomic_fetch_add_u32(@intFromPtr(&tlb_shootdown_ack_count), 1)
+}
+
+// Kernel-only: unmaps guard page via VMM (translating phys->virt safely), frees the
+// backing physical frame to PMM so it never leaks, and awaits SMP TLB shootdown acks.
 fn unmap_guard_page(addr: u64): u32 {
-  if !@targetIs("x86_64") {
-    memory.vmm_unmap_page(addr)
-    return 0
+  if process.process_get_current() != 0 { return 1 }
+  let page_addr: u64 = addr & ~@as(u64, 4095)
+  let old_pte: u64 = memory.memory_get_pte(page_addr)
+  let was_present: u32 = if (old_pte & 1) != 0 { 1 } else { 0 }
+  let old_phys: u64 = old_pte & PHYS_ADDR_MASK
+
+  // Unmap via VMM (handles arch page-table virtual translation)
+  memory.vmm_unmap_page(page_addr)
+
+  if @targetIs("x86_64") {
+    foundation.atomic_store_u32(@intFromPtr(&tlb_shootdown_ack_count), 0)
+    asm volatile ("invlpg (%[addr])"
+      :
+      : [addr] "r" (page_addr)
+    )
+    apic.apic_broadcast_ipi(IPI_TLB_SHOOTDOWN_VEC)
+    // Bounded wait for remote CPUs to acknowledge TLB shootdown before freeing frame
+    var spins: u32 = 0
+    while spins < 10000 {
+      if foundation.atomic_load_u32(@intFromPtr(&tlb_shootdown_ack_count)) > 0 { break }
+      foundation.cpu_pause()
+      spins = spins + 1
+    }
+    foundation.memory_barrier()
+  } else if @targetIs("aarch64") {
+    let va_page: u64 = (page_addr >> 12) & 0x0000_0FFF_FFFF_FFFF
+    asm volatile ("dsb ishst\ntlbi vae1is, %[va]\ndsb ish\nisb" : : [va] "r" (va_page) : "memory")
   }
 
-  // Get CR3 (page table base) and strip low PCID/flag bits + upper reserved bits
-  var cr3: u64 = 0
-  asm volatile ("mov %%cr3, %[cr3]"
-    : [cr3] "=r" (cr3)
-    :
-  )
-  var pml4_base: u64 = cr3 & PHYS_ADDR_MASK
-  if pml4_base == 0 { return 1 }
-
-  // Calculate page table indices
-  var pml4_idx: u32 = @truncate((addr >> 39) & 0x1FF, u32)
-  var pdpt_idx: u32 = @truncate((addr >> 30) & 0x1FF, u32)
-  var pd_idx: u32 = @truncate((addr >> 21) & 0x1FF, u32)
-  var pt_idx: u32 = @truncate((addr >> 12) & 0x1FF, u32)
-
-  // Walk the page tables, stripping NX (bit 63) and upper/lower flag bits at every level
-  var pml4_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pml4_base + @as(u64, pml4_idx) * 8)).* }
-  if (pml4_entry & 1) == 0 { return 1 }  // Not present
-
-  var pdpt: u64 = pml4_entry & PHYS_ADDR_MASK
-  var pdpt_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pdpt + @as(u64, pdpt_idx) * 8)).* }
-  if (pdpt_entry & 1) == 0 { return 1 }
-  // Do not dereference a 1 GiB huge page entry as a PD pointer
-  if (pdpt_entry & PTE_HUGE_PAGE) != 0 { return 1 }
-
-  var pd: u64 = pdpt_entry & PHYS_ADDR_MASK
-  var pd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pd + @as(u64, pd_idx) * 8)).* }
-  if (pd_entry & 1) == 0 { return 1 }
-  // Do not dereference a 2 MiB huge page entry as a PT pointer
-  if (pd_entry & PTE_HUGE_PAGE) != 0 { return 1 }
-
-  var pt: u64 = pd_entry & PHYS_ADDR_MASK
-  var pt_entry_addr: u64 = pt + @as(u64, pt_idx) * 8
-
-  // Clear the page table entry (unmaps the page)
-  unsafe { @as(*volatile u64, @ptrFromInt(pt_entry_addr)).* = 0 }
-
-  // Invalidate local TLB and broadcast SMP TLB shootdown across all online CPUs
-  asm volatile ("invlpg (%[addr])"
-    :
-    : [addr] "r" (addr)
-  )
-  apic.apic_broadcast_ipi(IPI_TLB_SHOOTDOWN_VEC)
+  // Free the previously mapped physical frame after all TLBs have been flushed
+  if was_present != 0 and old_phys != 0 {
+    memory.pmm_free_page(old_phys)
+  }
 
   return 0
 }
@@ -291,14 +316,14 @@ export fn stack_protection_handle_overflow(fault_addr: u64) {
   foundation.panic("Stack overflow detected!")
 }
 
-// Per-thread shadow stack support keyed by full 32-bit PID (no pid % 256 collisions)
+// Per-thread shadow stack support keyed by full 32-bit PID (IRQ-spinlock protected)
 const SHADOW_STACK_DEPTH: u32 = 64
-var thread_shadow_stacks: [256][64]u64 = undefined
+var thread_shadow_stacks: [u64; 16384] = [0; 16384]
 var thread_shadow_ptrs: [256]u32 = [0; 256]
 var thread_shadow_pids: [256]u32 = [0; 256]
 var thread_shadow_active: [256]u32 = [0; 256]
 
-fn shadow_find_slot(pid: u32, create: u32): u32 {
+fn shadow_find_slot_locked(pid: u32, create: u32): u32 {
   var free_slot: u32 = 0xFFFFFFFF
   var i: u32 = 0
   while i < MAX_THREADS {
@@ -320,71 +345,77 @@ fn shadow_find_slot(pid: u32, create: u32): u32 {
   return 0xFFFFFFFF
 }
 
+// Kernel-only: reset a thread's shadow stack slot on teardown.
 export fn stack_protection_shadow_reset(thread_id: u32) {
-  let flags: u64 = foundation.irq_save()
-  let slot: u32 = shadow_find_slot(thread_id, 0)
+  if process.process_get_current() != 0 { return }
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  let slot: u32 = shadow_find_slot_locked(thread_id, 0)
   if slot != 0xFFFFFFFF and slot < thread_shadow_ptrs.len {
     thread_shadow_ptrs[slot] = 0
     thread_shadow_pids[slot] = 0
     thread_shadow_active[slot] = 0
   }
-  foundation.irq_restore(flags)
+  spinlock.spinlock_release_irq(&stack_prot_lock)
 }
 
 export fn stack_protection_shadow_push(return_addr: u64) {
   let pid: u32 = process.process_get_current()
-  let flags: u64 = foundation.irq_save()
-  let slot: u32 = shadow_find_slot(pid, 1)
-  if slot == 0xFFFFFFFF or slot >= thread_shadow_ptrs.len or slot >= thread_shadow_stacks.len {
-    foundation.irq_restore(flags)
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  let slot: u32 = shadow_find_slot_locked(pid, 1)
+  if slot == 0xFFFFFFFF or slot >= thread_shadow_ptrs.len {
+    spinlock.spinlock_release_irq(&stack_prot_lock)
     foundation.panic("Shadow stack table exhausted!")
     return
   }
   let sp: u32 = thread_shadow_ptrs[slot]
   if sp >= SHADOW_STACK_DEPTH {
-    foundation.irq_restore(flags)
+    spinlock.spinlock_release_irq(&stack_prot_lock)
     foundation.panic("Shadow stack overflow!")
     return
   }
 
-  thread_shadow_stacks[slot][sp] = return_addr
+  let flat_idx: u32 = slot * SHADOW_STACK_DEPTH + sp
+  if flat_idx < thread_shadow_stacks.len {
+    thread_shadow_stacks[flat_idx] = return_addr
+  }
   thread_shadow_ptrs[slot] = sp + 1
-  foundation.irq_restore(flags)
+  spinlock.spinlock_release_irq(&stack_prot_lock)
 }
 
 export fn stack_protection_shadow_pop(): u64 {
   let pid: u32 = process.process_get_current()
-  let flags: u64 = foundation.irq_save()
-  let slot: u32 = shadow_find_slot(pid, 0)
-  if slot == 0xFFFFFFFF or slot >= thread_shadow_ptrs.len or slot >= thread_shadow_stacks.len or thread_shadow_ptrs[slot] == 0 {
-    foundation.irq_restore(flags)
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  let slot: u32 = shadow_find_slot_locked(pid, 0)
+  if slot == 0xFFFFFFFF or slot >= thread_shadow_ptrs.len or thread_shadow_ptrs[slot] == 0 {
+    spinlock.spinlock_release_irq(&stack_prot_lock)
     foundation.panic("Shadow stack underflow!")
     return 0
   }
 
   let sp: u32 = thread_shadow_ptrs[slot] - 1
   thread_shadow_ptrs[slot] = sp
-  let ret: u64 = thread_shadow_stacks[slot][sp]
-  foundation.irq_restore(flags)
+  let flat_idx: u32 = slot * SHADOW_STACK_DEPTH + sp
+  let ret: u64 = if flat_idx < thread_shadow_stacks.len { thread_shadow_stacks[flat_idx] } else { 0 }
+  spinlock.spinlock_release_irq(&stack_prot_lock)
   return ret
 }
 
 export fn stack_protection_shadow_verify(return_addr: u64): u32 {
   let pid: u32 = process.process_get_current()
-  let flags: u64 = foundation.irq_save()
-  let slot: u32 = shadow_find_slot(pid, 0)
-  if slot == 0xFFFFFFFF or slot >= thread_shadow_ptrs.len or slot >= thread_shadow_stacks.len or thread_shadow_ptrs[slot] == 0 {
-    foundation.irq_restore(flags)
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  let slot: u32 = shadow_find_slot_locked(pid, 0)
+  if slot == 0xFFFFFFFF or slot >= thread_shadow_ptrs.len or thread_shadow_ptrs[slot] == 0 {
+    spinlock.spinlock_release_irq(&stack_prot_lock)
     foundation.serial_write_string("[StackProtection] Shadow stack underflow!\n")
     return 0
   }
 
   let top: u32 = thread_shadow_ptrs[slot] - 1
-  var expected: u64 = thread_shadow_stacks[slot][top]
-  foundation.irq_restore(flags)
+  let flat_idx: u32 = slot * SHADOW_STACK_DEPTH + top
+  var expected: u64 = if flat_idx < thread_shadow_stacks.len { thread_shadow_stacks[flat_idx] } else { 0 }
+  spinlock.spinlock_release_irq(&stack_prot_lock)
 
   if expected != return_addr {
-    // Do not print expected return address to serial (avoids KASLR disclosure).
     foundation.serial_write_string("[StackProtection] RETURN ADDRESS MISMATCH!\n")
     foundation.panic("Return address corruption detected!")
     return 0
@@ -440,19 +471,32 @@ export fn stack_protection_set_thread_canary(thread_id: u32, canary: u64) {
   if process.process_get_current() != 0 { return }
   if canary == 0 or canary == 0xFFFFFFFFFFFFFFFF { return }
   if thread_id >= MAX_THREADS or thread_id >= thread_canaries.len { return }
-  thread_canaries[thread_id] = canary
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  if stack_protection_initialized != 0 {
+    thread_canaries[thread_id] = canary
+  }
+  spinlock.spinlock_release_irq(&stack_prot_lock)
 }
 
 export fn stack_protection_get_thread_canary(thread_id: u32): u64 {
-  if thread_id >= MAX_THREADS or thread_id >= thread_canaries.len { return stack_canary }
-  
+  spinlock.spinlock_acquire_irq(&stack_prot_lock)
+  if stack_protection_initialized == 0 or thread_id >= MAX_THREADS or thread_id >= thread_canaries.len {
+    let fallback: u64 = stack_canary
+    spinlock.spinlock_release_irq(&stack_prot_lock)
+    return fallback
+  }
+
   var canary: u64 = thread_canaries[thread_id]
   if canary == 0 {
-    // Generate new canary for this thread using safe terminator-guarded generator
-    canary = generate_safe_canary()
-    thread_canaries[thread_id] = canary
+    spinlock.spinlock_release_irq(&stack_prot_lock)
+    let fresh: u64 = generate_safe_canary()
+    spinlock.spinlock_acquire_irq(&stack_prot_lock)
+    if thread_canaries[thread_id] == 0 {
+      thread_canaries[thread_id] = fresh
+    }
+    canary = thread_canaries[thread_id]
   }
-  
+  spinlock.spinlock_release_irq(&stack_prot_lock)
   return canary
 }
 

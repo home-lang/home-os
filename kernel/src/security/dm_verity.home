@@ -2,7 +2,19 @@
 // Block-level integrity verification using Merkle trees
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
 import "../sync/spinlock.home" as spinlock
+import "../crypto/sha256.home" as sha256
+import "../crypto/sha512.home" as sha512
+import "capabilities.home" as capabilities
+
+export const VERITY_INVALID_BLOCK: u64 = 0xFFFFFFFFFFFFFFFF
+
+fn verity_caller_is_admin(): u32 {
+    let caller: u32 = process.process_get_current()
+    if caller == 0 { return 1 }
+    return capabilities.cap_has_capability(caller, capabilities.CAP_SYS_ADMIN)
+}
 
 // =============================================================================
 // dm-verity Constants
@@ -268,12 +280,12 @@ fn compute_hash_index(tree: *MerkleTree, data_block: u64, level: u32): u64 {
 }
 
 export fn merkle_tree_get_hash_block(tree: *MerkleTree, data_block: u64, level: u32): u64 {
-    if @intFromPtr(tree) == 0 { return 0 }
-    if data_block >= tree.data_blocks { return 0 }
+    if @intFromPtr(tree) == 0 { return VERITY_INVALID_BLOCK }
+    if data_block >= tree.data_blocks { return VERITY_INVALID_BLOCK }
     let lvl: usize = @as(usize, level)
-    if level >= tree.level_count or lvl >= MAX_TREE_LEVELS { return 0 }
+    if level >= tree.level_count or lvl >= MAX_TREE_LEVELS { return VERITY_INVALID_BLOCK }
     let per64: u64 = @as(u64, tree.hash_per_block)
-    if per64 == 0 { return 0 }
+    if per64 == 0 { return VERITY_INVALID_BLOCK }
     let hash_index: u64 = compute_hash_index(tree, data_block, level)
     return tree.levels[lvl].offset + (hash_index / per64)
 }
@@ -318,6 +330,7 @@ export fn verity_create_target(
     root_hash: *u8,
     root_hash_len: usize
 ): i32 {
+    if verity_caller_is_admin() == 0 { return -1 }
     if !is_valid_block_size(data_block_size) or !is_valid_block_size(hash_block_size) { return -1 }
     // Reject targets whose data_blocks exceeds the tracked verified_bitmap capacity (VERIFIED_BITMAP_BYTES * 8 = 32768)
     let max_tracked_blocks: u64 = @as(u64, VERIFIED_BITMAP_BYTES) * 8
@@ -389,7 +402,119 @@ export fn verity_create_target(
     return -1
 }
 
+export fn verity_set_salt(target_idx: usize, salt: *u8, salt_len: u32): i32 {
+    if verity_caller_is_admin() == 0 { return -1 }
+    if target_idx >= MAX_VERITY_TARGETS or salt_len > 256 { return -1 }
+    if salt_len > 0 and @intFromPtr(salt) == 0 { return -1 }
+    spinlock.spinlock_acquire_irq(&verity_lock)
+    if !VERITY.targets[target_idx].active {
+        spinlock.spinlock_release_irq(&verity_lock)
+        return -1
+    }
+    var i: u32 = 0
+    while i < 256 {
+        if i < salt_len {
+            VERITY.targets[target_idx].tree.salt[i] = unsafe { @as(*u8, @ptrFromInt(@intFromPtr(salt) + @as(u64, i))).* }
+        } else {
+            VERITY.targets[target_idx].tree.salt[i] = 0
+        }
+        i += 1
+    }
+    VERITY.targets[target_idx].tree.salt_size = salt_len
+    spinlock.spinlock_release_irq(&verity_lock)
+    return 0
+}
+
+export fn verity_verify_block(
+    target_idx: usize,
+    block_num: u64,
+    block_data: *u8,
+    block_len: u32,
+    expected_hash: *u8,
+    expected_hash_len: usize
+): bool {
+    if target_idx >= MAX_VERITY_TARGETS { return false }
+    if @intFromPtr(block_data) == 0 or @intFromPtr(expected_hash) == 0 { return false }
+
+    spinlock.spinlock_acquire_irq(&verity_lock)
+    if !VERITY.targets[target_idx].active or block_num >= VERITY.targets[target_idx].tree.data_blocks {
+        spinlock.spinlock_release_irq(&verity_lock)
+        return false
+    }
+    let algo: u8 = VERITY.targets[target_idx].hash_algo
+    let expected_sz: u32 = VERITY.targets[target_idx].tree.hash_size
+    let req_block_sz: u32 = VERITY.targets[target_idx].tree.data_block_size
+    let salt_len: u32 = VERITY.targets[target_idx].tree.salt_size
+    var salt_copy: [u8; 256] = [0; 256]
+    var si: u32 = 0
+    while si < salt_len and si < 256 {
+        salt_copy[si] = VERITY.targets[target_idx].tree.salt[si]
+        si += 1
+    }
+    spinlock.spinlock_release_irq(&verity_lock)
+
+    if block_len != req_block_sz or expected_hash_len != @as(usize, expected_sz) {
+        return false
+    }
+
+    var computed: [u8; 64] = [0; 64]
+    if algo == VERITY_HASH_SHA256 {
+        var ctx: sha256.Sha256Context = undefined
+        sha256.sha256_init(&ctx)
+        if salt_len > 0 {
+            sha256.sha256_update(&ctx, @ptrFromInt(@intFromPtr(&salt_copy)), salt_len)
+        }
+        sha256.sha256_update(&ctx, block_data, block_len)
+        sha256.sha256_final(&ctx, @ptrFromInt(@intFromPtr(&computed)))
+    } else if algo == VERITY_HASH_SHA512 {
+        var ctx512: sha512.Sha512Context = undefined
+        sha512.sha512_ctx_init(&ctx512)
+        if salt_len > 0 {
+            sha512.sha512_update(&ctx512, @ptrFromInt(@intFromPtr(&salt_copy)), salt_len)
+        }
+        sha512.sha512_update(&ctx512, block_data, block_len)
+        sha512.sha512_final(&ctx512, @intFromPtr(&computed))
+    } else {
+        return false
+    }
+
+    let ok: bool = ct_hash_equal(@ptrFromInt(@intFromPtr(&computed)), expected_hash, expected_hash_len)
+    spinlock.spinlock_acquire_irq(&verity_lock)
+    if VERITY.targets[target_idx].active {
+        if ok {
+            let byte_idx: usize = @as(usize, block_num >> 3)
+            if byte_idx < VERIFIED_BITMAP_BYTES {
+                let mask: u8 = @as(u8, 1) << @as(u8, block_num & 7)
+                VERITY.targets[target_idx].verified_bitmap[byte_idx] = VERITY.targets[target_idx].verified_bitmap[byte_idx] | mask
+            }
+            VERITY.targets[target_idx].stats.blocks_verified += 1
+        } else {
+            VERITY.targets[target_idx].corrupted = true
+            VERITY.targets[target_idx].stats.blocks_failed += 1
+        }
+    }
+    spinlock.spinlock_release_irq(&verity_lock)
+    return ok
+}
+
+export fn verity_destroy_target(target_idx: usize): i32 {
+    if verity_caller_is_admin() == 0 { return -1 }
+    if target_idx >= MAX_VERITY_TARGETS { return -1 }
+    spinlock.spinlock_acquire_irq(&verity_lock)
+    if !VERITY.targets[target_idx].active {
+        spinlock.spinlock_release_irq(&verity_lock)
+        return -1
+    }
+    VERITY.targets[target_idx] = empty_target()
+    if VERITY.target_count > 0 {
+        VERITY.target_count -= 1
+    }
+    spinlock.spinlock_release_irq(&verity_lock)
+    return 0
+}
+
 export fn verity_mark_block_verified(target_idx: usize, block_num: u64) {
+    if verity_caller_is_admin() == 0 { return }
     if target_idx >= MAX_VERITY_TARGETS { return }
     spinlock.spinlock_acquire_irq(&verity_lock)
     if !VERITY.targets[target_idx].active or block_num >= VERITY.targets[target_idx].tree.data_blocks {
@@ -426,6 +551,7 @@ export fn verity_is_block_verified(target_idx: usize, block_num: u64): bool {
 }
 
 export fn verity_record_corruption(target_idx: usize) {
+    if verity_caller_is_admin() == 0 { return }
     if target_idx >= MAX_VERITY_TARGETS { return }
     spinlock.spinlock_acquire_irq(&verity_lock)
     if VERITY.targets[target_idx].active {

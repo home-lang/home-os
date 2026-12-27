@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "capabilities.home" as capabilities
 import "../crypto/sha256.home" as sha256
 import "../crypto/sha512.home" as sha512
@@ -105,6 +106,14 @@ var MODSIG: ModuleSigningState = ModuleSigningState {
     tainted_unsigned: false,
 }
 
+var modsig_lock: spinlock.Spinlock = spinlock.Spinlock {
+    locked: 0,
+    owner_cpu: 0xFFFFFFFF,
+    irq_flags: 0,
+    lock_count: 0,
+    contention_count: 0,
+}
+
 // =============================================================================
 // Helpers
 // =============================================================================
@@ -172,36 +181,89 @@ fn modsig_caller_authorized(): bool {
 export fn modsig_set_policy(policy: u8): i32 {
     if !modsig_caller_authorized() { return -1 }
     if policy > POLICY_LOCKDOWN { return -1 }
+    spinlock.spinlock_acquire_irq(&modsig_lock)
     // Lockdown is one-way and cannot be downgraded at runtime
     if MODSIG.policy == POLICY_LOCKDOWN and policy != POLICY_LOCKDOWN {
+        spinlock.spinlock_release_irq(&modsig_lock)
         return -1
     }
     MODSIG.policy = policy
+    spinlock.spinlock_release_irq(&modsig_lock)
     return 0
 }
 
 export fn modsig_get_policy(): u8 {
-    return MODSIG.policy
+    spinlock.spinlock_acquire_irq(&modsig_lock)
+    let p: u8 = MODSIG.policy
+    spinlock.spinlock_release_irq(&modsig_lock)
+    return p
+}
+
+fn is_revoked_locked(key_id: *u8, key_id_len: usize): bool {
+    if key_id_len != KEY_FINGERPRINT_LEN or @intFromPtr(key_id) == 0 { return false }
+    var limit: usize = MODSIG.revoked_count
+    if limit > MAX_REVOKED_KEYS { limit = MAX_REVOKED_KEYS }
+    var i: usize = 0
+    while i < limit {
+        let idx: usize = i
+        if idx < MAX_REVOKED_KEYS {
+            if ct_fp_eq_ptr(MODSIG.revoked[idx], key_id, key_id_len) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn find_trusted_key_locked(key_id: *u8, key_id_len: usize): usize {
+    if key_id_len != KEY_FINGERPRINT_LEN or @intFromPtr(key_id) == 0 { return MAX_TRUSTED_KEYS }
+    var limit: usize = MODSIG.key_count
+    if limit > MAX_TRUSTED_KEYS { limit = MAX_TRUSTED_KEYS }
+    var i: usize = 0
+    while i < limit {
+        let idx: usize = i
+        if idx < MAX_TRUSTED_KEYS {
+            if MODSIG.keys[idx].active and ct_fp_eq_ptr(MODSIG.keys[idx].fingerprint, key_id, key_id_len) {
+                return idx
+            }
+        }
+        i += 1
+    }
+    return MAX_TRUSTED_KEYS
 }
 
 export fn modsig_add_trusted_key(fp: KeyFingerprint, algo: u8, pub_key: *u8, pub_key_len: usize, is_builtin: bool): i32 {
     let caller: u32 = process.process_get_current()
     if !modsig_caller_authorized() { return -1 }
-    // Forbid enrolling new trusted keys once POLICY_LOCKDOWN is active
-    // (only built-in kernel bootstrap keys from caller == 0 may be enrolled pre-lockdown).
+    // Reject unsupported verification algorithms at enrollment (only Ed25519 is verified)
+    if algo != PKEY_ALGO_ED25519 or @intFromPtr(pub_key) == 0 or pub_key_len != 32 {
+        return -1
+    }
+    // Verify fp == SHA256(pub_key)[0..20] in constant time to prevent key spoofing
+    var expected_hash: [u8; 32] = [0; 32]
+    sha256.sha256_hash(pub_key, @as(u32, pub_key_len), @ptrFromInt(@intFromPtr(&expected_hash[0])))
+    if !ct_fp_eq_ptr(fp, @ptrFromInt(@intFromPtr(&expected_hash[0])), KEY_FINGERPRINT_LEN) {
+        return -1
+    }
+
+    spinlock.spinlock_acquire_irq(&modsig_lock)
     if MODSIG.policy == POLICY_LOCKDOWN and !(is_builtin and caller == 0) {
+        spinlock.spinlock_release_irq(&modsig_lock)
         return -1
     }
-    if algo != PKEY_ALGO_RSA and algo != PKEY_ALGO_ECDSA and algo != PKEY_ALGO_ED25519 {
+    if is_revoked_locked(@ptrFromInt(@intFromPtr(&fp.bytes[0])), KEY_FINGERPRINT_LEN) {
+        spinlock.spinlock_release_irq(&modsig_lock)
         return -1
     }
-    if @intFromPtr(pub_key) == 0 { return -1 }
-    if algo == PKEY_ALGO_ED25519 and pub_key_len != 32 { return -1 }
-    if modsig_is_revoked_ptr(@ptrFromInt(@intFromPtr(&fp.bytes[0])), KEY_FINGERPRINT_LEN) {
+    // Reject duplicate fingerprints
+    if find_trusted_key_locked(@ptrFromInt(@intFromPtr(&fp.bytes[0])), KEY_FINGERPRINT_LEN) < MAX_TRUSTED_KEYS {
+        spinlock.spinlock_release_irq(&modsig_lock)
         return -1
     }
     let slot: usize = MODSIG.key_count
-    if slot >= MAX_TRUSTED_KEYS or pub_key_len == 0 or pub_key_len > 64 { return -1 }
+    if slot >= MAX_TRUSTED_KEYS {
+        spinlock.spinlock_release_irq(&modsig_lock)
+        return -1
+    }
 
     var tk: TrustedKey = empty_trusted_key()
     tk.active = true
@@ -219,51 +281,33 @@ export fn modsig_add_trusted_key(fp: KeyFingerprint, algo: u8, pub_key: *u8, pub
     tk.pub_key_len = pub_key_len
     MODSIG.keys[slot] = tk
     MODSIG.key_count = slot + 1
+    spinlock.spinlock_release_irq(&modsig_lock)
     return @as(i32, slot)
 }
 
 export fn modsig_revoke_key(fp: KeyFingerprint): i32 {
     if !modsig_caller_authorized() { return -1 }
-    if modsig_is_revoked_ptr(@ptrFromInt(@intFromPtr(&fp.bytes[0])), KEY_FINGERPRINT_LEN) {
+    spinlock.spinlock_acquire_irq(&modsig_lock)
+    if is_revoked_locked(@ptrFromInt(@intFromPtr(&fp.bytes[0])), KEY_FINGERPRINT_LEN) {
+        spinlock.spinlock_release_irq(&modsig_lock)
         return 0
     }
     let slot: usize = MODSIG.revoked_count
-    if slot >= MAX_REVOKED_KEYS { return -1 }
+    if slot >= MAX_REVOKED_KEYS {
+        spinlock.spinlock_release_irq(&modsig_lock)
+        return -1
+    }
     MODSIG.revoked[slot] = fp
     MODSIG.revoked_count = slot + 1
+    spinlock.spinlock_release_irq(&modsig_lock)
     return 0
 }
 
 export fn modsig_is_revoked_ptr(key_id: *u8, key_id_len: usize): bool {
-    if key_id_len != KEY_FINGERPRINT_LEN or @intFromPtr(key_id) == 0 { return false }
-    var limit: usize = MODSIG.revoked_count
-    if limit > MAX_REVOKED_KEYS { limit = MAX_REVOKED_KEYS }
-    var i: usize = 0
-    while i < limit {
-        let idx: usize = i
-        if idx < MAX_REVOKED_KEYS {
-            if ct_fp_eq_ptr(MODSIG.revoked[idx], key_id, key_id_len) { return true }
-        }
-        i += 1
-    }
-    return false
-}
-
-fn find_trusted_key_ptr(key_id: *u8, key_id_len: usize): usize {
-    if key_id_len != KEY_FINGERPRINT_LEN or @intFromPtr(key_id) == 0 { return MAX_TRUSTED_KEYS }
-    var limit: usize = MODSIG.key_count
-    if limit > MAX_TRUSTED_KEYS { limit = MAX_TRUSTED_KEYS }
-    var i: usize = 0
-    while i < limit {
-        let idx: usize = i
-        if idx < MAX_TRUSTED_KEYS {
-            if MODSIG.keys[idx].active and ct_fp_eq_ptr(MODSIG.keys[idx].fingerprint, key_id, key_id_len) {
-                return idx
-            }
-        }
-        i += 1
-    }
-    return MAX_TRUSTED_KEYS
+    spinlock.spinlock_acquire_irq(&modsig_lock)
+    let rev: bool = is_revoked_locked(key_id, key_id_len)
+    spinlock.spinlock_release_irq(&modsig_lock)
+    return rev
 }
 
 // =============================================================================
@@ -322,38 +366,54 @@ export fn modsig_verify_module(module_data: *u8, module_len: usize): u8 {
     if @intFromPtr(module_data) == 0 or module_len == 0 { return VERIFY_MALFORMED }
 
     if !has_module_sig_marker(module_data, module_len) {
-        if MODSIG.policy == POLICY_ALLOW_ALL { return VERIFY_VALID }
-        if MODSIG.policy == POLICY_ALLOW_UNSIGNED_TAINT {
-            MODSIG.tainted_unsigned = true
+        spinlock.spinlock_acquire_irq(&modsig_lock)
+        let pol: u8 = MODSIG.policy
+        if pol == POLICY_ALLOW_ALL {
+            spinlock.spinlock_release_irq(&modsig_lock)
             return VERIFY_VALID
         }
+        if pol == POLICY_ALLOW_UNSIGNED_TAINT {
+            MODSIG.tainted_unsigned = true
+            spinlock.spinlock_release_irq(&modsig_lock)
+            return VERIFY_VALID
+        }
+        spinlock.spinlock_release_irq(&modsig_lock)
         return VERIFY_NO_SIGNATURE
     }
 
     let parsed = modsig_parse_footer(module_data, module_len)
     if !parsed.valid_format { return VERIFY_MALFORMED }
 
-    // Reject weak/legacy hash algorithms (MD4/MD5/SHA1)
-    let hash_ok: bool = parsed.hash == HASH_ALGO_SHA256 or parsed.hash == HASH_ALGO_SHA384 or parsed.hash == HASH_ALGO_SHA512
-    let algo_ok: bool = parsed.algo == PKEY_ALGO_RSA or parsed.algo == PKEY_ALGO_ECDSA or parsed.algo == PKEY_ALGO_ED25519
-    if !hash_ok or !algo_ok { return VERIFY_UNSUPPORTED_ALGO }
-    if parsed.sig_len == 0 { return VERIFY_MALFORMED }
+    let hash_ok: bool = parsed.hash == HASH_ALGO_SHA256 or parsed.hash == HASH_ALGO_SHA512
+    if !hash_ok or parsed.algo != PKEY_ALGO_ED25519 { return VERIFY_UNSUPPORTED_ALGO }
+    if parsed.sig_len != 64 { return VERIFY_MALFORMED }
 
     let key_id_ptr: *u8 = @ptrFromInt(@intFromPtr(module_data) + @as(u64, parsed.key_id_offset))
     let key_id_len: usize = @as(usize, parsed.key_id_len)
 
-    // Always check revocation BEFORE trusted keyring lookup
-    if modsig_is_revoked_ptr(key_id_ptr, key_id_len) {
+    // Snapshot public key under modsig_lock (checking revocation before lookup)
+    var pub_key_snap: [u8; 32] = [0; 32]
+    spinlock.spinlock_acquire_irq(&modsig_lock)
+    if is_revoked_locked(key_id_ptr, key_id_len) {
+        spinlock.spinlock_release_irq(&modsig_lock)
         return VERIFY_KEY_REVOKED
     }
-
-    let key_slot: usize = find_trusted_key_ptr(key_id_ptr, key_id_len)
+    let key_slot: usize = find_trusted_key_locked(key_id_ptr, key_id_len)
     if key_slot >= MAX_TRUSTED_KEYS {
+        spinlock.spinlock_release_irq(&modsig_lock)
         return VERIFY_UNKNOWN_KEY
     }
-    if MODSIG.keys[key_slot].algo != parsed.algo {
+    if MODSIG.keys[key_slot].algo != parsed.algo or MODSIG.keys[key_slot].pub_key_len != 32 {
+        spinlock.spinlock_release_irq(&modsig_lock)
         return VERIFY_INVALID_SIGNATURE
     }
+    var ki: usize = 0
+    while ki < 32 {
+        pub_key_snap[ki] = MODSIG.keys[key_slot].pub_key[ki]
+        ki += 1
+    }
+    spinlock.spinlock_release_irq(&modsig_lock)
+
     if parsed.payload_len == 0 or parsed.payload_len > 0xFFFFFFFF {
         return VERIFY_MALFORMED
     }
@@ -362,64 +422,64 @@ export fn modsig_verify_module(module_data: *u8, module_len: usize): u8 {
     }
 
     let sig_ptr: u64 = @intFromPtr(module_data) + @as(u64, parsed.sig_offset)
-    let payload_ptr: u64 = @intFromPtr(module_data)
     let payload_len32: u32 = @as(u32, parsed.payload_len)
+    let hdr_off: usize = module_len - MODULE_SIG_MARKER_LEN - MODULE_SIG_HEADER_LEN
 
-    // Cryptographically verify a single domain-separated transcript covering the
-    // footer header metadata AND payload digest (no hash-vs-raw ambiguity, and
-    // footer metadata cannot be tampered with).
-    if parsed.algo == PKEY_ALGO_ED25519 {
-        if MODSIG.keys[key_slot].pub_key_len != 32 or parsed.sig_len != 64 {
-            return VERIFY_INVALID_SIGNATURE
+    // Hash signer || key_id metadata into a 32-byte digest bound into the signed transcript
+    // so signer and key_id cannot be tampered with.
+    let meta_len: u32 = @as(u32, parsed.signer_len) + @as(u32, parsed.key_id_len)
+    var meta_hash: [u8; 32] = [0; 32]
+    let meta_ptr: *u8 = @ptrFromInt(@intFromPtr(module_data) + @as(u64, parsed.payload_len))
+    sha256.sha256_hash(meta_ptr, meta_len, @ptrFromInt(@intFromPtr(&meta_hash[0])))
+
+    let dom: [u8; 15] = [72, 79, 77, 69, 95, 77, 79, 68, 83, 73, 71, 95, 86, 49, 0]
+
+    if parsed.hash == HASH_ALGO_SHA256 {
+        var payload_hash: [u8; 32] = [0; 32]
+        sha256.sha256_hash(module_data, payload_len32, @ptrFromInt(@intFromPtr(&payload_hash[0])))
+
+        // Transcript: "HOME_MODSIG_V1\0" (15B) + 12B header + 32B SHA256(signer||key_id) + 32B SHA256(payload) = 91B
+        var msg: [u8; 91] = [0; 91]
+        var di: usize = 0
+        while di < 15 { msg[di] = dom[di]; di += 1 }
+        var hi: usize = 0
+        while hi < 12 { msg[15 + hi] = read_u8_at(module_data, hdr_off + hi); hi += 1 }
+        var mi: usize = 0
+        while mi < 32 { msg[27 + mi] = meta_hash[mi]; mi += 1 }
+        var pi: usize = 0
+        while pi < 32 { msg[59 + pi] = payload_hash[pi]; pi += 1 }
+
+        if ed25519.ed25519_verify(@intFromPtr(&pub_key_snap[0]), @intFromPtr(&msg[0]), 91, sig_ptr) == 1 {
+            return VERIFY_VALID
         }
-        let pk_ptr: u64 = @intFromPtr(&MODSIG.keys[key_slot].pub_key[0])
-        let hdr_off: usize = module_len - MODULE_SIG_MARKER_LEN - MODULE_SIG_HEADER_LEN
+        return VERIFY_INVALID_SIGNATURE
+    } else if parsed.hash == HASH_ALGO_SHA512 {
+        var payload_hash512: [u8; 64] = [0; 64]
+        sha512.sha512_hash(module_data, payload_len32, @ptrFromInt(@intFromPtr(&payload_hash512[0])))
 
-        if parsed.hash == HASH_ALGO_SHA256 {
-            var payload_hash: [u8; 32] = [0; 32]
-            sha256.sha256_hash(module_data, payload_len32, @ptrFromInt(@intFromPtr(&payload_hash[0])))
+        // Transcript: "HOME_MODSIG_V1\0" (15B) + 12B header + 32B SHA256(signer||key_id) + 64B SHA512(payload) = 123B
+        var msg512: [u8; 123] = [0; 123]
+        var di: usize = 0
+        while di < 15 { msg512[di] = dom[di]; di += 1 }
+        var hi: usize = 0
+        while hi < 12 { msg512[15 + hi] = read_u8_at(module_data, hdr_off + hi); hi += 1 }
+        var mi: usize = 0
+        while mi < 32 { msg512[27 + mi] = meta_hash[mi]; mi += 1 }
+        var pi: usize = 0
+        while pi < 64 { msg512[59 + pi] = payload_hash512[pi]; pi += 1 }
 
-            // Domain-separated signed transcript: "HOME_MODSIG_V1\0" (15B) + 12B header + 32B SHA256(payload) = 59B
-            var msg: [u8; 59] = [0; 59]
-            let dom: [u8; 15] = [72, 79, 77, 69, 95, 77, 79, 68, 83, 73, 71, 95, 86, 49, 0]
-            var di: usize = 0
-            while di < 15 { msg[di] = dom[di]; di += 1 }
-            var hi: usize = 0
-            while hi < 12 { msg[15 + hi] = read_u8_at(module_data, hdr_off + hi); hi += 1 }
-            var pi: usize = 0
-            while pi < 32 { msg[27 + pi] = payload_hash[pi]; pi += 1 }
-
-            if ed25519.ed25519_verify(pk_ptr, @intFromPtr(&msg[0]), 59, sig_ptr) == 1 {
-                return VERIFY_VALID
-            }
-            return VERIFY_INVALID_SIGNATURE
-        } else if parsed.hash == HASH_ALGO_SHA512 {
-            var payload_hash512: [u8; 64] = [0; 64]
-            sha512.sha512_hash(module_data, payload_len32, @ptrFromInt(@intFromPtr(&payload_hash512[0])))
-
-            // Domain-separated signed transcript: "HOME_MODSIG_V1\0" (15B) + 12B header + 64B SHA512(payload) = 91B
-            var msg512: [u8; 91] = [0; 91]
-            let dom: [u8; 15] = [72, 79, 77, 69, 95, 77, 79, 68, 83, 73, 71, 95, 86, 49, 0]
-            var di: usize = 0
-            while di < 15 { msg512[di] = dom[di]; di += 1 }
-            var hi: usize = 0
-            while hi < 12 { msg512[15 + hi] = read_u8_at(module_data, hdr_off + hi); hi += 1 }
-            var pi: usize = 0
-            while pi < 64 { msg512[27 + pi] = payload_hash512[pi]; pi += 1 }
-
-            if ed25519.ed25519_verify(pk_ptr, @intFromPtr(&msg512[0]), 91, sig_ptr) == 1 {
-                return VERIFY_VALID
-            }
-            return VERIFY_INVALID_SIGNATURE
+        if ed25519.ed25519_verify(@intFromPtr(&pub_key_snap[0]), @intFromPtr(&msg512[0]), 123, sig_ptr) == 1 {
+            return VERIFY_VALID
         }
-        return VERIFY_UNSUPPORTED_ALGO
+        return VERIFY_INVALID_SIGNATURE
     }
 
-    // RSA/ECDSA verification requires full ASN.1 modulus/curve key storage not present in 64B TrustedKey:
-    // fail closed rather than bypassing verification.
     return VERIFY_UNSUPPORTED_ALGO
 }
 
 export fn modsig_is_tainted(): bool {
-    return MODSIG.tainted_unsigned
+    spinlock.spinlock_acquire_irq(&modsig_lock)
+    let t: bool = MODSIG.tainted_unsigned
+    spinlock.spinlock_release_irq(&modsig_lock)
+    return t
 }

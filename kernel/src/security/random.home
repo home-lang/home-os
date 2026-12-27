@@ -3,10 +3,14 @@
 // and IRQ/timer jitter, protected by an IRQ-safe spinlock.
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
 import "../drivers/timer.home" as timer
 import "../crypto/sha256.home" as sha256
 import "../crypto/chacha20.home" as chacha20
 import "../sync/spinlock.home" as spinlock
+import "capabilities.home" as capabilities
+
+const CAP_SYS_ADMIN_RNG: u64 = 1 << 21
 
 // DRBG state (ChaCha20 key + 32-bit block counter + 12-byte nonce)
 var drbg_key: [u8; 32] = [0; 32]
@@ -32,7 +36,7 @@ var random_lock: spinlock.Spinlock = spinlock.Spinlock {
   contention_count: 0
 }
 
-// Attempt hardware RNG read via RDRAND/RDSEED on x86_64. Returns 1 on success.
+// Attempt hardware RNG read via RDRAND (x86_64) or RNDR (ARMv8.5-RNG). Returns 1 on success.
 fn try_hw_rng_u64(out: *u64): u32 {
   if @targetIs("x86_64") {
     // Check CPUID leaf 1 ECX bit 30 (RDRAND)
@@ -50,6 +54,29 @@ fn try_hw_rng_u64(out: *u64): u32 {
         asm volatile (
           "rdrand %[v]\nsetc %[ok]"
           : [v] "=r" (val), [ok] "=q" (ok)
+          :
+          : "cc"
+        )
+        if ok != 0 {
+          unsafe { out.* = val }
+          return 1
+        }
+        tries = tries + 1
+      }
+    }
+  } else if @targetIs("aarch64") {
+    // Check ID_AA64ISAR0_EL1.RNDR (bits [63:60] != 0)
+    var isar0: u64 = 0
+    asm volatile ("mrs %[v], id_aa64isar0_el1" : [v] "=r" (isar0))
+    if ((isar0 >> 60) & 0xF) != 0 {
+      var tries: u32 = 0
+      while tries < 10 {
+        var val: u64 = 0
+        var ok: u64 = 0
+        // MRS Xt, RNDR clears Z (NE) on valid random number, sets Z (EQ) on failure
+        asm volatile (
+          "mrs %[v], s3_3_c2_c4_0\ncset %[ok], ne"
+          : [v] "=r" (val), [ok] "=r" (ok)
           :
           : "cc"
         )
@@ -174,12 +201,7 @@ fn drbg_generate_block_locked(out32: u64) {
     64,
     @intFromPtr(&block)
   )
-  drbg_counter = drbg_counter + 1
-  if drbg_counter == 0 {
-    drbg_rekey_locked()
-  }
-
-  // Fast key erasure: replace drbg_key with block[0..32]
+  // Fast key erasure: replace drbg_key with block[0..32] BEFORE any counter-wrap rekey
   var i: u32 = 0
   while i < 32 {
     let idx: u32 = i
@@ -199,6 +221,12 @@ fn drbg_generate_block_locked(out32: u64) {
     i = i + 1
   }
   random_volatile_zero(@intFromPtr(&block), 64)
+
+  drbg_counter = drbg_counter + 1
+  if drbg_counter == 0 {
+    // Rekey AFTER fast-key-erasure so the freshly reseeded key is never clobbered
+    drbg_rekey_locked()
+  }
 }
 
 export fn random_init() {
@@ -209,22 +237,28 @@ export fn random_init() {
   }
 
   var hw_bits: u32 = 0
-  var w: u32 = 0
-  while w < 32 {
-    var word: u64 = mix_entropy_word(&hw_bits)
-    var b: u32 = 0
-    while b < 8 {
-      let pidx: u32 = (w * 8 + b) & 255
-      if pidx < entropy_pool.len {
-        entropy_pool[pidx] = entropy_pool[pidx] ^ @truncate((word >> (b * 8)) & 0xFF, u8)
+  var jitter_bits: u32 = 0
+  var rounds: u32 = 0
+  // Enforce >= 128-bit entropy floor during seeding
+  while (hw_bits + jitter_bits) < 128 and rounds < 8 {
+    var w: u32 = 0
+    while w < 32 {
+      var word: u64 = mix_entropy_word(&hw_bits)
+      jitter_bits = jitter_bits + 1
+      var b: u32 = 0
+      while b < 8 {
+        let pidx: u32 = (w * 8 + b) & 255
+        if pidx < entropy_pool.len {
+          entropy_pool[pidx] = entropy_pool[pidx] ^ @truncate((word >> (b * 8)) & 0xFF, u8)
+        }
+        b = b + 1
       }
-      b = b + 1
+      w = w + 1
     }
-    w = w + 1
+    rounds = rounds + 1
   }
 
-  // Conservative entropy accounting: count hardware RNG bits + 1 bit per jitter word.
-  var est: u32 = hw_bits + 32
+  var est: u32 = hw_bits + jitter_bits
   if est > 256 { est = 256 }
   entropy_bits_collected = est
 
@@ -319,15 +353,23 @@ export fn random_get_bytes(buffer: u64, size: u32) {
   spinlock.spinlock_release_irq(&random_lock)
 }
 
-// Add arbitrary entropy bytes into the full 256-byte pool and hash all 256 bytes into DRBG key.
+// Add arbitrary bytes into the 256-byte pool and hash into DRBG key.
+// Only privileged/kernel callers with non-zero input may credit entropy_bits_collected
+// (prevents unprivileged entropy-estimate spoofing).
 export fn random_add_entropy(data: u64, size: u32) {
   if data == 0 or size == 0 { return }
   if random_initialized == 0 { random_init() }
+
+  let caller: u32 = process.process_get_current()
+  let privileged: u32 = if caller == 0 { 1 } else { capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_RNG) }
+
   spinlock.spinlock_acquire_irq(&random_lock)
 
+  var non_zero: u8 = 0
   var i: u32 = 0
   while i < size {
     var byte: u8 = unsafe { @as(*u8, @ptrFromInt(data + @as(u64, i))).* }
+    non_zero = non_zero | byte
     let idx: u32 = entropy_index & 255
     if idx < entropy_pool.len {
       entropy_pool[idx] = entropy_pool[idx] ^ byte
@@ -336,8 +378,8 @@ export fn random_add_entropy(data: u64, size: u32) {
     i = i + 1
   }
 
-  // Credit 1 bit per byte of external input up to pool capacity.
-  if entropy_bits_collected < 256 {
+  // Credit entropy bits ONLY for privileged/kernel sources with non-zero input
+  if privileged != 0 and non_zero != 0 and entropy_bits_collected < 256 {
     let add_bits: u32 = if size > 256 { 256 } else { size }
     if 256 - entropy_bits_collected < add_bits {
       entropy_bits_collected = 256

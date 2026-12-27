@@ -5,6 +5,7 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "../debug/panic.home" as panic
 import "random.home" as random
 
@@ -47,21 +48,46 @@ struct StackGuardStats {
   overflows_prevented: u64
 }
 
-var stack_stats: StackGuardStats = undefined
+var stack_stats: StackGuardStats = StackGuardStats {
+  checks_performed: 0,
+  violations_detected: 0,
+  random_canaries_generated: 0,
+  guard_pages_created: 0,
+  overflows_prevented: 0
+}
+var stack_guard_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
-// Initialize stack protection
+// Initialize stack protection (kernel-only one-shot)
 export fn stack_guard_init(): u32 {
-  foundation.serial_write_string("[STACK] Initializing stack protection...\n")
+  if process.process_get_current() != 0 { return 1 }
+  spinlock.spinlock_acquire_irq(&stack_guard_lock)
+  if canary_initialized == 1 {
+    spinlock.spinlock_release_irq(&stack_guard_lock)
+    return 0
+  }
+  spinlock.spinlock_release_irq(&stack_guard_lock)
 
+  foundation.serial_write_string("[STACK] Initializing stack protection...\n")
   random.random_init()
 
-  // Generate random canary if enabled
+  let initial_canary: u64 = if STACK_CANARY_RANDOM == 1 { generate_random_canary() } else { global_canary }
+
+  spinlock.spinlock_acquire_irq(&stack_guard_lock)
+  if canary_initialized == 1 {
+    spinlock.spinlock_release_irq(&stack_guard_lock)
+    return 0
+  }
   if STACK_CANARY_RANDOM == 1 {
-    global_canary = generate_random_canary()
+    global_canary = initial_canary
     stack_stats.random_canaries_generated = stack_stats.random_canaries_generated + 1
   }
 
-  // Clear per-task canary table; seed task 0 (kernel bootstrap) with global_canary
   var tid: u32 = 0
   while tid < MAX_TASKS {
     per_task_canaries[tid] = 0
@@ -71,51 +97,55 @@ export fn stack_guard_init(): u32 {
   per_task_canaries[0] = global_canary
   per_task_valid[0] = 1
 
-  // Initialize statistics
   stack_stats.checks_performed = 0
   stack_stats.violations_detected = 0
   stack_stats.guard_pages_created = 0
   stack_stats.overflows_prevented = 0
 
   canary_initialized = 1
+  spinlock.spinlock_release_irq(&stack_guard_lock)
 
   // Never log canary values to serial/console
   foundation.serial_write_string("[STACK] Stack protection initialized\n")
-
   return 0
 }
 
-// Generate cryptographically random canary value with string terminators
+// Generate cryptographically random canary value with a single NUL terminator
+// at byte 0, preserving 56 bits of CSPRNG entropy.
 fn generate_random_canary(): u64 {
   var attempts: u32 = 0
   var raw: u64 = 0
   while attempts < 16 {
     raw = random.random_get_u64()
-    if raw != 0 and raw != 0xFFFFFFFFFFFFFFFF {
+    if (raw & 0xFFFFFFFFFFFFFF00) != 0 and (raw & 0xFFFFFFFFFFFFFF00) != 0xFFFFFFFFFFFFFF00 {
       break
     }
     random.random_add_entropy_bits(foundation.cpu_read_tsc())
     attempts = attempts + 1
   }
 
-  // Place a NUL byte, newline (0x0A), and 0xFF to terminate common string
-  // and line-oriented copies while keeping 40 bits of CSPRNG entropy.
-  return (raw & 0xFFFFFF0000FFFFFF) | 0x000000FF0A000000
+  return raw & 0xFFFFFFFFFFFFFF00
 }
 
-// Initialize a fresh private canary for a newly spawned or exec'd task.
+// Initialize a fresh private canary for a newly spawned or exec'd task (kernel-only).
 export fn stack_guard_init_task(pid: u32): u64 {
+  if process.process_get_current() != 0 { return 0 }
   if pid >= MAX_TASKS { return global_canary }
   let c: u64 = stack_get_new_thread_canary()
+  spinlock.spinlock_acquire_irq(&stack_guard_lock)
   per_task_canaries[pid] = c
   per_task_valid[pid] = 1
+  spinlock.spinlock_release_irq(&stack_guard_lock)
   return c
 }
 
 // Get canary for the current task (stable across SMP CPU migration)
 export fn stack_get_canary(): u64 {
+  spinlock.spinlock_acquire_irq(&stack_guard_lock)
   if canary_initialized == 0 {
-    return global_canary
+    let g: u64 = global_canary
+    spinlock.spinlock_release_irq(&stack_guard_lock)
+    return g
   }
 
   let pid: u32 = process.process_get_current()
@@ -124,14 +154,18 @@ export fn stack_get_canary(): u64 {
       if pid == 0 or STACK_CANARY_RANDOM == 0 {
         per_task_canaries[pid] = global_canary
       } else {
-        per_task_canaries[pid] = stack_get_new_thread_canary()
+        per_task_canaries[pid] = stack_get_new_thread_canary_locked()
       }
       per_task_valid[pid] = 1
     }
-    return per_task_canaries[pid]
+    let c: u64 = per_task_canaries[pid]
+    spinlock.spinlock_release_irq(&stack_guard_lock)
+    return c
   }
 
-  return global_canary
+  let g2: u64 = global_canary
+  spinlock.spinlock_release_irq(&stack_guard_lock)
+  return g2
 }
 
 // Place canary on stack (called at function entry)
@@ -232,8 +266,9 @@ fn to_hex_digit(n: u8): u8 {
   }
 }
 
-// Create guard page for stack
+// Create guard page for stack (kernel-only)
 export fn stack_create_guard_page(stack_base: u64, stack_size: u64): u32 {
+  if process.process_get_current() != 0 { return 1 }
   // Validate bounds and prevent wraparound
   if stack_base < STACK_GUARD_SIZE as u64 or stack_size == 0 { return 1 }
   if stack_base + stack_size < stack_base { return 1 }
@@ -312,30 +347,40 @@ export fn stack_check_overflow(sp: u64, stack_base: u64): u32 {
   return 0
 }
 
-// Stage a fresh canary for newly created threads / exec without mutating
-// active global_canary or per_cpu_canaries underneath live call frames.
+// Stage a fresh canary for newly created threads / exec (kernel-only, locked).
 export fn stack_rotate_canary(): u32 {
+  if process.process_get_current() != 0 { return 1 }
   if STACK_CANARY_RANDOM == 0 { return 0 }
 
-  pending_canary = generate_random_canary()
+  let fresh: u64 = generate_random_canary()
+  spinlock.spinlock_acquire_irq(&stack_guard_lock)
+  pending_canary = fresh
   stack_stats.random_canaries_generated = stack_stats.random_canaries_generated + 1
+  spinlock.spinlock_release_irq(&stack_guard_lock)
 
   foundation.serial_write_string("[STACK] Staged new canary for newly spawned threads\n")
-
   return 0
 }
 
-// Obtain a fresh canary for a newly spawned thread or exec image.
-export fn stack_get_new_thread_canary(): u64 {
+fn stack_get_new_thread_canary_locked(): u64 {
   if STACK_CANARY_RANDOM == 0 { return global_canary }
   if pending_canary != 0 {
     let c: u64 = pending_canary
-    pending_canary = generate_random_canary()
+    pending_canary = 0
     stack_stats.random_canaries_generated = stack_stats.random_canaries_generated + 1
     return c
   }
   let c: u64 = generate_random_canary()
   stack_stats.random_canaries_generated = stack_stats.random_canaries_generated + 1
+  return c
+}
+
+// Obtain a fresh unique canary for a newly spawned thread or exec image (locked).
+export fn stack_get_new_thread_canary(): u64 {
+  if STACK_CANARY_RANDOM == 0 { return global_canary }
+  spinlock.spinlock_acquire_irq(&stack_guard_lock)
+  let c: u64 = stack_get_new_thread_canary_locked()
+  spinlock.spinlock_release_irq(&stack_guard_lock)
   return c
 }
 

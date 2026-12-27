@@ -15,18 +15,26 @@ const PAGE_PROT_READ: u32 = 0x1
 const PAGE_PROT_WRITE: u32 = 0x2
 const PAGE_PROT_EXEC: u32 = 0x4
 
-// x86-64 NX bit position in page table entry (bit 63)
+// x86-64 NX bit and OS-available PROT_NONE marker bit (bit 9)
 const NX_BIT: u64 = 1 << 63
+const X86_PTE_PROT_NONE: u64 = 1 << 9
 const IPI_TLB_SHOOTDOWN_VECTOR: u32 = 0xFD
 
-// ARM64 stage-1 L3 descriptor bits
+// ARM64 stage-1 L3 descriptor bits and OS-available PROT_NONE marker bit (bit 55)
 const ARM64_PTE_VALID_PAGE: u64 = 0x3
 const ARM64_PTE_AP_USER: u64 = 1 << 6
 const ARM64_PTE_AP_RO: u64 = 1 << 7
 const ARM64_PTE_AF: u64 = 1 << 10
 const ARM64_PTE_PXN: u64 = 1 << 53
 const ARM64_PTE_UXN: u64 = 1 << 54
+const ARM64_PTE_PROT_NONE: u64 = 1 << 55
 const WX_USER_ADDR_MAX: u64 = 0x0000_8000_0000_0000
+
+var wx_tlb_ack_count: u32 = 0
+
+export fn wx_tlb_shootdown_ack() {
+  _ = foundation.atomic_fetch_add_u32(@intFromPtr(&wx_tlb_ack_count), 1)
+}
 
 var wx_enforcement_initialized: u32 = 0
 var wx_nx_supported: u32 = 0
@@ -82,12 +90,20 @@ fn wx_enable_nx_bit() {
 
 fn wx_tlb_invalidate_smp(addr: u64) {
   if @targetIs("x86_64") {
+    foundation.atomic_store_u32(@intFromPtr(&wx_tlb_ack_count), 0)
     asm volatile ("invlpg (%[addr])"
       :
       : [addr] "r" (addr)
     )
-    // Broadcast TLB shootdown IPI to all other online x86_64 CPUs
+    // Broadcast TLB shootdown IPI and await remote acknowledgment with completion barrier
     apic.apic_broadcast_ipi(IPI_TLB_SHOOTDOWN_VECTOR)
+    var spins: u32 = 0
+    while spins < 10000 {
+      if foundation.atomic_load_u32(@intFromPtr(&wx_tlb_ack_count)) > 0 { break }
+      foundation.cpu_pause()
+      spins = spins + 1
+    }
+    foundation.memory_barrier()
   } else if @targetIs("aarch64") {
     // Inner-shareable TLB invalidation broadcasts to all cores in the cluster
     let va_page: u64 = (addr >> 12) & 0x0000_0FFF_FFFF_FFFF
@@ -126,6 +142,21 @@ export fn wx_check_page_protection(addr: u64, prot: u32): u32 {
   return 1  // OK
 }
 
+// Verify caller is authorized to change protection of `page_addr`:
+// kernel context (caller == 0) may modify any mapped page; user processes may ONLY
+// modify mapped user-owned pages (PTE_USER set, strictly within user VA range).
+fn wx_caller_authorized_for_page(page_addr: u64, pte: u64): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  if page_addr < 0x1000 or page_addr >= WX_USER_ADDR_MAX { return 0 }
+  if @targetIs("aarch64") {
+    if (pte & ARM64_PTE_AP_USER) == 0 { return 0 }
+  } else {
+    if (pte & 0x4) == 0 { return 0 }
+  }
+  return 1
+}
+
 export fn wx_set_page_protection(addr: u64, prot: u32): u32 {
   // Lazily probe/enable CPU NX support if wx_enforcement_init() has not run yet
   if wx_enforcement_initialized == 0 {
@@ -140,19 +171,21 @@ export fn wx_set_page_protection(addr: u64, prot: u32): u32 {
   
   let page_addr: u64 = addr & ~@as(u64, 4095)
 
-  // Get page table entry and refuse to modify unmapped/non-present pages
-  // (writing flags onto a zero PTE would map physical frame 0x00000000).
+  // Get page table entry and refuse to modify unmapped pages (accepting both
+  // currently-present pages AND pages previously set to PAGE_PROT_NONE via OS bit).
   var pte: u64 = memory.memory_get_pte(page_addr)
+  if wx_caller_authorized_for_page(page_addr, pte) == 0 {
+    return 0
+  }
 
   if @targetIs("aarch64") {
-    if (pte & ARM64_PTE_VALID_PAGE) == 0 {
+    if (pte & (ARM64_PTE_VALID_PAGE | ARM64_PTE_PROT_NONE)) == 0 {
       return 0
     }
-    // ARM64 L3 page descriptor encoding (AP[2] = RO, PXN/UXN = non-executable)
     if prot != PAGE_PROT_NONE {
-      pte = pte | ARM64_PTE_VALID_PAGE | ARM64_PTE_AF
+      pte = (pte & ~ARM64_PTE_PROT_NONE) | ARM64_PTE_VALID_PAGE | ARM64_PTE_AF
     } else {
-      pte = pte & ~ARM64_PTE_VALID_PAGE
+      pte = (pte & ~ARM64_PTE_VALID_PAGE) | ARM64_PTE_PROT_NONE
     }
 
     if (prot & PAGE_PROT_WRITE) != 0 {
@@ -164,8 +197,6 @@ export fn wx_set_page_protection(addr: u64, prot: u32): u32 {
     if (prot & PAGE_PROT_EXEC) == 0 {
       pte = pte | ARM64_PTE_PXN | ARM64_PTE_UXN
     } else {
-      // Clear UXN only for user pages (keeping PXN set so EL1 cannot execute user JIT);
-      // clear PXN only for kernel pages (keeping UXN set so EL0 cannot execute kernel text).
       if (pte & ARM64_PTE_AP_USER) != 0 {
         pte = (pte & ~ARM64_PTE_UXN) | ARM64_PTE_PXN
       } else {
@@ -173,7 +204,7 @@ export fn wx_set_page_protection(addr: u64, prot: u32): u32 {
       }
     }
   } else {
-    if (pte & 0x1) == 0 {
+    if (pte & (0x1 | X86_PTE_PROT_NONE)) == 0 {
       return 0
     }
     // Fail closed if non-executable protection is requested without hardware NX enabled
@@ -182,12 +213,13 @@ export fn wx_set_page_protection(addr: u64, prot: u32): u32 {
       return 0
     }
 
-    // x86-64: clear only Present (bit 0) and Write (bit 1); preserve PTE_USER (bit 2)
-    pte = pte & ~@as(u64, 0x3)
+    // x86-64: clear Present (bit 0), Write (bit 1), and PROT_NONE marker (bit 9); preserve PTE_USER
+    pte = pte & ~(@as(u64, 0x3) | X86_PTE_PROT_NONE)
 
-    // Set Present whenever any protection bit (R, W, or X) is requested
     if prot != PAGE_PROT_NONE {
       pte = pte | 0x1  // Present bit
+    } else {
+      pte = pte | X86_PTE_PROT_NONE  // Track PROT_NONE so future transitions succeed
     }
 
     if (prot & PAGE_PROT_WRITE) != 0 {
@@ -195,10 +227,8 @@ export fn wx_set_page_protection(addr: u64, prot: u32): u32 {
     }
 
     if (prot & PAGE_PROT_EXEC) == 0 {
-      // Set NX bit if NOT executable
       pte = pte | NX_BIT
     } else {
-      // Clear NX bit if executable
       pte = pte & ~NX_BIT
     }
   }
@@ -392,10 +422,9 @@ export fn wx_audit_all_pages(): u32 {
 
   var violations_found: u32 = 0
 
-  // Scan kernel address space (kernel typically at 0xFFFFFFFF80000000+)
-  // Only scan a reasonable kernel region, not the entire address space
-  var addr: u64 = 0xFFFFFFFF80000000
-  var kernel_end: u64 = 0xFFFFFFFF90000000  // 256MB kernel region
+  // Scan arch-specific kernel virtual address space (256 MiB window)
+  var addr: u64 = if @targetIs("aarch64") { 0xFFFF000000000000 } else { 0xFFFFFFFF80000000 }
+  var kernel_end: u64 = if @targetIs("aarch64") { 0xFFFF000010000000 } else { 0xFFFFFFFF90000000 }
 
   while addr < kernel_end {
     var pte: u64 = memory.memory_get_pte(addr)

@@ -10,7 +10,13 @@ import "../arch/arm64/mmu.home" as mmu
 // Address space layout
 const KERNEL_SPACE_START: u64 = 0xFFFF000000000000  // Upper half
 const KERNEL_PHYS_BASE: u64   = 0x0000000000100000  // Real physical load address of kernel (1 MiB)
-const USER_SPACE_END: u64     = 0x0000FFFFFFFFFFFF  // Lower half
+const USER_SPACE_END_X86: u64 = 0x00007FFFFFFFFFFF  // Canonical x86_64 48-bit user ceiling
+const USER_SPACE_END_ARM: u64 = 0x0000FFFFFFFFFFFF  // ARM64 48-bit TTBR0 user ceiling
+
+fn arch_user_space_end(): u64 {
+  if @targetIs("x86_64") { return USER_SPACE_END_X86 }
+  return USER_SPACE_END_ARM
+}
 
 // KPTI configuration
 const KPTI_ENABLED: u32 = 1
@@ -38,9 +44,20 @@ struct AddressSpaceSeparation {
   protection_faults: u64
 }
 
-var addr_sep: AddressSpaceSeparation = undefined
+var addr_sep: AddressSpaceSeparation = AddressSpaceSeparation {
+  kpti_enabled: 0,
+  kernel_pgd: 0,
+  kernel_zero_pgd: 0,
+  user_pgd_template: 0,
+  current_asid: ASID_USER_BASE,
+  asid_generation: 1,
+  tlb_flushes: 0,
+  context_switches: 0,
+  protection_faults: 0
+}
+var kpti_initialized: u32 = 0
 
-// Per-process ASID tracking
+// Per-process ASID tracking and per-CPU active ASIDs (prevents SMP ASID rollover aliasing)
 const MAX_PROCESSES: u32 = 256
 
 struct ProcessASID {
@@ -51,6 +68,7 @@ struct ProcessASID {
 }
 
 var process_asids: [MAX_PROCESSES]ProcessASID = undefined
+var cpu_active_asids: [256]u32 = [0; 256]
 var cpu_saved_user_ttbr0: [256]u64 = [0; 256]
 var kpti_lock: spinlock.Spinlock = spinlock.Spinlock {
   locked: 0,
@@ -111,18 +129,19 @@ export fn kpti_init(): u32 {
     }
   }
 
+  kpti_initialized = 1
   foundation.serial_write_string("[KPTI] Address separation initialized\n")
   foundation.serial_write_string("[KPTI] Kernel space: 0x")
   foundation.serial_write_u64(KERNEL_SPACE_START)
   foundation.serial_write_string(" - 0xFFFFFFFFFFFFFFFF\n")
   foundation.serial_write_string("[KPTI] User space:   0x0000000000000000 - 0x")
-  foundation.serial_write_u64(USER_SPACE_END)
+  foundation.serial_write_u64(arch_user_space_end())
   foundation.serial_write_string("\n")
 
   return 0
 }
 
-// Create kernel page tables (full kernel mapping)
+// Create kernel page tables with strict W^X split (ROX .text vs RW-NX .data/.bss)
 fn kpti_create_kernel_pagetables(): u32 {
   foundation.serial_write_string("[KPTI] Creating kernel page tables...\n")
 
@@ -134,20 +153,30 @@ fn kpti_create_kernel_pagetables(): u32 {
   }
   addr_sep.kernel_zero_pgd = allocate_page_table()
   if addr_sep.kernel_zero_pgd == 0 {
+    memory.pmm_free_page(addr_sep.kernel_pgd)
+    addr_sep.kernel_pgd = 0
     foundation.serial_write_string("[KPTI] Failed to allocate kernel zero PGD\n")
     return 1
   }
 
-  // Map kernel virtual base (upper half) to real physical kernel load address
+  // Split kernel mapping into ROX .text (first 8 MiB) and RW-NX .data/.bss (second 8 MiB)
   let kernel_base: u64 = KERNEL_SPACE_START
-  let kernel_size: u64 = 16 * 1024 * 1024  // 16MB kernel
+  let text_size: u64 = 8 * 1024 * 1024
+  let data_size: u64 = 8 * 1024 * 1024
 
   mmu.map_region(
     addr_sep.kernel_pgd,
     kernel_base,
     KERNEL_PHYS_BASE,
-    kernel_size,
+    text_size,
     mmu.PAGE_KERNEL_EXEC
+  )
+  mmu.map_region(
+    addr_sep.kernel_pgd,
+    kernel_base + text_size,
+    KERNEL_PHYS_BASE + text_size,
+    data_size,
+    mmu.PAGE_KERNEL_DATA
   )
 
   foundation.serial_write_string("[KPTI] Kernel page tables created at 0x")
@@ -215,8 +244,8 @@ export fn validate_address_space(addr: u64, is_kernel: u32): u32 {
       return 1
     }
   } else {
-    // User address must be in lower half
-    if addr > USER_SPACE_END {
+    // User address must be in lower canonical half
+    if addr > arch_user_space_end() {
       foundation.serial_write_string("[KPTI] Invalid user address: 0x")
       foundation.serial_write_u64(addr)
       foundation.serial_write_string("\n")
@@ -263,8 +292,10 @@ export fn switch_to_user_pagetables(user_pgd: u64, pid: u32) {
 
   // Allocate ASID for process and encode it in TTBR0_EL1[63:48]
   let asid: u32 = allocate_asid(pid)
+  let slot: u32 = kpti_cpu_slot()
+  cpu_active_asids[slot] = asid
   let ttbr0_val: u64 = (@as(u64, asid & 0xFFFF) << 48) | (user_pgd & 0x0000_FFFF_FFFF_FFFF)
-  cpu_saved_user_ttbr0[kpti_cpu_slot()] = ttbr0_val
+  cpu_saved_user_ttbr0[slot] = ttbr0_val
   set_ttbr0(ttbr0_val)
 
   // Switch TTBR1_EL1 to the minimal trampoline template (unmaps kernel data/text from EL0)
@@ -311,8 +342,15 @@ fn allocate_asid(pid: u32): u32 {
     addr_sep.current_asid = ASID_USER_BASE
     addr_sep.asid_generation = addr_sep.asid_generation + 1
 
+    // Broadcast inner-shareable / SMP TLB rollover invalidation across all cores
     flush_all_tlbs()
     addr_sep.tlb_flushes = addr_sep.tlb_flushes + 1
+
+    var ci: u32 = 0
+    while ci < 256 {
+      cpu_active_asids[ci] = 0
+      ci = ci + 1
+    }
 
     i = 0
     loop {
@@ -324,6 +362,22 @@ fn allocate_asid(pid: u32): u32 {
       i = i + 1
     }
     free_slot = 0
+  }
+
+  // Skip any ASID still pinned by a remote CPU
+  var guard: u32 = 0
+  while guard < MAX_ASIDS {
+    let cand: u32 = addr_sep.current_asid
+    var in_use_remote: u32 = 0
+    var c: u32 = 0
+    while c < 256 {
+      if cpu_active_asids[c] == cand { in_use_remote = 1; break }
+      c = c + 1
+    }
+    if in_use_remote == 0 { break }
+    addr_sep.current_asid = addr_sep.current_asid + 1
+    if addr_sep.current_asid >= MAX_ASIDS { addr_sep.current_asid = ASID_USER_BASE }
+    guard = guard + 1
   }
 
   // Allocate new ASID and record in free_slot
@@ -494,7 +548,7 @@ fn kpti_leave_usercopy_ttbr0(prev_ttbr0: u64) {
   set_ttbr0(prev_ttbr0)
 }
 
-// Copy data from user space (with kernel/user bounds validation, temporary user_pgd restore, and PAN/SMAP bracketing)
+// Copy data from user space (IRQ-disabled across TTBR0 swap, arch-specific bounds & PAN/SMAP bracketing)
 export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
   if size == 0 { return 0 }
   if kernel_dest == null or user_src == 0 {
@@ -510,27 +564,36 @@ export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
     return 1
   }
 
-  // Overflow-safe check that [user_src, user_src + size) lies strictly within user space
-  if user_src < 0x1000 or user_src > USER_SPACE_END or size > (USER_SPACE_END - user_src) {
+  // Overflow-safe check that [user_src, user_src + size) lies strictly within arch canonical user space
+  let user_end: u64 = arch_user_space_end()
+  if user_src < 0x1000 or user_src > user_end or size > (user_end - user_src) {
     foundation.serial_write_string("[KPTI] copy_from_user: invalid or overflowing user range\n")
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
 
+  // Disable IRQs/preemption across TTBR0 swap and usercopy window
+  let irq_flags: u64 = foundation.irq_save()
   let prev_ttbr0: u64 = kpti_enter_usercopy_ttbr0()
   if prev_ttbr0 == 0xFFFFFFFFFFFFFFFF {
+    foundation.irq_restore(irq_flags)
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
 
   if kpti_check_user_pages(user_src, size, 0) == 0 {
     kpti_leave_usercopy_ttbr0(prev_ttbr0)
+    foundation.irq_restore(irq_flags)
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
 
-  // Bracket user memory reads with PAN/SMAP window
-  foundation.asm_stac()
+  // Bracket user memory reads with arch-appropriate SMAP (x86_64) or PAN (ARM64)
+  if @targetIs("x86_64") {
+    foundation.asm_stac()
+  } else if @targetIs("aarch64") {
+    asm volatile ("msr pan, #0\nisb")
+  }
   var offset: u64 = 0
   loop {
     if offset >= size { break }
@@ -540,13 +603,18 @@ export fn copy_from_user(kernel_dest: *u8, user_src: u64, size: u64): u32 {
 
     offset = offset + 1
   }
-  foundation.asm_clac()
+  if @targetIs("x86_64") {
+    foundation.asm_clac()
+  } else if @targetIs("aarch64") {
+    asm volatile ("msr pan, #1\nisb")
+  }
   kpti_leave_usercopy_ttbr0(prev_ttbr0)
+  foundation.irq_restore(irq_flags)
 
   return 0
 }
 
-// Copy data to user space (with kernel/user bounds validation, temporary user_pgd restore, and PAN/SMAP bracketing)
+// Copy data to user space (IRQ-disabled across TTBR0 swap, arch-specific bounds & PAN/SMAP bracketing)
 export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
   if size == 0 { return 0 }
   if kernel_src == null or user_dest == 0 {
@@ -562,27 +630,35 @@ export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
     return 1
   }
 
-  // Overflow-safe check that [user_dest, user_dest + size) lies strictly within user space
-  if user_dest < 0x1000 or user_dest > USER_SPACE_END or size > (USER_SPACE_END - user_dest) {
+  // Overflow-safe check that [user_dest, user_dest + size) lies strictly within arch canonical user space
+  let user_end: u64 = arch_user_space_end()
+  if user_dest < 0x1000 or user_dest > user_end or size > (user_end - user_dest) {
     foundation.serial_write_string("[KPTI] copy_to_user: invalid or overflowing user range\n")
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
 
+  let irq_flags: u64 = foundation.irq_save()
   let prev_ttbr0: u64 = kpti_enter_usercopy_ttbr0()
   if prev_ttbr0 == 0xFFFFFFFFFFFFFFFF {
+    foundation.irq_restore(irq_flags)
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
 
   if kpti_check_user_pages(user_dest, size, 1) == 0 {
     kpti_leave_usercopy_ttbr0(prev_ttbr0)
+    foundation.irq_restore(irq_flags)
     addr_sep.protection_faults = addr_sep.protection_faults + 1
     return 1
   }
 
-  // Bracket user memory writes with PAN/SMAP window
-  foundation.asm_stac()
+  // Bracket user memory writes with arch-appropriate SMAP (x86_64) or PAN (ARM64)
+  if @targetIs("x86_64") {
+    foundation.asm_stac()
+  } else if @targetIs("aarch64") {
+    asm volatile ("msr pan, #0\nisb")
+  }
   var offset: u64 = 0
   loop {
     if offset >= size { break }
@@ -592,8 +668,13 @@ export fn copy_to_user(user_dest: u64, kernel_src: *u8, size: u64): u32 {
 
     offset = offset + 1
   }
-  foundation.asm_clac()
+  if @targetIs("x86_64") {
+    foundation.asm_clac()
+  } else if @targetIs("aarch64") {
+    asm volatile ("msr pan, #1\nisb")
+  }
   kpti_leave_usercopy_ttbr0(prev_ttbr0)
+  foundation.irq_restore(irq_flags)
 
   return 0
 }

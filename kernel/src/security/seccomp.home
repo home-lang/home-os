@@ -4,9 +4,18 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
+import "capabilities.home" as capabilities
 
-const SECCOMP_USER_MIN: u64 = 0x0000_0000_4000_0000
-const SECCOMP_USER_MAX: u64 = 0x0000_0000_5000_0000
+const SECCOMP_USER_MIN: u64 = 0x0000_0000_0000_1000
+const SECCOMP_USER_MAX: u64 = 0x0000_7FFF_FFFF_FFFF
+const AUDIT_ARCH_X86_64: u32 = 0xC000003E
+const AUDIT_ARCH_AARCH64: u32 = 0xC00000B7
+
+fn seccomp_current_arch(): u32 {
+  if @targetIs("aarch64") { return AUDIT_ARCH_AARCH64 }
+  return AUDIT_ARCH_X86_64
+}
 
 // Seccomp modes
 const SECCOMP_MODE_DISABLED: u32 = 0
@@ -43,10 +52,16 @@ struct SeccompFilter {
 var process_filters: [SeccompFilter; 256] = undefined
 var seccomp_initialized: u32 = 0
 var seccomp_violations: u64 = 0
+var seccomp_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
-export fn seccomp_init() {
+fn seccomp_init_locked() {
   if seccomp_initialized == 1 { return }
-  
   var i: u32 = 0
   while i < MAX_PROCESSES {
     let idx: u32 = i
@@ -61,8 +76,18 @@ export fn seccomp_init() {
     }
     i = i + 1
   }
-  
   seccomp_initialized = 1
+}
+
+export fn seccomp_init() {
+  if process.process_get_current() != 0 { return }
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 1 {
+    spinlock.spinlock_release_irq(&seccomp_lock)
+    return
+  }
+  seccomp_init_locked()
+  spinlock.spinlock_release_irq(&seccomp_lock)
   foundation.serial_write_string("[Seccomp] Initialized\n")
 }
 
@@ -71,36 +96,72 @@ export fn seccomp_set_mode_strict(pid: u32): u32 {
   let caller: u32 = process.process_get_current()
   if caller != 0 and caller != pid { return 0 }
 
-  // Monotonicity: forbid switching from an already-installed BPF filter to STRICT
-  // (which could weaken a filter that denied read/write).
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 0 { seccomp_init_locked() }
   if process_filters[pid].mode != SECCOMP_MODE_DISABLED {
+    spinlock.spinlock_release_irq(&seccomp_lock)
     return 0
   }
 
   process_filters[pid].mode = SECCOMP_MODE_STRICT
-  
+  spinlock.spinlock_release_irq(&seccomp_lock)
+
   foundation.serial_write_string("[Seccomp] PID ")
   foundation.serial_write_hex(pid)
   foundation.serial_write_string(" set to strict mode\n")
-  
   return 1
 }
 
-// Validate that [addr, addr + len) lies within mapped user space of the CURRENT CR3.
+// Arch-safe validation that [addr, addr + byte_len) lies in mapped user space.
 fn seccomp_user_range_valid(addr: u64, byte_len: u64): u32 {
   if byte_len == 0 { return 1 }
   if addr < SECCOMP_USER_MIN or addr >= SECCOMP_USER_MAX { return 0 }
   if byte_len > SECCOMP_USER_MAX - addr { return 0 }
-  // Fail closed when CR3 is unset (never fall back to kernel page tables).
-  let space: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
-  if space == 0 { return 0 }
   let end: u64 = addr + byte_len
   var page: u64 = addr & ~@as(u64, 4095)
-  while page < end {
-    if memory.vmm_space_check_page(space, page, 0) == 0 { return 0 }
-    page = page + 4096
+  if @targetIs("x86_64") {
+    let space: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+    if space == 0 { return 0 }
+    while page < end {
+      if memory.vmm_space_check_page(space, page, 0) == 0 { return 0 }
+      if page > 0xFFFFFFFFFFFFF000 { break }
+      page = page + 4096
+    }
+    return 1
+  } else if @targetIs("aarch64") {
+    while page < end {
+      var par: u64 = 1
+      asm volatile (
+        "at s1e0r, %[va]\nisb\nmrs %[par], par_el1\n"
+        : [par] "=r" (par)
+        : [va] "r" (page)
+        : "memory"
+      )
+      if (par & 1) != 0 { return 0 }
+      if page > 0xFFFFFFFFFFFFF000 { break }
+      page = page + 4096
+    }
+    return 1
   }
-  return 1
+  return 0
+}
+
+fn seccomp_uaccess_begin(from_user: u32) {
+  if from_user == 0 { return }
+  if @targetIs("x86_64") {
+    foundation.asm_stac()
+  } else if @targetIs("aarch64") {
+    asm volatile ("msr pan, #0\nisb")
+  }
+}
+
+fn seccomp_uaccess_end(from_user: u32) {
+  if from_user == 0 { return }
+  if @targetIs("x86_64") {
+    foundation.asm_clac()
+  } else if @targetIs("aarch64") {
+    asm volatile ("msr pan, #1\nisb")
+  }
 }
 
 fn seccomp_caller_allowed(pid: u32): u32 {
@@ -109,31 +170,34 @@ fn seccomp_caller_allowed(pid: u32): u32 {
   return 0
 }
 
-// Verify cBPF program before activating: every opcode must be in our supported
-// subset, every jump target must stay within [pc+1, count-1], and the final
-// instruction must be a BPF_RET | BPF_K (0x06).
-fn seccomp_validate_program(pid: u32, count: u32): u32 {
+fn seccomp_caller_allowed_or_admin(pid: u32): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 or caller == pid { return 1 }
+  if capabilities.cap_has_capability(caller, capabilities.CAP_SYS_ADMIN) != 0 { return 1 }
+  return 0
+}
+
+// Verify cBPF program before activating: only allow offsets we populate in seccomp_data
+// (offset 0 = syscall_nr, offset 4 = arch) so unimplemented arg-offset filters never silently bypass.
+fn seccomp_validate_program_locked(pid: u32, count: u32): u32 {
   if pid >= process_filters.len or count == 0 or count > MAX_FILTER_INSTRUCTIONS { return 0 }
   var i: u32 = 0
   while i < count {
     let inst: BPFInstruction = process_filters[pid].instructions[i]
     if inst.code == 0x20 {
-      // BPF_LD | BPF_W | BPF_ABS: only offset 0 (syscall_nr) or 4-byte aligned seccomp_data fields
-      if (inst.k & 3) != 0 or inst.k >= 64 { return 0 }
+      // BPF_LD | BPF_W | BPF_ABS: strictly offset 0 (nr) or offset 4 (arch)
+      if inst.k != 0 and inst.k != 4 { return 0 }
     } else if inst.code == 0x15 or inst.code == 0x25 or inst.code == 0x35 or inst.code == 0x45 {
-      // Conditional jumps: JEQ_K (0x15), JGT_K (0x25), JGE_K (0x35), JSET_K (0x45)
       if i + 1 >= count { return 0 }
       let t_pc: u32 = i + 1 + @as(u32, inst.jt)
       let f_pc: u32 = i + 1 + @as(u32, inst.jf)
       if t_pc < i + 1 or t_pc >= count { return 0 }
       if f_pc < i + 1 or f_pc >= count { return 0 }
     } else if inst.code == 0x05 {
-      // BPF_JMP | BPF_JA
       if i + 1 >= count or inst.k >= count - (i + 1) { return 0 }
     } else if inst.code == 0x06 {
       // BPF_RET | BPF_K
     } else {
-      // Reject any unimplemented/unknown BPF opcode at install time
       return 0
     }
     i = i + 1
@@ -150,13 +214,6 @@ fn seccomp_install_filter_internal(pid: u32, instructions: u64, count: u32, from
   if instructions == 0 { return 0 }
   if seccomp_caller_allowed(pid) == 0 { return 0 }
 
-  // Monotonicity: once a task is in STRICT or FILTER mode, forbid replacing
-  // the active filter with a potentially weaker one (reset only happens on
-  // task teardown via seccomp_task_reset).
-  if process_filters[pid].mode != SECCOMP_MODE_DISABLED {
-    return 0
-  }
-
   if from_user != 0 {
     let total_bytes: u64 = @as(u64, count) * 8
     if seccomp_user_range_valid(instructions, total_bytes) == 0 {
@@ -164,18 +221,26 @@ fn seccomp_install_filter_internal(pid: u32, instructions: u64, count: u32, from
     }
   }
 
-  // Copy BPF instructions into place (with SMAP STAC/CLAC when from_user != 0).
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 0 { seccomp_init_locked() }
+
+  if process_filters[pid].mode != SECCOMP_MODE_DISABLED {
+    spinlock.spinlock_release_irq(&seccomp_lock)
+    return 0
+  }
+
+  // Copy BPF instructions into place (with arch-safe SMAP/PAN bracketing when from_user != 0).
   var i: u32 = 0
   while i < count {
     let idx: u32 = i
     var inst_ptr: u64 = instructions + (@as(u64, idx) * 8)
     if idx < MAX_FILTER_INSTRUCTIONS {
-      if from_user != 0 { foundation.asm_stac() }
+      seccomp_uaccess_begin(from_user)
       let code: u16 = unsafe { @as(*u16, @ptrFromInt(inst_ptr)).* }
       let jt: u8 = unsafe { @as(*u8, @ptrFromInt(inst_ptr + 2)).* }
       let jf: u8 = unsafe { @as(*u8, @ptrFromInt(inst_ptr + 3)).* }
       let k: u32 = unsafe { @as(*volatile u32, @ptrFromInt(inst_ptr + 4)).* }
-      if from_user != 0 { foundation.asm_clac() }
+      seccomp_uaccess_end(from_user)
       process_filters[pid].instructions[idx].code = code
       process_filters[pid].instructions[idx].jt = jt
       process_filters[pid].instructions[idx].jf = jf
@@ -185,15 +250,16 @@ fn seccomp_install_filter_internal(pid: u32, instructions: u64, count: u32, from
   }
 
   // Validate copied kernel-private bytecode before activating FILTER mode.
-  if seccomp_validate_program(pid, count) == 0 {
+  if seccomp_validate_program_locked(pid, count) == 0 {
     process_filters[pid].instruction_count = 0
+    spinlock.spinlock_release_irq(&seccomp_lock)
     return 0
   }
 
-  // Publish instruction_count first, barrier, then flip mode to FILTER.
   process_filters[pid].instruction_count = count
   foundation.memory_barrier()
   process_filters[pid].mode = SECCOMP_MODE_FILTER
+  spinlock.spinlock_release_irq(&seccomp_lock)
 
   foundation.serial_write_string("[Seccomp] PID ")
   foundation.serial_write_hex(pid)
@@ -210,53 +276,54 @@ export fn seccomp_set_mode_filter(pid: u32, instructions: u64, count: u32): u32 
 
 export fn seccomp_check_syscall(pid: u32, syscall_nr: u32): u32 {
   if pid >= process_filters.len { return SECCOMP_RET_KILL_PROCESS }
-  
-  var mode: u32 = process_filters[pid].mode
-  
-  if mode == SECCOMP_MODE_DISABLED {
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 0 {
+    spinlock.spinlock_release_irq(&seccomp_lock)
     return SECCOMP_RET_ALLOW
   }
-  
+  var mode: u32 = process_filters[pid].mode
+
+  if mode == SECCOMP_MODE_DISABLED {
+    spinlock.spinlock_release_irq(&seccomp_lock)
+    return SECCOMP_RET_ALLOW
+  }
+
   if mode == SECCOMP_MODE_STRICT {
-    // Strict mode: only exit, read, write and sigreturn.
-    //
-    // These are home-os's numbers, from sys/syscall.home. They were Linux's
-    // — 0, 1, 60, 15 — which in this kernel name exit, *fork*, clock_gettime
-    // and rmdir: strict mode permitted forking and refused writing. Nothing
-    // consulted it on a live path, so the wrong list cost nothing until now.
     if syscall_nr == SYS_EXIT or syscall_nr == SYS_READ or
        syscall_nr == SYS_WRITE or syscall_nr == SYS_SIGRETURN {
+      spinlock.spinlock_release_irq(&seccomp_lock)
       return SECCOMP_RET_ALLOW
     }
-    
+
     seccomp_violations = seccomp_violations + 1
+    spinlock.spinlock_release_irq(&seccomp_lock)
     foundation.serial_write_string("[Seccomp] Strict mode violation: syscall ")
     foundation.serial_write_hex(syscall_nr)
     foundation.serial_write_string("\n")
-    
     return SECCOMP_RET_KILL_PROCESS
   }
-  
+
   if mode == SECCOMP_MODE_FILTER {
-    // Run BPF filter
-    var result: u32 = seccomp_run_filter(pid, syscall_nr)
-    
+    var result: u32 = seccomp_run_filter_locked(pid, syscall_nr)
     if result != SECCOMP_RET_ALLOW {
       seccomp_violations = seccomp_violations + 1
+      spinlock.spinlock_release_irq(&seccomp_lock)
       foundation.serial_write_string("[Seccomp] Filter blocked syscall ")
       foundation.serial_write_hex(syscall_nr)
       foundation.serial_write_string(" with result 0x")
       foundation.serial_write_hex(result)
       foundation.serial_write_string("\n")
+      return result
     }
-    
+    spinlock.spinlock_release_irq(&seccomp_lock)
     return result
   }
-  
+
+  spinlock.spinlock_release_irq(&seccomp_lock)
   return SECCOMP_RET_ALLOW
 }
 
-fn seccomp_run_filter(pid: u32, syscall_nr: u32): u32 {
+fn seccomp_run_filter_locked(pid: u32, syscall_nr: u32): u32 {
   if pid >= process_filters.len { return SECCOMP_RET_KILL_PROCESS }
   var accumulator: u32 = syscall_nr
   var pc: u32 = 0
@@ -268,7 +335,6 @@ fn seccomp_run_filter(pid: u32, syscall_nr: u32): u32 {
 
   while pc < count {
     if steps >= max_steps {
-      // Runaway filter — kill the process rather than spin.
       return SECCOMP_RET_KILL_PROCESS
     }
     steps = steps + 1
@@ -276,12 +342,14 @@ fn seccomp_run_filter(pid: u32, syscall_nr: u32): u32 {
     let cur_pc: u32 = pc
     var inst: BPFInstruction = process_filters[pid].instructions[cur_pc]
 
-    // BPF_LD | BPF_W | BPF_ABS: offset 0 in seccomp_data is syscall_nr.
+    // BPF_LD | BPF_W | BPF_ABS: offset 0 = syscall_nr, offset 4 = arch
     if inst.code == 0x20 {
       if inst.k == 0 {
         accumulator = syscall_nr
+      } else if inst.k == 4 {
+        accumulator = seccomp_current_arch()
       } else {
-        accumulator = 0
+        return SECCOMP_RET_KILL_PROCESS
       }
       pc = cur_pc + 1
       continue
@@ -319,7 +387,6 @@ fn seccomp_run_filter(pid: u32, syscall_nr: u32): u32 {
       return inst.k
     }
 
-    // Fail closed on any unknown/unrecognized opcode (never silently NOP!)
     return SECCOMP_RET_KILL_PROCESS
   }
 
@@ -328,30 +395,39 @@ fn seccomp_run_filter(pid: u32, syscall_nr: u32): u32 {
 
 export fn seccomp_get_mode(pid: u32): u32 {
   if pid >= process_filters.len { return SECCOMP_MODE_DISABLED }
-  return process_filters[pid].mode
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  let m: u32 = if seccomp_initialized == 0 { SECCOMP_MODE_DISABLED } else { process_filters[pid].mode }
+  spinlock.spinlock_release_irq(&seccomp_lock)
+  return m
 }
 
 export fn seccomp_is_enabled(pid: u32): u32 {
   if pid >= process_filters.len or pid >= process_whitelists.len { return 0 }
-  if process_filters[pid].mode != SECCOMP_MODE_DISABLED {
-    return 1
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 0 {
+    spinlock.spinlock_release_irq(&seccomp_lock)
+    return 0
   }
-  if process_whitelists[pid].enabled == 1 {
-    return 1
-  }
-  return 0
+  let en: u32 = if process_filters[pid].mode != SECCOMP_MODE_DISABLED or process_whitelists[pid].enabled == 1 { 1 } else { 0 }
+  spinlock.spinlock_release_irq(&seccomp_lock)
+  return en
 }
 
 export fn seccomp_get_violations(): u64 {
-  return seccomp_violations
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  let v: u64 = seccomp_violations
+  spinlock.spinlock_release_irq(&seccomp_lock)
+  return v
 }
 
 export fn seccomp_fork(parent_pid: u32, child_pid: u32): u32 {
   if parent_pid >= process_filters.len or child_pid >= process_filters.len { return 0 }
   if parent_pid >= process_whitelists.len or child_pid >= process_whitelists.len { return 0 }
-  if seccomp_caller_allowed(parent_pid) == 0 { return 0 }
+  if process.process_get_current() != 0 { return 0 }
 
-  // Child inherits parent's BPF seccomp filter
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 0 { seccomp_init_locked() }
+
   var count: u32 = process_filters[parent_pid].instruction_count
   if count > MAX_FILTER_INSTRUCTIONS { count = MAX_FILTER_INSTRUCTIONS }
   process_filters[child_pid].mode = process_filters[parent_pid].mode
@@ -366,7 +442,6 @@ export fn seccomp_fork(parent_pid: u32, child_pid: u32): u32 {
     i = i + 1
   }
 
-  // Child also inherits parent's syscall whitelist
   var wl_count: u32 = process_whitelists[parent_pid].count
   if wl_count > MAX_WHITELIST_SIZE { wl_count = MAX_WHITELIST_SIZE }
   process_whitelists[child_pid].enabled = process_whitelists[parent_pid].enabled
@@ -382,6 +457,7 @@ export fn seccomp_fork(parent_pid: u32, child_pid: u32): u32 {
     i = i + 1
   }
 
+  spinlock.spinlock_release_irq(&seccomp_lock)
   return 1
 }
 
@@ -540,10 +616,14 @@ export fn seccomp_whitelist_remove(pid: u32, syscall_nr: u32): u32 {
   return 0
 }
 
-// Check if syscall is whitelisted (fails closed on out-of-range PID)
+// Check if syscall is whitelisted (locked + init-guarded; fails closed on OOB PID)
 export fn seccomp_whitelist_check(pid: u32, syscall_nr: u32): u32 {
   if pid >= process_whitelists.len { return SECCOMP_RET_KILL_PROCESS }
-  if process_whitelists[pid].enabled == 0 { return SECCOMP_RET_ALLOW }
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 0 or process_whitelists[pid].enabled == 0 {
+    spinlock.spinlock_release_irq(&seccomp_lock)
+    return SECCOMP_RET_ALLOW
+  }
 
   var count: u32 = process_whitelists[pid].count
   if count > MAX_WHITELIST_SIZE { count = MAX_WHITELIST_SIZE }
@@ -553,14 +633,18 @@ export fn seccomp_whitelist_check(pid: u32, syscall_nr: u32): u32 {
     let idx: u32 = i
     if idx < MAX_WHITELIST_SIZE {
       if process_whitelists[pid].syscalls[idx] == syscall_nr {
+        spinlock.spinlock_release_irq(&seccomp_lock)
         return SECCOMP_RET_ALLOW
       }
     }
     i = i + 1
   }
 
-  // Syscall not in whitelist
-  if process_whitelists[pid].audit == 1 {
+  let do_audit: u32 = process_whitelists[pid].audit
+  seccomp_violations = seccomp_violations + 1
+  spinlock.spinlock_release_irq(&seccomp_lock)
+
+  if do_audit == 1 {
     foundation.serial_write_string("[Seccomp] Whitelist denied syscall ")
     foundation.serial_write_hex(syscall_nr)
     foundation.serial_write_string(" for PID ")
@@ -568,8 +652,47 @@ export fn seccomp_whitelist_check(pid: u32, syscall_nr: u32): u32 {
     foundation.serial_write_string("\n")
   }
 
-  seccomp_violations = seccomp_violations + 1
   return SECCOMP_RET_ERRNO
+}
+
+// Kernel/admin profile application helper (used by sandbox_enter for CAP_SYS_ADMIN callers)
+export fn seccomp_apply_profile_admin(pid: u32, profile: u32): u32 {
+  if pid >= process_whitelists.len { return 0 }
+  if seccomp_caller_allowed_or_admin(pid) == 0 { return 0 }
+  if profile < 1 or profile > 4 { return 0 }
+
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 0 { seccomp_init_locked() }
+  if process_whitelists[pid].enabled == 1 {
+    spinlock.spinlock_release_irq(&seccomp_lock)
+    return 0
+  }
+  process_whitelists[pid].count = 0
+  process_whitelists[pid].audit = 1
+
+  var n: u32 = 0
+  process_whitelists[pid].syscalls[n] = SYS_EXIT; n = n + 1
+  process_whitelists[pid].syscalls[n] = SYS_READ; n = n + 1
+  process_whitelists[pid].syscalls[n] = SYS_WRITE; n = n + 1
+  if profile >= 2 {
+    process_whitelists[pid].syscalls[n] = SYS_MMAP; n = n + 1
+    process_whitelists[pid].syscalls[n] = SYS_MUNMAP; n = n + 1
+  }
+  if profile >= 3 {
+    process_whitelists[pid].syscalls[n] = SYS_OPEN; n = n + 1
+    process_whitelists[pid].syscalls[n] = SYS_CLOSE; n = n + 1
+    process_whitelists[pid].syscalls[n] = SYS_LSEEK; n = n + 1
+    process_whitelists[pid].syscalls[n] = SYS_MKDIR; n = n + 1
+    process_whitelists[pid].syscalls[n] = SYS_RMDIR; n = n + 1
+    process_whitelists[pid].syscalls[n] = SYS_GETPID; n = n + 1
+  }
+  if profile >= 4 {
+    process_whitelists[pid].syscalls[n] = SYS_WAIT; n = n + 1
+  }
+  process_whitelists[pid].count = n
+  process_whitelists[pid].enabled = 1
+  spinlock.spinlock_release_irq(&seccomp_lock)
+  return 1
 }
 
 // Enable audit logging for whitelist denials
@@ -716,34 +839,20 @@ export fn seccomp_task_reset(pid: u32) {
   // Only kernel teardown context (current_pid == 0) may reset a task's seccomp state
   if process.process_get_current() != 0 { return }
   if pid >= process_filters.len or pid >= process_whitelists.len { return }
+  spinlock.spinlock_acquire_irq(&seccomp_lock)
+  if seccomp_initialized == 0 { seccomp_init_locked() }
   process_filters[pid].mode = SECCOMP_MODE_DISABLED
   process_filters[pid].instruction_count = 0
   process_whitelists[pid].enabled = 0
   process_whitelists[pid].count = 0
   process_whitelists[pid].audit = 0
+  spinlock.spinlock_release_irq(&seccomp_lock)
 }
 
-// Copy seccomp settings on fork
+// Copy seccomp settings on fork (kernel-only; propagates seccomp_fork errors)
 export fn seccomp_inherit(parent_pid: u32, child_pid: u32): u32 {
-  if parent_pid >= process_whitelists.len or child_pid >= process_whitelists.len { return 0 }
-
-  // Inherit BPF filter
-  seccomp_fork(parent_pid, child_pid)
-
-  // Inherit whitelist
-  var count: u32 = process_whitelists[parent_pid].count
-  if count > MAX_WHITELIST_SIZE { count = MAX_WHITELIST_SIZE }
-  process_whitelists[child_pid].enabled = process_whitelists[parent_pid].enabled
-  process_whitelists[child_pid].count = count
-  process_whitelists[child_pid].audit = process_whitelists[parent_pid].audit
-
-  var i: u32 = 0
-  while i < count {
-    process_whitelists[child_pid].syscalls[i] = process_whitelists[parent_pid].syscalls[i]
-    i = i + 1
-  }
-
-  return 1
+  if process.process_get_current() != 0 { return 0 }
+  return seccomp_fork(parent_pid, child_pid)
 }
 
 // Get seccomp statistics

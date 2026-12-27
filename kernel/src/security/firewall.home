@@ -6,6 +6,12 @@ import "../core/process.home" as process
 import "../net/socket.home" as network
 import "../sync/spinlock.home" as spinlock
 import "capabilities.home" as capabilities
+import "cpu_security.home" as cpu_security
+import "ptr_safety.home" as ptr_safety
+
+const TCP_FLAG_SYN: u8 = 0x02
+const TCP_FLAG_RST: u8 = 0x04
+const TCP_FLAG_ACK: u8 = 0x10
 
 // Firewall actions
 const FW_ACCEPT: u32 = 0
@@ -56,6 +62,9 @@ struct Connection {
   dst_port: u16,
   protocol: u8,
   state: u32,
+  tcp_syn_seen: u32,
+  tcp_syn_ack_seen: u32,
+  tcp_last_seq: u32,
   packets: u64,
   bytes: u64,
   timestamp: u64
@@ -86,28 +95,43 @@ fn firewall_conn_is_expired(ts_ticks: u64, now_ms: u64): bool {
 }
 
 fn firewall_caller_has_net_admin(): u32 {
-  if firewall_initialized == 0 { return 1 }  // Early boot default rules
   let pid: u32 = process.process_get_current()
-  if pid == 0 { return 1 }  // Kernel thread
+  if pid == 0 { return 1 }  // Kernel thread only
   if capabilities.cap_has_capability(pid, capabilities.CAP_NET_ADMIN) != 0 {
     return 1
   }
   return 0
 }
 
+fn firewall_add_rule_locked(rule: FirewallRule): u32 {
+  if rule.action > FW_LOG { return 0xFFFFFFFF }
+  let slot: u32 = rule_count
+  if slot >= MAX_RULES or slot >= rules.len { return 0xFFFFFFFF }
+  rules[slot] = rule
+  rule_count = slot + 1
+  return slot
+}
+
 export fn firewall_init() {
-  if firewall_initialized == 1 { return }
+  if firewall_caller_has_net_admin() == 0 { return }
+  spinlock.spinlock_acquire_irq(&firewall_lock)
+  if firewall_initialized == 1 {
+    spinlock.spinlock_release_irq(&firewall_lock)
+    return
+  }
 
   rule_count = 0
   connection_count = 0
   firewall_enabled = 1
 
-  // Add default rules
-  firewall_add_default_rules()
+  // Add default rules under lock
+  firewall_add_default_rules_locked()
 
   firewall_initialized = 1
+  let rc: u32 = rule_count
+  spinlock.spinlock_release_irq(&firewall_lock)
   foundation.serial_write_string("[Firewall] Initialized with ")
-  foundation.serial_write_hex(rule_count)
+  foundation.serial_write_hex(rc)
   foundation.serial_write_string(" rules\n")
 }
 
@@ -125,11 +149,10 @@ fn firewall_zero_rule(r: *FirewallRule) {
   r.enabled = 0
 }
 
-fn firewall_add_default_rules() {
+fn firewall_add_default_rules_locked() {
   var rule: FirewallRule = undefined
 
   // Allow loopback ONLY when both source and destination are 127.0.0.0/8
-  // (prevents external packets with spoofed 127.0.0.1 source bypassing rules)
   firewall_zero_rule(&rule)
   rule.action = FW_ACCEPT
   rule.match_flags = MATCH_SRC_IP | MATCH_DST_IP
@@ -138,7 +161,7 @@ fn firewall_add_default_rules() {
   rule.dst_ip = 0x7F000001
   rule.dst_mask = 0xFF000000
   rule.enabled = 1
-  firewall_add_rule(rule)
+  _ = firewall_add_rule_locked(rule)
 
   // Allow established connections
   firewall_zero_rule(&rule)
@@ -146,7 +169,7 @@ fn firewall_add_default_rules() {
   rule.match_flags = MATCH_STATE
   rule.state = STATE_ESTABLISHED
   rule.enabled = 1
-  firewall_add_rule(rule)
+  _ = firewall_add_rule_locked(rule)
 
   // Drop invalid packets
   firewall_zero_rule(&rule)
@@ -154,7 +177,7 @@ fn firewall_add_default_rules() {
   rule.match_flags = MATCH_STATE
   rule.state = STATE_INVALID
   rule.enabled = 1
-  firewall_add_rule(rule)
+  _ = firewall_add_rule_locked(rule)
 }
 
 export fn firewall_add_rule(rule: FirewallRule): u32 {
@@ -202,9 +225,15 @@ export fn firewall_remove_rule(index: u32): u32 {
 }
 
 export fn firewall_check_packet(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8): u32 {
-  if firewall_enabled == 0 { return FW_ACCEPT }
+  return firewall_check_packet_tcp(src_ip, dst_ip, src_port, dst_port, protocol, 0, 0)
+}
 
+export fn firewall_check_packet_tcp(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8, tcp_flags: u8, tcp_seq: u32): u32 {
   spinlock.spinlock_acquire_irq(&firewall_lock)
+  if firewall_enabled == 0 {
+    spinlock.spinlock_release_irq(&firewall_lock)
+    return FW_ACCEPT
+  }
 
   // Drop martian loopback packets where only one endpoint is in 127.0.0.0/8
   let src_is_lo: u32 = if (src_ip & 0xFF000000) == 0x7F000000 { 1 } else { 0 }
@@ -215,8 +244,8 @@ export fn firewall_check_packet(src_ip: u32, dst_ip: u32, src_port: u16, dst_por
     return FW_DROP
   }
 
-  // Check connection state (matches both forward and reverse reply tuples)
-  var state: u32 = firewall_get_connection_state(src_ip, dst_ip, src_port, dst_port, protocol)
+  // Check connection state (validating TCP SYN/ACK handshake flags & sequence numbers)
+  var state: u32 = firewall_get_connection_state(src_ip, dst_ip, src_port, dst_port, protocol, tcp_flags, tcp_seq)
 
   // Match against rules
   var i: u32 = 0
@@ -246,7 +275,7 @@ export fn firewall_check_packet(src_ip: u32, dst_ip: u32, src_port: u16, dst_por
 
           if action == FW_ACCEPT {
             packets_accepted = packets_accepted + 1
-            firewall_track_connection(src_ip, dst_ip, src_port, dst_port, protocol, state)
+            firewall_track_connection(src_ip, dst_ip, src_port, dst_port, protocol, state, tcp_flags, tcp_seq)
           } else if action == FW_DROP {
             packets_dropped = packets_dropped + 1
           } else if action == FW_REJECT {
@@ -316,10 +345,8 @@ fn firewall_match_rule(rule: FirewallRule, src_ip: u32, dst_ip: u32, src_port: u
   return 1
 }
 
-fn firewall_get_connection_state(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8): u32 {
+fn firewall_get_connection_state(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8, tcp_flags: u8, tcp_seq: u32): u32 {
   let now_ms: u64 = foundation.timer_get_ticks() * 10
-  // Look for existing connection matching either forward or reverse 5-tuple;
-  // expire timed-out connections inline so stale flows never stay STATE_ESTABLISHED.
   var i: u32 = 0
   while i < connection_count {
     let idx: u32 = i
@@ -345,10 +372,17 @@ fn firewall_get_connection_state(src_ip: u32, dst_ip: u32, src_port: u16, dst_po
         if forward_match {
           return connections[idx].state
         }
-        // A valid reverse reply to an accepted outbound STATE_NEW connection
-        // represents an established return flow so stateful ESTABLISHED rules match it.
         if reverse_match {
           if connections[idx].state == STATE_NEW {
+            if protocol == PROTO_TCP {
+              // Require valid TCP SYN+ACK handshake with non-zero sequence number
+              let has_syn_ack: bool = (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+              let has_rst: bool = (tcp_flags & TCP_FLAG_RST) != 0
+              if connections[idx].tcp_syn_seen != 0 and has_syn_ack and !has_rst and tcp_seq != 0 {
+                return STATE_ESTABLISHED
+              }
+              return STATE_INVALID
+            }
             return STATE_ESTABLISHED
           }
           return connections[idx].state
@@ -360,14 +394,12 @@ fn firewall_get_connection_state(src_ip: u32, dst_ip: u32, src_port: u16, dst_po
     i = i + 1
   }
 
-  // New connection
   return STATE_NEW
 }
 
-fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8, state: u32) {
+fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, protocol: u8, state: u32, tcp_flags: u8, tcp_seq: u32) {
   let now_ticks: u64 = foundation.timer_get_ticks()
   let now_ms: u64 = now_ticks * 10
-  // Find existing connection (forward or reverse tuple)
   var i: u32 = 0
   while i < connection_count {
     let idx: u32 = i
@@ -390,6 +422,9 @@ fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: 
             connections[idx].src_port = src_port
             connections[idx].dst_port = dst_port
             connections[idx].state = STATE_NEW
+            connections[idx].tcp_syn_seen = if protocol == PROTO_TCP and (tcp_flags & TCP_FLAG_SYN) != 0 { 1 } else { 0 }
+            connections[idx].tcp_syn_ack_seen = 0
+            connections[idx].tcp_last_seq = tcp_seq
             connections[idx].packets = 1
             connections[idx].bytes = 0
             connections[idx].timestamp = now_ticks
@@ -398,9 +433,18 @@ fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: 
           connections[idx].packets = connections[idx].packets + 1
           connections[idx].timestamp = now_ticks
 
-          // Promote STATE_NEW -> STATE_ESTABLISHED only once a reverse reply packet arrives
           if reverse_match and connections[idx].state == STATE_NEW {
-            connections[idx].state = STATE_ESTABLISHED
+            if protocol == PROTO_TCP {
+              let has_syn_ack: bool = (tcp_flags & (TCP_FLAG_SYN | TCP_FLAG_ACK)) == (TCP_FLAG_SYN | TCP_FLAG_ACK)
+              let has_rst: bool = (tcp_flags & TCP_FLAG_RST) != 0
+              if connections[idx].tcp_syn_seen != 0 and has_syn_ack and !has_rst and tcp_seq != 0 {
+                connections[idx].tcp_syn_ack_seen = 1
+                connections[idx].tcp_last_seq = tcp_seq
+                connections[idx].state = STATE_ESTABLISHED
+              }
+            } else {
+              connections[idx].state = STATE_ESTABLISHED
+            }
           }
 
           return
@@ -412,7 +456,6 @@ fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: 
     i = i + 1
   }
 
-  // Add new connection in STATE_NEW (requires reverse reply to become STATE_ESTABLISHED)
   if connection_count >= MAX_CONNECTIONS {
     firewall_cleanup_connections()
   }
@@ -426,6 +469,9 @@ fn firewall_track_connection(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: 
       connections[slot].dst_port = dst_port
       connections[slot].protocol = protocol
       connections[slot].state = STATE_NEW
+      connections[slot].tcp_syn_seen = if protocol == PROTO_TCP and (tcp_flags & TCP_FLAG_SYN) != 0 { 1 } else { 0 }
+      connections[slot].tcp_syn_ack_seen = 0
+      connections[slot].tcp_last_seq = tcp_seq
       connections[slot].packets = 1
       connections[slot].bytes = 0
       connections[slot].timestamp = now_ticks
@@ -467,38 +513,61 @@ fn firewall_cleanup_connections() {
 
 export fn firewall_enable() {
   if firewall_caller_has_net_admin() == 0 { return }
+  spinlock.spinlock_acquire_irq(&firewall_lock)
   firewall_enabled = 1
+  spinlock.spinlock_release_irq(&firewall_lock)
   foundation.serial_write_string("[Firewall] Enabled\n")
 }
 
 export fn firewall_disable() {
   if firewall_caller_has_net_admin() == 0 { return }
+  spinlock.spinlock_acquire_irq(&firewall_lock)
   firewall_enabled = 0
+  spinlock.spinlock_release_irq(&firewall_lock)
   foundation.serial_write_string("[Firewall] Disabled\n")
 }
 
 export fn firewall_is_enabled(): u32 {
-  return firewall_enabled
+  spinlock.spinlock_acquire_irq(&firewall_lock)
+  let en: u32 = firewall_enabled
+  spinlock.spinlock_release_irq(&firewall_lock)
+  return en
 }
 
 export fn firewall_get_rule_count(): u32 {
-  return rule_count
+  spinlock.spinlock_acquire_irq(&firewall_lock)
+  let rc: u32 = rule_count
+  spinlock.spinlock_release_irq(&firewall_lock)
+  return rc
 }
 
 export fn firewall_get_connection_count(): u32 {
-  return connection_count
+  spinlock.spinlock_acquire_irq(&firewall_lock)
+  let cc: u32 = connection_count
+  spinlock.spinlock_release_irq(&firewall_lock)
+  return cc
+}
+
+fn firewall_write_u64_out(dst: u64, val: u64) {
+  if dst == 0 { return }
+  var tmp: u64 = val
+  if ptr_safety.ptr_is_user(dst) != 0 {
+    _ = cpu_security.copy_to_user(dst, @intFromPtr(&tmp), 8)
+  } else if process.process_get_current() == 0 {
+    unsafe { @as(*u64, @ptrFromInt(dst)).* = tmp }
+  }
 }
 
 export fn firewall_get_stats(accepted: u64, dropped: u64, rejected: u64) {
-  if accepted != 0 {
-    @as(*u64, @ptrFromInt(accepted)).* = packets_accepted
-  }
-  if dropped != 0 {
-    @as(*u64, @ptrFromInt(dropped)).* = packets_dropped
-  }
-  if rejected != 0 {
-    @as(*u64, @ptrFromInt(rejected)).* = packets_rejected
-  }
+  spinlock.spinlock_acquire_irq(&firewall_lock)
+  let acc: u64 = packets_accepted
+  let drp: u64 = packets_dropped
+  let rej: u64 = packets_rejected
+  spinlock.spinlock_release_irq(&firewall_lock)
+
+  firewall_write_u64_out(accepted, acc)
+  firewall_write_u64_out(dropped, drp)
+  firewall_write_u64_out(rejected, rej)
 }
 
 export fn firewall_clear_rules() {

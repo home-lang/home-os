@@ -1,8 +1,10 @@
 // home-os Kernel - Capability-Based Security
 // Fine-grained permissions system with audit integration
 
+import "../core/foundation.home" as foundation
 import "../drivers/serial.home" as serial
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "audit.home" as audit
 
 // Capability bits
@@ -56,15 +58,28 @@ struct CapabilitySet {
   permitted: u64,
   inheritable: u64,
   bounding: u64,
-  ambient: u64
+  ambient: u64,
+  no_new_privs: u32
 }
 
 var process_capabilities: [CapabilitySet; 256] = undefined
 var capabilities_initialized: u32 = 0
+var cap_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 export fn capabilities_init() {
-  if capabilities_initialized == 1 { return }
-  
+  if process.process_get_current() != 0 { return }
+  spinlock.spinlock_acquire_irq(&cap_lock)
+  if capabilities_initialized == 1 {
+    spinlock.spinlock_release_irq(&cap_lock)
+    return
+  }
+
   // Initialize all processes with no capabilities
   var i: u32 = 0
   while i < MAX_PROCESSES {
@@ -75,18 +90,20 @@ export fn capabilities_init() {
       process_capabilities[idx].inheritable = 0
       process_capabilities[idx].bounding = CAP_ALL
       process_capabilities[idx].ambient = 0
+      process_capabilities[idx].no_new_privs = 0
     }
     i = i + 1
   }
-  
+
   // Process 0 (init) gets all capabilities
   if 0 < process_capabilities.len {
     process_capabilities[0].effective = CAP_ALL
     process_capabilities[0].permitted = CAP_ALL
     process_capabilities[0].inheritable = CAP_ALL
   }
-  
+
   capabilities_initialized = 1
+  spinlock.spinlock_release_irq(&cap_lock)
   serial.write_string("[Capabilities] Initialized\n")
 }
 
@@ -103,30 +120,23 @@ var cap_denial_count: u64 = 0
 //   1 = all requested capability bits in `cap` are granted
 //   0 = capability denied (including before capabilities_init or when cap == 0)
 export fn cap_has_capability(pid: u32, cap: u64): u32 {
-    if (capabilities_initialized == 0) return 0
     if (cap == 0) return 0
     if (pid >= process_capabilities.len) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (capabilities_initialized == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
     cap_check_count += 1
-
-    if ((process_capabilities[pid].effective & cap) == cap) {
-        return 1
-    }
-    return 0
+    let has: u32 = if (process_capabilities[pid].effective & cap) == cap { 1 } else { 0 }
+    spinlock.spinlock_release_irq(&cap_lock)
+    return has
 }
 
 // Strict variant: denies if not initialized, cap == 0, or any requested bit is missing.
 export fn cap_has_capability_strict(pid: u32, cap: u64): u32 {
-    if (capabilities_initialized == 0) return 0
-    if (cap == 0) return 0
-    if (pid >= process_capabilities.len) return 0
-
-    cap_check_count += 1
-
-    if ((process_capabilities[pid].effective & cap) == cap) {
-        return 1
-    }
-    return 0
+    return cap_has_capability(pid, cap)
 }
 
 export fn cap_check_capability(pid: u32, cap: u64) u32 {
@@ -163,10 +173,8 @@ fn get_uid_for_pid(pid: u32) u32 {
     return uid
 }
 
-// Verify that the calling task is permitted to modify capabilities of target_pid:
-// allowed for kernel/init context (caller == 0), self-modification, or a caller
-// holding CAP_SETPCAP. Non-kernel callers may never mutate PID 0.
-fn cap_caller_authorized(target_pid: u32) u32 {
+// Caller authorization helper (caller MUST hold cap_lock).
+fn cap_caller_authorized_locked(target_pid: u32): u32 {
     if (capabilities_initialized == 0) return 0
     var caller: u32 = process.process_get_current()
     if (caller == 0) return 1
@@ -177,10 +185,8 @@ fn cap_caller_authorized(target_pid: u32) u32 {
     return 0
 }
 
-// Maximum capability bits the caller is allowed to newly grant to target_pid:
-// kernel context (caller == 0) and self-mutation are bounded by target's own sets;
-// cross-PID grants via CAP_SETPCAP are intersected with caller's permitted set.
-fn cap_caller_grant_limit(target_pid: u32) u64 {
+// Maximum capability bits the caller is allowed to newly grant (caller MUST hold cap_lock).
+fn cap_caller_grant_limit_locked(target_pid: u32): u64 {
     var caller: u32 = process.process_get_current()
     if (caller == 0 or caller == target_pid) return CAP_ALL
     if (caller >= process_capabilities.len) return 0
@@ -189,13 +195,15 @@ fn cap_caller_grant_limit(target_pid: u32) u64 {
 
 export fn cap_add_capability(pid: u32, cap: u64) u32 {
     if (pid >= process_capabilities.len) return 0
-    if (cap_caller_authorized(pid) == 0) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
-    // Every requested capability bit in `cap` must be in target's permitted set
-    // AND (for cross-PID grants) in the caller's permitted set.
-    let grant_limit: u64 = cap_caller_grant_limit(pid)
+    let grant_limit: u64 = cap_caller_grant_limit_locked(pid)
     if (cap == 0 or (process_capabilities[pid].permitted & cap) != cap or (grant_limit & cap) != cap) {
-        // Log failed attempt
+        spinlock.spinlock_release_irq(&cap_lock)
         if (audit_cap_changes == 1) {
             audit.audit_log_capability(pid, get_uid_for_pid(pid), cap, -1)
         }
@@ -203,8 +211,8 @@ export fn cap_add_capability(pid: u32, cap: u64) u32 {
     }
 
     process_capabilities[pid].effective = process_capabilities[pid].effective | cap
+    spinlock.spinlock_release_irq(&cap_lock)
 
-    // Log capability grant
     if (audit_cap_changes == 1) {
         audit.audit_log_capability(pid, get_uid_for_pid(pid), cap, 1)
     }
@@ -214,13 +222,17 @@ export fn cap_add_capability(pid: u32, cap: u64) u32 {
 
 export fn cap_remove_capability(pid: u32, cap: u64) u32 {
     if (pid >= process_capabilities.len) return 0
-    if (cap_caller_authorized(pid) == 0) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
     process_capabilities[pid].effective = process_capabilities[pid].effective & ~cap
+    spinlock.spinlock_release_irq(&cap_lock)
 
-    // Log capability removal
     if (audit_cap_changes == 1) {
-        audit.audit_log_capability(pid, get_uid_for_pid(pid), cap, 2)  // 2 = removed
+        audit.audit_log_capability(pid, get_uid_for_pid(pid), cap, 2)
     }
 
     return 1
@@ -228,16 +240,19 @@ export fn cap_remove_capability(pid: u32, cap: u64) u32 {
 
 export fn cap_set_effective(pid: u32, caps: u64) u32 {
     if (pid >= process_capabilities.len) return 0
-    if (cap_caller_authorized(pid) == 0) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
     var old_caps: u64 = process_capabilities[pid].effective
-    let grant_limit: u64 = cap_caller_grant_limit(pid)
-    // Enforce POSIX invariant: effective MUST be a subset of permitted, and
-    // cross-PID newly enabled bits must be held in caller's permitted set.
+    let grant_limit: u64 = cap_caller_grant_limit_locked(pid)
     let retained: u64 = caps & old_caps
     let newly_enabled: u64 = (caps & ~old_caps) & grant_limit
     var new_caps: u64 = (retained | newly_enabled) & process_capabilities[pid].permitted
     process_capabilities[pid].effective = new_caps
+    spinlock.spinlock_release_irq(&cap_lock)
 
     if (audit_cap_changes == 1 and old_caps != new_caps) {
         audit.audit_log_capability(pid, get_uid_for_pid(pid), new_caps, 2)
@@ -248,25 +263,21 @@ export fn cap_set_effective(pid: u32, caps: u64) u32 {
 
 export fn cap_set_permitted(pid: u32, caps: u64) u32 {
     if (pid >= process_capabilities.len) return 0
-    if (cap_caller_authorized(pid) == 0) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
     var old_caps: u64 = process_capabilities[pid].permitted
-
-    // POSIX monotonic reduction: permitted may only be narrowed (subset of
-    // existing permitted AND bounding), never self-elevated.
     var new_caps: u64 = caps & old_caps & process_capabilities[pid].bounding
-
     process_capabilities[pid].permitted = new_caps
-
-    // Enforce POSIX invariant: effective MUST be subset of permitted.
-    // If permitted was reduced, trim effective to match. Also trim
-    // ambient (which must be subset of both permitted and inheritable).
     process_capabilities[pid].effective = process_capabilities[pid].effective & new_caps
     process_capabilities[pid].ambient = process_capabilities[pid].ambient & new_caps
+    spinlock.spinlock_release_irq(&cap_lock)
 
-    // Log significant changes
     if (audit_cap_changes == 1 and old_caps != new_caps) {
-        audit.audit_log_capability(pid, get_uid_for_pid(pid), new_caps, 3)  // 3 = permitted changed
+        audit.audit_log_capability(pid, get_uid_for_pid(pid), new_caps, 3)
     }
 
     return 1
@@ -274,22 +285,24 @@ export fn cap_set_permitted(pid: u32, caps: u64) u32 {
 
 export fn cap_set_inheritable(pid: u32, caps: u64) u32 {
     if (pid >= process_capabilities.len) return 0
-    if (cap_caller_authorized(pid) == 0) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
     var old_caps: u64 = process_capabilities[pid].inheritable
-    let grant_limit: u64 = cap_caller_grant_limit(pid)
-    // Inheritable bits may only come from existing inheritable or permitted sets
-    // (bounded by bounding set), and cross-PID additions are intersected with caller's permitted set.
+    let grant_limit: u64 = cap_caller_grant_limit_locked(pid)
     var allowed_inh: u64 = (old_caps | process_capabilities[pid].permitted) & process_capabilities[pid].bounding
     let retained: u64 = caps & old_caps
     let newly_added: u64 = (caps & ~old_caps) & grant_limit
     var new_caps: u64 = (retained | newly_added) & allowed_inh
     process_capabilities[pid].inheritable = new_caps
     process_capabilities[pid].ambient = process_capabilities[pid].ambient & new_caps
+    spinlock.spinlock_release_irq(&cap_lock)
 
-    // Log changes
     if (audit_cap_changes == 1 and old_caps != new_caps) {
-        audit.audit_log_capability(pid, get_uid_for_pid(pid), new_caps, 4)  // 4 = inheritable changed
+        audit.audit_log_capability(pid, get_uid_for_pid(pid), new_caps, 4)
     }
 
     return 1
@@ -297,16 +310,19 @@ export fn cap_set_inheritable(pid: u32, caps: u64) u32 {
 
 export fn cap_set_bounding(pid: u32, caps: u64) u32 {
     if (pid >= process_capabilities.len) return 0
-    if (cap_caller_authorized(pid) == 0) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
     var old_bounding: u64 = process_capabilities[pid].bounding
+    let new_bounding: u64 = old_bounding & caps
+    process_capabilities[pid].bounding = new_bounding
+    spinlock.spinlock_release_irq(&cap_lock)
 
-    // Bounding set can only be reduced
-    process_capabilities[pid].bounding = process_capabilities[pid].bounding & caps
-
-    // Log bounding set reduction
-    if (audit_cap_changes == 1 and old_bounding != process_capabilities[pid].bounding) {
-        audit.audit_log_capability(pid, get_uid_for_pid(pid), process_capabilities[pid].bounding, 5)  // 5 = bounding changed
+    if (audit_cap_changes == 1 and old_bounding != new_bounding) {
+        audit.audit_log_capability(pid, get_uid_for_pid(pid), new_bounding, 5)
     }
 
     return 1
@@ -314,92 +330,214 @@ export fn cap_set_bounding(pid: u32, caps: u64) u32 {
 
 export fn cap_set_ambient(pid: u32, caps: u64) u32 {
     if (pid >= process_capabilities.len) return 0
-    if (cap_caller_authorized(pid) == 0) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
     var old_ambient: u64 = process_capabilities[pid].ambient
-    let grant_limit: u64 = cap_caller_grant_limit(pid)
+    let grant_limit: u64 = cap_caller_grant_limit_locked(pid)
     let retained: u64 = caps & old_ambient
     let newly_added: u64 = (caps & ~old_ambient) & grant_limit
-
-    // Ambient must be subset of permitted and inheritable (and caller permitted for cross-PID)
     var new_ambient: u64 = (retained | newly_added) & process_capabilities[pid].permitted
     new_ambient = new_ambient & process_capabilities[pid].inheritable
-
     process_capabilities[pid].ambient = new_ambient
+    spinlock.spinlock_release_irq(&cap_lock)
 
-    // Log changes
     if (audit_cap_changes == 1 and old_ambient != new_ambient) {
-        audit.audit_log_capability(pid, get_uid_for_pid(pid), new_ambient, 6)  // 6 = ambient changed
+        audit.audit_log_capability(pid, get_uid_for_pid(pid), new_ambient, 6)
     }
 
     return 1
 }
 
+// Kernel/admin helper for sandbox entry: strictly narrows target PID's capability sets
+// to cap_mask. Permits kernel (caller == 0), self, CAP_SETPCAP, or CAP_SYS_ADMIN.
+export fn cap_restrict_for_sandbox(pid: u32, cap_mask: u64): u32 {
+    if (pid >= process_capabilities.len) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (capabilities_initialized == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
+    let caller: u32 = process.process_get_current()
+    var ok: u32 = 0
+    if (caller == 0) {
+        ok = 1
+    } else if (pid != 0) {
+        if (caller == pid) {
+            ok = 1
+        } else if (caller < process_capabilities.len) {
+            let eff: u64 = process_capabilities[caller].effective
+            if ((eff & CAP_SYS_ADMIN) == CAP_SYS_ADMIN or (eff & CAP_SETPCAP) == CAP_SETPCAP) {
+                ok = 1
+            }
+        }
+    }
+    if (ok == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
+    process_capabilities[pid].bounding = process_capabilities[pid].bounding & cap_mask
+    process_capabilities[pid].permitted = process_capabilities[pid].permitted & cap_mask & process_capabilities[pid].bounding
+    process_capabilities[pid].inheritable = process_capabilities[pid].inheritable & cap_mask & process_capabilities[pid].bounding
+    process_capabilities[pid].effective = process_capabilities[pid].effective & process_capabilities[pid].permitted
+    process_capabilities[pid].ambient = process_capabilities[pid].ambient & process_capabilities[pid].permitted & process_capabilities[pid].inheritable
+    spinlock.spinlock_release_irq(&cap_lock)
+    return 1
+}
+
+// Kernel-only bootstrap/admin primitive: grant full capabilities to a process (e.g., init).
+export fn cap_grant_full_kernel(pid: u32): u32 {
+    if (process.process_get_current() != 0) return 0
+    if (pid >= process_capabilities.len) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (capabilities_initialized == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
+    process_capabilities[pid].bounding = CAP_ALL
+    process_capabilities[pid].permitted = CAP_ALL
+    process_capabilities[pid].effective = CAP_ALL
+    process_capabilities[pid].inheritable = CAP_ALL
+    spinlock.spinlock_release_irq(&cap_lock)
+    return 1
+}
+
+// Monotonic no_new_privs flag (once set, cannot be cleared; inherited across fork).
+export fn cap_set_no_new_privs(pid: u32): u32 {
+    if (pid >= process_capabilities.len) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
+    process_capabilities[pid].no_new_privs = 1
+    spinlock.spinlock_release_irq(&cap_lock)
+    return 1
+}
+
+export fn cap_get_no_new_privs(pid: u32): u32 {
+    if (pid >= process_capabilities.len) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (capabilities_initialized == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
+    let val: u32 = process_capabilities[pid].no_new_privs
+    spinlock.spinlock_release_irq(&cap_lock)
+    return val
+}
+
 export fn cap_get_effective(pid: u32): u64 {
   if pid >= process_capabilities.len { return 0 }
-  return process_capabilities[pid].effective
+  spinlock.spinlock_acquire_irq(&cap_lock)
+  if capabilities_initialized == 0 {
+    spinlock.spinlock_release_irq(&cap_lock)
+    return 0
+  }
+  let v: u64 = process_capabilities[pid].effective
+  spinlock.spinlock_release_irq(&cap_lock)
+  return v
 }
 
 export fn cap_get_permitted(pid: u32): u64 {
   if pid >= process_capabilities.len { return 0 }
-  return process_capabilities[pid].permitted
+  spinlock.spinlock_acquire_irq(&cap_lock)
+  if capabilities_initialized == 0 {
+    spinlock.spinlock_release_irq(&cap_lock)
+    return 0
+  }
+  let v: u64 = process_capabilities[pid].permitted
+  spinlock.spinlock_release_irq(&cap_lock)
+  return v
 }
 
 export fn cap_get_inheritable(pid: u32): u64 {
   if pid >= process_capabilities.len { return 0 }
-  return process_capabilities[pid].inheritable
+  spinlock.spinlock_acquire_irq(&cap_lock)
+  if capabilities_initialized == 0 {
+    spinlock.spinlock_release_irq(&cap_lock)
+    return 0
+  }
+  let v: u64 = process_capabilities[pid].inheritable
+  spinlock.spinlock_release_irq(&cap_lock)
+  return v
 }
 
 export fn cap_fork(parent_pid: u32, child_pid: u32): u32 {
-  if capabilities_initialized == 0 { return 0 }
+  if process.process_get_current() != 0 { return 0 }
   if parent_pid >= process_capabilities.len or child_pid >= process_capabilities.len { return 0 }
-  
-  // Child inherits parent's capabilities
+  spinlock.spinlock_acquire_irq(&cap_lock)
+  if capabilities_initialized == 0 {
+    spinlock.spinlock_release_irq(&cap_lock)
+    return 0
+  }
+
+  // Child inherits parent's capabilities and no_new_privs flag
   process_capabilities[child_pid].effective = process_capabilities[parent_pid].effective
   process_capabilities[child_pid].permitted = process_capabilities[parent_pid].permitted
   process_capabilities[child_pid].inheritable = process_capabilities[parent_pid].inheritable
   process_capabilities[child_pid].bounding = process_capabilities[parent_pid].bounding
   process_capabilities[child_pid].ambient = process_capabilities[parent_pid].ambient
-  
+  process_capabilities[child_pid].no_new_privs = process_capabilities[parent_pid].no_new_privs
+  spinlock.spinlock_release_irq(&cap_lock)
   return 1
 }
 
 export fn cap_exec(pid: u32, file_permitted: u64 = 0, file_inheritable: u64 = 0, file_effective: u32 = 0): u32 {
-  if capabilities_initialized == 0 { return 0 }
+  if process.process_get_current() != 0 { return 0 }
   if pid >= process_capabilities.len { return 0 }
+  spinlock.spinlock_acquire_irq(&cap_lock)
+  if capabilities_initialized == 0 {
+    spinlock.spinlock_release_irq(&cap_lock)
+    return 0
+  }
 
-  // POSIX/Linux execve(2) capability transformation rules:
-  //   P'(ambient)   = P(ambient) & P(bounding)
-  //   P'(permitted) = (P(inheritable) & F(inheritable)) | (F(permitted) & P(bounding)) | P'(ambient)
-  //   P'(effective) = (F(effective) != 0 ? P'(permitted) : P'(ambient))
-  // Recomputing `permitted` ensures an executed binary can never reclaim parent capabilities.
   let bounding: u64 = process_capabilities[pid].bounding
   let inheritable: u64 = process_capabilities[pid].inheritable
+  let old_permitted: u64 = process_capabilities[pid].permitted
+  let nnp: u32 = process_capabilities[pid].no_new_privs
   let new_ambient: u64 = process_capabilities[pid].ambient & bounding
-  let new_permitted: u64 = (inheritable & file_inheritable) | (file_permitted & bounding) | new_ambient
-  let new_effective: u64 = if file_effective != 0 { new_permitted } else { new_ambient }
+
+  var new_permitted: u64 = 0
+  var new_effective: u64 = 0
+  if nnp != 0 {
+    // Enforce no_new_privs: file capabilities cannot grant any bits outside existing permitted
+    let eff_file_perm: u64 = file_permitted & old_permitted
+    let eff_file_inh: u64 = file_inheritable & old_permitted
+    new_permitted = ((inheritable & eff_file_inh) | (eff_file_perm & bounding) | new_ambient) & old_permitted
+    new_effective = if file_effective != 0 { new_permitted } else { new_ambient }
+  } else {
+    new_permitted = (inheritable & file_inheritable) | (file_permitted & bounding) | new_ambient
+    new_effective = if file_effective != 0 { new_permitted } else { new_ambient }
+  }
 
   process_capabilities[pid].ambient = new_ambient
   process_capabilities[pid].permitted = new_permitted
   process_capabilities[pid].effective = new_effective
-
+  spinlock.spinlock_release_irq(&cap_lock)
   return 1
 }
 
 export fn cap_drop_all(pid: u32) u32 {
     if (pid >= process_capabilities.len) return 0
-    if (cap_caller_authorized(pid) == 0) return 0
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (cap_caller_authorized_locked(pid) == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
+    }
 
     var old_effective: u64 = process_capabilities[pid].effective
-
     process_capabilities[pid].effective = 0
     process_capabilities[pid].permitted = 0
     process_capabilities[pid].inheritable = 0
     process_capabilities[pid].ambient = 0
+    spinlock.spinlock_release_irq(&cap_lock)
 
-    // Log capability drop (significant security event)
     if (audit_cap_changes == 1 and old_effective != 0) {
-        audit.audit_log_capability(pid, get_uid_for_pid(pid), 0, 7)  // 7 = all dropped
+        audit.audit_log_capability(pid, get_uid_for_pid(pid), 0, 7)
     }
 
     return 1
@@ -407,30 +545,43 @@ export fn cap_drop_all(pid: u32) u32 {
 
 export fn cap_is_privileged(pid: u32) u32 {
     if (pid >= process_capabilities.len) return 0
-
-    // Process is privileged if it has any capabilities
-    if (process_capabilities[pid].effective != 0) {
-        return 1
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (capabilities_initialized == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return 0
     }
-    return 0
+    let priv: u32 = if process_capabilities[pid].effective != 0 { 1 } else { 0 }
+    spinlock.spinlock_release_irq(&cap_lock)
+    return priv
 }
 
 export fn cap_print_capabilities(pid: u32) void {
     if (pid >= process_capabilities.len) return
+    spinlock.spinlock_acquire_irq(&cap_lock)
+    if (capabilities_initialized == 0) {
+        spinlock.spinlock_release_irq(&cap_lock)
+        return
+    }
+    let eff: u64 = process_capabilities[pid].effective
+    let perm: u64 = process_capabilities[pid].permitted
+    let inh: u64 = process_capabilities[pid].inheritable
+    let bnd: u64 = process_capabilities[pid].bounding
+    let amb: u64 = process_capabilities[pid].ambient
+    spinlock.spinlock_release_irq(&cap_lock)
 
     serial.write_string("[CAPS] PID ")
     serial.write_u32(pid)
     serial.write_string(":\n")
     serial.write_string("  Effective: 0x")
-    serial.write_hex(process_capabilities[pid].effective)
+    serial.write_hex(eff)
     serial.write_string("\n  Permitted: 0x")
-    serial.write_hex(process_capabilities[pid].permitted)
+    serial.write_hex(perm)
     serial.write_string("\n  Inheritable: 0x")
-    serial.write_hex(process_capabilities[pid].inheritable)
+    serial.write_hex(inh)
     serial.write_string("\n  Bounding: 0x")
-    serial.write_hex(process_capabilities[pid].bounding)
+    serial.write_hex(bnd)
     serial.write_string("\n  Ambient: 0x")
-    serial.write_hex(process_capabilities[pid].ambient)
+    serial.write_hex(amb)
     serial.write_string("\n")
 }
 

@@ -194,14 +194,66 @@ struct SELinuxState {
     security_sid: u32
 }
 
-// Global state
+// Global state (selinux_ready is statically zero-initialized so init check never reads undefined memory)
 var selinux_state: SELinuxState = undefined
+var selinux_ready: u32 = 0
 var selinux_lock: spinlock.Spinlock = spinlock.Spinlock {
     locked: 0,
     owner_cpu: 0xFFFFFFFF,
     irq_flags: 0,
     lock_count: 0,
     contention_count: 0
+}
+
+// Safely copy a NUL-terminated string from kernel or user space into a local buffer.
+fn selinux_copy_str_in(src: [*]u8, dst: *u8, max_len: u32): u32 {
+    let sb: u64 = @intFromPtr(src)
+    let db: u64 = @intFromPtr(dst)
+    if sb == 0 or db == 0 or max_len == 0 { return 0 }
+    let caller: u32 = process.process_get_current()
+    let is_user: u32 = if caller != 0 or sb < 0x0000_8000_0000_0000 { 1 } else { 0 }
+    if caller != 0 {
+        if sb < 0x1000 or sb >= 0x0000_8000_0000_0000 { return 0 }
+        if @as(u64, max_len) > 0x0000_8000_0000_0000 - sb { return 0 }
+        let end: u64 = sb + @as(u64, max_len)
+        var page: u64 = sb & ~@as(u64, 4095)
+        if @targetIs("x86_64") {
+            let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+            if cr3 == 0 { return 0 }
+            while page < end {
+                if memory.vmm_space_check_page(cr3, page, 0) == 0 { return 0 }
+                if page > 0xFFFFFFFFFFFFF000 { break }
+                page = page + 4096
+            }
+        } else if @targetIs("aarch64") {
+            while page < end {
+                var par: u64 = 1
+                asm volatile ("at s1e0r, %[va]\nisb\nmrs %[par], par_el1\n" : [par] "=r" (par) : [va] "r" (page) : "memory")
+                if (par & 1) != 0 { return 0 }
+                if page > 0xFFFFFFFFFFFFF000 { break }
+                page = page + 4096
+            }
+        }
+    }
+    let flags: u64 = if is_user != 0 { foundation.irq_save() } else { 0 }
+    if is_user != 0 {
+        if @targetIs("x86_64") { foundation.asm_stac() }
+        else if @targetIs("aarch64") { asm volatile ("msr pan, #0\nisb") }
+    }
+    var i: u32 = 0
+    while i < max_len - 1 {
+        let ch: u8 = unsafe { @as(*u8, @ptrFromInt(sb + @as(u64, i))).* }
+        unsafe { @as(*u8, @ptrFromInt(db + @as(u64, i))).* = ch }
+        if ch == 0 { break }
+        i = i + 1
+    }
+    if is_user != 0 {
+        if @targetIs("x86_64") { foundation.asm_clac() }
+        else if @targetIs("aarch64") { asm volatile ("msr pan, #1\nisb") }
+        foundation.irq_restore(flags)
+    }
+    unsafe { @as(*u8, @ptrFromInt(db + @as(u64, max_len - 1))).* = 0 }
+    return 1
 }
 
 // String comparison
@@ -357,7 +409,7 @@ fn find_rule(source_type: [*]u8, target_type: [*]u8, tclass: u32): u32 {
     return combined
 }
 
-// Compute access decision
+// Compute access decision enforcing TE, RBAC (user/role validity), and MLS level isolation
 fn compute_av(ssid: u32, tsid: u32, tclass: u32): u32 {
     if ssid == 0 or tsid == 0 or
        ssid >= selinux_state.next_sid or tsid >= selinux_state.next_sid or
@@ -367,16 +419,31 @@ fn compute_av(ssid: u32, tsid: u32, tclass: u32): u32 {
 
     var scontext: *SecurityContext = &selinux_state.sids[ssid].context
     var tcontext: *SecurityContext = &selinux_state.sids[tsid].context
+    if scontext.valid == 0 or tcontext.valid == 0 { return 0 }
+    // Require valid non-empty user, role, type, and MLS level fields (RBAC + MLS)
+    if scontext.user[0] == 0 or scontext.role[0] == 0 or scontext.type_[0] == 0 or scontext.level[0] == 0 { return 0 }
+    if tcontext.user[0] == 0 or tcontext.role[0] == 0 or tcontext.type_[0] == 0 or tcontext.level[0] == 0 { return 0 }
 
-    // Look up in policy rules
+    // Enforce MLS level matching for non-kernel domains
+    if str_equals(&scontext.type_[0], "kernel_t") == 0 {
+        if str_equals(&scontext.level[0], &tcontext.level[0]) == 0 {
+            return 0
+        }
+    }
+
+    // Look up in TE policy rules
     var allowed: u32 = find_rule(&scontext.type_[0], &tcontext.type_[0], tclass)
 
     return allowed
 }
 
-// Check access (main entry point)
+// Check access (main entry point — fails closed when uninitialized)
 export fn selinux_check_access(ssid: u32, tsid: u32, tclass: u32, requested: u32): u32 {
     spinlock.spinlock_acquire_irq(&selinux_lock)
+    if selinux_ready == 0 {
+        spinlock.spinlock_release_irq(&selinux_lock)
+        return 1  // Fail closed until SELinux is initialized
+    }
     if selinux_state.mode == SELINUX_DISABLED {
         spinlock.spinlock_release_irq(&selinux_lock)
         return 0  // Allow all
@@ -486,10 +553,10 @@ export fn selinux_create_file_sid(task_sid: u32, parent_sid: u32): u32 {
     return parent_sid
 }
 
-// Execute transition
+// Execute transition (enforces PROC_PERM_TRANSITION and FILE_PERM_ENTRYPOINT)
 export fn selinux_compute_exec_sid(task_sid: u32, file_sid: u32): u32 {
     spinlock.spinlock_acquire_irq(&selinux_lock)
-    if task_sid == 0 or file_sid == 0 or
+    if selinux_ready == 0 or task_sid == 0 or file_sid == 0 or
        task_sid >= selinux_state.next_sid or file_sid >= selinux_state.next_sid or
        task_sid >= selinux_state.sids.len or file_sid >= selinux_state.sids.len {
         spinlock.spinlock_release_irq(&selinux_lock)
@@ -504,6 +571,14 @@ export fn selinux_compute_exec_sid(task_sid: u32, file_sid: u32): u32 {
         if trans.valid != 0 and trans.tclass == SECCLASS_PROCESS {
             if str_equals(&trans.source_type[0], &scontext.type_[0]) != 0 and
                str_equals(&trans.target_type[0], &fcontext.type_[0]) != 0 {
+                // Verify both process transition and file entrypoint permissions before transitioning
+                let trans_perms: u32 = find_rule(&scontext.type_[0], &trans.new_type[0], SECCLASS_PROCESS)
+                let entry_perms: u32 = find_rule(&trans.new_type[0], &fcontext.type_[0], SECCLASS_FILE)
+                if (trans_perms & PROC_PERM_TRANSITION) == 0 or (entry_perms & FILE_PERM_ENTRYPOINT) == 0 {
+                    spinlock.spinlock_release_irq(&selinux_lock)
+                    return task_sid
+                }
+
                 var new_ctx: SecurityContext = undefined
                 memory.memset(@intFromPtr(&new_ctx), 0, @sizeOf(SecurityContext))
                 str_copy(&new_ctx.user[0], &scontext.user[0])
@@ -577,37 +652,64 @@ fn selinux_add_transition_locked(source: [*]u8, target: [*]u8, tclass: u32, new_
     return 0
 }
 
-// Add policy rule (requires CAP_MAC_ADMIN)
+// Add policy rule (requires CAP_MAC_ADMIN; safely copies caller strings)
 export fn selinux_add_rule(source: [*]u8, target: [*]u8, tclass: u32, allowed: u32): u32 {
     if selinux_caller_has_mac_admin() == 0 {
         return 1
     }
+    var src_buf: [u8; 64] = [0; 64]
+    var tgt_buf: [u8; 64] = [0; 64]
+    if selinux_copy_str_in(source, &src_buf[0], 64) == 0 or selinux_copy_str_in(target, &tgt_buf[0], 64) == 0 {
+        return 1
+    }
     spinlock.spinlock_acquire_irq(&selinux_lock)
-    let rc: u32 = selinux_add_rule_locked(source, target, tclass, allowed)
+    if selinux_ready == 0 {
+        spinlock.spinlock_release_irq(&selinux_lock)
+        return 1
+    }
+    let rc: u32 = selinux_add_rule_locked(&src_buf[0], &tgt_buf[0], tclass, allowed)
     spinlock.spinlock_release_irq(&selinux_lock)
     return rc
 }
 
-// Add type transition (requires CAP_MAC_ADMIN)
+// Add type transition (requires CAP_MAC_ADMIN; safely copies caller strings)
 export fn selinux_add_transition(source: [*]u8, target: [*]u8, tclass: u32, new_type: [*]u8): u32 {
     if selinux_caller_has_mac_admin() == 0 {
         return 1
     }
+    var src_buf: [u8; 64] = [0; 64]
+    var tgt_buf: [u8; 64] = [0; 64]
+    var new_buf: [u8; 64] = [0; 64]
+    if selinux_copy_str_in(source, &src_buf[0], 64) == 0 or
+       selinux_copy_str_in(target, &tgt_buf[0], 64) == 0 or
+       selinux_copy_str_in(new_type, &new_buf[0], 64) == 0 {
+        return 1
+    }
     spinlock.spinlock_acquire_irq(&selinux_lock)
-    let rc: u32 = selinux_add_transition_locked(source, target, tclass, new_type)
+    if selinux_ready == 0 {
+        spinlock.spinlock_release_irq(&selinux_lock)
+        return 1
+    }
+    let rc: u32 = selinux_add_transition_locked(&src_buf[0], &tgt_buf[0], tclass, &new_buf[0])
     spinlock.spinlock_release_irq(&selinux_lock)
     return rc
 }
 
-// Set/get boolean (mutation requires CAP_MAC_ADMIN)
+// Set/get boolean (mutation requires CAP_MAC_ADMIN; safely copies caller string)
 export fn selinux_set_boolean(name: [*]u8, value: u32): u32 {
     if selinux_caller_has_mac_admin() == 0 {
         return 1
     }
+    var name_buf: [u8; 64] = [0; 64]
+    if selinux_copy_str_in(name, &name_buf[0], 64) == 0 { return 1 }
     spinlock.spinlock_acquire_irq(&selinux_lock)
+    if selinux_ready == 0 {
+        spinlock.spinlock_release_irq(&selinux_lock)
+        return 1
+    }
     var i: u32 = 0
     while i < selinux_state.boolean_count {
-        if str_equals(&selinux_state.booleans[i].name[0], name) != 0 {
+        if str_equals(&selinux_state.booleans[i].name[0], &name_buf[0]) != 0 {
             selinux_state.booleans[i].pending = value
             spinlock.spinlock_release_irq(&selinux_lock)
             return 0
@@ -619,10 +721,16 @@ export fn selinux_set_boolean(name: [*]u8, value: u32): u32 {
 }
 
 export fn selinux_get_boolean(name: [*]u8): u32 {
+    var name_buf: [u8; 64] = [0; 64]
+    if selinux_copy_str_in(name, &name_buf[0], 64) == 0 { return 0 }
     spinlock.spinlock_acquire_irq(&selinux_lock)
+    if selinux_ready == 0 {
+        spinlock.spinlock_release_irq(&selinux_lock)
+        return 0
+    }
     var i: u32 = 0
     while i < selinux_state.boolean_count {
-        if str_equals(&selinux_state.booleans[i].name[0], name) != 0 {
+        if str_equals(&selinux_state.booleans[i].name[0], &name_buf[0]) != 0 {
             let v: u32 = selinux_state.booleans[i].value
             spinlock.spinlock_release_irq(&selinux_lock)
             return v
@@ -764,11 +872,12 @@ export fn selinux_init() {
         return
     }
     spinlock.spinlock_acquire_irq(&selinux_lock)
-    if selinux_state.initialized == 1 {
+    if selinux_ready == 1 {
         spinlock.spinlock_release_irq(&selinux_lock)
         return
     }
 
+    memory.memset(@intFromPtr(&selinux_state), 0, @sizeOf(SELinuxState))
     selinux_state.mode = SELINUX_PERMISSIVE
     selinux_state.policy_loaded = 0
     selinux_state.next_sid = 1  // 0 is invalid
@@ -784,6 +893,7 @@ export fn selinux_init() {
     create_initial_sids()
     load_default_policy_locked()
     selinux_state.initialized = 1
+    selinux_ready = 1
 
     let k_sid: u32 = selinux_state.kernel_sid
     let i_sid: u32 = selinux_state.init_sid
@@ -822,24 +932,28 @@ export fn selinux_get_stats(grants: *u64, denials: *u64, avc_hits: *u64, avc_mis
     spinlock.spinlock_release_irq(&selinux_lock)
 }
 
-// Validate context string
+// Validate context string: requires user:role:type:level with ALL 4 fields non-empty
 export fn selinux_validate_context(context: [*]u8): u32 {
-    let cb: u64 = @intFromPtr(context)
-    if cb == 0 { return 1 }
-    // Parse user:role:type:level format
+    var ctx_buf: [u8; 256] = [0; 256]
+    if selinux_copy_str_in(context, &ctx_buf[0], 256) == 0 { return 1 }
     var colon_count: u32 = 0
+    var field_len: u32 = 0
     var i: u32 = 0
-    while i < MAX_CONTEXT_LEN {
-        let ch: u8 = unsafe { @as(*u8, @ptrFromInt(cb + @as(u64, i))).* }
+    while i < MAX_CONTEXT_LEN and i < 256 {
+        let ch: u8 = ctx_buf[i]
         if ch == 0 { break }
         if ch == ':' {
+            if field_len == 0 { return 1 }  // Reject empty field (e.g. ":::")
             colon_count = colon_count + 1
+            field_len = 0
+        } else {
+            field_len = field_len + 1
         }
         i = i + 1
     }
 
-    // Should have exactly 3 colons (4 fields)
-    if colon_count != 3 {
+    // Must have exactly 3 colons (4 fields) AND a non-empty final field
+    if colon_count != 3 or field_len == 0 {
         return 1
     }
 
