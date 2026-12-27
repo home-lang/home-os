@@ -89,6 +89,20 @@ fn tar_write_all(fd: u32, buf: u64, len: u64): u32 {
   return 1
 }
 
+fn tar_paths_equal(a: u64, b: u64): u32 {
+  if a == b { return 1 }
+  if a == 0 or b == 0 { return 0 }
+  var i: u32 = 0
+  while i < 4096 {
+    let ca: u8 = unsafe { @as(*u8, @ptrFromInt(a + @as(u64, i))).* }
+    let cb: u8 = unsafe { @as(*u8, @ptrFromInt(b + @as(u64, i))).* }
+    if ca != cb { return 0 }
+    if ca == 0 { return 1 }
+    i = i + 1
+  }
+  return 0
+}
+
 fn tar_read_exact(fd: u32, buf: u64, len: u32): u32 {
   var got: u32 = 0
   while got < len {
@@ -99,11 +113,49 @@ fn tar_read_exact(fd: u32, buf: u64, len: u32): u32 {
   return 1
 }
 
+// Read a 512-byte header block: returns 1 on full block, 0 on clean EOF at boundary, 2 on partial/error.
+fn tar_read_header(fd: u32, buf: u64): u32 {
+  var got: u32 = 0
+  while got < 512 {
+    let rem: u32 = 512 - got
+    let n: u64 = filesystem.vfs_read(fd, buf + @as(u64, got), rem)
+    if n > @as(u64, rem) { return 2 }
+    if n == 0 {
+      if got == 0 { return 0 }
+      return 2
+    }
+    got = got + @truncate(n, u32)
+  }
+  return 1
+}
+
 export fn tar_create(archive: u64, files: u64, count: u32) {
   if archive == 0 or (count > 0 and files == 0) {
     foundation.vga_write_string("tar: invalid archive or file list\n")
     return
   }
+
+  // Check if archive aliases any input file BEFORE opening with O_TRUNC
+  let archive_ino: u32 = filesystem.path_resolve(archive)
+  var chk: u32 = 0
+  while chk < count {
+    let fp: u64 = unsafe { @as(*u64, @ptrFromInt(files + @as(u64, chk) * 8)).* }
+    if fp != 0 {
+      if tar_paths_equal(archive, fp) == 1 {
+        foundation.vga_write_string("tar: archive file is also an input file; refusing to truncate\n")
+        return
+      }
+      if archive_ino != 0 {
+        let in_ino: u32 = filesystem.path_resolve(fp)
+        if in_ino != 0 and in_ino == archive_ino {
+          foundation.vga_write_string("tar: archive aliases input file inode; refusing to truncate\n")
+          return
+        }
+      }
+    }
+    chk = chk + 1
+  }
+
   foundation.vga_write_string("Creating archive: ")
   foundation.vga_write_string(archive)
   foundation.vga_write_string("\n")
@@ -286,9 +338,22 @@ export fn tar_extract(archive: u64, dest: u64) {
   let hdr_addr: u64 = @intFromPtr(&hdr[0])
   let block_addr: u64 = @intFromPtr(&block[0])
   var extract_err: u32 = 0
+  var saw_eoa: u32 = 0
 
   loop {
-    if tar_read_exact(fd, hdr_addr, 512) == 0 { break }
+    let hrc: u32 = tar_read_header(fd, hdr_addr)
+    if hrc == 2 {
+      foundation.vga_write_string("tar: truncated header or read error\n")
+      extract_err = 1
+      break
+    }
+    if hrc == 0 {
+      if saw_eoa == 0 {
+        foundation.vga_write_string("tar: unexpected EOF (missing end-of-archive blocks)\n")
+        extract_err = 1
+      }
+      break
+    }
 
     // Check for all-zero end-of-archive block
     var all_zero: u32 = 1
@@ -300,7 +365,10 @@ export fn tar_extract(archive: u64, dest: u64) {
       }
       z = z + 1
     }
-    if all_zero == 1 { break }
+    if all_zero == 1 {
+      saw_eoa = 1
+      break
+    }
 
     // Verify header checksum
     let expected_sum: u64 = tar_parse_octal(hdr_addr, 148, 8)
@@ -321,17 +389,33 @@ export fn tar_extract(archive: u64, dest: u64) {
       break
     }
 
-    // Validate member name against path traversal
+    // Check USTAR magic and optional prefix (bytes 345..500)
+    var has_ustar_prefix: u32 = 0
+    if hdr.len > 346 {
+      if hdr[257] == 'u' and hdr[258] == 's' and hdr[259] == 't' and hdr[260] == 'a' and hdr[261] == 'r' and hdr[345] != 0 {
+        has_ustar_prefix = 1
+      }
+    }
+
+    // Validate member name (and USTAR prefix if present) against path traversal
+    if has_ustar_prefix == 1 {
+      if tar_is_safe_member_name(hdr_addr + 345, 155) == 0 {
+        foundation.vga_write_string("tar: unsafe USTAR prefix rejected\n")
+        extract_err = 1
+        break
+      }
+    }
     if tar_is_safe_member_name(hdr_addr, 100) == 0 {
       foundation.vga_write_string("tar: unsafe member path rejected\n")
       extract_err = 1
       break
     }
 
+    let member_mode: u64 = tar_parse_octal(hdr_addr, 100, 8)
     let member_size: u64 = tar_parse_octal(hdr_addr, 124, 12)
     let typeflag: u8 = if hdr.len > 156 { hdr[156] } else { 0 }
 
-    // Build destination path: dest + "/" + member_name (reject overflow rather than truncating)
+    // Build destination path: dest + "/" + [prefix + "/"] + member_name (reject overflow)
     var out_path: [u8; 256] = [0; 256]
     let op_addr: u64 = @intFromPtr(&out_path[0])
     var p: u32 = 0
@@ -353,6 +437,39 @@ export fn tar_extract(archive: u64, dest: u64) {
       let cur_p: u32 = p
       if prev_p < out_path.len and cur_p < out_path.len {
         if out_path[prev_p] != '/' {
+          if p >= 254 {
+            extract_err = 1
+            break
+          }
+          out_path[cur_p] = '/'
+          p = p + 1
+        }
+      }
+    }
+    if has_ustar_prefix == 1 {
+      var pxi: u32 = 0
+      while pxi < 155 {
+        let hidx: u32 = 345 + pxi
+        if hidx < hdr.len {
+          let pch: u8 = hdr[hidx]
+          if pch == 0 { break }
+          if p >= 254 {
+            extract_err = 1
+            break
+          }
+          let pi: u32 = p
+          if pi < out_path.len { out_path[pi] = pch }
+          p = p + 1
+        } else {
+          break
+        }
+        pxi = pxi + 1
+      }
+      if extract_err != 0 { break }
+      if p > 0 {
+        let prev_p: u32 = p - 1
+        let cur_p: u32 = p
+        if prev_p < out_path.len and cur_p < out_path.len and out_path[prev_p] != '/' {
           if p >= 254 {
             extract_err = 1
             break
@@ -391,12 +508,14 @@ export fn tar_extract(archive: u64, dest: u64) {
     }
 
     if typeflag == '5' {
-      let mk_rc: u32 = filesystem.vfs_mkdir(op_addr, 0o755)
+      let dir_mode: u32 = if member_mode != 0 { @truncate(member_mode & 0o7777, u32) } else { 0o755 }
+      let mk_rc: u32 = filesystem.vfs_mkdir(op_addr, dir_mode)
       if mk_rc != 0 and filesystem.vfs_get_type(op_addr) != 2 {
         foundation.vga_write_string("tar: failed to create directory\n")
         extract_err = 1
         break
       }
+      _ = filesystem.vfs_chmod(op_addr, dir_mode)
     } else if typeflag == '0' or typeflag == 0 {
       var out_fd: u32 = filesystem.vfs_open(op_addr, 0x241)
       if out_fd == 0 or out_fd == 0xFFFFFFFF {
@@ -417,7 +536,13 @@ export fn tar_extract(archive: u64, dest: u64) {
         remaining = remaining - step
       }
       filesystem.vfs_close(out_fd)
-      if extract_err != 0 { break }
+      if extract_err != 0 {
+        _ = filesystem.vfs_unlink(op_addr)
+        break
+      }
+      if member_mode != 0 {
+        _ = filesystem.vfs_chmod(op_addr, @truncate(member_mode & 0o7777, u32))
+      }
     } else {
       // Skip unsupported entry payload blocks safely
       var skip_blocks: u64 = (member_size + 511) / 512
