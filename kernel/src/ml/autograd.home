@@ -32,6 +32,7 @@ const OP_DROPOUT: u32 = 22
 const OP_LINEAR: u32 = 23
 const OP_CROSS_ENTROPY: u32 = 24
 const OP_MSE: u32 = 25
+const OP_ADD_BIAS: u32 = 26
 
 // Maximum graph size
 const MAX_GRAPH_NODES: u32 = 65536
@@ -91,6 +92,26 @@ export fn autograd_init(): void {
     current_graph.node_count = 0
     current_graph.retain_graph = false
     grad_enabled = true
+    tensor.tensor_set_grad_fn_releaser(@intFromPtr(&grad_fn_release_opaque))
+}
+
+fn grad_fn_release_opaque(ptr: *tensor.GradFn): void {
+    grad_fn_release(ptr as *GradFn)
+}
+
+fn grad_fn_attach_to_output(result: *tensor.Tensor, grad_fn: *GradFn): void {
+    if result == null or grad_fn == null { return }
+    tensor.tensor_set_grad_fn_releaser(@intFromPtr(&grad_fn_release_opaque))
+    grad_fn_retain(grad_fn)
+    result.grad_fn = grad_fn as *tensor.GradFn
+}
+
+fn grad_fn_set_input(node: *GradFn, slot: u32, t: *tensor.Tensor): void {
+    if node == null or slot >= MAX_INPUTS_PER_NODE { return }
+    if t != null {
+        tensor.tensor_retain(t)
+    }
+    node.inputs[slot] = t
 }
 
 // Enable/disable gradient computation
@@ -140,8 +161,18 @@ fn grad_fn_release(node: *GradFn): void {
 
     node.ref_count = node.ref_count - 1
     if node.ref_count == 0 {
-        // Release saved tensors
+        // Release retained input tensors
         var i: u32 = 0
+        while i < node.input_count and i < MAX_INPUTS_PER_NODE {
+            if node.inputs[i] != null {
+                tensor.tensor_release(node.inputs[i])
+                node.inputs[i] = null
+            }
+            i = i + 1
+        }
+
+        // Release saved tensors
+        i = 0
         while i < node.saved_count {
             tensor.tensor_release(node.saved_tensors[i])
             i = i + 1
@@ -193,11 +224,11 @@ export fn autograd_add(a: *tensor.Tensor, b: *tensor.Tensor): *tensor.Tensor {
 
         let grad_fn = grad_fn_create(OP_ADD)
         if grad_fn != null {
-            grad_fn.inputs[0] = a
-            grad_fn.inputs[1] = b
+            grad_fn_set_input(grad_fn, 0, a)
+            grad_fn_set_input(grad_fn, 1, b)
             grad_fn.input_count = 2
             grad_fn.output = result
-            result.grad_fn = grad_fn as *tensor.GradFn
+            grad_fn_attach_to_output(result, grad_fn)
 
             // Link to input grad functions
             if a.grad_fn != null {
@@ -205,6 +236,94 @@ export fn autograd_add(a: *tensor.Tensor, b: *tensor.Tensor): *tensor.Tensor {
             }
             if b.grad_fn != null {
                 grad_fn_link(grad_fn, b.grad_fn as *GradFn)
+            }
+        }
+    }
+
+    return result
+}
+
+// Broadcast 1D bias addition to 2D batch [batch, out_features] with proper bias gradient reduction
+export fn autograd_add_bias(input: *tensor.Tensor, bias: *tensor.Tensor): *tensor.Tensor {
+    if input == null or bias == null or input.data == null or bias.data == null {
+        return null
+    }
+    if input.dtype != bias.dtype or (input.dtype != tensor.DTYPE_F32 and input.dtype != tensor.DTYPE_F64) {
+        return null
+    }
+    if input.ndim != 2 or bias.ndim != 1 or input.shape[1] != bias.shape[0] {
+        return null
+    }
+
+    let in_c = if tensor.tensor_is_contiguous(input) { input } else { tensor.tensor_contiguous(input) }
+    if in_c == null or in_c.data == null { return null }
+    let b_c = if tensor.tensor_is_contiguous(bias) { bias } else { tensor.tensor_contiguous(bias) }
+    if b_c == null or b_c.data == null {
+        if in_c != input { tensor.tensor_release(in_c) }
+        return null
+    }
+
+    let result = tensor.tensor_empty(&in_c.shape, 2, in_c.dtype)
+    if result == null {
+        if in_c != input { tensor.tensor_release(in_c) }
+        if b_c != bias { tensor.tensor_release(b_c) }
+        return null
+    }
+
+    let batch: u64 = in_c.shape[0]
+    let out_f: u64 = in_c.shape[1]
+    let ibase: u64 = @intFromPtr(in_c.data)
+    let bbase: u64 = @intFromPtr(b_c.data)
+    let rbase: u64 = @intFromPtr(result.data)
+
+    if in_c.dtype == tensor.DTYPE_F32 {
+        var r: u64 = 0
+        while r < batch {
+            var c: u64 = 0
+            while c < out_f {
+                let idx: u64 = r * out_f + c
+                let iv: f32 = unsafe { @as(*f32, @ptrFromInt(ibase + idx * 4)).* }
+                let bv: f32 = unsafe { @as(*f32, @ptrFromInt(bbase + c * 4)).* }
+                unsafe { @as(*f32, @ptrFromInt(rbase + idx * 4)).* = iv + bv }
+                c = c + 1
+            }
+            r = r + 1
+        }
+    } else {
+        var r: u64 = 0
+        while r < batch {
+            var c: u64 = 0
+            while c < out_f {
+                let idx: u64 = r * out_f + c
+                let iv: f64 = unsafe { @as(*f64, @ptrFromInt(ibase + idx * 8)).* }
+                let bv: f64 = unsafe { @as(*f64, @ptrFromInt(bbase + c * 8)).* }
+                unsafe { @as(*f64, @ptrFromInt(rbase + idx * 8)).* = iv + bv }
+                c = c + 1
+            }
+            r = r + 1
+        }
+    }
+
+    if in_c != input { tensor.tensor_release(in_c) }
+    if b_c != bias { tensor.tensor_release(b_c) }
+
+    if grad_enabled and (input.requires_grad or bias.requires_grad) {
+        result.requires_grad = true
+        result.is_leaf = false
+
+        let grad_fn = grad_fn_create(OP_ADD_BIAS)
+        if grad_fn != null {
+            grad_fn_set_input(grad_fn, 0, input)
+            grad_fn_set_input(grad_fn, 1, bias)
+            grad_fn.input_count = 2
+            grad_fn.output = result
+            grad_fn_attach_to_output(result, grad_fn)
+
+            if input.grad_fn != null {
+                grad_fn_link(grad_fn, input.grad_fn as *GradFn)
+            }
+            if bias.grad_fn != null {
+                grad_fn_link(grad_fn, bias.grad_fn as *GradFn)
             }
         }
     }
@@ -225,8 +344,8 @@ export fn autograd_mul(a: *tensor.Tensor, b: *tensor.Tensor): *tensor.Tensor {
 
         let grad_fn = grad_fn_create(OP_MUL)
         if grad_fn != null {
-            grad_fn.inputs[0] = a
-            grad_fn.inputs[1] = b
+            grad_fn_set_input(grad_fn, 0, a)
+            grad_fn_set_input(grad_fn, 1, b)
             grad_fn.input_count = 2
             grad_fn.output = result
 
@@ -234,7 +353,7 @@ export fn autograd_mul(a: *tensor.Tensor, b: *tensor.Tensor): *tensor.Tensor {
             grad_fn_save_for_backward(grad_fn, a)
             grad_fn_save_for_backward(grad_fn, b)
 
-            result.grad_fn = grad_fn as *tensor.GradFn
+            grad_fn_attach_to_output(result, grad_fn)
 
             if a.grad_fn != null {
                 grad_fn_link(grad_fn, a.grad_fn as *GradFn)
@@ -261,8 +380,8 @@ export fn autograd_matmul(a: *tensor.Tensor, b: *tensor.Tensor): *tensor.Tensor 
 
         let grad_fn = grad_fn_create(OP_MATMUL)
         if grad_fn != null {
-            grad_fn.inputs[0] = a
-            grad_fn.inputs[1] = b
+            grad_fn_set_input(grad_fn, 0, a)
+            grad_fn_set_input(grad_fn, 1, b)
             grad_fn.input_count = 2
             grad_fn.output = result
 
@@ -270,7 +389,7 @@ export fn autograd_matmul(a: *tensor.Tensor, b: *tensor.Tensor): *tensor.Tensor 
             grad_fn_save_for_backward(grad_fn, a)
             grad_fn_save_for_backward(grad_fn, b)
 
-            result.grad_fn = grad_fn as *tensor.GradFn
+            grad_fn_attach_to_output(result, grad_fn)
 
             if a.grad_fn != null {
                 grad_fn_link(grad_fn, a.grad_fn as *GradFn)
@@ -297,14 +416,14 @@ export fn autograd_relu(a: *tensor.Tensor): *tensor.Tensor {
 
         let grad_fn = grad_fn_create(OP_RELU)
         if grad_fn != null {
-            grad_fn.inputs[0] = a
+            grad_fn_set_input(grad_fn, 0, a)
             grad_fn.input_count = 1
             grad_fn.output = result
 
             // Save input for backward
             grad_fn_save_for_backward(grad_fn, a)
 
-            result.grad_fn = grad_fn as *tensor.GradFn
+            grad_fn_attach_to_output(result, grad_fn)
 
             if a.grad_fn != null {
                 grad_fn_link(grad_fn, a.grad_fn as *GradFn)
@@ -328,7 +447,7 @@ export fn autograd_sigmoid(a: *tensor.Tensor): *tensor.Tensor {
 
         let grad_fn = grad_fn_create(OP_SIGMOID)
         if grad_fn != null {
-            grad_fn.inputs[0] = a
+            grad_fn_set_input(grad_fn, 0, a)
             grad_fn.input_count = 1
             grad_fn.output = result
 
@@ -341,7 +460,7 @@ export fn autograd_sigmoid(a: *tensor.Tensor): *tensor.Tensor {
                 tensor.tensor_release(saved_out)
             }
 
-            result.grad_fn = grad_fn as *tensor.GradFn
+            grad_fn_attach_to_output(result, grad_fn)
 
             if a.grad_fn != null {
                 grad_fn_link(grad_fn, a.grad_fn as *GradFn)
@@ -365,7 +484,7 @@ export fn autograd_tanh(a: *tensor.Tensor): *tensor.Tensor {
 
         let grad_fn = grad_fn_create(OP_TANH)
         if grad_fn != null {
-            grad_fn.inputs[0] = a
+            grad_fn_set_input(grad_fn, 0, a)
             grad_fn.input_count = 1
             grad_fn.output = result
 
@@ -378,7 +497,7 @@ export fn autograd_tanh(a: *tensor.Tensor): *tensor.Tensor {
                 tensor.tensor_release(saved_out)
             }
 
-            result.grad_fn = grad_fn as *tensor.GradFn
+            grad_fn_attach_to_output(result, grad_fn)
 
             if a.grad_fn != null {
                 grad_fn_link(grad_fn, a.grad_fn as *GradFn)
@@ -393,36 +512,83 @@ export fn autograd_tanh(a: *tensor.Tensor): *tensor.Tensor {
 // Backward Pass
 // ============================================
 
-// Build topological ordering of reachable GradFn nodes (O(V+E), avoids exponential diamond DFS)
+// Build topological ordering of reachable GradFn nodes using iterative post-order DFS (no 256-depth limit)
 fn topo_visit(
-    node: *GradFn,
+    root: *GradFn,
     topo: **GradFn,
     topo_count: *u32,
-    max_nodes: u32,
-    depth: u32
+    max_nodes: u32
 ): void {
-    if node == null or depth >= 256 or *topo_count >= max_nodes {
+    if root == null or max_nodes == 0 {
         return
     }
-    // Check if already visited
+    let stack_nodes = basics.alloc(@as(u64, max_nodes) * 8) as **GradFn
+    let stack_child = basics.alloc(@as(u64, max_nodes) * 4) as *u32
+    let visited = basics.alloc(@as(u64, max_nodes) * 8) as **GradFn
+    if stack_nodes == null or stack_child == null or visited == null {
+        if stack_nodes != null { basics.free(stack_nodes) }
+        if stack_child != null { basics.free(stack_child) }
+        if visited != null { basics.free(visited) }
+        return
+    }
+
+    let sn_base: u64 = @intFromPtr(stack_nodes)
+    let sc_base: u64 = @intFromPtr(stack_child)
+    let vis_base: u64 = @intFromPtr(visited)
     let tbase: u64 = @intFromPtr(topo)
-    var i: u32 = 0
-    while i < *topo_count {
-        let existing = unsafe { @as(**GradFn, @ptrFromInt(tbase + @as(u64, i) * 8)).* }
-        if existing == node {
-            return
+
+    var vis_count: u32 = 0
+    var sp: u32 = 0
+
+    unsafe {
+        @as(**GradFn, @ptrFromInt(sn_base)).* = root
+        @as(*u32, @ptrFromInt(sc_base)).* = 0
+        @as(**GradFn, @ptrFromInt(vis_base)).* = root
+    }
+    vis_count = 1
+    sp = 1
+
+    while sp > 0 {
+        let top_idx: u32 = sp - 1
+        let cur = unsafe { @as(**GradFn, @ptrFromInt(sn_base + @as(u64, top_idx) * 8)).* }
+        let c_idx = unsafe { @as(*u32, @ptrFromInt(sc_base + @as(u64, top_idx) * 4)).* }
+
+        if c_idx < cur.next_count and c_idx < MAX_INPUTS_PER_NODE {
+            unsafe { @as(*u32, @ptrFromInt(sc_base + @as(u64, top_idx) * 4)).* = c_idx + 1 }
+            let child = cur.next_functions[c_idx]
+            if child != null {
+                var already: bool = false
+                var vi: u32 = 0
+                while vi < vis_count {
+                    let existing = unsafe { @as(**GradFn, @ptrFromInt(vis_base + @as(u64, vi) * 8)).* }
+                    if existing == child {
+                        already = true
+                        break
+                    }
+                    vi = vi + 1
+                }
+                if !already and vis_count < max_nodes and sp < max_nodes {
+                    unsafe {
+                        @as(**GradFn, @ptrFromInt(vis_base + @as(u64, vis_count) * 8)).* = child
+                        @as(**GradFn, @ptrFromInt(sn_base + @as(u64, sp) * 8)).* = child
+                        @as(*u32, @ptrFromInt(sc_base + @as(u64, sp) * 4)).* = 0
+                    }
+                    vis_count = vis_count + 1
+                    sp = sp + 1
+                }
+            }
+        } else {
+            sp = sp - 1
+            if *topo_count < max_nodes {
+                unsafe { @as(**GradFn, @ptrFromInt(tbase + @as(u64, *topo_count) * 8)).* = cur }
+                *topo_count = *topo_count + 1
+            }
         }
-        i = i + 1
     }
-    var c: u32 = 0
-    while c < node.next_count and c < MAX_INPUTS_PER_NODE {
-        topo_visit(node.next_functions[c], topo, topo_count, max_nodes, depth + 1)
-        c = c + 1
-    }
-    if *topo_count < max_nodes {
-        unsafe { @as(**GradFn, @ptrFromInt(tbase + @as(u64, *topo_count) * 8)).* = node }
-        *topo_count = *topo_count + 1
-    }
+
+    basics.free(stack_nodes)
+    basics.free(stack_child)
+    basics.free(visited)
 }
 
 // Backward pass from a loss tensor (reverse topological order, O(V+E))
@@ -441,6 +607,15 @@ export fn autograd_backward(loss: *tensor.Tensor, retain_graph: bool): void {
     }
 
     let root = loss.grad_fn as *GradFn
+    if root == null {
+        // Leaf loss tensor: accumulate grad_output directly into loss.grad
+        if loss.is_leaf {
+            tensor.tensor_accumulate_grad(loss, grad_output)
+        }
+        tensor.tensor_release(grad_output)
+        return
+    }
+
     if root != null {
         // Heap-allocate topological node list and accumulated gradient slots
         let max_n: u32 = if current_graph.node_count > 0 { current_graph.node_count } else { 1 }
@@ -451,7 +626,7 @@ export fn autograd_backward(loss: *tensor.Tensor, retain_graph: bool): void {
             basics.memset(grad_mem, 0, @as(u64, max_n) * 8)
 
             var topo_count: u32 = 0
-            topo_visit(root, topo_mem, &topo_count, max_n, 0)
+            topo_visit(root, topo_mem, &topo_count, max_n)
 
             let tbase: u64 = @intFromPtr(topo_mem)
             let gbase: u64 = @intFromPtr(grad_mem)
@@ -485,9 +660,13 @@ export fn autograd_backward(loss: *tensor.Tensor, retain_graph: bool): void {
     // Clean up
     tensor.tensor_release(grad_output)
 
-    // Clear graph if not retaining (detach loss.grad_fn explicitly; do not deref dead intermediate outputs)
+    // Clear graph table references if not retaining; live tensors still hold their own retained grad_fn refs
     if !retain_graph {
-        loss.grad_fn = null
+        if loss.grad_fn != null {
+            let lgf = loss.grad_fn as *GradFn
+            loss.grad_fn = null
+            grad_fn_release(lgf)
+        }
         clear_graph()
     }
 }
@@ -509,6 +688,10 @@ fn backward_node_step(
     if node.op_type == OP_ADD {
         input_grads[0] = tensor.tensor_clone(grad_output)
         input_grads[1] = tensor.tensor_clone(grad_output)
+    }
+    else if node.op_type == OP_ADD_BIAS {
+        input_grads[0] = tensor.tensor_clone(grad_output)
+        input_grads[1] = backward_add_bias(grad_output)
     }
     else if node.op_type == OP_MUL {
         let a = node.saved_tensors[0]
@@ -599,22 +782,92 @@ fn backward_node_step(
     }
 }
 
+// Bias-add backward: sum grad_output [batch, out_features] across axis 0 -> [out_features]
+fn backward_add_bias(grad_output: *tensor.Tensor): *tensor.Tensor {
+    if grad_output == null or grad_output.data == null or grad_output.ndim != 2 {
+        return null
+    }
+    if grad_output.dtype != tensor.DTYPE_F32 and grad_output.dtype != tensor.DTYPE_F64 {
+        return null
+    }
+    let g_c = if tensor.tensor_is_contiguous(grad_output) { grad_output } else { tensor.tensor_contiguous(grad_output) }
+    if g_c == null or g_c.data == null { return null }
+
+    let batch: u64 = g_c.shape[0]
+    let out_f: u64 = g_c.shape[1]
+    var bshape: [1]u64 = [out_f]
+    let bgrad = tensor.tensor_zeros(&bshape, 1, g_c.dtype)
+    if bgrad == null {
+        if g_c != grad_output { tensor.tensor_release(g_c) }
+        return null
+    }
+
+    let gbase: u64 = @intFromPtr(g_c.data)
+    let rbase: u64 = @intFromPtr(bgrad.data)
+    if g_c.dtype == tensor.DTYPE_F32 {
+        var r: u64 = 0
+        while r < batch {
+            var c: u64 = 0
+            while c < out_f {
+                let gv: f32 = unsafe { @as(*f32, @ptrFromInt(gbase + (r * out_f + c) * 4)).* }
+                let acc: f32 = unsafe { @as(*f32, @ptrFromInt(rbase + c * 4)).* }
+                unsafe { @as(*f32, @ptrFromInt(rbase + c * 4)).* = acc + gv }
+                c = c + 1
+            }
+            r = r + 1
+        }
+    } else {
+        var r: u64 = 0
+        while r < batch {
+            var c: u64 = 0
+            while c < out_f {
+                let gv: f64 = unsafe { @as(*f64, @ptrFromInt(gbase + (r * out_f + c) * 8)).* }
+                let acc: f64 = unsafe { @as(*f64, @ptrFromInt(rbase + c * 8)).* }
+                unsafe { @as(*f64, @ptrFromInt(rbase + c * 8)).* = acc + gv }
+                c = c + 1
+            }
+            r = r + 1
+        }
+    }
+    if g_c != grad_output { tensor.tensor_release(g_c) }
+    return bgrad
+}
+
 // ReLU backward
 fn backward_relu(grad_output: *tensor.Tensor, x: *tensor.Tensor): *tensor.Tensor {
+    if grad_output == null or x == null or grad_output.data == null or x.data == null {
+        return null
+    }
+    if x.dtype != grad_output.dtype or (x.dtype != tensor.DTYPE_F32 and x.dtype != tensor.DTYPE_F64) {
+        return null
+    }
     let result = tensor.tensor_clone(grad_output)
     if result == null {
         return null
     }
 
     let numel = tensor.tensor_numel(x)
+    if tensor.tensor_numel(result) != numel {
+        tensor.tensor_release(result)
+        return null
+    }
+    let rx_base: u64 = @intFromPtr(x.data)
+    let rg_base: u64 = @intFromPtr(result.data)
     if x.dtype == tensor.DTYPE_F32 {
-        let rx_base: u64 = @intFromPtr(x.data)
-        let rg_base: u64 = @intFromPtr(result.data)
         var i: u64 = 0
         while i < numel {
             let xv: f32 = unsafe { @as(*f32, @ptrFromInt(rx_base + i * 4)).* }
             if xv <= 0.0 {
                 unsafe { @as(*f32, @ptrFromInt(rg_base + i * 4)).* = 0.0 }
+            }
+            i = i + 1
+        }
+    } else {
+        var i: u64 = 0
+        while i < numel {
+            let xv: f64 = unsafe { @as(*f64, @ptrFromInt(rx_base + i * 8)).* }
+            if xv <= 0.0 {
+                unsafe { @as(*f64, @ptrFromInt(rg_base + i * 8)).* = 0.0 }
             }
             i = i + 1
         }
@@ -626,21 +879,36 @@ fn backward_relu(grad_output: *tensor.Tensor, x: *tensor.Tensor): *tensor.Tensor
 // Sigmoid backward
 fn backward_sigmoid(grad_output: *tensor.Tensor, y: *tensor.Tensor): *tensor.Tensor {
     // grad * y * (1 - y)
+    if grad_output == null or y == null or grad_output.data == null or y.data == null {
+        return null
+    }
+    if y.dtype != grad_output.dtype or (y.dtype != tensor.DTYPE_F32 and y.dtype != tensor.DTYPE_F64) {
+        return null
+    }
     let numel = tensor.tensor_numel(y)
+    if tensor.tensor_numel(grad_output) != numel { return null }
     let result = tensor.tensor_empty(&y.shape, y.ndim, y.dtype)
     if result == null {
         return null
     }
 
+    let ry_base: u64 = @intFromPtr(y.data)
+    let rg_base: u64 = @intFromPtr(grad_output.data)
+    let rr_base: u64 = @intFromPtr(result.data)
     if y.dtype == tensor.DTYPE_F32 {
-        let ry_base: u64 = @intFromPtr(y.data)
-        let rg_base: u64 = @intFromPtr(grad_output.data)
-        let rr_base: u64 = @intFromPtr(result.data)
         var i: u64 = 0
         while i < numel {
             let gv: f32 = unsafe { @as(*f32, @ptrFromInt(rg_base + i * 4)).* }
             let yv: f32 = unsafe { @as(*f32, @ptrFromInt(ry_base + i * 4)).* }
             unsafe { @as(*f32, @ptrFromInt(rr_base + i * 4)).* = gv * yv * (1.0 - yv) }
+            i = i + 1
+        }
+    } else {
+        var i: u64 = 0
+        while i < numel {
+            let gv: f64 = unsafe { @as(*f64, @ptrFromInt(rg_base + i * 8)).* }
+            let yv: f64 = unsafe { @as(*f64, @ptrFromInt(ry_base + i * 8)).* }
+            unsafe { @as(*f64, @ptrFromInt(rr_base + i * 8)).* = gv * yv * (1.0 - yv) }
             i = i + 1
         }
     }
@@ -651,21 +919,36 @@ fn backward_sigmoid(grad_output: *tensor.Tensor, y: *tensor.Tensor): *tensor.Ten
 // Tanh backward
 fn backward_tanh(grad_output: *tensor.Tensor, y: *tensor.Tensor): *tensor.Tensor {
     // grad * (1 - y^2)
+    if grad_output == null or y == null or grad_output.data == null or y.data == null {
+        return null
+    }
+    if y.dtype != grad_output.dtype or (y.dtype != tensor.DTYPE_F32 and y.dtype != tensor.DTYPE_F64) {
+        return null
+    }
     let numel = tensor.tensor_numel(y)
+    if tensor.tensor_numel(grad_output) != numel { return null }
     let result = tensor.tensor_empty(&y.shape, y.ndim, y.dtype)
     if result == null {
         return null
     }
 
+    let ry_base: u64 = @intFromPtr(y.data)
+    let rg_base: u64 = @intFromPtr(grad_output.data)
+    let rr_base: u64 = @intFromPtr(result.data)
     if y.dtype == tensor.DTYPE_F32 {
-        let ry_base: u64 = @intFromPtr(y.data)
-        let rg_base: u64 = @intFromPtr(grad_output.data)
-        let rr_base: u64 = @intFromPtr(result.data)
         var i: u64 = 0
         while i < numel {
             let gv: f32 = unsafe { @as(*f32, @ptrFromInt(rg_base + i * 4)).* }
             let yv: f32 = unsafe { @as(*f32, @ptrFromInt(ry_base + i * 4)).* }
             unsafe { @as(*f32, @ptrFromInt(rr_base + i * 4)).* = gv * (1.0 - yv * yv) }
+            i = i + 1
+        }
+    } else {
+        var i: u64 = 0
+        while i < numel {
+            let gv: f64 = unsafe { @as(*f64, @ptrFromInt(rg_base + i * 8)).* }
+            let yv: f64 = unsafe { @as(*f64, @ptrFromInt(ry_base + i * 8)).* }
+            unsafe { @as(*f64, @ptrFromInt(rr_base + i * 8)).* = gv * (1.0 - yv * yv) }
             i = i + 1
         }
     }
