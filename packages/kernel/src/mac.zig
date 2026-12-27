@@ -340,8 +340,8 @@ pub const TeRule = struct {
         rule.class = class;
         rule.allowed = allowed;
 
-        const src_len = Basics.math.min(source.len, 31);
-        const tgt_len = Basics.math.min(target.len, 31);
+        const src_len = @min(source.len, 31);
+        const tgt_len = @min(target.len, 31);
 
         @memcpy(rule.source_type[0..src_len], source[0..src_len]);
         @memcpy(rule.target_type[0..tgt_len], target[0..tgt_len]);

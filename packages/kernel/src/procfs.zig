@@ -154,8 +154,9 @@ fn allocInodeNum() u64 {
 
 /// Generate /proc/cpuinfo content
 fn generateCpuInfo(allocator: Basics.Allocator) ![]const u8 {
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     // Get CPU info from system
     const cpu_count = getCpuCount();
@@ -177,13 +178,14 @@ fn generateCpuInfo(allocator: Basics.Allocator) ![]const u8 {
         try writer.print("\n", .{});
     }
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 /// Generate /proc/meminfo content
 fn generateMemInfo(allocator: Basics.Allocator) ![]const u8 {
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     const mem_stats = getMemoryStats();
 
@@ -202,13 +204,14 @@ fn generateMemInfo(allocator: Basics.Allocator) ![]const u8 {
     try writer.print("Slab:           {d:>8} kB\n", .{mem_stats.slab / 1024});
     try writer.print("PageTables:     {d:>8} kB\n", .{mem_stats.page_tables / 1024});
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 /// Generate /proc/uptime content
 fn generateUptime(allocator: Basics.Allocator) ![]const u8 {
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     const uptime_secs = getUptimeSeconds();
     const idle_secs = getIdleSeconds();
@@ -221,23 +224,25 @@ fn generateUptime(allocator: Basics.Allocator) ![]const u8 {
         idle_secs % 100,
     });
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 /// Generate /proc/version content
 fn generateVersion(allocator: Basics.Allocator) ![]const u8 {
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
-    try writer.print("Home OS version 0.1.0 (home@localhost) (zigc version 0.11.0) #1 SMP PREEMPT\n", .{});
+    try writer.print("Home OS version 0.1.0 (home@localhost) (zigc version 0.17.0) #1 SMP PREEMPT\n", .{});
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 /// Generate /proc/loadavg content
 fn generateLoadAvg(allocator: Basics.Allocator) ![]const u8 {
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     const load = getLoadAverage();
     const running = getRunningProcesses();
@@ -256,13 +261,14 @@ fn generateLoadAvg(allocator: Basics.Allocator) ![]const u8 {
         last_pid,
     });
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 /// Generate /proc/stat content (system statistics)
 fn generateSysStat(allocator: Basics.Allocator) ![]const u8 {
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     const stats = getSystemStats();
 
@@ -298,15 +304,16 @@ fn generateSysStat(allocator: Basics.Allocator) ![]const u8 {
     try writer.print("procs_running {d}\n", .{stats.procs_running});
     try writer.print("procs_blocked {d}\n", .{stats.procs_blocked});
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 /// Generate /proc/[pid]/status content
 fn generateProcessStatus(allocator: Basics.Allocator, pid: u32) ![]const u8 {
     const proc = process.findProcess(pid) orelse return error.NoSuchProcess;
 
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     try writer.print("Name:\t{s}\n", .{proc.name});
     try writer.print("State:\t{c}\n", .{processStateChar(proc.state)});
@@ -322,15 +329,16 @@ fn generateProcessStatus(allocator: Basics.Allocator, pid: u32) ![]const u8 {
     try writer.print("VmExe:\t{d} kB\n", .{proc.vm_exe / 1024});
     try writer.print("Threads:\t{d}\n", .{proc.thread_count});
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 /// Generate /proc/[pid]/stat content
 fn generateProcessStat(allocator: Basics.Allocator, pid: u32) ![]const u8 {
     const proc = process.findProcess(pid) orelse return error.NoSuchProcess;
 
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     // Format: pid (comm) state ppid pgrp session tty_nr tpgid flags
     //         minflt cminflt majflt cmajflt utime stime cutime cstime
@@ -367,7 +375,7 @@ fn generateProcessStat(allocator: Basics.Allocator, pid: u32) ![]const u8 {
         proc.vm_rss / getPageSize(),
     });
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 /// Generate /proc/[pid]/cmdline content
@@ -639,8 +647,9 @@ fn generateContent(allocator: Basics.Allocator, entry_type: ProcfsEntryType, pid
 }
 
 fn generateFilesystems(allocator: Basics.Allocator) ![]const u8 {
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     // List registered filesystems
     try writer.print("nodev\tproc\n", .{});
@@ -650,18 +659,19 @@ fn generateFilesystems(allocator: Basics.Allocator) ![]const u8 {
     try writer.print("nodev\tsysfs\n", .{});
     try writer.print("\text4\n", .{});
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 fn generateMounts(allocator: Basics.Allocator) ![]const u8 {
-    var buffer = Basics.ArrayList(u8).init(allocator);
-    const writer = buffer.writer();
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    const writer = &out.writer;
 
     // List mounted filesystems
     try writer.print("proc /proc proc rw 0 0\n", .{});
     try writer.print("rootfs / ramfs rw 0 0\n", .{});
 
-    return buffer.toOwnedSlice();
+    return out.toOwnedSlice();
 }
 
 const procfs_file_ops = vfs.FileOperations{

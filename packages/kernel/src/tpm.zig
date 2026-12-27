@@ -8,6 +8,13 @@ const atomic = @import("atomic.zig");
 const audit = @import("audit.zig");
 const random = @import("random.zig");
 const capabilities = @import("capabilities.zig");
+const process = @import("process.zig");
+
+fn requireTpmPrivilege() !void {
+    if (process.getCurrentProcess() != null and !capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
+}
 
 // ============================================================================
 // TPM Constants
@@ -63,37 +70,62 @@ pub const Pcr = struct {
         }
     };
 
-    /// Extend PCR: PCR_new = Hash(PCR_old || Hash(data)) covering all bytes of data
+    /// Extend PCR: PCR_new = Hash(PCR_old || Hash(data)) covering full bank hash width
     pub fn extend(self: *Pcr, data: []const u8) void {
         self.lock.acquire();
         defer self.lock.release();
 
-        if (self.value_len == 20) {
-            var data_digest: [20]u8 = undefined;
-            std.crypto.hash.Sha1.hash(data, &data_digest, .{});
-            var hasher = std.crypto.hash.Sha1.init(.{});
-            hasher.update(self.value[0..20]);
-            hasher.update(&data_digest);
-            var out: [20]u8 = undefined;
-            hasher.final(&out);
-            @memcpy(self.value[0..20], &out);
-        } else {
-            var data_digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(data, &data_digest, .{});
-            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            hasher.update(self.value[0..self.value_len]);
-            hasher.update(&data_digest);
-            var out: [32]u8 = undefined;
-            hasher.final(&out);
-            const copy_len = @min(self.value_len, out.len);
-            @memcpy(self.value[0..copy_len], out[0..copy_len]);
+        switch (self.value_len) {
+            20 => {
+                var data_digest: [20]u8 = undefined;
+                std.crypto.hash.Sha1.hash(data, &data_digest, .{});
+                var hasher = std.crypto.hash.Sha1.init(.{});
+                hasher.update(self.value[0..20]);
+                hasher.update(&data_digest);
+                var out: [20]u8 = undefined;
+                hasher.final(&out);
+                @memcpy(self.value[0..20], &out);
+            },
+            48 => {
+                var data_digest: [48]u8 = undefined;
+                std.crypto.hash.sha2.Sha384.hash(data, &data_digest, .{});
+                var hasher = std.crypto.hash.sha2.Sha384.init(.{});
+                hasher.update(self.value[0..48]);
+                hasher.update(&data_digest);
+                var out: [48]u8 = undefined;
+                hasher.final(&out);
+                @memcpy(self.value[0..48], &out);
+            },
+            64 => {
+                var data_digest: [64]u8 = undefined;
+                std.crypto.hash.sha2.Sha512.hash(data, &data_digest, .{});
+                var hasher = std.crypto.hash.sha2.Sha512.init(.{});
+                hasher.update(self.value[0..64]);
+                hasher.update(&data_digest);
+                var out: [64]u8 = undefined;
+                hasher.final(&out);
+                @memcpy(self.value[0..64], &out);
+            },
+            else => {
+                var data_digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(data, &data_digest, .{});
+                var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+                hasher.update(self.value[0..@min(self.value_len, self.value.len)]);
+                hasher.update(&data_digest);
+                var out: [32]u8 = undefined;
+                hasher.final(&out);
+                const copy_len = @min(self.value_len, out.len);
+                @memcpy(self.value[0..copy_len], out[0..copy_len]);
+            },
         }
 
         _ = self.extend_count.fetchAdd(1, .Release);
     }
 
-    /// Reset PCR (only allowed for certain indices)
+    /// Reset PCR (only allowed for resettable indices 16-23 by CAP_SYS_ADMIN)
     pub fn reset(self: *Pcr) !void {
+        try requireTpmPrivilege();
+
         // Only certain PCRs can be reset (16-23 in TPM 2.0)
         if (self.index < 16) {
             return error.PcrNotResettable;
@@ -209,8 +241,10 @@ pub const TpmDevice = struct {
         return self.pcrs[index].copyValue();
     }
 
-    /// Extend PCR
+    /// Extend PCR (requires CAP_SYS_ADMIN when called from a user process)
     pub fn extendPcr(self: *TpmDevice, index: u8, data: []const u8) !void {
+        try requireTpmPrivilege();
+
         if (!self.initialized.load(.Acquire)) {
             return error.NotInitialized;
         }
@@ -257,7 +291,7 @@ pub const TpmDevice = struct {
         var quote = Quote.init();
 
         // Copy nonce
-        const nonce_len = Basics.math.min(nonce.len, 32);
+        const nonce_len = @min(nonce.len, 32);
         @memcpy(quote.nonce[0..nonce_len], nonce[0..nonce_len]);
         quote.nonce_len = nonce_len;
 
@@ -462,7 +496,8 @@ pub const TpmSealing = struct {
         sealed.data_len = data.len;
         const aad = computeSealAad(&sealed.pcr_selection, &sealed.expected_pcr_values, sealed.pcr_count);
         random.getRandomBytes(&sealed.nonce);
-        const srk = getTpmSrk();
+        var srk = getTpmSrk();
+        defer std.crypto.secureZero(u8, &srk);
 
         std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(
             sealed.encrypted_data[0..data.len],
@@ -476,8 +511,10 @@ pub const TpmSealing = struct {
         return sealed;
     }
 
-    /// Unseal data (only if live PCRs match and AEAD tag/AAD verifies)
+    /// Unseal data (only if authorized, live PCRs match, and AEAD tag/AAD verifies)
     pub fn unseal(self: *TpmSealing, sealed: *const SealedData, output: []u8) !void {
+        try requireTpmPrivilege();
+
         if (sealed.data_len > sealed.encrypted_data.len) {
             return error.InvalidSealedData;
         }
@@ -506,7 +543,8 @@ pub const TpmSealing = struct {
 
         // Recompute AAD from live PCR snapshot and authenticate + decrypt with AES-256-GCM
         const live_aad = computeSealAad(&sealed.pcr_selection, &live_values, sealed.pcr_count);
-        const srk = getTpmSrk();
+        var srk = getTpmSrk();
+        defer std.crypto.secureZero(u8, &srk);
         std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(
             output[0..sealed.data_len],
             sealed.encrypted_data[0..sealed.data_len],
@@ -515,6 +553,7 @@ pub const TpmSealing = struct {
             sealed.nonce,
             srk,
         ) catch {
+            std.crypto.secureZero(u8, output[0..sealed.data_len]);
             audit.logSecurityViolation("TPM unseal failed - AEAD authentication failed");
             return error.AuthenticationFailed;
         };

@@ -72,6 +72,24 @@ pub fn forkWithOptions(
     flags: ForkFlags,
     stack_ptr: ?u64,
 ) !*process.Process {
+    // Handle thread creation BEFORE allocating a child Process so clone_thread never leaks an orphan Process
+    if (flags.clone_thread) {
+        const thread_mod = @import("thread.zig");
+        const new_thread = try thread_mod.Thread.create(allocator, parent, 0, 0, parent.getName());
+        errdefer new_thread.destroy();
+
+        if (stack_ptr) |sp| {
+            new_thread.context.rsp = sp;
+        }
+
+        try parent.addThread(new_thread);
+
+        const sched = @import("sched.zig");
+        sched.addThread(new_thread);
+
+        return parent;
+    }
+
     // Create new process
     const child = try process.Process.create(allocator, parent.getName());
     errdefer child.destroy(allocator);
@@ -142,24 +160,6 @@ pub fn forkWithOptions(
             old_ns.release(allocator);
         }
         child.namespaces = next_ns;
-    }
-
-    // Handle thread vs process creation
-    if (flags.clone_thread) {
-        const thread_mod = @import("thread.zig");
-        const new_thread = try thread_mod.Thread.create(allocator, parent, 0, 0, parent.getName());
-        errdefer new_thread.destroy();
-
-        if (stack_ptr) |sp| {
-            new_thread.context.rsp = sp;
-        }
-
-        try parent.addThread(new_thread);
-
-        const sched = @import("sched.zig");
-        sched.addThread(new_thread);
-
-        return child;
     }
 
     // Add to parent's children
@@ -277,7 +277,6 @@ pub fn createKernelThread(
     main_thread.context.rflags = @import("cpu_context.zig").RFlags.fromU64(0x202); // IF set, reserved bit set
 
     // Add thread to process and scheduler
-    try proc.addThread(main_thread);
     try proc.addThread(main_thread);
 
     const sched = @import("sched.zig");

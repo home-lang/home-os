@@ -513,7 +513,7 @@ pub const CrashDetector = struct {
         var crash = CrashInfo.init();
         crash.crash_type = crash_type;
         crash.fault_addr = fault_addr;
-        crash.input_len = Basics.math.min(input.len, 256);
+        crash.input_len = @min(input.len, 256);
         @memcpy(crash.input[0..crash.input_len], input[0..crash.input_len]);
         crash.timestamp = @import("timer.zig").getNanoseconds();
 

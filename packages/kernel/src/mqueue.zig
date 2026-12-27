@@ -5,6 +5,7 @@ const Basics = @import("basics");
 const process = @import("process.zig");
 const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
+const kheap = @import("kheap.zig");
 
 // ============================================================================
 // Message Queue Attributes
@@ -540,7 +541,7 @@ pub fn sysMqOpen(
     mode: u32,
     attr: ?*const MqAttr,
 ) !i32 {
-    const allocator = Basics.heap.page_allocator;
+    const allocator = kheap.allocator();
     const current = process.getCurrent() orelse return error.NoCurrentProcess;
 
     var name_buf: [MAX_MQ_NAME_LEN + 1]u8 = undefined;
@@ -599,8 +600,9 @@ pub fn sysMqTimedsend(
     if (msg_len > MAX_MQ_MSGSIZE) return error.MessageTooLarge;
     if (msg_len > 0) try validateUserRange(@intFromPtr(msg_ptr), msg_len);
 
-    const kbuf = try Basics.heap.page_allocator.alloc(u8, msg_len);
-    defer Basics.heap.page_allocator.free(kbuf);
+    const kalloc = kheap.allocator();
+    const kbuf = try kalloc.alloc(u8, msg_len);
+    defer kalloc.free(kbuf);
     if (msg_len > 0) @memcpy(kbuf, msg_ptr[0..msg_len]);
 
     const timeout_opt: ?u64 = if (timeout_ns == 0) null else timeout_ns;
@@ -635,8 +637,9 @@ pub fn sysMqTimedreceive(
     if (msg_len > 0) try validateUserRange(@intFromPtr(msg_ptr), msg_len);
     if (msg_prio) |p| try validateUserRange(@intFromPtr(p), @sizeOf(u32));
 
-    const kbuf = try Basics.heap.page_allocator.alloc(u8, msg_len);
-    defer Basics.heap.page_allocator.free(kbuf);
+    const kalloc = kheap.allocator();
+    const kbuf = try kalloc.alloc(u8, msg_len);
+    defer kalloc.free(kbuf);
 
     var local_prio: u32 = 0;
     const timeout_opt: ?u64 = if (timeout_ns == 0) null else timeout_ns;

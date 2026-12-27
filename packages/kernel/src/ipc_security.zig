@@ -6,6 +6,7 @@ const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
 const audit = @import("audit.zig");
 const capabilities = @import("capabilities.zig");
+const process = @import("process.zig");
 
 // ============================================================================
 // IPC Permissions
@@ -124,8 +125,12 @@ pub const IpcObject = struct {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        // Root bypasses permission checks
-        if (uid == 0) {
+        // Enforce CAP_IPC_OWNER for real processes (honors capability drops even for UID 0)
+        if (process.getCurrentProcess() != null) {
+            if (capabilities.hasCapability(.CAP_IPC_OWNER)) {
+                return;
+            }
+        } else if (uid == 0) {
             return;
         }
 
@@ -206,10 +211,17 @@ pub const ShmSegment = struct {
         };
     }
 
-    /// Attach to shared memory
+    /// Attach to shared memory (read-write by default; use attachWithFlags for read-only)
     pub fn attach(self: *ShmSegment, uid: u32, gid: u32) !void {
-        // Check read or write permission
+        try self.attachWithFlags(uid, gid, false);
+    }
+
+    /// Attach to shared memory with explicit read-only vs read-write permission check
+    pub fn attachWithFlags(self: *ShmSegment, uid: u32, gid: u32, read_only: bool) !void {
         try self.base.checkAccess(uid, gid, .Read);
+        if (!read_only) {
+            try self.base.checkAccess(uid, gid, .Write);
+        }
 
         const current = self.attach_count.fetchAdd(1, .Acquire);
         if (current >= self.max_attaches) {

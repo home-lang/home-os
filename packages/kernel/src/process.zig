@@ -236,17 +236,22 @@ pub const AddressSpace = struct {
         paging.tlbShootdownRange(vma.start, vma.end - vma.start);
     }
 
-    /// Find VMA containing an address
-    pub fn findVma(self: *AddressSpace, addr: memory.VirtualAddress) ?*Vma {
-        self.lock.acquire();
-        defer self.lock.release();
-
+    /// Find VMA containing an address (caller MUST already hold self.lock)
+    pub fn findVmaLocked(self: *AddressSpace, addr: memory.VirtualAddress) ?*Vma {
         var vma = self.vma_list;
         while (vma) |v| {
             if (v.contains(addr)) return v;
             vma = v.next;
         }
         return null;
+    }
+
+    /// Find VMA containing an address
+    pub fn findVma(self: *AddressSpace, addr: memory.VirtualAddress) ?*Vma {
+        self.lock.acquire();
+        defer self.lock.release();
+
+        return self.findVmaLocked(addr);
     }
 
     /// Switch to this address space
@@ -256,13 +261,21 @@ pub const AddressSpace = struct {
 
     /// Increment reference count
     pub fn acquire(self: *AddressSpace) void {
-        _ = self.refcount.fetchAdd(1, .Relaxed);
+        _ = self.refcount.fetchAdd(1, .AcqRel);
     }
 
-    /// Decrement reference count and free if zero
+    /// Decrement reference count with saturating AcqRel CAS and free when zero
     pub fn release(self: *AddressSpace, allocator: Basics.Allocator) void {
-        const old = self.refcount.fetchSub(1, .Release);
-        if (old == 1) {
+        var cur = self.refcount.load(.Acquire);
+        while (true) {
+            if (cur == 0) return;
+            if (self.refcount.compareExchange(cur, cur - 1, .AcqRel, .Acquire)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
+        if (cur == 1) {
             // Last reference, clean up
             self.deinit(allocator);
         }
@@ -329,8 +342,16 @@ pub const Process = struct {
     groups: [32]u32,
     num_groups: usize,
 
-    /// Capabilities (for fine-grained privileges)
+    /// Capabilities (effective bitmap for fine-grained privileges)
     capabilities: u64,
+    /// Permitted capability set
+    cap_permitted: u64,
+    /// Inheritable capability set
+    cap_inheritable: u64,
+    /// Capability bounding set
+    cap_bounding: u64,
+    /// Prevents gaining new privileges across execve (required for unprivileged seccomp)
+    no_new_privs: bool,
 
     /// Memory statistics (RSS, VM size, peak usage)
     memory_stats: limits.MemoryStats,
@@ -373,7 +394,7 @@ pub const Process = struct {
         errdefer addr_space.deinit(allocator);
 
         var proc_name: [256]u8 = @splat(0);
-        const name_len = Basics.math.min(name.len, 255);
+        const name_len = @min(name.len, 255);
         @memcpy(proc_name[0..name_len], name[0..name_len]);
 
         var init_cwd: [4096]u8 = @splat(0);
@@ -387,10 +408,10 @@ pub const Process = struct {
             .name_len = name_len,
             .exit_code = 0,
             .address_space = addr_space,
-            .threads = Basics.ArrayList(*Thread).init(allocator),
+            .threads = Basics.ArrayList(*Thread).empty,
             .thread_lock = sync.Spinlock.init(),
             .parent = null,
-            .children = Basics.ArrayList(*Process).init(allocator),
+            .children = Basics.ArrayList(*Process).empty,
             .children_lock = sync.Spinlock.init(),
             .fd_table = @as([256]?FileDescriptor, @splat(null)),
             .fd_lock = sync.Spinlock.init(),
@@ -407,7 +428,11 @@ pub const Process = struct {
             .fsgid = 0,
             .groups = @as([32]u32, @splat(0)),
             .num_groups = 0,
-            .capabilities = 0xFFFFFFFFFFFFFFFF, // All capabilities for kernel processes
+            .capabilities = 0x1_FFFF_FFFF, // All capabilities for kernel processes
+            .cap_permitted = 0x1_FFFF_FFFF,
+            .cap_inheritable = 0x1_FFFF_FFFF,
+            .cap_bounding = 0x1_FFFF_FFFF,
+            .no_new_privs = false,
             .memory_stats = limits.MemoryStats.init(),
             .namespaces = null, // Will be initialized later
             .heap_start = addr_space.heap_base,
@@ -442,7 +467,7 @@ pub const Process = struct {
         self.thread_lock.acquire();
         defer self.thread_lock.release();
 
-        try self.threads.append(thread);
+        try self.threads.append(self.allocator, thread);
     }
 
     /// Remove a thread from this process
@@ -463,7 +488,7 @@ pub const Process = struct {
         self.children_lock.acquire();
         defer self.children_lock.release();
 
-        try self.children.append(child);
+        try self.children.append(self.allocator, child);
         child.parent = self;
         child.ppid = self.pid;
     }
@@ -740,7 +765,7 @@ pub const Process = struct {
         for (self.threads.items) |thread_ptr| {
             thread_ptr.destroy();
         }
-        self.threads.deinit();
+        self.threads.deinit(self.allocator);
         self.thread_lock.release();
 
         // Free address space
@@ -748,7 +773,7 @@ pub const Process = struct {
 
         // Free children list
         self.children_lock.acquire();
-        self.children.deinit();
+        self.children.deinit(self.allocator);
         self.children_lock.release();
 
         // Free namespaces
@@ -814,13 +839,34 @@ pub const Process = struct {
 var process_list_lock = sync.Spinlock.init();
 pub const process_table_lock = &process_list_lock; // Public alias for syscall security
 var process_list: ?Basics.ArrayList(*Process) = null;
+var process_list_allocator: ?Basics.Allocator = null;
 
 /// Initialize process management subsystem
 pub fn init(allocator: Basics.Allocator) !void {
     process_list_lock.acquire();
     defer process_list_lock.release();
 
-    process_list = Basics.ArrayList(*Process).init(allocator);
+    if (process_list) |*old_list| {
+        if (process_list_allocator) |old_alloc| {
+            old_list.deinit(old_alloc);
+        }
+    }
+    process_list_allocator = allocator;
+    process_list = Basics.ArrayList(*Process).empty;
+}
+
+/// Deinitialize process management subsystem (frees global process list)
+pub fn deinit() void {
+    process_list_lock.acquire();
+    defer process_list_lock.release();
+
+    if (process_list) |*list| {
+        if (process_list_allocator) |alloc| {
+            list.deinit(alloc);
+        }
+        process_list = null;
+    }
+    process_list_allocator = null;
 }
 
 /// Add process to global list
@@ -829,7 +875,8 @@ pub fn registerProcess(process: *Process) !void {
     defer process_list_lock.release();
 
     if (process_list) |*list| {
-        try list.append(process);
+        const alloc = process_list_allocator orelse process.allocator;
+        try list.append(alloc, process);
     }
 }
 
@@ -935,8 +982,12 @@ pub fn fork(parent: *Process, allocator: Basics.Allocator) !*Process {
     @memcpy(&child.groups, &parent.groups);
     child.num_groups = parent.num_groups;
 
-    // Inherit capabilities
+    // Inherit capabilities and privilege flags
     child.capabilities = parent.capabilities;
+    child.cap_permitted = parent.cap_permitted;
+    child.cap_inheritable = parent.cap_inheritable;
+    child.cap_bounding = parent.cap_bounding;
+    child.no_new_privs = parent.no_new_privs;
 
     // Initialize child's memory stats (starts with 0 RSS)
     child.memory_stats = limits.MemoryStats.init();
@@ -944,6 +995,9 @@ pub fn fork(parent: *Process, allocator: Basics.Allocator) !*Process {
     // Inherit namespaces from parent (no new namespaces in basic fork)
     // For clone() with namespace flags, use forkWithFlags()
     if (parent.namespaces) |parent_ns| {
+        if (child.namespaces) |default_ns| {
+            default_ns.release(allocator);
+        }
         // Share all namespaces (increment refcounts)
         parent_ns.pid_ns.acquire();
         parent_ns.mnt_ns.acquire();
@@ -1024,12 +1078,12 @@ pub fn exec(proc: *Process, path: []const u8, args: []const []const u8) !void {
     defer proc.lock.release();
 
     // Update process name
-    const name_len = Basics.math.min(path.len, 255);
+    const name_len = @min(path.len, 255);
     @memcpy(proc.name[0..name_len], path[0..name_len]);
     proc.name_len = name_len;
 
     // Load executable from path via VFS
-    const file = try vfs_mod.open(path, .{ .read = true }, 0);
+    const file = try vfs_mod.open(path, vfs_mod.OpenFlags.O_RDONLY, 0, proc);
     defer vfs_mod.close(file);
 
     // Read ELF data

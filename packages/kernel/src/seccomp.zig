@@ -6,6 +6,7 @@ const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
 const process = @import("process.zig");
 const audit = @import("audit.zig");
+const capabilities = @import("capabilities.zig");
 
 // ============================================================================
 // Seccomp Modes
@@ -172,9 +173,14 @@ fn actionStrictness(action: SeccompAction) u8 {
 }
 
 /// Set seccomp mode for current process (strictly one-way: can only tighten, never disable or widen)
-pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*SeccompFilter) !void {
+pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*const SeccompFilter) !void {
     proc.lock.acquire();
     defer proc.lock.release();
+
+    // Linux/POSIX seccomp requires either PR_SET_NO_NEW_PRIVS or CAP_SYS_ADMIN
+    if (mode != .SECCOMP_MODE_DISABLED and !proc.no_new_privs and !capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
 
     if (proc.seccomp_filter) |raw_existing| {
         const existing: *SeccompFilter = @ptrCast(@alignCast(raw_existing));
@@ -202,7 +208,7 @@ pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*Secco
         }
         combined.lock();
 
-        // Replace and free prior filter to avoid memory leaks
+        // Replace and free prior kernel-owned filter to avoid memory leaks
         proc.seccomp_filter = combined;
         proc.allocator.destroy(existing);
 
@@ -214,16 +220,14 @@ pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*Secco
         return;
     }
 
-    // Create initial filter based on mode
-    const new_filter = filter orelse blk: {
-        const f = try proc.allocator.create(SeccompFilter);
-        f.* = SeccompFilter.init(mode);
-        break :blk f;
-    };
-
-    if (new_filter.mode == .SECCOMP_MODE_DISABLED) {
+    // Always clone into a kernel-owned allocation so caller-owned filters are never freed
+    const incoming = if (filter) |f| f.* else SeccompFilter.init(mode);
+    if (incoming.mode == .SECCOMP_MODE_DISABLED) {
         return error.InvalidArgument;
     }
+
+    const new_filter = try proc.allocator.create(SeccompFilter);
+    new_filter.* = incoming;
 
     // Lock the filter
     new_filter.lock();
@@ -238,15 +242,25 @@ pub fn setSeccompMode(proc: *process.Process, mode: SeccompMode, filter: ?*Secco
 
 /// Check if syscall should be allowed
 pub fn checkSyscallFilter(proc: *process.Process, syscall_nr: u32) !void {
-    // Check if process has a seccomp filter installed
-    if (proc.seccomp_filter) |filter| {
-        // Evaluate the filter against the syscall number
-        const action = filter.checkSyscall(syscall_nr);
-        switch (action) {
+    // Evaluate under proc.lock so concurrent setSeccompMode cannot free the filter mid-check
+    const action: ?SeccompAction = blk: {
+        proc.lock.acquire();
+        defer proc.lock.release();
+
+        if (proc.seccomp_filter) |raw_filter| {
+            const filter: *const SeccompFilter = @ptrCast(@alignCast(raw_filter));
+            break :blk filter.checkSyscall(syscall_nr);
+        }
+        break :blk null;
+    };
+
+    if (action) |act| {
+        switch (act) {
             .SECCOMP_RET_ALLOW => return,
             .SECCOMP_RET_KILL_THREAD, .SECCOMP_RET_KILL_PROCESS => return error.SeccompKill,
             .SECCOMP_RET_ERRNO => return error.SeccompErrno,
-            .SECCOMP_RET_TRACE => {},
+            // Fail closed when no ptrace tracer is attached
+            .SECCOMP_RET_TRACE => return error.NoSys,
             .SECCOMP_RET_LOG => {
                 audit.logSecurityViolation("Seccomp syscall logged");
             },

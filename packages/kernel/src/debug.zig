@@ -1,6 +1,7 @@
 // Home Programming Language - Kernel Debugger
 // Stack unwinding, symbol resolution, breakpoints, GDB stub
 
+const builtin = @import("builtin");
 const Basics = @import("basics");
 const sync = @import("sync.zig");
 const serial = @import("serial.zig");
@@ -46,13 +47,21 @@ pub const MAX_STACK_DEPTH = 64;
 
 pub fn captureStackTrace(frames: []StackFrame) usize {
     var count: usize = 0;
-    var rbp: u64 = undefined;
-    var rip: u64 = undefined;
+    var rbp: u64 = 0;
+    var rip: u64 = 0;
 
-    // Get current RBP
-    asm volatile ("movq %%rbp, %[rbp]"
-        : [rbp] "=r" (rbp),
-    );
+    // Get current frame pointer (arch-gated for cross-target/host builds)
+    if (comptime builtin.cpu.arch == .x86_64) {
+        asm volatile ("movq %%rbp, %[rbp]"
+            : [rbp] "=r" (rbp),
+        );
+    } else if (comptime builtin.cpu.arch == .aarch64) {
+        asm volatile ("mov %[rbp], x29"
+            : [rbp] "=r" (rbp),
+        );
+    } else {
+        rbp = @frameAddress();
+    }
 
     while (count < frames.len) {
         // Validate frame pointer alignment, overflow, and kernel range before dereferencing [rbp..rbp+16)
@@ -101,7 +110,7 @@ pub fn printStackTrace() void {
 
     Basics.debug.print("Stack trace:\n", .{});
     for (frames[0..count], 0..) |frame, i| {
-        Basics.debug.print("  #{d}: {}\n", .{ i, frame });
+        Basics.debug.print("  #{d}: {f}\n", .{ i, frame });
     }
 }
 
@@ -137,7 +146,7 @@ pub const SymbolTable = struct {
 
     pub fn init(allocator: Basics.Allocator) SymbolTable {
         return .{
-            .symbols = Basics.ArrayList(Symbol).init(allocator),
+            .symbols = Basics.ArrayList(Symbol).empty,
             .lock = sync.RwLock.init(),
             .allocator = allocator,
         };
@@ -152,7 +161,7 @@ pub const SymbolTable = struct {
                 self.allocator.free(file);
             }
         }
-        self.symbols.deinit();
+        self.symbols.deinit(self.allocator);
     }
 
     pub fn addSymbol(self: *SymbolTable, address: u64, name: []const u8) !void {
@@ -164,7 +173,7 @@ pub const SymbolTable = struct {
         errdefer self.allocator.free(duped_name);
         symbol.name = duped_name;
 
-        try self.symbols.append(symbol);
+        try self.symbols.append(self.allocator, symbol);
     }
 
     pub fn lookup(self: *SymbolTable, address: u64) ?Symbol {
@@ -237,7 +246,7 @@ pub const BreakpointManager = struct {
 
     pub fn init(allocator: Basics.Allocator) BreakpointManager {
         return .{
-            .breakpoints = Basics.ArrayList(Breakpoint).init(allocator),
+            .breakpoints = Basics.ArrayList(Breakpoint).empty,
             .lock = sync.Spinlock.init(),
             .allocator = allocator,
         };
@@ -250,7 +259,7 @@ pub const BreakpointManager = struct {
                 self.disableBreakpoint(bp);
             }
         }
-        self.breakpoints.deinit();
+        self.breakpoints.deinit(self.allocator);
     }
 
     pub fn setBreakpoint(self: *BreakpointManager, address: u64) !void {
@@ -265,7 +274,7 @@ pub const BreakpointManager = struct {
         }
 
         // Reserve list capacity BEFORE patching memory so OOM never leaves an orphaned INT3
-        try self.breakpoints.ensureUnusedCapacity(1);
+        try self.breakpoints.ensureUnusedCapacity(self.allocator, 1);
 
         var bp = Breakpoint.init(address);
 
@@ -733,9 +742,15 @@ pub fn panic(msg: []const u8, stack_trace: ?*Basics.StackTrace, return_address: 
 
     printStackTrace();
 
-    // Halt all CPUs
+    // Halt all CPUs (arch-gated)
     while (true) {
-        asm volatile ("cli; hlt");
+        if (comptime builtin.cpu.arch == .x86_64) {
+            asm volatile ("cli; hlt");
+        } else if (comptime builtin.cpu.arch == .aarch64) {
+            asm volatile ("msr daifset, #2; wfi");
+        } else {
+            @import("std").atomic.spinLoopHint();
+        }
     }
 }
 

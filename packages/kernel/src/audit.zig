@@ -97,7 +97,7 @@ pub const AuditEvent = struct {
 
     /// Add string data to event
     pub fn addData(self: *AuditEvent, data: []const u8) void {
-        const copy_len = Basics.math.min(data.len, 255 - self.data_len);
+        const copy_len = @min(data.len, 255 - self.data_len);
         @memcpy(self.data[self.data_len .. self.data_len + copy_len], data[0..copy_len]);
         self.data_len += copy_len;
     }

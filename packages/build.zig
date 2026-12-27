@@ -68,11 +68,17 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const host_basics_mod = b.createModule(.{
+        .root_source_file = b.path("kernel/src/basics.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
     const kernel_memory_mod = b.createModule(.{
         .root_source_file = b.path("kernel/src/memory.zig"),
         .target = target,
         .optimize = optimize,
     });
+    kernel_memory_mod.addImport("basics", host_basics_mod);
 
     for (kernel_tests) |kt| {
         if (!matches(filter, kt.name)) continue;
@@ -85,5 +91,49 @@ pub fn build(b: *std.Build) void {
         root.addImport("memory", kernel_memory_mod);
         const exe = b.addExecutable(.{ .name = kt.name, .root_module = root });
         test_step.dependOn(&b.addRunArtifact(exe).step);
+    }
+
+    // Kernel unit test suites (`test "..."` blocks)
+    const multiboot2_mod = b.createModule(.{
+        .root_source_file = b.path("kernel/src/multiboot2.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    multiboot2_mod.addImport("basics", host_basics_mod);
+
+    if (matches(filter, "kernel_boot")) {
+        const boot_test_mod = b.createModule(.{
+            .root_source_file = b.path("kernel/tests/test_boot.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        boot_test_mod.addImport("basics", host_basics_mod);
+        boot_test_mod.addImport("multiboot2", multiboot2_mod);
+        const t = b.addTest(.{ .name = "kernel_boot", .root_module = boot_test_mod });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+
+    const kernel_mod = b.createModule(.{
+        .root_source_file = b.path("kernel/src/kernel.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    kernel_mod.addImport("basics", host_basics_mod);
+
+    const kernel_unit_tests = [_]UnitTest{
+        .{ .name = "kernel_security", .root = "kernel/tests/test_security.zig" },
+        .{ .name = "kernel_symlink_security", .root = "kernel/tests/test_symlink_security.zig" },
+    };
+    for (kernel_unit_tests) |kut| {
+        if (!matches(filter, kut.name)) continue;
+        const mod = b.createModule(.{
+            .root_source_file = b.path(kut.root),
+            .target = target,
+            .optimize = optimize,
+        });
+        mod.addImport("basics", host_basics_mod);
+        mod.addImport("kernel", kernel_mod);
+        const t = b.addTest(.{ .name = kut.name, .root_module = mod });
+        test_step.dependOn(&b.addRunArtifact(t).step);
     }
 }

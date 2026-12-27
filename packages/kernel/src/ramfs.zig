@@ -19,6 +19,8 @@ const RamfsInodeData = struct {
     symlink_target: ?[]const u8,
     /// For directories: child entries
     entries: Basics.ArrayList(DirectoryEntry),
+    /// Per-inode reader-writer lock protecting data, symlink_target, and entries
+    lock: sync.RwLock,
     /// Allocator used for this inode
     allocator: Basics.Allocator,
 
@@ -32,7 +34,8 @@ const RamfsInodeData = struct {
         return .{
             .data = null,
             .symlink_target = null,
-            .entries = Basics.ArrayList(DirectoryEntry).init(allocator),
+            .entries = Basics.ArrayList(DirectoryEntry).empty,
+            .lock = sync.RwLock.init(),
             .allocator = allocator,
         };
     }
@@ -44,9 +47,21 @@ const RamfsInodeData = struct {
         if (self.symlink_target) |t| {
             self.allocator.free(t);
         }
-        self.entries.deinit();
+        self.entries.deinit(self.allocator);
     }
 };
+
+fn subtractBytesUsed(sb_data: *RamfsSuperblockData, amount: u64) void {
+    var cur = sb_data.bytes_used.load(.Acquire);
+    while (true) {
+        const next = cur -| amount;
+        if (sb_data.bytes_used.compareExchange(cur, next, .AcqRel, .Acquire)) |actual| {
+            cur = actual;
+        } else {
+            break;
+        }
+    }
+}
 
 // ============================================================================
 // Ramfs Superblock Data
@@ -83,6 +98,9 @@ const RamfsSuperblockData = struct {
 fn ramfsLookup(dir: *vfs.Inode, name: []const u8) anyerror!?*vfs.Dentry {
     const data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
 
+    data.lock.acquireRead();
+    defer data.lock.releaseRead();
+
     for (data.entries.items) |entry| {
         const entry_name = entry.name[0..entry.name_len];
         if (Basics.mem.eql(u8, entry_name, name)) {
@@ -100,6 +118,9 @@ fn ramfsCreate(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*
     if (name.len == 0 or name.len > 255) return error.InvalidName;
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(dir.sb.private_data));
     const dir_data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
+
+    dir_data.lock.acquireWrite();
+    defer dir_data.lock.releaseWrite();
 
     for (dir_data.entries.items) |existing| {
         if (Basics.mem.eql(u8, existing.name[0..existing.name_len], name)) {
@@ -129,7 +150,7 @@ fn ramfsCreate(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*
         .inode = inode,
     };
     @memcpy(entry.name[0..name.len], name);
-    try dir_data.entries.append(entry);
+    try dir_data.entries.append(dir_data.allocator, entry);
 
     // Update directory timestamps
     const now = timer.getTicks();
@@ -143,6 +164,9 @@ fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*v
     if (name.len == 0 or name.len > 255) return error.InvalidName;
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(dir.sb.private_data));
     const dir_data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
+
+    dir_data.lock.acquireWrite();
+    defer dir_data.lock.releaseWrite();
 
     for (dir_data.entries.items) |existing| {
         if (Basics.mem.eql(u8, existing.name[0..existing.name_len], name)) {
@@ -173,7 +197,7 @@ fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*v
         .inode = inode,
     };
     dot_entry.name[0] = '.';
-    try inode_data.entries.append(dot_entry);
+    try inode_data.entries.append(inode_data.allocator, dot_entry);
 
     var dotdot_entry = RamfsInodeData.DirectoryEntry{
         .name = @as([256]u8, @splat(0)),
@@ -182,7 +206,7 @@ fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*v
     };
     dotdot_entry.name[0] = '.';
     dotdot_entry.name[1] = '.';
-    try inode_data.entries.append(dotdot_entry);
+    try inode_data.entries.append(inode_data.allocator, dotdot_entry);
 
     // Add to parent directory
     var entry = RamfsInodeData.DirectoryEntry{
@@ -191,7 +215,7 @@ fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*v
         .inode = inode,
     };
     @memcpy(entry.name[0..name.len], name);
-    try dir_data.entries.append(entry);
+    try dir_data.entries.append(dir_data.allocator, entry);
 
     dir.nlink += 1;
     dir.mtime = 0;
@@ -202,6 +226,9 @@ fn ramfsMkdir(dir: *vfs.Inode, name: []const u8, mode: vfs.FileMode) anyerror!*v
 
 fn ramfsUnlink(dir: *vfs.Inode, name: []const u8) anyerror!void {
     const dir_data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
+
+    dir_data.lock.acquireWrite();
+    defer dir_data.lock.releaseWrite();
 
     // Find and remove entry
     for (dir_data.entries.items, 0..) |entry, i| {
@@ -233,6 +260,9 @@ fn ramfsUnlink(dir: *vfs.Inode, name: []const u8) anyerror!void {
 fn ramfsRmdir(dir: *vfs.Inode, name: []const u8) anyerror!void {
     const dir_data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
 
+    dir_data.lock.acquireWrite();
+    defer dir_data.lock.releaseWrite();
+
     // Find entry
     for (dir_data.entries.items, 0..) |entry, i| {
         const entry_name = entry.name[0..entry.name_len];
@@ -243,9 +273,13 @@ fn ramfsRmdir(dir: *vfs.Inode, name: []const u8) anyerror!void {
                 return error.NotADirectory;
             }
 
-            // Check if directory is empty (only . and ..)
+            // Parent -> child lock ordering prevents ABBA deadlocks
             const inode_data: *RamfsInodeData = @ptrCast(@alignCast(inode.private_data));
-            if (inode_data.entries.items.len > 2) {
+            inode_data.lock.acquireRead();
+            const is_empty = inode_data.entries.items.len <= 2;
+            inode_data.lock.releaseRead();
+
+            if (!is_empty) {
                 return error.DirectoryNotEmpty;
             }
 
@@ -270,6 +304,9 @@ fn ramfsSymlink(dir: *vfs.Inode, name: []const u8, target: []const u8) anyerror!
     if (name.len == 0 or name.len > 255) return error.InvalidName;
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(dir.sb.private_data));
     const dir_data: *RamfsInodeData = @ptrCast(@alignCast(dir.private_data));
+
+    dir_data.lock.acquireWrite();
+    defer dir_data.lock.releaseWrite();
 
     for (dir_data.entries.items) |existing| {
         if (Basics.mem.eql(u8, existing.name[0..existing.name_len], name)) {
@@ -305,7 +342,7 @@ fn ramfsSymlink(dir: *vfs.Inode, name: []const u8, target: []const u8) anyerror!
         .inode = inode,
     };
     @memcpy(entry.name[0..name.len], name);
-    try dir_data.entries.append(entry);
+    try dir_data.entries.append(dir_data.allocator, entry);
 
     _ = sb_data.bytes_used.fetchAdd(target.len, .Release);
 
@@ -314,6 +351,9 @@ fn ramfsSymlink(dir: *vfs.Inode, name: []const u8, target: []const u8) anyerror!
 
 fn ramfsReadlink(inode: *vfs.Inode, buffer: []u8) anyerror!usize {
     const data: *RamfsInodeData = @ptrCast(@alignCast(inode.private_data));
+    data.lock.acquireRead();
+    defer data.lock.releaseRead();
+
     const target = data.symlink_target orelse return error.InvalidArgument;
 
     const copy_len = @min(buffer.len, target.len);
@@ -325,11 +365,14 @@ fn ramfsTruncate(inode: *vfs.Inode, size: u64) anyerror!void {
     const data: *RamfsInodeData = @ptrCast(@alignCast(inode.private_data));
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(inode.sb.private_data));
 
+    data.lock.acquireWrite();
+    defer data.lock.releaseWrite();
+
     const old_size = inode.size;
 
     if (size == 0) {
         if (data.data) |d| {
-            _ = sb_data.bytes_used.fetchSub(d.len, .Release);
+            subtractBytesUsed(sb_data, d.len);
             data.allocator.free(d);
             data.data = null;
         }
@@ -348,7 +391,7 @@ fn ramfsTruncate(inode: *vfs.Inode, size: u64) anyerror!void {
         if (data.data) |d| {
             @memcpy(new_data[0..d.len], d);
             @memset(new_data[d.len..], 0);
-            _ = sb_data.bytes_used.fetchSub(d.len, .Release);
+            subtractBytesUsed(sb_data, d.len);
             data.allocator.free(d);
         } else {
             @memset(new_data, 0);
@@ -356,12 +399,19 @@ fn ramfsTruncate(inode: *vfs.Inode, size: u64) anyerror!void {
         data.data = new_data;
         _ = sb_data.bytes_used.fetchAdd(size, .Release);
     } else {
-        // Shrink file
-        const new_data = try data.allocator.alloc(u8, size);
+        // Shrink file (checked cast + zero-init when backing buffer was sparse/null)
+        const new_size_usize = Basics.math.cast(usize, size) orelse return error.NoSpace;
+        const new_data = try data.allocator.alloc(u8, new_size_usize);
         if (data.data) |d| {
-            @memcpy(new_data, d[0..size]);
-            _ = sb_data.bytes_used.fetchSub(d.len, .Release);
+            const copy_len = @min(d.len, new_size_usize);
+            @memcpy(new_data[0..copy_len], d[0..copy_len]);
+            if (copy_len < new_size_usize) {
+                @memset(new_data[copy_len..], 0);
+            }
+            subtractBytesUsed(sb_data, d.len);
             data.allocator.free(d);
+        } else {
+            @memset(new_data, 0);
         }
         data.data = new_data;
         _ = sb_data.bytes_used.fetchAdd(size, .Release);
@@ -375,6 +425,15 @@ fn ramfsTruncate(inode: *vfs.Inode, size: u64) anyerror!void {
 fn ramfsDestroy(inode: *vfs.Inode) void {
     if (inode.private_data) |pd| {
         const data: *RamfsInodeData = @ptrCast(@alignCast(pd));
+        if (inode.sb.private_data) |sb_pd| {
+            const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(sb_pd));
+            if (data.data) |d| {
+                subtractBytesUsed(sb_data, d.len);
+            }
+            if (data.symlink_target) |t| {
+                subtractBytesUsed(sb_data, t.len);
+            }
+        }
         data.deinit();
         inode.sb.allocator.destroy(data);
         inode.private_data = null;
@@ -401,6 +460,9 @@ fn ramfsRead(file: *vfs.File, buffer: []u8, offset: u64) anyerror!usize {
     const inode = file.dentry.inode;
     const data: *RamfsInodeData = @ptrCast(@alignCast(inode.private_data));
 
+    data.lock.acquireRead();
+    defer data.lock.releaseRead();
+
     const file_data = data.data orelse return 0;
     if (offset >= file_data.len) return 0;
 
@@ -415,6 +477,9 @@ fn ramfsWrite(file: *vfs.File, write_data: []const u8, offset: u64) anyerror!usi
     const inode = file.dentry.inode;
     const data: *RamfsInodeData = @ptrCast(@alignCast(inode.private_data));
     const sb_data: *RamfsSuperblockData = @ptrCast(@alignCast(inode.sb.private_data));
+
+    data.lock.acquireWrite();
+    defer data.lock.releaseWrite();
 
     const end_offset = Basics.math.add(u64, offset, write_data.len) catch return error.FileTooBig;
     const old_len: u64 = if (data.data) |d| d.len else 0;
@@ -439,7 +504,7 @@ fn ramfsWrite(file: *vfs.File, write_data: []const u8, offset: u64) anyerror!usi
             if (off_usize > d.len) {
                 @memset(new_data[d.len..off_usize], 0);
             }
-            _ = sb_data.bytes_used.fetchSub(d.len, .Release);
+            subtractBytesUsed(sb_data, d.len);
             data.allocator.free(d);
         } else {
             @memset(new_data[0..off_usize], 0);
@@ -463,6 +528,9 @@ fn ramfsWrite(file: *vfs.File, write_data: []const u8, offset: u64) anyerror!usi
 fn ramfsReaddir(file: *vfs.File, callback: *const fn (name: []const u8, ino: u64, itype: vfs.InodeType) bool) anyerror!void {
     const inode = file.dentry.inode;
     const data: *RamfsInodeData = @ptrCast(@alignCast(inode.private_data));
+
+    data.lock.acquireRead();
+    defer data.lock.releaseRead();
 
     for (data.entries.items) |entry| {
         const name = entry.name[0..entry.name_len];
@@ -596,12 +664,12 @@ fn ramfsMount(fs_type: *vfs.FilesystemType, source: ?[]const u8, flags: vfs.Moun
 
     // Add . entry to root
     var dot_entry = RamfsInodeData.DirectoryEntry{
-        .name = undefined,
+        .name = @as([256]u8, @splat(0)),
         .name_len = 1,
         .inode = root_inode,
     };
     dot_entry.name[0] = '.';
-    try root_data.entries.append(dot_entry);
+    try root_data.entries.append(root_data.allocator, dot_entry);
 
     return sb;
 }

@@ -9,6 +9,8 @@ const audit = @import("audit.zig");
 const random = @import("random.zig");
 const dm_crypt = @import("dm_crypt.zig");
 const capabilities = @import("capabilities.zig");
+const lockdown = @import("lockdown.zig");
+const kheap = @import("kheap.zig");
 
 pub const CoredumpPolicy = enum(u8) {
     DISABLED = 0,
@@ -32,8 +34,14 @@ pub const EncryptedCoredump = struct {
     timestamp: u64,
     /// Policy
     policy: atomic.AtomicU8,
+    /// Kernel allocator for encrypted coredump buffer
+    allocator: Basics.Allocator,
 
     pub fn init(policy: CoredumpPolicy) EncryptedCoredump {
+        return initWithAllocator(kheap.allocator(), policy);
+    }
+
+    pub fn initWithAllocator(allocator: Basics.Allocator, policy: CoredumpPolicy) EncryptedCoredump {
         return .{
             .key = dm_crypt.EncryptionKey.init(.CHACHA20),
             .nonce = @as([12]u8, @splat(0)),
@@ -43,6 +51,7 @@ pub const EncryptedCoredump = struct {
             .uid = 0,
             .timestamp = 0,
             .policy = atomic.AtomicU8.init(@intFromEnum(policy)),
+            .allocator = allocator,
         };
     }
 
@@ -50,7 +59,7 @@ pub const EncryptedCoredump = struct {
     pub fn deinit(self: *EncryptedCoredump) void {
         if (self.encrypted_data.len > 0) {
             std.crypto.secureZero(u8, self.encrypted_data);
-            Basics.heap.page_allocator.free(self.encrypted_data);
+            self.allocator.free(self.encrypted_data);
             self.encrypted_data = &[_]u8{};
         }
         self.key.erase();
@@ -59,10 +68,17 @@ pub const EncryptedCoredump = struct {
     }
 
     pub fn encrypt(self: *EncryptedCoredump, plaintext: []const u8) !void {
+        // Enforce kernel lockdown and both instance & global coredump policies
+        try lockdown.checkAllowed(.CRASH_DUMPS);
+        const inst_policy: CoredumpPolicy = @enumFromInt(self.policy.load(.Acquire));
+        if (inst_policy == .DISABLED or getPolicy() == .DISABLED) {
+            return error.CoredumpDisabled;
+        }
+
         // Free any previously allocated coredump payload to prevent leaks
         if (self.encrypted_data.len > 0) {
             std.crypto.secureZero(u8, self.encrypted_data);
-            Basics.heap.page_allocator.free(self.encrypted_data);
+            self.allocator.free(self.encrypted_data);
             self.encrypted_data = &[_]u8{};
         }
 
@@ -71,10 +87,10 @@ pub const EncryptedCoredump = struct {
             byte.* = @truncate(random.getRandom());
         }
 
-        const out = try Basics.heap.page_allocator.alloc(u8, plaintext.len);
+        const out = try self.allocator.alloc(u8, plaintext.len);
         errdefer {
             std.crypto.secureZero(u8, out);
-            Basics.heap.page_allocator.free(out);
+            self.allocator.free(out);
         }
 
         var aad: [8]u8 = undefined;

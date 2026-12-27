@@ -1,16 +1,19 @@
 // Home OS Kernel - Cryptographically Secure Random Number Generator
 // Uses hardware RNG (RDRAND/RDSEED) when available, falls back to entropy pool
 
+const std = @import("std");
+const builtin = @import("builtin");
 const Basics = @import("basics");
 const atomic = @import("atomic.zig");
 const sync = @import("sync.zig");
 
 // ============================================================================
-// Hardware Random Number Generation (x86-64)
+// Hardware Random Number Generation (arch-gated x86-64 / AArch64 / generic)
 // ============================================================================
 
 /// Check if RDRAND instruction is available
 pub fn hasRdrand() bool {
+    if (comptime builtin.cpu.arch != .x86_64) return false;
     // CPUID.01H:ECX.RDRAND[bit 30]
     const cpuid_result = asm volatile (
         \\mov $1, %%eax
@@ -24,6 +27,7 @@ pub fn hasRdrand() bool {
 
 /// Check if RDSEED instruction is available (verify max CPUID leaf >= 7 first)
 pub fn hasRdseed() bool {
+    if (comptime builtin.cpu.arch != .x86_64) return false;
     const max_leaf = asm volatile (
         \\xor %%eax, %%eax
         \\cpuid
@@ -47,6 +51,7 @@ pub fn hasRdseed() bool {
 
 /// Get random 64-bit value using RDRAND
 pub fn rdrand() !u64 {
+    if (comptime builtin.cpu.arch != .x86_64) return error.RdrandFailed;
     var value: u64 = undefined;
     var success: u8 = undefined;
 
@@ -70,6 +75,7 @@ pub fn rdrand() !u64 {
 
 /// Get random 64-bit value using RDSEED (better quality)
 pub fn rdseed() !u64 {
+    if (comptime builtin.cpu.arch != .x86_64) return error.RdseedFailed;
     var value: u64 = undefined;
     var success: u8 = undefined;
 
@@ -182,17 +188,54 @@ fn mixPoolIntoDrbgLocked() void {
     }
 }
 
+fn splitmix64(x: u64) u64 {
+    var z = x +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
 fn initEntropyPoolLocked() void {
     if (pool_initialized) return;
 
     const pool_words: *[POOL_SIZE / 8]u64 = @ptrCast(&entropy_pool);
-    if (hasRdrand()) {
-        for (pool_words, 0..) |*word, i| {
-            word.* = rdrand() catch (readTSC() +% @as(u64, i) *% 0x9e3779b97f4a7c15);
+    var stack_anchor: u8 = 0;
+    var state: u64 = readTSC() ^ @as(u64, @intFromPtr(&entropy_pool)) ^ @as(u64, @intFromPtr(&stack_anchor));
+
+    if (comptime builtin.os.tag != .freestanding) {
+        // Host/userspace builds: seed from OS CSPRNG
+        std.Io.randomSecure(std.Io.Threaded.global_single_threaded.io(), &entropy_pool) catch {
+            for (pool_words) |*word| {
+                state = splitmix64(state ^ readTSC());
+                word.* = state;
+            }
+        };
+    } else if (hasRdseed()) {
+        for (pool_words) |*word| {
+            state = splitmix64(state ^ readTSC());
+            word.* = rdseed() catch (rdrand() catch state);
+        }
+    } else if (hasRdrand()) {
+        for (pool_words) |*word| {
+            state = splitmix64(state ^ readTSC());
+            word.* = rdrand() catch state;
         }
     } else {
+        // Diffuse multi-round jitter + stack/code address entropy instead of raw tight-loop TSC
         for (pool_words, 0..) |*word, i| {
-            word.* = readTSC() +% @as(u64, i) *% 0x9e3779b97f4a7c15;
+            var jitter: u64 = 0;
+            var round: usize = 0;
+            while (round < 8) : (round += 1) {
+                const t0 = readTSC();
+                var spin: usize = 0;
+                while (spin < 16 + ((i + round) & 7)) : (spin += 1) {
+                    std.atomic.spinLoopHint();
+                }
+                const t1 = readTSC();
+                jitter = splitmix64(jitter ^ (t1 -% t0) ^ t1);
+            }
+            state = splitmix64(state ^ jitter ^ (@as(u64, i) *% 0x9e3779b97f4a7c15));
+            word.* = state;
         }
     }
 
@@ -208,18 +251,28 @@ pub fn initEntropyPool() void {
     initEntropyPoolLocked();
 }
 
-/// Read CPU timestamp counter for entropy
+var fallback_counter = atomic.AtomicU64.init(1);
+
+/// Read CPU timestamp counter for entropy (arch-gated)
 fn readTSC() u64 {
-    var low: u32 = undefined;
-    var high: u32 = undefined;
+    if (comptime builtin.cpu.arch == .x86_64) {
+        var low: u32 = undefined;
+        var high: u32 = undefined;
 
-    asm volatile (
-        \\rdtsc
-        : [low] "={eax}" (low),
-          [high] "={edx}" (high),
-    );
+        asm volatile (
+            \\rdtsc
+            : [low] "={eax}" (low),
+              [high] "={edx}" (high),
+        );
 
-    return (@as(u64, high) << 32) | low;
+        return (@as(u64, high) << 32) | low;
+    } else if (comptime builtin.cpu.arch == .aarch64) {
+        return asm volatile ("mrs %[cnt], cntvct_el0"
+            : [cnt] "=r" (-> u64),
+        );
+    } else {
+        return fallback_counter.fetchAdd(0x9e3779b97f4a7c15, .Relaxed);
+    }
 }
 
 /// Mix new entropy into the pool via cryptographic DRBG rekeying
@@ -339,22 +392,20 @@ pub fn getRandomBytes(out: []u8) void {
 // ASLR Support
 // ============================================================================
 
-/// Generate random offset for ASLR (guards max_offset == 0)
+/// Generate random offset for ASLR (unbiased rejection sampling, page-aligned)
 pub fn getAslrOffset(max_offset: u64) u64 {
-    if (max_offset == 0) return 0;
-    const PAGE_SIZE = 4096;
-    const rand = getRandom();
-
-    // Ensure page alignment
-    const offset = (rand % max_offset) & ~@as(u64, PAGE_SIZE - 1);
-    return offset;
+    const PAGE_SIZE: u64 = 4096;
+    const num_pages = max_offset / PAGE_SIZE;
+    if (num_pages == 0) return 0;
+    return getRandomRange(0, num_pages) * PAGE_SIZE;
 }
 
-/// Generate random base address for ASLR with specific alignment (guards zero args)
+/// Generate random base address for ASLR with specific alignment (unbiased rejection sampling)
 pub fn getAslrBase(base: u64, max_offset: u64, alignment: u64) u64 {
     if (max_offset == 0 or alignment == 0) return base;
-    const rand = getRandom();
-    const offset = (rand % max_offset) & ~(alignment - 1);
+    const num_slots = max_offset / alignment;
+    if (num_slots == 0) return base;
+    const offset = getRandomRange(0, num_slots) * alignment;
     return base +% offset;
 }
 

@@ -1,8 +1,10 @@
 // Home Programming Language - Serial Port Driver
 // COM port driver for kernel debugging and early console
 
+const std = @import("std");
 const Basics = @import("basics");
 const assembly = @import("asm.zig");
+const sync = @import("sync.zig");
 
 // ============================================================================
 // Serial Port Constants
@@ -179,8 +181,11 @@ pub const SerialPort = struct {
         return assembly.inb(self.port + DATA);
     }
 
-    /// Write a string
+    /// Write a string (IRQ-safe serialized output)
     pub fn writeString(self: SerialPort, str: []const u8) void {
+        const flags = serial_lock.acquire();
+        defer serial_lock.release(flags);
+
         for (str) |byte| {
             if (byte == '\n') {
                 self.writeByte('\r');
@@ -189,10 +194,12 @@ pub const SerialPort = struct {
         }
     }
 
-    /// Write formatted text
+    /// Write formatted text using Zig 0.17 std.Io.Writer.fixed
     pub fn print(self: SerialPort, comptime fmt: []const u8, args: anytype) void {
-        const w = self.writer();
-        Basics.fmt.format(w, fmt, args) catch {};
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        w.print(fmt, args) catch {};
+        self.writeString(w.buffered());
     }
 
     /// Print with newline
@@ -265,9 +272,13 @@ pub const LineStatus = struct {
 // ============================================================================
 
 var global_console: ?SerialPort = null;
+var serial_lock = sync.IrqSpinlock.init();
 
 /// Initialize global serial console
 pub fn initConsole() !void {
+    const flags = serial_lock.acquire();
+    defer serial_lock.release(flags);
+
     var serial = SerialPort.init(COM1);
     try serial.setup();
     global_console = serial;

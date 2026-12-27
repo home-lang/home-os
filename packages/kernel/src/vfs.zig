@@ -11,6 +11,104 @@ const timer = @import("timer.zig");
 
 pub const MAX_PATH_LEN: usize = 4096;
 
+/// POSIX permission bit masks
+pub const PERM_READ: u32 = 0x4;
+pub const PERM_WRITE: u32 = 0x2;
+pub const PERM_EXEC: u32 = 0x1;
+pub const PERM_EXECUTE: u32 = PERM_EXEC;
+
+/// Open flag constants for symlink / directory enforcement
+pub const O_NOFOLLOW: u32 = 0x0100;
+pub const O_DIRECTORY: u32 = 0x0200;
+
+/// Path resolution security policy flags (TOCTOU and symlink loop protection)
+pub const PathResolutionFlags = struct {
+    /// Never follow any symlinks during resolution
+    no_follow: bool = false,
+    /// Target must resolve to a directory
+    must_be_dir: bool = false,
+    /// Do not follow a symlink at the final path component (O_NOFOLLOW)
+    no_follow_final: bool = false,
+    /// Maximum symlink expansions allowed before returning TooManySymlinks
+    max_symlink_depth: u32 = 40,
+};
+
+var sanitize_path_buf: [MAX_PATH_LEN]u8 = @splat(0);
+
+/// Normalize and validate a filesystem path into a caller-provided buffer.
+/// Rejects NUL bytes, empty paths, oversized paths, and ".." escaping root.
+pub fn sanitizePathInto(path: []const u8, out: []u8) ![]const u8 {
+    if (path.len == 0 or path.len > MAX_PATH_LEN or out.len < MAX_PATH_LEN) {
+        return error.InvalidPath;
+    }
+
+    // Reject embedded NUL bytes
+    for (path) |c| {
+        if (c == 0) return error.InvalidPath;
+    }
+
+    const is_abs = path[0] == '/';
+    var comp_starts: [256]usize = undefined;
+    var comp_lens: [256]usize = undefined;
+    var depth: usize = 0;
+
+    var i: usize = 0;
+    while (i < path.len) {
+        // Skip repeated slashes
+        while (i < path.len and path[i] == '/') : (i += 1) {}
+        if (i >= path.len) break;
+
+        const start = i;
+        while (i < path.len and path[i] != '/') : (i += 1) {}
+        const comp = path[start..i];
+
+        if (Basics.mem.eql(u8, comp, ".")) {
+            continue;
+        } else if (Basics.mem.eql(u8, comp, "..")) {
+            if (depth == 0) {
+                return error.InvalidPath;
+            }
+            depth -= 1;
+        } else {
+            if (depth >= comp_starts.len) return error.InvalidPath;
+            comp_starts[depth] = start;
+            comp_lens[depth] = comp.len;
+            depth += 1;
+        }
+    }
+
+    var pos: usize = 0;
+    if (is_abs) {
+        out[pos] = '/';
+        pos += 1;
+    }
+
+    var idx: usize = 0;
+    while (idx < depth) : (idx += 1) {
+        if (idx > 0) {
+            if (pos >= out.len) return error.InvalidPath;
+            out[pos] = '/';
+            pos += 1;
+        }
+        const len = comp_lens[idx];
+        if (pos + len > out.len) return error.InvalidPath;
+        const s = comp_starts[idx];
+        @memcpy(out[pos .. pos + len], path[s .. s + len]);
+        pos += len;
+    }
+
+    if (pos == 0) {
+        out[0] = '.';
+        return out[0..1];
+    }
+    return out[0..pos];
+}
+
+/// Normalize and validate a path into the module-level buffer
+pub fn sanitizePath(path: []const u8) ![]const u8 {
+    return sanitizePathInto(path, &sanitize_path_buf);
+}
+
 // ============================================================================
 // Inode Types and Flags
 // ============================================================================
@@ -76,6 +174,8 @@ pub const FileMode = packed struct(u16) {
     pub fn fromU16(mode: u16) FileMode {
         return @bitCast(mode);
     }
+
+    pub const fromOctal = fromU16;
 
     pub fn toU16(self: FileMode) u16 {
         return @bitCast(self);
@@ -229,6 +329,8 @@ pub const Inode = struct {
 // ============================================================================
 // Inode Operations
 // ============================================================================
+
+pub const InodeOps = InodeOperations;
 
 pub const InodeOperations = struct {
     /// Look up a name in a directory

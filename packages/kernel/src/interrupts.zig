@@ -346,40 +346,40 @@ fn defaultErrorHandler(frame_with_error: *InterruptFrameWithError) callconv(inte
 /// Divide by zero handler
 pub fn divideByZeroHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Divide by Zero at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
     @panic("Divide by zero");
 }
 
 /// Debug exception handler
 pub fn debugHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Debug at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
 }
 
 /// Breakpoint handler
 pub fn breakpointHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Breakpoint at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
 }
 
 /// Invalid opcode handler
 pub fn invalidOpcodeHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Invalid Opcode at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
     @panic("Invalid opcode");
 }
 
 /// Double fault handler
 pub fn doubleFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Double Fault (error code: 0x{x})\n", .{frame_with_error.error_code});
-    Basics.debug.print("{}\n", .{frame_with_error.frame});
+    Basics.debug.print("{f}\n", .{frame_with_error.frame});
     @panic("Double fault");
 }
 
 /// General protection fault handler
 pub fn generalProtectionFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: General Protection Fault (error code: 0x{x})\n", .{frame_with_error.error_code});
-    Basics.debug.print("{}\n", .{frame_with_error.frame});
+    Basics.debug.print("{f}\n", .{frame_with_error.frame});
     @panic("General protection fault");
 }
 
@@ -394,78 +394,78 @@ pub fn pageFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(int
     }
 
     Basics.debug.print("EXCEPTION: Page Fault at address 0x{x}\n", .{faulting_address});
-    Basics.debug.print("  Error: {}\n", .{error_code});
-    Basics.debug.print("{}\n", .{frame_with_error.frame});
+    Basics.debug.print("  Error: {f}\n", .{error_code});
+    Basics.debug.print("{f}\n", .{frame_with_error.frame});
     @panic("Page fault");
 }
 
 /// Stack segment fault handler
 pub fn stackSegmentFaultHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Stack Segment Fault (error code: 0x{x})\n", .{frame_with_error.error_code});
-    Basics.debug.print("{}\n", .{frame_with_error.frame});
+    Basics.debug.print("{f}\n", .{frame_with_error.frame});
     @panic("Stack segment fault");
 }
 
 /// Overflow handler
 pub fn overflowHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Overflow at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
     @panic("Overflow");
 }
 
 /// Bound range exceeded handler
 pub fn boundRangeExceededHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Bound Range Exceeded at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
     @panic("Bound range exceeded");
 }
 
 /// Device not available handler (FPU/SSE)
 pub fn deviceNotAvailableHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Device Not Available at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
     @panic("Device not available");
 }
 
 /// Invalid TSS handler
 pub fn invalidTssHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Invalid TSS (error code: 0x{x})\n", .{frame_with_error.error_code});
-    Basics.debug.print("{}\n", .{frame_with_error.frame});
+    Basics.debug.print("{f}\n", .{frame_with_error.frame});
     @panic("Invalid TSS");
 }
 
 /// Segment not present handler
 pub fn segmentNotPresentHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Segment Not Present (error code: 0x{x})\n", .{frame_with_error.error_code});
-    Basics.debug.print("{}\n", .{frame_with_error.frame});
+    Basics.debug.print("{f}\n", .{frame_with_error.frame});
     @panic("Segment not present");
 }
 
 /// x87 Floating-Point Exception handler
 pub fn x87FloatingPointHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: x87 Floating-Point Exception at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
     @panic("x87 floating-point exception");
 }
 
 /// Alignment Check handler
 pub fn alignmentCheckHandler(frame_with_error: *InterruptFrameWithError) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Alignment Check (error code: 0x{x})\n", .{frame_with_error.error_code});
-    Basics.debug.print("{}\n", .{frame_with_error.frame});
+    Basics.debug.print("{f}\n", .{frame_with_error.frame});
     @panic("Alignment check");
 }
 
 /// Machine Check handler
 pub fn machineCheckHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: Machine Check at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
     @panic("Machine check");
 }
 
 /// SIMD Floating-Point Exception handler
 pub fn simdFloatingPointHandler(frame: *InterruptFrame) callconv(interrupt_cc) void {
     Basics.debug.print("EXCEPTION: SIMD Floating-Point Exception at 0x{x}\n", .{frame.instruction_pointer});
-    Basics.debug.print("{}\n", .{frame});
+    Basics.debug.print("{f}\n", .{frame.*});
     @panic("SIMD floating-point exception");
 }
 

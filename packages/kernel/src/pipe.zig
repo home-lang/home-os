@@ -27,6 +27,8 @@ pub const PipeBuffer = struct {
     allocator: Basics.Allocator,
 
     pub fn init(allocator: Basics.Allocator, size: usize) !*PipeBuffer {
+        if (size < 2) return error.InvalidSize;
+
         const buffer = try allocator.create(PipeBuffer);
         errdefer allocator.destroy(buffer);
 
@@ -101,7 +103,7 @@ pub const PipeBuffer = struct {
 
         var bytes_read: usize = 0;
         const avail = self.available();
-        const to_read = Basics.math.min(dest.len, avail);
+        const to_read = @min(dest.len, avail);
 
         while (bytes_read < to_read) {
             dest[bytes_read] = self.data[self.read_pos];
@@ -124,7 +126,7 @@ pub const PipeBuffer = struct {
 
         var bytes_written: usize = 0;
         const free_space = self.space();
-        const to_write = Basics.math.min(src.len, free_space);
+        const to_write = @min(src.len, free_space);
 
         while (bytes_written < to_write) {
             self.data[self.write_pos] = src[bytes_written];
@@ -144,7 +146,7 @@ pub const PipeBuffer = struct {
     pub fn waitForData(self: *PipeBuffer) void {
         const thread_mod = @import("thread.zig");
         if (thread_mod.getCurrentThread()) |cur| {
-            self.read_wait.wait(cur);
+            self.read_wait.waitThread(cur);
             @import("sched.zig").yield();
         } else {
             @import("asm.zig").pause();
@@ -155,7 +157,7 @@ pub const PipeBuffer = struct {
     pub fn waitForSpace(self: *PipeBuffer) void {
         const thread_mod = @import("thread.zig");
         if (thread_mod.getCurrentThread()) |cur| {
-            self.write_wait.wait(cur);
+            self.write_wait.waitThread(cur);
             @import("sched.zig").yield();
         } else {
             @import("asm.zig").pause();
@@ -236,7 +238,7 @@ const PipeOps = struct {
             }
             // Enqueue waiter BEFORE releasing buffer lock to eliminate lost wakeups
             if (thread_mod.getCurrentThread()) |cur| {
-                pipe.buffer.read_wait.wait(cur);
+                pipe.buffer.read_wait.waitThread(cur);
                 pipe.buffer.lock.releaseWrite();
                 @import("sched.zig").yield();
             } else {
@@ -264,7 +266,7 @@ const PipeOps = struct {
             if (pipe.buffer.isFull()) {
                 // Enqueue waiter BEFORE releasing buffer lock to eliminate lost wakeups
                 if (thread_mod.getCurrentThread()) |cur| {
-                    pipe.buffer.write_wait.wait(cur);
+                    pipe.buffer.write_wait.waitThread(cur);
                     pipe.buffer.lock.releaseWrite();
                     @import("sched.zig").yield();
                 } else {

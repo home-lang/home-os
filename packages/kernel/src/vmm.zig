@@ -6,6 +6,7 @@ const memory = @import("memory.zig");
 const paging = @import("paging.zig");
 const atomic = @import("atomic.zig");
 const sync = @import("sync.zig");
+const kernel_protect = @import("kernel_protect.zig");
 
 // ============================================================================
 // Virtual Memory Area (VMA) - Memory Region
@@ -245,10 +246,8 @@ pub const MAX_WRITE_SIZE: usize = 0x7FFFF000;
 pub const MAX_PATH_LEN: usize = 4096;
 pub const MAX_ARG_LEN: usize = 131072; // 128KB for execve args
 
-/// Validate that a user pointer is safe to access
-pub fn validateUserPointer(addr: usize, len: usize, write: bool) !void {
-    const process = @import("process.zig");
-
+/// Validate user address range assuming `current.address_space.lock` is ALREADY held
+fn validateUserRangeLocked(current: *@import("process.zig").Process, addr: usize, len: usize, write: bool) !void {
     // Check for null pointer
     if (addr == 0) return error.InvalidAddress;
 
@@ -262,20 +261,13 @@ pub fn validateUserPointer(addr: usize, len: usize, write: bool) !void {
         return error.InvalidAddress;
     }
 
-    // Get current process
-    const current = process.getCurrentProcess() orelse return error.NoProcess;
-
-    // Check if address range is mapped in process VMA
-    current.address_space.lock.acquire();
-    defer current.address_space.lock.release();
-
-    // Find VMA that contains this address range
+    // Find VMA that contains this address range (caller already holds address_space.lock)
     const start_addr = addr;
     const end_addr = addr + len;
 
     var current_addr = start_addr;
     while (current_addr < end_addr) {
-        const vma = current.address_space.findVma(current_addr) orelse {
+        const vma = current.address_space.findVmaLocked(current_addr) orelse {
             return error.NotMapped;
         };
 
@@ -295,26 +287,75 @@ pub fn validateUserPointer(addr: usize, len: usize, write: bool) !void {
     }
 }
 
-/// Copy data from user space to kernel space safely
+/// Validate that a user pointer is safe to access
+pub fn validateUserPointer(addr: usize, len: usize, write: bool) !void {
+    const process = @import("process.zig");
+
+    if (addr == 0) return error.InvalidAddress;
+    if (addr < USER_SPACE_START or addr >= USER_SPACE_END) return error.InvalidAddress;
+    if (len > USER_SPACE_END or addr > USER_SPACE_END - len) return error.InvalidAddress;
+
+    const current = process.getCurrentProcess() orelse return error.NoProcess;
+
+    current.address_space.lock.acquire();
+    defer current.address_space.lock.release();
+
+    try validateUserRangeLocked(current, addr, len, write);
+}
+
+/// Copy data from user space to kernel space safely (holds address_space lock + SMAP stac/clac + fault fixup)
 pub fn copyFromUser(dst: []u8, src_addr: usize, len: usize) !void {
     if (len > dst.len) return error.BufferTooSmall;
     if (len == 0) return;
-    try validateUserPointer(src_addr, len, false);
+
+    const process = @import("process.zig");
+    const current = process.getCurrentProcess() orelse return error.NoProcess;
+
+    current.address_space.lock.acquire();
+    defer current.address_space.lock.release();
+
+    try validateUserRangeLocked(current, src_addr, len, false);
+
+    kernel_protect.beginUsercopy();
+    defer kernel_protect.endUsercopy();
+
     const src: [*]const u8 = @ptrFromInt(src_addr);
     @memcpy(dst[0..len], src[0..len]);
+
+    if (kernel_protect.consumeUsercopyFault()) {
+        return error.UsercopyFault;
+    }
 }
 
-/// Copy data from kernel space to user space safely
+/// Copy data from kernel space to user space safely (holds address_space lock + SMAP stac/clac + fault fixup)
 pub fn copyToUser(dst_addr: usize, src: []const u8) !void {
     if (src.len == 0) return;
-    try validateUserPointer(dst_addr, src.len, true);
+
+    const process = @import("process.zig");
+    const current = process.getCurrentProcess() orelse return error.NoProcess;
+
+    current.address_space.lock.acquire();
+    defer current.address_space.lock.release();
+
+    try validateUserRangeLocked(current, dst_addr, src.len, true);
+
+    kernel_protect.beginUsercopy();
+    defer kernel_protect.endUsercopy();
+
     const dst: [*]u8 = @ptrFromInt(dst_addr);
     @memcpy(dst[0..src.len], src);
+
+    if (kernel_protect.consumeUsercopyFault()) {
+        return error.UsercopyFault;
+    }
 }
 
-/// Safely read a null-terminated string from user space (single-fetch page-by-page copy)
+/// Safely read a null-terminated string from user space (single-fetch page-by-page copy under lock + SMAP)
 pub fn copyStringFromUser(allocator: Basics.Allocator, src_addr: usize, max_len: usize) ![]u8 {
     if (max_len == 0) return error.StringTooLong;
+
+    const process = @import("process.zig");
+    const current = process.getCurrentProcess() orelse return error.NoProcess;
 
     var buf = try allocator.alloc(u8, max_len);
     errdefer allocator.free(buf);
@@ -326,20 +367,36 @@ pub fn copyStringFromUser(allocator: Basics.Allocator, src_addr: usize, max_len:
         const page_rem = memory.PAGE_SIZE - page_off;
         const chunk = @min(page_rem, max_len - copied);
 
-        try validateUserPointer(cur_addr, chunk, false);
+        current.address_space.lock.acquire();
+        validateUserRangeLocked(current, cur_addr, chunk, false) catch |err| {
+            current.address_space.lock.release();
+            return err;
+        };
 
+        kernel_protect.beginUsercopy();
+        var found_nul_at: ?usize = null;
         const src: [*]const u8 = @ptrFromInt(cur_addr);
         var i: usize = 0;
         while (i < chunk) : (i += 1) {
             // Single fetch from user memory into kernel buffer
             const b = @as(*const volatile u8, @ptrCast(&src[i])).*;
             if (b == 0) {
-                const exact = try allocator.alloc(u8, copied + i);
-                @memcpy(exact, buf[0 .. copied + i]);
-                allocator.free(buf);
-                return exact;
+                found_nul_at = i;
+                break;
             }
             buf[copied + i] = b;
+        }
+        const faulted = kernel_protect.consumeUsercopyFault();
+        kernel_protect.endUsercopy();
+        current.address_space.lock.release();
+
+        if (faulted) return error.UsercopyFault;
+
+        if (found_nul_at) |nul_off| {
+            const exact = try allocator.alloc(u8, copied + nul_off);
+            @memcpy(exact, buf[0 .. copied + nul_off]);
+            allocator.free(buf);
+            return exact;
         }
         copied += chunk;
     }
@@ -353,26 +410,23 @@ pub fn copyStringFromUser(allocator: Basics.Allocator, src_addr: usize, max_len:
 
 /// Sanitize and validate a file path to prevent directory traversal attacks
 pub fn sanitizePath(path: []const u8) !void {
-    const process_mod = @import("process.zig");
-
     if (path.len == 0) return error.InvalidPath;
     if (path.len > MAX_PATH_LEN) return error.PathTooLong;
-
-    const current = process_mod.getCurrentProcess() orelse return error.NoProcess;
-
-    // Absolute paths only allowed for root
-    if (path.len > 0 and path[0] == '/' and current.euid != 0) {
-        return error.AccessDenied;
-    }
 
     // Check for null bytes in path
     if (Basics.mem.indexOfScalar(u8, path, 0)) |_| {
         return error.InvalidPath;
     }
 
-    // Check each component for path traversal attempts
+    // Check each component for path traversal ("..") and double slashes ("//")
     var start: usize = 0;
     for (path, 0..) |c, i| {
+        if (c == '/') {
+            // Reject consecutive slashes ("//")
+            if (i > 0 and path[i - 1] == '/') {
+                return error.InvalidPath;
+            }
+        }
         if (c == '/' or i == path.len - 1) {
             const end = if (c == '/') i else i + 1;
             if (end > start) {
@@ -382,14 +436,9 @@ pub fn sanitizePath(path: []const u8) !void {
                 if (Basics.mem.eql(u8, component, "..")) {
                     return error.InvalidPath;
                 }
-
-                // Check for double slashes
-                if (component.len == 0 and c == '/') {
-                    return error.InvalidPath;
-                }
             }
 
-            start = if (c == '/') i + 1 else i + 1;
+            start = i + 1;
         }
     }
 }

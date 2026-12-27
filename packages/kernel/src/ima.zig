@@ -5,6 +5,9 @@ const Basics = @import("basics");
 const std = @import("std");
 const crypto = @import("crypto.zig");
 const sync = @import("sync.zig");
+const lockdown = @import("lockdown.zig");
+const capabilities = @import("capabilities.zig");
+const process = @import("process.zig");
 
 /// IMA measurement list entry
 pub const ImaEntry = struct {
@@ -52,8 +55,8 @@ pub fn init(allocator: Basics.Allocator) !void {
 
     if (!measurement_list_initialized) {
         ima_allocator = allocator;
-        measurement_list = Basics.ArrayList(ImaEntry).init(allocator);
-        reference_digests = Basics.ArrayList(ReferenceDigest).init(allocator);
+        measurement_list = Basics.ArrayList(ImaEntry).empty;
+        reference_digests = Basics.ArrayList(ReferenceDigest).empty;
         measurement_list_initialized = true;
     }
 }
@@ -68,18 +71,25 @@ pub fn deinit() void {
     for (measurement_list.items) |entry| {
         ima_allocator.free(entry.path);
     }
-    measurement_list.deinit();
+    measurement_list.deinit(ima_allocator);
 
     for (reference_digests.items) |ref| {
         ima_allocator.free(ref.path);
     }
-    reference_digests.deinit();
+    reference_digests.deinit(ima_allocator);
 
     measurement_list_initialized = false;
 }
 
-/// Register a trusted reference SHA-256 digest for a file path
+/// Register a trusted reference SHA-256 digest for a file path (requires CAP_SYS_ADMIN and non-lockdown)
 pub fn registerReferenceDigest(path: []const u8, expected_hash: [32]u8) !void {
+    if (lockdown.getLevel() != .NONE) {
+        return error.LockedDown;
+    }
+    if (process.getCurrentProcess() != null and !capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
+
     measurement_lock.acquire();
     defer measurement_lock.release();
 
@@ -97,7 +107,7 @@ pub fn registerReferenceDigest(path: []const u8, expected_hash: [32]u8) !void {
     const owned_path = try ima_allocator.dupe(u8, path);
     errdefer ima_allocator.free(owned_path);
 
-    try reference_digests.append(.{
+    try reference_digests.append(ima_allocator, .{
         .path = owned_path,
         .expected_hash = expected_hash,
     });
@@ -129,9 +139,10 @@ pub fn measureFile(path: []const u8, data: []const u8) !void {
         .template_hash = template_hash,
     };
 
-    try measurement_list.append(entry);
+    try measurement_list.append(ima_allocator, entry);
 
-    Basics.debug.print("IMA: Measured {s} (hash: {x:0>2}...)\n", .{ owned_path, file_hash[0..4] });
+    const hash_hex = std.fmt.bytesToHex(file_hash[0..4], .lower);
+    Basics.debug.print("IMA: Measured {s} (hash: {s}...)\n", .{ owned_path, hash_hex[0..] });
 }
 
 /// Get measurement count

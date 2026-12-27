@@ -282,7 +282,7 @@ pub fn canSetGid() bool {
 // Capability Management Syscalls (to be integrated)
 // ============================================================================
 
-/// Drop a capability from current process
+/// Drop a capability from current process's effective set
 pub fn dropCapability(cap: Capability) !void {
     const current = process.getCurrentProcess() orelse return error.NoProcess;
 
@@ -294,7 +294,37 @@ pub fn dropCapability(cap: Capability) !void {
     current.capabilities = @bitCast(caps);
 }
 
-/// Add a capability to current process (requires CAP_SETPCAP)
+/// Drop a capability from current process's permitted (and effective) sets
+pub fn dropPermittedCapability(cap: Capability) !void {
+    const current = process.getCurrentProcess() orelse return error.NoProcess;
+
+    current.lock.acquire();
+    defer current.lock.release();
+
+    var eff: CapabilitySet = @bitCast(current.capabilities);
+    eff.remove(cap);
+    current.capabilities = @bitCast(eff);
+
+    var perm: CapabilitySet = @bitCast(current.cap_permitted);
+    perm.remove(cap);
+    current.cap_permitted = @bitCast(perm);
+}
+
+/// Drop a capability permanently from the bounding set (one-way)
+pub fn dropBoundingCapability(cap: Capability) !void {
+    const current = process.getCurrentProcess() orelse return error.NoProcess;
+
+    current.lock.acquire();
+    defer current.lock.release();
+
+    var bnd: CapabilitySet = @bitCast(current.cap_bounding);
+    bnd.remove(cap);
+    current.cap_bounding = @bitCast(bnd);
+}
+
+/// Raise a capability into current process's effective set.
+/// Even with CAP_SETPCAP, a capability may ONLY be raised if it is already
+/// present in both the process's permitted and bounding sets.
 pub fn addCapability(cap: Capability) !void {
     try requireCapability(.CAP_SETPCAP);
 
@@ -303,19 +333,28 @@ pub fn addCapability(cap: Capability) !void {
     current.lock.acquire();
     defer current.lock.release();
 
+    const permitted: CapabilitySet = @bitCast(current.cap_permitted);
+    const bounding: CapabilitySet = @bitCast(current.cap_bounding);
+    if (!permitted.has(cap) or !bounding.has(cap)) {
+        return error.PermissionDenied;
+    }
+
     var caps: CapabilitySet = @bitCast(current.capabilities);
     caps.add(cap);
     current.capabilities = @bitCast(caps);
 }
 
-/// Clear all capabilities
+/// Clear all effective, permitted, and inheritable capabilities
 pub fn clearCapabilities() !void {
     const current = process.getCurrentProcess() orelse return error.NoProcess;
 
     current.lock.acquire();
     defer current.lock.release();
 
-    current.capabilities = @bitCast(CapabilitySet.none());
+    const empty: u64 = @bitCast(CapabilitySet.none());
+    current.capabilities = empty;
+    current.cap_permitted = empty;
+    current.cap_inheritable = empty;
 }
 
 // ============================================================================

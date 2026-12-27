@@ -70,17 +70,16 @@ pub const EncryptionKey = struct {
     }
 
     /// Derive key from password using PBKDF2-HMAC-SHA256
-    pub fn deriveFromPassword(self: *EncryptionKey, password: []const u8, salt: []const u8, iterations: u32) void {
+    pub fn deriveFromPassword(self: *EncryptionKey, password: []const u8, salt: []const u8, iterations: u32) !void {
+        errdefer self.erase();
         const rounds: u32 = if (iterations == 0) 1 else iterations;
-        std.crypto.pwhash.pbkdf2(
+        try std.crypto.pwhash.pbkdf2(
             self.key_material[0..self.key_size],
             password,
             salt,
             rounds,
             std.crypto.auth.hmac.sha2.HmacSha256,
-        ) catch {
-            self.erase();
-        };
+        );
     }
 
     /// Securely erase key
@@ -232,10 +231,17 @@ pub const EncryptedDevice = struct {
         };
     }
 
-    /// Open device with key
+    /// Open device with key (validates cipher/key size and wipes stack copy)
     pub fn open(self: *EncryptedDevice, key: EncryptionKey) !void {
+        var key_copy = key;
+        defer key_copy.erase();
+
         if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
             return error.PermissionDenied;
+        }
+
+        if (key_copy.cipher != self.cipher.key.cipher or key_copy.key_size != self.cipher.key.key_size) {
+            return error.CipherMismatch;
         }
 
         self.lock.acquireWrite();
@@ -245,7 +251,7 @@ pub const EncryptedDevice = struct {
             return error.AlreadyOpened;
         }
 
-        self.cipher.key = key;
+        self.cipher.key = key_copy;
         self.opened.store(true, .Release);
 
         audit.logSecurityViolation("Encrypted device opened");
@@ -553,11 +559,11 @@ test "encryption key derivation" {
     const password = "test_password";
     const salt = "random_salt";
 
-    key.deriveFromPassword(password, salt, 1000);
+    try key.deriveFromPassword(password, salt, 1000);
 
     // Derived key should be deterministic
     var key2 = EncryptionKey.init(.AES_256_XTS);
-    key2.deriveFromPassword(password, salt, 1000);
+    try key2.deriveFromPassword(password, salt, 1000);
 
     try Basics.testing.expect(Basics.mem.eql(u8, key.key_material[0..key.key_size], key2.key_material[0..key2.key_size]));
 }

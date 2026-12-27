@@ -89,9 +89,9 @@ pub const EntropyPool = struct {
         // Update entropy count (credit at most the data size in bits, saturating safely)
         const max_bits_usize = data.len *| 8;
         const max_bits: u32 = if (max_bits_usize > POOL_SIZE * 8) POOL_SIZE * 8 else @intCast(max_bits_usize);
-        const credit = Basics.math.min(entropy_bits, max_bits);
+        const credit = @min(entropy_bits, max_bits);
         const current = self.entropy_count.load(.Acquire);
-        const updated = Basics.math.min(current +| credit, POOL_SIZE * 8);
+        const updated = @min(current +| credit, POOL_SIZE * 8);
         self.entropy_count.store(updated, .Release);
 
         // Fold added entropy into DRBG key immediately
@@ -211,7 +211,7 @@ pub const EntropyPool = struct {
 
         self.pool_pos.store(pos, .Release);
         const current = self.entropy_count.load(.Acquire);
-        self.entropy_count.store(Basics.math.min(current +| bits, POOL_SIZE * 8), .Release);
+        self.entropy_count.store(@min(current +| bits, POOL_SIZE * 8), .Release);
         self.ratchetKey(data);
     }
 

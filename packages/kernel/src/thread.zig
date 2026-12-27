@@ -167,7 +167,7 @@ pub const Thread = struct {
         errdefer allocator.free(kernel_stack);
 
         var thread_name: [64]u8 = @splat(0);
-        const name_len = Basics.math.min(name.len, 63);
+        const name_len = @min(name.len, 63);
         @memcpy(thread_name[0..name_len], name[0..name_len]);
 
         const default_priority = Priority.Normal.toU8();
@@ -555,9 +555,10 @@ pub fn createUserThread(
     // Allocate user stack (8KB)
     thread.user_stack = try allocator.alloc(u8, 8192);
 
-    // Setup user mode context
-    thread.context.cs = 0x1B; // User code segment (ring 3)
-    thread.context.ss = 0x23; // User data segment (ring 3)
+    // Setup user mode context (Intel SDM SYSRET GDT order: USER_DATA=0x1B, USER_CODE=0x23)
+    const gdt = @import("gdt.zig");
+    thread.context.cs = gdt.USER_CODE_SELECTOR;
+    thread.context.ss = gdt.USER_DATA_SELECTOR;
     thread.context.rflags.interrupt_enable = true;
 
     const user_stack_top = @intFromPtr(thread.user_stack.?.ptr) + thread.user_stack.?.len;
@@ -584,6 +585,9 @@ pub fn getCurrentThread() ?*Thread {
     defer current_thread_lock.release();
     return current_thread;
 }
+
+/// Alias for callers expecting `thread.current()`
+pub const current = getCurrentThread;
 
 /// Set current running thread
 pub fn setCurrentThread(thread: ?*Thread) void {

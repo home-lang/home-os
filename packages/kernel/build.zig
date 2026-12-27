@@ -37,14 +37,21 @@ pub fn build(b: *std.Build) void {
     // Set code model for kernel
     kernel.root_module.code_model = .kernel;
 
-    // Add kernel dependencies (allow overriding basics path via -Dbasics-path=...)
-    const basics_path = b.option([]const u8, "basics-path", "Path to basics.zig") orelse "../../lang/packages/basics/src/basics.zig";
+    // Add kernel dependencies (default to local freestanding Zig 0.17 basics shim; override via -Dbasics-path=...)
+    const basics_path = b.option([]const u8, "basics-path", "Path to basics.zig") orelse "src/basics.zig";
     const basics_module = b.createModule(.{
         .root_source_file = b.path(basics_path),
         .target = kernel_target,
         .optimize = optimize,
     });
     kernel.root_module.addImport("basics", basics_module);
+
+    // Separate host-targeted basics module for host-side tests and modules
+    const host_basics_module = b.createModule(.{
+        .root_source_file = b.path(basics_path),
+        .target = target,
+        .optimize = optimize,
+    });
 
     // Use custom linker script
     kernel.setLinkerScript(b.path("linker.ld"));
@@ -168,7 +175,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    kernel_module.addImport("basics", basics_module);
+    kernel_module.addImport("basics", host_basics_module);
 
     // ========================================================================
     // Tests
@@ -182,6 +189,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    multiboot2_tests.root_module.addImport("basics", host_basics_module);
 
     const run_multiboot2_tests = b.addRunArtifact(multiboot2_tests);
 
@@ -191,6 +199,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    multiboot2_module.addImport("basics", host_basics_module);
 
     // Boot tests
     const boot_tests = b.addTest(.{
@@ -200,10 +209,33 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    boot_tests.root_module.addImport("basics", basics_module);
+    boot_tests.root_module.addImport("basics", host_basics_module);
     boot_tests.root_module.addImport("multiboot2", multiboot2_module);
 
     const run_boot_tests = b.addRunArtifact(boot_tests);
+
+    // Security & symlink security tests
+    const security_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/test_security.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    security_tests.root_module.addImport("basics", host_basics_module);
+    security_tests.root_module.addImport("kernel", kernel_module);
+    const run_security_tests = b.addRunArtifact(security_tests);
+
+    const symlink_security_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/test_symlink_security.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    symlink_security_tests.root_module.addImport("basics", host_basics_module);
+    symlink_security_tests.root_module.addImport("kernel", kernel_module);
+    const run_symlink_security_tests = b.addRunArtifact(symlink_security_tests);
 
     // Shared test support modules
     const testing_module = b.createModule(.{
@@ -216,7 +248,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    memory_module.addImport("basics", basics_module);
+    memory_module.addImport("basics", host_basics_module);
 
     // Memory tests (executable harness via modern_test.zig pub fn main)
     const memory_tests = b.addExecutable(.{
@@ -268,6 +300,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     integration_tests.root_module.addImport("testing", testing_module);
+    integration_tests.root_module.addImport("memory", memory_module);
 
     const run_integration_tests = b.addRunArtifact(integration_tests);
 
@@ -275,6 +308,8 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run kernel tests");
     test_step.dependOn(&run_multiboot2_tests.step);
     test_step.dependOn(&run_boot_tests.step);
+    test_step.dependOn(&run_security_tests.step);
+    test_step.dependOn(&run_symlink_security_tests.step);
     test_step.dependOn(&run_memory_tests.step);
     test_step.dependOn(&run_paging_tests.step);
     test_step.dependOn(&run_scheduler_tests.step);

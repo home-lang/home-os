@@ -1,6 +1,7 @@
 // Home Programming Language - VGA Text Mode Driver
 // 80x25 color text mode display
 
+const std = @import("std");
 const Basics = @import("basics");
 const assembly = @import("asm.zig");
 const sync = @import("sync.zig");
@@ -77,6 +78,7 @@ pub const VgaBuffer = struct {
     cursor_x: usize,
     cursor_y: usize,
     color: ColorCode,
+    lock: sync.IrqSpinlock,
 
     pub fn init() VgaBuffer {
         return .{
@@ -86,27 +88,39 @@ pub const VgaBuffer = struct {
             .cursor_x = 0,
             .cursor_y = 0,
             .color = ColorCode.new(.White, .Black),
+            .lock = sync.IrqSpinlock.init(),
         };
     }
 
     /// Set text color
     pub fn setColor(self: *VgaBuffer, color: ColorCode) void {
+        const flags = self.lock.acquire();
+        defer self.lock.release(flags);
         self.color = color;
     }
 
     /// Clear the screen
     pub fn clear(self: *VgaBuffer) void {
+        const flags = self.lock.acquire();
+        defer self.lock.release(flags);
+
         const blank = VgaChar.new(' ', self.color);
         for (0..self.width * self.height) |i| {
             self.buffer[i] = blank;
         }
         self.cursor_x = 0;
         self.cursor_y = 0;
-        self.updateCursor();
+        self.updateCursorLocked();
     }
 
     /// Write a character at specific position
     pub fn putCharAt(self: *VgaBuffer, char: u8, x: usize, y: usize, color: ColorCode) void {
+        const flags = self.lock.acquire();
+        defer self.lock.release(flags);
+        self.putCharAtLocked(char, x, y, color);
+    }
+
+    fn putCharAtLocked(self: *VgaBuffer, char: u8, x: usize, y: usize, color: ColorCode) void {
         if (x >= self.width or y >= self.height) return;
         const index = y * self.width + x;
         self.buffer[index] = VgaChar.new(char, color);
@@ -114,46 +128,52 @@ pub const VgaBuffer = struct {
 
     /// Write a character at cursor
     pub fn putChar(self: *VgaBuffer, char: u8) void {
+        const flags = self.lock.acquire();
+        defer self.lock.release(flags);
+        self.putCharLocked(char);
+    }
+
+    fn putCharLocked(self: *VgaBuffer, char: u8) void {
         switch (char) {
-            '\n' => self.newline(),
+            '\n' => self.newlineLocked(),
             '\r' => self.cursor_x = 0,
             '\t' => {
                 const spaces = 4 - (self.cursor_x % 4);
                 for (0..spaces) |_| {
-                    self.putChar(' ');
+                    self.putCharLocked(' ');
                 }
             },
             '\x08' => { // Backspace
                 if (self.cursor_x > 0) {
                     self.cursor_x -= 1;
-                    self.putCharAt(' ', self.cursor_x, self.cursor_y, self.color);
+                    self.putCharAtLocked(' ', self.cursor_x, self.cursor_y, self.color);
                 }
             },
             else => {
-                self.putCharAt(char, self.cursor_x, self.cursor_y, self.color);
+                self.putCharAtLocked(char, self.cursor_x, self.cursor_y, self.color);
                 self.cursor_x += 1;
 
                 if (self.cursor_x >= self.width) {
-                    self.newline();
+                    self.newlineLocked();
                 }
             },
         }
-        self.updateCursor();
+        self.updateCursorLocked();
     }
 
     /// Move to new line
-    fn newline(self: *VgaBuffer) void {
+    fn newlineLocked(self: *VgaBuffer) void {
         self.cursor_x = 0;
         self.cursor_y += 1;
 
         if (self.cursor_y >= self.height) {
-            self.scroll();
+            self.scrollLocked();
             self.cursor_y = self.height - 1;
         }
     }
 
     /// Scroll screen up by one line
-    fn scroll(self: *VgaBuffer) void {
+    fn scrollLocked(self: *VgaBuffer) void {
         // Move all lines up
         for (0..self.height - 1) |y| {
             for (0..self.width) |x| {
@@ -173,15 +193,19 @@ pub const VgaBuffer = struct {
 
     /// Write a string
     pub fn writeString(self: *VgaBuffer, str: []const u8) void {
+        const flags = self.lock.acquire();
+        defer self.lock.release(flags);
         for (str) |char| {
-            self.putChar(char);
+            self.putCharLocked(char);
         }
     }
 
-    /// Print formatted text
+    /// Print formatted text using Zig 0.17 std.Io.Writer.fixed
     pub fn print(self: *VgaBuffer, comptime fmt: []const u8, args: anytype) void {
-        const w = self.writer();
-        Basics.fmt.format(w, fmt, args) catch {};
+        var buf: [512]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        w.print(fmt, args) catch {};
+        self.writeString(w.buffered());
     }
 
     /// Print with newline
@@ -208,8 +232,8 @@ pub const VgaBuffer = struct {
         }
     };
 
-    /// Update hardware cursor position
-    fn updateCursor(self: *VgaBuffer) void {
+    /// Update hardware cursor position (caller holds self.lock)
+    fn updateCursorLocked(self: *VgaBuffer) void {
         const pos = self.cursor_y * self.width + self.cursor_x;
 
         // Cursor low byte
@@ -223,24 +247,28 @@ pub const VgaBuffer = struct {
 
     /// Show cursor
     pub fn showCursor(self: *VgaBuffer) void {
-        _ = self;
+        const flags = self.lock.acquire();
+        defer self.lock.release(flags);
         assembly.outb(0x3D4, 0x0A);
         assembly.outb(0x3D5, 0x00);
     }
 
     /// Hide cursor
     pub fn hideCursor(self: *VgaBuffer) void {
-        _ = self;
+        const flags = self.lock.acquire();
+        defer self.lock.release(flags);
         assembly.outb(0x3D4, 0x0A);
         assembly.outb(0x3D5, 0x20);
     }
 
     /// Set cursor position
     pub fn setCursor(self: *VgaBuffer, x: usize, y: usize) void {
+        const flags = self.lock.acquire();
+        defer self.lock.release(flags);
         if (x >= self.width or y >= self.height) return;
         self.cursor_x = x;
         self.cursor_y = y;
-        self.updateCursor();
+        self.updateCursorLocked();
     }
 
     /// Draw a box (requires w >= 2 and h >= 2 to prevent underflow)
@@ -319,12 +347,12 @@ pub const BoxChars = struct {
 // ============================================================================
 
 var global_vga: ?VgaBuffer = null;
-var global_vga_lock = sync.Spinlock.init();
+var global_vga_lock = sync.IrqSpinlock.init();
 
 /// Initialize global VGA console
 pub fn initConsole() void {
-    global_vga_lock.acquire();
-    defer global_vga_lock.release();
+    const flags = global_vga_lock.acquire();
+    defer global_vga_lock.release(flags);
 
     global_vga = VgaBuffer.init();
     global_vga.?.clear();
@@ -340,9 +368,6 @@ pub fn console() *VgaBuffer {
 
 /// Print to VGA console
 pub fn print(comptime fmt: []const u8, args: anytype) void {
-    global_vga_lock.acquire();
-    defer global_vga_lock.release();
-
     if (global_vga) |*vga| {
         vga.print(fmt, args);
     }
@@ -350,9 +375,6 @@ pub fn print(comptime fmt: []const u8, args: anytype) void {
 
 /// Print line to VGA console
 pub fn println(comptime fmt: []const u8, args: anytype) void {
-    global_vga_lock.acquire();
-    defer global_vga_lock.release();
-
     if (global_vga) |*vga| {
         vga.println(fmt, args);
     }

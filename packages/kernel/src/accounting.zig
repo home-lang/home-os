@@ -6,6 +6,7 @@ const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
 const process = @import("process.zig");
 const timer = @import("timer.zig");
+const kheap = @import("kheap.zig");
 
 // ============================================================================
 // Resource Usage Statistics
@@ -141,7 +142,7 @@ pub const AccountingRecord = struct {
 
         // Copy command name
         const name = proc.getName();
-        const copy_len = Basics.math.min(name.len, 15);
+        const copy_len = @min(name.len, 15);
         @memcpy(record.command[0..copy_len], name[0..copy_len]);
         record.command_len = copy_len;
 
@@ -352,7 +353,15 @@ const MAX_FAST_UIDS = 1024;
 
 var uid_quotas: [MAX_FAST_UIDS]?ResourceQuota = @as([MAX_FAST_UIDS]?ResourceQuota, @splat(null));
 var high_uid_quotas: ?Basics.AutoHashMap(u32, ResourceQuota) = null;
+var quota_allocator: ?Basics.Allocator = null;
 var quota_lock = sync.RwLock.init();
+
+/// Configure allocator for high-UID quota map (defaults to kernel heap allocator)
+pub fn setQuotaAllocator(allocator: Basics.Allocator) void {
+    quota_lock.acquireWrite();
+    defer quota_lock.releaseWrite();
+    quota_allocator = allocator;
+}
 
 /// Set quota for any 32-bit UID
 pub fn setQuota(uid: u32, quota: ResourceQuota) !void {
@@ -365,7 +374,8 @@ pub fn setQuota(uid: u32, quota: ResourceQuota) !void {
     }
 
     if (high_uid_quotas == null) {
-        high_uid_quotas = Basics.AutoHashMap(u32, ResourceQuota).init(Basics.heap.page_allocator);
+        const alloc = quota_allocator orelse kheap.allocator();
+        high_uid_quotas = Basics.AutoHashMap(u32, ResourceQuota).init(alloc);
     }
     try high_uid_quotas.?.put(uid, quota);
 }

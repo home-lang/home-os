@@ -173,6 +173,7 @@ pub const SignalQueue = struct {
     actions: [MAX_SIGNALS]SigAction,
     lock: sync.Spinlock,
     info_queue: Basics.ArrayList(SigInfo),
+    allocator: Basics.Allocator,
 
     pub fn init(allocator: Basics.Allocator) !SignalQueue {
         var result = SignalQueue{
@@ -180,7 +181,8 @@ pub const SignalQueue = struct {
             .blocked = SignalSet.init(),
             .actions = undefined,
             .lock = sync.Spinlock.init(),
-            .info_queue = Basics.ArrayList(SigInfo).init(allocator),
+            .info_queue = Basics.ArrayList(SigInfo).empty,
+            .allocator = allocator,
         };
 
         // Initialize all actions to default
@@ -192,7 +194,7 @@ pub const SignalQueue = struct {
     }
 
     pub fn deinit(self: *SignalQueue) void {
-        self.info_queue.deinit();
+        self.info_queue.deinit(self.allocator);
     }
 
     /// Queue a signal for delivery (blocked signals remain pending until unblocked)
@@ -201,7 +203,7 @@ pub const SignalQueue = struct {
         defer self.lock.release();
 
         self.pending.add(sig);
-        try self.info_queue.append(info);
+        try self.info_queue.append(self.allocator, info);
     }
 
     /// Get the next pending signal
@@ -353,7 +355,7 @@ pub fn sendSignalToThread(thr: *thread.Thread, sig: Signal, info: SigInfo) !void
 
 /// Handle pending signals for current thread
 pub fn handlePendingSignals() void {
-    const current = thread.current() orelse return;
+    const current = thread.getCurrentThread() orelse return;
     const proc = current.process orelse return;
 
     while (proc.signals.dequeue()) |info| {

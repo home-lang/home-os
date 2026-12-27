@@ -281,9 +281,14 @@ pub fn enableSmep() void {
     );
 }
 
+/// Track whether CR4.SMAP has been enabled so usercopy brackets can issue stac/clac
+var smap_enabled: bool = false;
+var usercopy_active: @import("atomic.zig").AtomicU32 = @import("atomic.zig").AtomicU32.init(0);
+var usercopy_faulted: @import("atomic.zig").AtomicBool = @import("atomic.zig").AtomicBool.init(false);
+
 /// Enable SMAP in CR4
 pub fn enableSmap() void {
-    if (builtin.cpu.arch != .x86_64) return;
+    if (comptime builtin.cpu.arch != .x86_64) return;
     const CR4_SMAP: u64 = 1 << 21;
 
     var cr4: u64 = undefined;
@@ -300,6 +305,46 @@ pub fn enableSmap() void {
         :
         : [cr4] "r" (cr4),
     );
+    smap_enabled = true;
+}
+
+pub fn isSmapEnabled() bool {
+    return smap_enabled;
+}
+
+/// Temporarily allow supervisor access to user pages (SMAP `stac`) and arm usercopy fault fixup
+pub inline fn beginUsercopy() void {
+    usercopy_faulted.store(false, .Release);
+    _ = usercopy_active.fetchAdd(1, .AcqRel);
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (smap_enabled) {
+            asm volatile ("stac" ::: .{ .cc = true, .memory = true });
+        }
+    }
+}
+
+/// Re-enable SMAP protection (`clac`) and disarm usercopy fault fixup
+pub inline fn endUsercopy() void {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (smap_enabled) {
+            asm volatile ("clac" ::: .{ .cc = true, .memory = true });
+        }
+    }
+    _ = usercopy_active.fetchSub(1, .AcqRel);
+}
+
+/// Called by the page-fault handler to check/record a fault during an active usercopy
+pub fn handleUsercopyFault() bool {
+    if (usercopy_active.load(.Acquire) > 0) {
+        usercopy_faulted.store(true, .Release);
+        return true;
+    }
+    return false;
+}
+
+/// Consume and clear the usercopy fault indicator
+pub fn consumeUsercopyFault() bool {
+    return usercopy_faulted.swap(false, .AcqRel);
 }
 
 // ============================================================================

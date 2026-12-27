@@ -161,8 +161,8 @@ pub const Multiboot2TagString = extern struct {
     pub fn getString(self: *const Multiboot2TagString) []const u8 {
         if (self.size <= @sizeOf(Multiboot2TagString)) return "";
         const ptr: [*]const u8 = @ptrCast(@as([*]const u8, @ptrCast(self)) + @sizeOf(Multiboot2TagString));
-        const raw_len: usize = self.size - @sizeOf(Multiboot2TagString);
-        const len = if (raw_len > 0 and ptr[raw_len - 1] == 0) raw_len - 1 else raw_len;
+        var len: usize = self.size - @sizeOf(Multiboot2TagString);
+        while (len > 0 and ptr[len - 1] == 0) : (len -= 1) {}
         return ptr[0..len];
     }
 };
@@ -281,10 +281,27 @@ pub const Multiboot2Info = struct {
     reserved: u32 = 0,
     first_tag: *const Multiboot2Tag,
 
+    const empty_end_tag = Multiboot2Tag{
+        .type = MULTIBOOT_TAG_TYPE_END,
+        .size = 8,
+    };
+
     pub fn fromAddress(addr: usize) Multiboot2Info {
+        if (addr == 0 or (addr & 0x7) != 0) {
+            return Multiboot2Info{
+                .total_size = 0,
+                .first_tag = &empty_end_tag,
+            };
+        }
         const ptr: *const u32 = @ptrFromInt(addr);
-        const total_size = ptr[0];
-        const tag_ptr: *const Multiboot2Tag = @ptrFromInt(addr + 8);
+        const total_size = ptr.*;
+        const tag_addr = std.math.add(usize, addr, 8) catch {
+            return Multiboot2Info{
+                .total_size = 0,
+                .first_tag = &empty_end_tag,
+            };
+        };
+        const tag_ptr: *const Multiboot2Tag = @ptrFromInt(tag_addr);
 
         return Multiboot2Info{
             .total_size = total_size,

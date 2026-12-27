@@ -182,11 +182,30 @@ pub const ShadowMemory = struct {
         self.poison(addr, size, .USE_AFTER_FREE);
     }
 
+    fn shadowValueName(v: ShadowValue) []const u8 {
+        return switch (v) {
+            .ACCESSIBLE => "ACCESSIBLE",
+            .ACCESSIBLE_1 => "ACCESSIBLE_1",
+            .ACCESSIBLE_2 => "ACCESSIBLE_2",
+            .ACCESSIBLE_3 => "ACCESSIBLE_3",
+            .ACCESSIBLE_4 => "ACCESSIBLE_4",
+            .ACCESSIBLE_5 => "ACCESSIBLE_5",
+            .ACCESSIBLE_6 => "ACCESSIBLE_6",
+            .ACCESSIBLE_7 => "ACCESSIBLE_7",
+            .REDZONE => "REDZONE",
+            .STACK_FREE => "STACK_FREE",
+            .USE_AFTER_FREE => "USE_AFTER_FREE",
+            .STACK_OVERFLOW => "STACK_OVERFLOW",
+            .HEAP_OVERFLOW => "HEAP_OVERFLOW",
+            else => "UNKNOWN",
+        };
+    }
+
     fn reportViolation(self: *ShadowMemory, violation: ShadowValue, addr: usize) !void {
         _ = self.detection_count.fetchAdd(1, .Release);
 
         var buf: [256]u8 = undefined;
-        const msg = Basics.fmt.bufPrint(&buf, "KASAN: {s} at 0x{x}", .{ @tagName(violation), addr }) catch "kasan_violation";
+        const msg = Basics.fmt.bufPrint(&buf, "KASAN: {s} at 0x{x}", .{ shadowValueName(violation), addr }) catch "kasan_violation";
 
         audit.logSecurityViolation(msg);
 
@@ -268,26 +287,26 @@ pub const AllocationTracker = struct {
         self.allocations[idx] = AllocationInfo.init(addr, size);
     }
 
-    /// Track free
+    /// Track free (matches active !freed allocation first so reused addresses don't trigger false DoubleFree)
     pub fn trackFree(self: *AllocationTracker, addr: usize) !void {
         self.lock.acquire();
         defer self.lock.release();
 
-        // Find allocation
+        var saw_freed = false;
         for (&self.allocations) |*maybe_alloc| {
             if (maybe_alloc.*) |*alloc| {
                 if (alloc.addr == addr) {
-                    if (alloc.freed) {
-                        return error.DoubleFree;
+                    if (!alloc.freed) {
+                        alloc.freed = true;
+                        _ = self.free_count.fetchAdd(1, .Release);
+                        return;
                     }
-
-                    alloc.freed = true;
-                    _ = self.free_count.fetchAdd(1, .Release);
-                    return;
+                    saw_freed = true;
                 }
             }
         }
 
+        if (saw_freed) return error.DoubleFree;
         return error.InvalidFree;
     }
 

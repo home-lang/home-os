@@ -140,7 +140,7 @@ fn calculateArgSize(args: []const []const u8, envp: []const []const u8) !usize {
     return std.mem.alignForward(usize, size, 16);
 }
 
-/// Setup program arguments and environment on stack
+/// Setup program arguments and environment on stack (maps pages and copies argv/envp)
 fn setupProgramStack(
     addr_space: *process.AddressSpace,
     allocator: Basics.Allocator,
@@ -167,8 +167,14 @@ fn setupProgramStack(
         .{ .read = true, .write = true, .stack = true },
     );
 
-    const sp = try std.math.sub(u64, stack_top, arg_size);
-    return sp & ~@as(u64, 15);
+    // Map stack pages and write argc, argv, envp strings + pointer tables
+    return try elf_loader.StackSetup.setupStack(
+        &addr_space.page_mapper,
+        allocator,
+        stack_top,
+        args,
+        envp,
+    );
 }
 
 // ============================================================================
@@ -227,14 +233,15 @@ pub fn spawn(
     const main_thread = try thread.Thread.create(allocator, proc, entry_point, 0, path);
     errdefer main_thread.destroy();
 
-    // Set up thread CPU context with valid user segment selectors (CS=0x1B user code, SS=0x23 user data)
+    // Set up thread CPU context with valid user segment selectors per Intel SDM SYSRET GDT
+    const gdt = @import("gdt.zig");
     main_thread.context.rip = entry_point; // Instruction pointer
     main_thread.context.rsp = stack_ptr; // Stack pointer
     main_thread.context.rflags = @import("cpu_context.zig").RFlags.fromU64(0x202); // Interrupts enabled
-    main_thread.context.cs = 0x1b; // User code segment (ring 3)
-    main_thread.context.ss = 0x23; // User data segment (ring 3)
-    main_thread.context.ds = 0x23;
-    main_thread.context.es = 0x23;
+    main_thread.context.cs = gdt.USER_CODE_SELECTOR;
+    main_thread.context.ss = gdt.USER_DATA_SELECTOR;
+    main_thread.context.ds = gdt.USER_DATA_SELECTOR;
+    main_thread.context.es = gdt.USER_DATA_SELECTOR;
 
     // Add thread to process
     try proc.addThread(main_thread);
@@ -253,10 +260,10 @@ pub fn spawn(
 
 /// Load executable file data from VFS
 fn loadExecutableFromPath(allocator: Basics.Allocator, path: []const u8) ![]u8 {
-    // Get current process for VFS context
-    const current_proc = process.current();
-    const root_dentry = if (current_proc) |p| p.fs_root else null;
-    const cwd_dentry = if (current_proc) |p| p.fs_cwd else null;
+    // Get current process for VFS context (non-optional for vfs.open)
+    const current_proc = process.current() orelse return error.NoProcess;
+    const root_dentry = current_proc.fs_root;
+    const cwd_dentry = current_proc.fs_cwd;
 
     // Open the file
     const file = try vfs.open(
@@ -322,7 +329,7 @@ pub fn exec(
     const stack_ptr = try setupProgramStack(new_addr_space, allocator, args, envp);
 
     // Update process name
-    const name_len = Basics.math.min(path.len, 255);
+    const name_len = @min(path.len, 255);
     @memcpy(proc.name[0..name_len], path[0..name_len]);
     proc.name_len = name_len;
 
@@ -348,7 +355,7 @@ pub fn exec(
     proc.signals.resetForExec();
 
     // Terminate all threads except calling thread
-    const current_thread = thread.current();
+    const current_thread = thread.getCurrentThread();
 
     proc.thread_lock.acquire();
     for (proc.threads.items) |thr| {
@@ -363,14 +370,15 @@ pub fn exec(
     }
     proc.thread_lock.release();
 
-    // Switch to new address space and update entry/stack registers
+    // Activate new address space (load CR3) BEFORE freeing old address space to avoid UAF / triple fault
     proc.address_space = new_addr_space;
+    new_addr_space.activate();
     if (current_thread orelse proc.main_thread) |active_thr| {
         active_thr.context.rip = entry_point;
         active_thr.context.rsp = stack_ptr;
     }
 
-    // Release old address space
+    // Release old address space only after CR3 points to new_addr_space
     old_addr_space.release(allocator);
 
     proc.state = .Running;
@@ -428,7 +436,7 @@ pub fn exit(proc: *process.Process, exit_code: i32) void {
                 parent.state = .Ready;
                 // Add parent to scheduler run queue
                 if (parent.main_thread) |main_thr| {
-                    sched.addThread(main_thr) catch {};
+                    sched.addThread(main_thr);
                 }
             }
         }

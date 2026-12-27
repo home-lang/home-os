@@ -1,8 +1,18 @@
 // Home Programming Language - ARM Generic Interrupt Controller (GIC)
 // GICv2 implementation for Raspberry Pi and other ARM64 systems
 
+const builtin = @import("builtin");
 const Basics = @import("basics");
 const sync = @import("../sync.zig");
+const kheap = @import("../kheap.zig");
+
+inline fn mmioBarrier() void {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        asm volatile ("dsb sy\nisb" ::: .{ .memory = true });
+    } else {
+        asm volatile ("" ::: .{ .memory = true });
+    }
+}
 
 // ============================================================================
 // GIC Distributor Registers (GICD)
@@ -88,19 +98,21 @@ pub const GicDriver = struct {
     dist: *volatile GicdRegs,
     cpu: *volatile GiccRegs,
     num_interrupts: u32,
-    lock: sync.Spinlock,
+    lock: sync.IrqSpinlock,
+    allocator: Basics.Allocator,
 
-    pub fn init(dist_base: u64, cpu_base: u64) !*GicDriver {
-        const allocator = Basics.heap.page_allocator;
+    pub fn init(allocator: Basics.Allocator, dist_base: u64, cpu_base: u64) !*GicDriver {
         const gic = try allocator.create(GicDriver);
 
         gic.dist = @ptrFromInt(dist_base);
         gic.cpu = @ptrFromInt(cpu_base);
-        gic.lock = sync.Spinlock.init();
+        gic.lock = sync.IrqSpinlock.init();
+        gic.allocator = allocator;
 
         // Read number of supported interrupts, clamped to GICv2 architectural max (1020)
         // so ipriorityr/itargetsr [255]u32 accesses can never go out of bounds.
         const typer = gic.dist.typer;
+        mmioBarrier();
         const raw_count = ((typer & 0x1F) + 1) * 32;
         gic.num_interrupts = @min(raw_count, 1020);
 
@@ -108,15 +120,16 @@ pub const GicDriver = struct {
     }
 
     pub fn deinit(self: *GicDriver) void {
-        Basics.heap.page_allocator.destroy(self);
+        self.allocator.destroy(self);
     }
 
     pub fn initDistributor(self: *GicDriver) void {
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
         // Disable distributor
         self.dist.ctlr = 0;
+        mmioBarrier();
 
         // Disable all interrupts
         var i: u32 = 0;
@@ -149,9 +162,13 @@ pub const GicDriver = struct {
 
         // Enable distributor
         self.dist.ctlr = GICD_CTLR_ENABLE;
+        mmioBarrier();
     }
 
     pub fn initCpuInterface(self: *GicDriver) void {
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
+
         // Set priority mask to allow all priorities
         self.cpu.pmr = 0xFF;
 
@@ -160,24 +177,33 @@ pub const GicDriver = struct {
 
         // Enable CPU interface
         self.cpu.ctlr = GICC_CTLR_ENABLE;
+        mmioBarrier();
     }
 
     pub fn enableInterrupt(self: *GicDriver, irq: u32) void {
         if (irq >= self.num_interrupts) return;
 
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
+
         const reg_index = irq / 32;
         const bit_offset: u5 = @intCast(irq % 32);
 
         self.dist.isenabler[reg_index] = @as(u32, 1) << bit_offset;
+        mmioBarrier();
     }
 
     pub fn disableInterrupt(self: *GicDriver, irq: u32) void {
         if (irq >= self.num_interrupts) return;
 
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
+
         const reg_index = irq / 32;
         const bit_offset: u5 = @intCast(irq % 32);
 
         self.dist.icenabler[reg_index] = @as(u32, 1) << bit_offset;
+        mmioBarrier();
     }
 
     pub fn setPriority(self: *GicDriver, irq: u32, priority: u8) void {
@@ -187,13 +213,14 @@ pub const GicDriver = struct {
         if (reg_index >= 255) return;
         const byte_offset: u5 = @intCast((irq % 4) * 8);
 
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
         var val = self.dist.ipriorityr[reg_index];
         val &= ~(@as(u32, 0xFF) << byte_offset);
         val |= @as(u32, priority) << byte_offset;
         self.dist.ipriorityr[reg_index] = val;
+        mmioBarrier();
     }
 
     pub fn setTarget(self: *GicDriver, irq: u32, cpu_mask: u8) void {
@@ -203,21 +230,26 @@ pub const GicDriver = struct {
         if (reg_index >= 255) return;
         const byte_offset: u5 = @intCast((irq % 4) * 8);
 
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
         var val = self.dist.itargetsr[reg_index];
         val &= ~(@as(u32, 0xFF) << byte_offset);
         val |= @as(u32, cpu_mask) << byte_offset;
         self.dist.itargetsr[reg_index] = val;
+        mmioBarrier();
     }
 
     pub fn acknowledgeInterrupt(self: *GicDriver) u32 {
-        return self.cpu.iar;
+        const iar = self.cpu.iar;
+        mmioBarrier();
+        return iar;
     }
 
     pub fn endOfInterrupt(self: *GicDriver, irq: u32) void {
+        mmioBarrier();
         self.cpu.eoir = irq;
+        mmioBarrier();
     }
 
     pub fn isPending(self: *GicDriver, irq: u32) bool {
@@ -232,10 +264,14 @@ pub const GicDriver = struct {
     pub fn clearPending(self: *GicDriver, irq: u32) void {
         if (irq >= self.num_interrupts) return;
 
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
+
         const reg_index = irq / 32;
         const bit_offset: u5 = @intCast(irq % 32);
 
         self.dist.icpendr[reg_index] = @as(u32, 1) << bit_offset;
+        mmioBarrier();
     }
 
     pub fn configureEdgeTriggered(self: *GicDriver, irq: u32) void {
@@ -245,10 +281,11 @@ pub const GicDriver = struct {
         if (reg_index >= 64) return;
         const bit_offset: u5 = @intCast((irq % 16) * 2 + 1);
 
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
         self.dist.icfgr[reg_index] |= @as(u32, 1) << bit_offset;
+        mmioBarrier();
     }
 
     pub fn configureLevelSensitive(self: *GicDriver, irq: u32) void {
@@ -258,10 +295,11 @@ pub const GicDriver = struct {
         if (reg_index >= 64) return;
         const bit_offset: u5 = @intCast((irq % 16) * 2 + 1);
 
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
         self.dist.icfgr[reg_index] &= ~(@as(u32, 1) << bit_offset);
+        mmioBarrier();
     }
 };
 
@@ -312,7 +350,7 @@ pub const RaspberryPiIRQ = struct {
 
 /// Initialize GIC for Raspberry Pi 3
 pub fn initRaspberryPi3() !*GicDriver {
-    const gic = try GicDriver.init(BCM2835_GIC_DIST_BASE, BCM2835_GIC_CPU_BASE);
+    const gic = try GicDriver.init(kheap.allocator(), BCM2835_GIC_DIST_BASE, BCM2835_GIC_CPU_BASE);
     gic.initDistributor();
     gic.initCpuInterface();
     return gic;
@@ -320,7 +358,7 @@ pub fn initRaspberryPi3() !*GicDriver {
 
 /// Initialize GIC for Raspberry Pi 4
 pub fn initRaspberryPi4() !*GicDriver {
-    const gic = try GicDriver.init(BCM2711_GIC_DIST_BASE, BCM2711_GIC_CPU_BASE);
+    const gic = try GicDriver.init(kheap.allocator(), BCM2711_GIC_DIST_BASE, BCM2711_GIC_CPU_BASE);
     gic.initDistributor();
     gic.initCpuInterface();
     return gic;

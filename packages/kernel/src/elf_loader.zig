@@ -22,13 +22,15 @@ fn allocPhysicalPage() !memory.PhysicalAddress {
     if (global_page_allocator) |alloc| {
         return try alloc.allocPage();
     }
-    return error.NoPageAllocator;
+    return try memory.allocateFrame();
 }
 
 fn freePhysicalPage(addr: memory.PhysicalAddress) void {
     if (global_page_allocator) |alloc| {
         alloc.freePage(addr);
+        return;
     }
+    memory.freeFrame(addr);
 }
 
 // ============================================================================
@@ -55,7 +57,7 @@ pub fn mapPage(
         .no_execute = flags.no_execute,
     });
 
-    try page_mapper.mapPage(aligned_virt, page_flags);
+    try page_mapper.mapPage(aligned_virt, aligned_phys, page_flags);
 }
 
 /// Unmap a page and optionally free it
@@ -170,9 +172,17 @@ pub const SegmentLoader = struct {
         }
 
         while (page_idx < num_pages) : (page_idx += 1) {
-            // Allocate physical page
+            // Reject overlapping PT_LOAD segments targeting an already-mapped virtual page
+            if (page_mapper.getPageFlags(page_addr)) |existing| {
+                if (existing.present) {
+                    return error.OverlappingSegment;
+                }
+            } else |_| {}
+
+            // Allocate and immediately zero physical page so leading/trailing slack cannot leak memory
             const phys_page = try allocPhysicalPage();
             errdefer freePhysicalPage(phys_page);
+            zeroPage(phys_page, 0, memory.PAGE_SIZE);
 
             // Map page with appropriate permissions
             try mapPage(page_mapper, page_addr, phys_page, .{
@@ -188,8 +198,8 @@ pub const SegmentLoader = struct {
                 0;
 
             const page_available_size = page_size - page_start_offset;
-            const copy_size = Basics.math.min(bytes_remaining, page_available_size);
-            const zero_size = Basics.math.min(mem_remaining, page_available_size) - copy_size;
+            const copy_size = @min(bytes_remaining, page_available_size);
+            const zero_size = @min(mem_remaining, page_available_size) - copy_size;
 
             // Copy file data to page
             if (copy_size > 0) {
@@ -200,11 +210,7 @@ pub const SegmentLoader = struct {
                 bytes_remaining -= copy_size;
             }
 
-            // Zero-fill remaining portion (BSS)
-            if (zero_size > 0) {
-                zeroPage(phys_page, page_start_offset + copy_size, zero_size);
-            }
-
+            // Remaining BSS portion is already zeroed above; account for mem_remaining
             mem_remaining -= (copy_size + zero_size);
             page_addr += page_size;
         }
@@ -497,7 +503,7 @@ test "calculate arg size" {
     const args = [_][]const u8{ "program", "arg1" };
     const envp = [_][]const u8{ "PATH=/bin" };
 
-    const size = StackSetup.calculateArgSize(&args, &envp);
+    const size = try StackSetup.calculateArgSize(&args, &envp);
     try Basics.testing.expect(size > 0);
     try Basics.testing.expect(size % 16 == 0);
 }

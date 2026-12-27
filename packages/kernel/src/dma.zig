@@ -160,7 +160,7 @@ pub const SgList = struct {
         var offset: usize = 0;
         for (0..page_count) |i| {
             const remaining = buffer.size - offset;
-            const chunk_size = Basics.math.min(remaining, memory.PAGE_SIZE);
+            const chunk_size = @min(remaining, memory.PAGE_SIZE);
 
             entries[i] = SgEntry.init(
                 buffer.physical + offset,

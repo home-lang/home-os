@@ -213,16 +213,17 @@ test "generate salt" {
 
 test "hash password" {
     const password = "test_password_123";
-    const hash = try hashPassword(password, 4); // Low cost for testing
+    const hash = try hashPassword(password, MIN_COST);
 
-    try Basics.testing.expect(hash.cost == 4);
+    try Basics.testing.expect(hash.cost == MIN_COST);
     try Basics.testing.expect(hash.salt.len == SALT_LENGTH);
     try Basics.testing.expect(hash.hash.len == HASH_LENGTH);
+    try Basics.testing.expectError(error.CostTooLow, hashPassword(password, 4));
 }
 
 test "verify password success" {
     const password = "correct_password";
-    const hash = try hashPassword(password, 4);
+    const hash = try hashPassword(password, MIN_COST);
 
     const verified = try verifyPassword(password, &hash);
     try Basics.testing.expect(verified);
@@ -232,7 +233,7 @@ test "verify password failure" {
     const password = "correct_password";
     const wrong_password = "wrong_password";
 
-    const hash = try hashPassword(password, 4);
+    const hash = try hashPassword(password, MIN_COST);
 
     const verified = try verifyPassword(wrong_password, &hash);
     try Basics.testing.expect(!verified);
@@ -241,8 +242,8 @@ test "verify password failure" {
 test "same password different salts" {
     const password = "same_password";
 
-    const hash1 = try hashPassword(password, 4);
-    const hash2 = try hashPassword(password, 4);
+    const hash1 = try hashPassword(password, MIN_COST);
+    const hash2 = try hashPassword(password, MIN_COST);
 
     // Salts should be different
     var salts_different = false;
@@ -285,12 +286,12 @@ test "user entry creation" {
 }
 
 test "empty password rejection" {
-    const result = hashPassword("", 4);
+    const result = hashPassword("", MIN_COST);
     try Basics.testing.expectError(error.EmptyPassword, result);
 }
 
 test "password hash to string" {
-    const hash = try hashPassword("test", 4);
+    const hash = try hashPassword("test", MIN_COST);
 
     var buffer: [128]u8 = undefined;
     const str = try hash.toString(&buffer);

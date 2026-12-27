@@ -24,7 +24,7 @@ pub const GdtEntry = packed struct(u64) {
             .limit_low = 0,
             .base_low = 0,
             .base_middle = 0,
-            .access = 0x98 | (@as(u8, ring) << 5), // Present, Code, Executable, Readable
+            .access = 0x9A | (@as(u8, ring) << 5), // Present, Code, Executable, Readable
             .limit_high_flags = 0x20,              // 64-bit flag
             .base_high = 0,
         };
@@ -218,11 +218,11 @@ pub const SegmentSelector = packed struct(u16) {
     }
 };
 
-// Common selectors
+// Common selectors (ordered per Intel SDM x86-64 SYSRET: User Data at idx 3 before User Code at idx 4)
 pub const KERNEL_CODE_SELECTOR = SegmentSelector.init(1, 0).toU16();
 pub const KERNEL_DATA_SELECTOR = SegmentSelector.init(2, 0).toU16();
-pub const USER_CODE_SELECTOR = SegmentSelector.init(3, 3).toU16();
-pub const USER_DATA_SELECTOR = SegmentSelector.init(4, 3).toU16();
+pub const USER_DATA_SELECTOR = SegmentSelector.init(3, 3).toU16();
+pub const USER_CODE_SELECTOR = SegmentSelector.init(4, 3).toU16();
 pub const TSS_SELECTOR = SegmentSelector.init(5, 0).toU16();
 
 // ============================================================================
@@ -235,16 +235,16 @@ pub const Gdt = struct {
     pointer: GdtPointer,
 
     pub fn init(allocator: Basics.Allocator) !Gdt {
-        // Allocate GDT entries (8 entries for basic setup)
+        // Allocate GDT entries (8 entries ordered for Intel SDM SYSCALL/SYSRET)
         // 0: Null
-        // 1: Kernel Code
-        // 2: Kernel Data
-        // 3: User Code
-        // 4: User Data
+        // 1: Kernel Code (0x08)
+        // 2: Kernel Data (0x10)
+        // 3: User Data   (0x18 | 3 = 0x1B) - loaded by SYSRET as SS = STAR[63:48] + 8
+        // 4: User Code   (0x20 | 3 = 0x23) - loaded by SYSRET as CS = STAR[63:48] + 16
         // 5-6: TSS (2 entries, 16 bytes)
         // 7: Reserved
 
-        const entries = try allocator.alignedAlloc(u64, 16, 8);
+        const entries = try allocator.alignedAlloc(u64, .@"16", 8);
         errdefer allocator.free(entries);
 
         const tss = try allocator.create(Tss);
@@ -263,8 +263,8 @@ pub const Gdt = struct {
         gdt_entries[0] = GdtEntry.@"null"();
         gdt_entries[1] = GdtEntry.code64(0); // Kernel code
         gdt_entries[2] = GdtEntry.data64(0); // Kernel data
-        gdt_entries[3] = GdtEntry.code64(3); // User code
-        gdt_entries[4] = GdtEntry.data64(3); // User data
+        gdt_entries[3] = GdtEntry.data64(3); // User data (must precede User code for SYSRET)
+        gdt_entries[4] = GdtEntry.code64(3); // User code
 
         // Setup TSS descriptor (takes 2 64-bit entries; write as two u64 words to avoid unaligned u128 cast)
         const tss_desc = TssDescriptor.init(tss);
@@ -388,6 +388,6 @@ test "null descriptor" {
 
 test "code64 descriptor" {
     const code = GdtEntry.code64(0);
-    try Basics.testing.expectEqual(@as(u8, 0x98), code.access);
+    try Basics.testing.expectEqual(@as(u8, 0x9A), code.access);
     try Basics.testing.expectEqual(@as(u8, 0x20), code.limit_high_flags);
 }

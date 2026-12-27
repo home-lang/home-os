@@ -3,16 +3,18 @@
 
 const std = @import("std");
 const Basics = @import("basics");
-const process = @import("../src/process.zig");
-const vmm = @import("../src/vmm.zig");
-const vfs = @import("../src/vfs.zig");
-const syscall_handlers = @import("../src/syscall_handlers.zig");
+const kernel = @import("kernel");
+const process = kernel.process;
+const vmm = kernel.vmm;
+const vfs = kernel.vfs;
+const syscall_handlers = kernel.syscall_handlers;
+const capabilities = kernel.capabilities;
 
 test "Process has UID/GID fields" {
     const allocator = Basics.testing.allocator;
 
     try process.init(allocator);
-    defer if (process.process_list) |*list| list.deinit();
+    defer process.deinit();
 
     const proc = try process.Process.create(allocator, "test_process");
     defer proc.destroy(allocator);
@@ -27,14 +29,17 @@ test "Process has UID/GID fields" {
     try Basics.testing.expectEqual(@as(u32, 0), proc.fsuid);
     try Basics.testing.expectEqual(@as(u32, 0), proc.fsgid);
     try Basics.testing.expectEqual(@as(usize, 0), proc.num_groups);
-    try Basics.testing.expectEqual(@as(u64, 0xFFFFFFFFFFFFFFFF), proc.capabilities);
+    try Basics.testing.expectEqual(@as(u64, 0x1_FFFF_FFFF), proc.capabilities);
+    try Basics.testing.expectEqual(@as(u64, 0x1_FFFF_FFFF), proc.cap_permitted);
+    try Basics.testing.expectEqual(@as(u64, 0x1_FFFF_FFFF), proc.cap_bounding);
+    try Basics.testing.expect(!proc.no_new_privs);
 }
 
 test "Credential inheritance in fork" {
     const allocator = Basics.testing.allocator;
 
     try process.init(allocator);
-    defer if (process.process_list) |*list| list.deinit();
+    defer process.deinit();
 
     const parent = try process.Process.create(allocator, "parent");
     defer parent.destroy(allocator);
@@ -51,7 +56,10 @@ test "Credential inheritance in fork" {
     parent.groups[0] = 100;
     parent.groups[1] = 200;
     parent.num_groups = 2;
-    parent.capabilities = 0x123456789ABCDEF0;
+    parent.capabilities = 0x12345678;
+    parent.cap_permitted = 0x12345678;
+    parent.cap_bounding = 0x1FFFFFFF;
+    parent.no_new_privs = true;
 
     const child = try process.fork(parent, allocator);
     defer child.destroy(allocator);
@@ -69,15 +77,55 @@ test "Credential inheritance in fork" {
     try Basics.testing.expectEqual(parent.groups[0], child.groups[0]);
     try Basics.testing.expectEqual(parent.groups[1], child.groups[1]);
     try Basics.testing.expectEqual(parent.capabilities, child.capabilities);
+    try Basics.testing.expectEqual(parent.cap_permitted, child.cap_permitted);
+    try Basics.testing.expectEqual(parent.cap_bounding, child.cap_bounding);
+    try Basics.testing.expectEqual(parent.no_new_privs, child.no_new_privs);
 }
 
-test "setuid syscall permission checks" {
-    // Test that setuid works correctly for root
-    // Test that setuid is restricted for non-root
-    // Test that non-root can only set to own UIDs
+test "setuid drops capabilities on root to non-root transition" {
+    const allocator = Basics.testing.allocator;
 
-    // This would require mocking getCurrentProcess() which is challenging
-    // For now, this is a placeholder for integration testing
+    try process.init(allocator);
+    defer process.deinit();
+
+    const proc = try process.Process.create(allocator, "setuid_proc");
+    defer proc.destroy(allocator);
+
+    process.setCurrent(proc);
+    defer process.setCurrent(null);
+
+    const drop_res = syscall_handlers.sys_setuid(.{ .arg1 = 1000 });
+    try Basics.testing.expectEqual(@as(u64, 0), drop_res);
+    try Basics.testing.expectEqual(@as(u32, 1000), proc.uid);
+    try Basics.testing.expectEqual(@as(u32, 1000), proc.euid);
+    try Basics.testing.expectEqual(@as(u64, 0), proc.capabilities);
+    try Basics.testing.expectEqual(@as(u64, 0), proc.cap_permitted);
+
+    // Attempting to escalate back to UID 0 must fail with EACCES (-13)
+    const escalate_res = syscall_handlers.sys_setuid(.{ .arg1 = 0 });
+    try Basics.testing.expect(escalate_res != 0);
+    try Basics.testing.expectEqual(@as(u32, 1000), proc.uid);
+    try Basics.testing.expectEqual(@as(u32, 1000), proc.euid);
+}
+
+test "CAP_SETPCAP cannot add capabilities outside permitted set" {
+    const allocator = Basics.testing.allocator;
+
+    try process.init(allocator);
+    defer process.deinit();
+
+    const proc = try process.Process.create(allocator, "cap_proc");
+    defer proc.destroy(allocator);
+
+    var only_setpcap = capabilities.CapabilitySet.none();
+    only_setpcap.add(.CAP_SETPCAP);
+    proc.capabilities = @bitCast(only_setpcap);
+    proc.cap_permitted = @bitCast(only_setpcap);
+
+    process.setCurrent(proc);
+    defer process.setCurrent(null);
+
+    try Basics.testing.expectError(error.PermissionDenied, capabilities.addCapability(.CAP_SYS_ADMIN));
 }
 
 test "User pointer validation - null pointer" {
@@ -106,29 +154,36 @@ test "Buffer size validation constants" {
     try Basics.testing.expectEqual(@as(usize, 131072), vmm.MAX_ARG_LEN);
 }
 
-test "File permission check - root bypasses all checks" {
-    // Create an inode with restricted permissions (owner-only read)
-    const inode_ops = vfs.InodeOps{
-        .lookup = null,
-        .create = null,
-        .mkdir = null,
-        .rmdir = null,
-        .unlink = null,
-        .symlink = null,
-        .rename = null,
-        .readlink = null,
-        .truncate = null,
-        .destroy = null,
-    };
+test "vmm sanitizePath allows standard absolute paths and rejects traversal" {
+    try vmm.sanitizePath("/tmp/file.txt");
+    try vmm.sanitizePath("/dev/null");
+    try vmm.sanitizePath("/lib/libc.so");
+    try Basics.testing.expectError(error.PathTraversal, vmm.sanitizePath("/etc/../shadow"));
+    try Basics.testing.expectError(error.InvalidPath, vmm.sanitizePath("/etc//passwd"));
+}
 
-    var test_inode = vfs.Inode.init(1, .Regular, &inode_ops);
+test "File permission check - root bypasses all checks" {
+    const inode_ops = vfs.InodeOps{};
+    var fs_type = vfs.FilesystemType{
+        .name = "mock",
+        .mount = undefined,
+        .kill_sb = undefined,
+    };
+    var sb = vfs.Superblock.init(Basics.testing.allocator, &fs_type);
+
+    var test_inode = vfs.Inode.init(&sb, 1, .Regular, &inode_ops);
     test_inode.uid = 1000; // Owned by user 1000
     test_inode.gid = 1000;
     test_inode.mode = vfs.FileMode.fromOctal(0o400); // Read-only for owner
 
-    // Root (uid=0) should be able to access regardless of permissions
-    // This would require process context to test properly
-    // Placeholder for integration test
+    // Root (uid=0) can read/write regardless of permissions
+    try Basics.testing.expect(test_inode.mode.canRead(0, 0, test_inode.uid, test_inode.gid));
+    try Basics.testing.expect(test_inode.mode.canWrite(0, 0, test_inode.uid, test_inode.gid));
+
+    // Owner can read but not write; other users denied
+    try Basics.testing.expect(test_inode.mode.canRead(1000, 1000, test_inode.uid, test_inode.gid));
+    try Basics.testing.expect(!test_inode.mode.canWrite(1000, 1000, test_inode.uid, test_inode.gid));
+    try Basics.testing.expect(!test_inode.mode.canRead(2000, 2000, test_inode.uid, test_inode.gid));
 }
 
 test "File permission bits constants" {
@@ -138,20 +193,15 @@ test "File permission bits constants" {
 }
 
 test "VFS Inode has security fields" {
-    const inode_ops = vfs.InodeOps{
-        .lookup = null,
-        .create = null,
-        .mkdir = null,
-        .rmdir = null,
-        .unlink = null,
-        .symlink = null,
-        .rename = null,
-        .readlink = null,
-        .truncate = null,
-        .destroy = null,
+    const inode_ops = vfs.InodeOps{};
+    var fs_type = vfs.FilesystemType{
+        .name = "mock",
+        .mount = undefined,
+        .kill_sb = undefined,
     };
+    var sb = vfs.Superblock.init(Basics.testing.allocator, &fs_type);
 
-    const inode = vfs.Inode.init(1, .Regular, &inode_ops);
+    const inode = vfs.Inode.init(&sb, 1, .Regular, &inode_ops);
 
     // Verify uid and gid fields exist
     try Basics.testing.expectEqual(@as(u32, 0), inode.uid);

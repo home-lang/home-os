@@ -155,7 +155,7 @@ pub const StackFrame = struct {
         var frame: StackFrame = undefined;
         frame.ip = ip;
 
-        const len = Basics.math.min(name.len, 63);
+        const len = @min(name.len, 63);
         @memcpy(frame.function_name[0..len], name[0..len]);
         frame.function_len = len;
 

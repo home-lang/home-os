@@ -116,8 +116,8 @@ pub const SmpContext = struct {
     pub fn discoverCpus(self: *SmpContext) ![]CpuInfo {
         const madt = acpi.getMadt() orelse return error.NoMadt;
 
-        var cpu_list = Basics.ArrayList(CpuInfo).init(self.allocator);
-        errdefer cpu_list.deinit();
+        var cpu_list = Basics.ArrayList(CpuInfo).empty;
+        errdefer cpu_list.deinit(self.allocator);
 
         // Get BSP APIC ID
         const local_apic = apic.getLocalApic() orelse return error.NoApic;
@@ -140,7 +140,7 @@ pub const SmpContext = struct {
                     const local_apic_entry: *align(1) const acpi.MadtLocalApic = @ptrCast(header);
 
                     if (local_apic_entry.isEnabled()) {
-                        try cpu_list.append(.{
+                        try cpu_list.append(self.allocator, .{
                             .cpu_id = @intCast(cpu_list.items.len),
                             .processor_id = local_apic_entry.processor_id,
                             .apic_id = local_apic_entry.apic_id,
@@ -154,7 +154,7 @@ pub const SmpContext = struct {
                     const x2apic_entry: *align(1) const acpi.MadtLocalX2Apic = @ptrCast(header);
 
                     if (x2apic_entry.isEnabled()) {
-                        try cpu_list.append(.{
+                        try cpu_list.append(self.allocator, .{
                             .cpu_id = @intCast(cpu_list.items.len),
                             .processor_id = @truncate(x2apic_entry.processor_id),
                             .apic_id = x2apic_entry.x2apic_id,
@@ -168,7 +168,7 @@ pub const SmpContext = struct {
             offset += header.length;
         }
 
-        return cpu_list.toOwnedSlice();
+        return cpu_list.toOwnedSlice(self.allocator);
     }
 
     /// Initialize per-CPU data structures

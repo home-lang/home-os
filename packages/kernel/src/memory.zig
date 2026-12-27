@@ -368,12 +368,45 @@ pub const BuddyAllocator = struct {
     lock: sync.Spinlock,
 
     pub fn init(base: usize, size: usize) @This() {
-        return .{
+        var self = BuddyAllocator{
             .free_lists = @as([MAX_ORDER]?*Block, @splat(null)),
             .base_address = base,
             .total_size = size,
             .lock = sync.Spinlock.init(),
         };
+
+        if (base == 0 or size < PAGE_SIZE) {
+            return self;
+        }
+
+        const aligned_base = std.mem.alignForward(usize, base, PAGE_SIZE);
+        const end = std.math.add(usize, base, size) catch return self;
+        if (aligned_base >= end) return self;
+
+        self.base_address = aligned_base;
+        self.total_size = (end - aligned_base) & ~@as(usize, PAGE_SIZE - 1);
+
+        // Seed maximal aligned power-of-two blocks across [0, total_size)
+        var offset: usize = 0;
+        while (offset < self.total_size) {
+            const remaining = self.total_size - offset;
+            var order: usize = MAX_ORDER - 1;
+            while (order > 0) : (order -= 1) {
+                const blk_size = orderToSize(order);
+                if (blk_size <= remaining and (offset & (blk_size - 1)) == 0) {
+                    break;
+                }
+            }
+            const blk_size = orderToSize(order);
+            if (blk_size > remaining) break;
+
+            const block: *Block = @ptrFromInt(self.base_address + offset);
+            block.next = self.free_lists[order];
+            self.free_lists[order] = block;
+            offset += blk_size;
+        }
+
+        return self;
     }
 
     pub fn contains(self: *const @This(), addr: usize) bool {
@@ -422,6 +455,15 @@ pub const BuddyAllocator = struct {
         if (rel >= self.total_size) return;
 
         var order = sizeToOrderChecked(memory.len) catch return;
+        const init_blk_size = orderToSize(order);
+
+        // Reject unaligned or out-of-bounds frees
+        if ((rel & (init_blk_size - 1)) != 0) return;
+        if (rel + init_blk_size > self.total_size) return;
+
+        // Reject double-free (prevents cycles in free_lists)
+        const target_addr = self.base_address + rel;
+        if (self.isAlreadyFree(target_addr, init_blk_size)) return;
 
         // Coalesce with buddy blocks using base-relative offsets
         while (order < MAX_ORDER - 1) {
@@ -444,6 +486,23 @@ pub const BuddyAllocator = struct {
         const block: *Block = @ptrFromInt(self.base_address + rel);
         block.next = self.free_lists[order];
         self.free_lists[order] = block;
+    }
+
+    fn isAlreadyFree(self: *const @This(), addr: usize, size: usize) bool {
+        const addr_end = addr + size;
+        for (0..MAX_ORDER) |ord| {
+            const ord_size = orderToSize(ord);
+            var cur = self.free_lists[ord];
+            while (cur) |blk| {
+                const blk_addr = @intFromPtr(blk);
+                const blk_end = blk_addr + ord_size;
+                if (addr < blk_end and addr_end > blk_addr) {
+                    return true;
+                }
+                cur = blk.next;
+            }
+        }
+        return false;
     }
 
     fn removeBuddy(self: *@This(), addr: usize, order: usize) bool {
@@ -547,7 +606,7 @@ pub const PageAllocator = struct {
 // ============================================================================
 
 var global_pmm: ?PageAllocator = null;
-var global_pmm_lock = sync.Spinlock.init();
+var global_pmm_lock = sync.IrqSpinlock.init();
 
 /// Initialize global physical memory allocator for [start_addr, end_addr)
 pub fn initPhysicalAllocator(start_addr: usize, end_addr: usize) !void {
@@ -557,15 +616,36 @@ pub fn initPhysicalAllocator(start_addr: usize, end_addr: usize) !void {
     const size = end_addr - aligned_start;
     if (size < PAGE_SIZE) return error.InvalidMemoryRange;
 
-    global_pmm_lock.acquire();
-    defer global_pmm_lock.release();
+    const saved_irq = global_pmm_lock.acquire();
+    defer global_pmm_lock.release(saved_irq);
 
     global_pmm = PageAllocator.initBump(aligned_start, size);
 }
 
 pub fn getPhysicalAllocator() ?*PageAllocator {
+    const saved_irq = global_pmm_lock.acquire();
+    defer global_pmm_lock.release(saved_irq);
     if (global_pmm) |*pmm| return pmm;
     return null;
+}
+
+/// Allocate a single 4 KiB physical frame from the global physical memory allocator
+pub fn allocateFrame() !PhysicalAddress {
+    const saved_irq = global_pmm_lock.acquire();
+    defer global_pmm_lock.release(saved_irq);
+    if (global_pmm) |*pmm| {
+        return try pmm.allocPage();
+    }
+    return error.NoPageAllocator;
+}
+
+/// Free a single 4 KiB physical frame back to the global physical memory allocator
+pub fn freeFrame(addr: PhysicalAddress) void {
+    const saved_irq = global_pmm_lock.acquire();
+    defer global_pmm_lock.release(saved_irq);
+    if (global_pmm) |*pmm| {
+        pmm.freePage(addr);
+    }
 }
 
 // Tests

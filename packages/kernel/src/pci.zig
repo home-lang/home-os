@@ -433,34 +433,34 @@ pub const PciDevice = struct {
 
 /// Scan all PCI buses and return list of devices
 pub fn enumerateDevices(allocator: Basics.Allocator) ![]PciDevice {
-    var devices = Basics.ArrayList(PciDevice).init(allocator);
-    errdefer devices.deinit();
+    var devices = Basics.ArrayList(PciDevice).empty;
+    errdefer devices.deinit(allocator);
 
     // Scan all buses (0-255)
     for (0..256) |bus| {
-        try scanBus(&devices, @intCast(bus));
+        try scanBus(allocator, &devices, @intCast(bus));
     }
 
-    return devices.toOwnedSlice();
+    return devices.toOwnedSlice(allocator);
 }
 
 /// Scan a single PCI bus
-fn scanBus(devices: *Basics.ArrayList(PciDevice), bus: u8) !void {
+fn scanBus(allocator: Basics.Allocator, devices: *Basics.ArrayList(PciDevice), bus: u8) !void {
     // Scan all devices (0-31)
     for (0..32) |device| {
-        try scanDevice(devices, bus, @intCast(device));
+        try scanDevice(allocator, devices, bus, @intCast(device));
     }
 }
 
 /// Scan a single PCI device
-fn scanDevice(devices: *Basics.ArrayList(PciDevice), bus: u8, device: u5) !void {
+fn scanDevice(allocator: Basics.Allocator, devices: *Basics.ArrayList(PciDevice), bus: u8, device: u5) !void {
     const addr = PciAddress.init(bus, device, 0);
 
     if (!PciDevice.exists(addr)) return;
 
     // Function 0 always exists if device exists
     const dev0 = try PciDevice.read(addr);
-    try devices.append(dev0);
+    try devices.append(allocator, dev0);
 
     // Check if multi-function device
     if (PciDevice.isMultiFunction(addr)) {
@@ -469,7 +469,7 @@ fn scanDevice(devices: *Basics.ArrayList(PciDevice), bus: u8, device: u5) !void 
             const func_addr = PciAddress.init(bus, device, @intCast(func));
             if (PciDevice.exists(func_addr)) {
                 const dev = try PciDevice.read(func_addr);
-                try devices.append(dev);
+                try devices.append(allocator, dev);
             }
         }
     }
@@ -491,16 +491,16 @@ pub fn findDevicesByClass(
     class_code: u8,
     allocator: Basics.Allocator,
 ) ![]PciDevice {
-    var result = Basics.ArrayList(PciDevice).init(allocator);
-    errdefer result.deinit();
+    var result = Basics.ArrayList(PciDevice).empty;
+    errdefer result.deinit(allocator);
 
     for (devices) |dev| {
         if (dev.class_code == class_code) {
-            try result.append(dev);
+            try result.append(allocator, dev);
         }
     }
 
-    return result.toOwnedSlice();
+    return result.toOwnedSlice(allocator);
 }
 
 // ============================================================================

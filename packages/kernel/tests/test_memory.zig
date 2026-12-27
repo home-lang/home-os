@@ -477,11 +477,13 @@ fn testBuddyAllocator() !void {
 }
 
 fn testBuddyInit(expect: *testing.ModernTest.Expect) !void {
-    const buddy = memory.BuddyAllocator.init(0x1000000, 0x100000);
+    var buffer: [16384]u8 align(4096) = undefined;
+    const base = @intFromPtr(&buffer);
+    const buddy = memory.BuddyAllocator.init(base, buffer.len);
     expect.* = t.expect(expect.allocator, buddy.base_address, expect.failures);
-    try expect.toBe(0x1000000);
+    try expect.toBe(base);
     expect.* = t.expect(expect.allocator, buddy.total_size, expect.failures);
-    try expect.toBe(0x100000);
+    try expect.toBe(buffer.len);
 }
 
 fn testBuddySmall(expect: *testing.ModernTest.Expect) !void {
@@ -564,17 +566,20 @@ fn testBuddyOOM(expect: *testing.ModernTest.Expect) !void {
 }
 
 fn testBuddyRecovery(expect: *testing.ModernTest.Expect) !void {
-    // After freeing, should be able to allocate again
-    // This is a conceptual test
-    var buffer: [4096]u8 align(8) = undefined;
-    const buddy = memory.BuddyAllocator.init(@intFromPtr(&buffer), buffer.len);
+    var buffer: [8192]u8 align(4096) = undefined;
+    var buddy = memory.BuddyAllocator.init(@intFromPtr(&buffer), buffer.len);
+
+    const block = try buddy.alloc(4096);
+    buddy.free(block);
+    const block2 = try buddy.alloc(4096);
+    buddy.free(block2);
 
     expect.* = t.expect(expect.allocator, buddy.total_size, expect.failures);
     try expect.toBeGreaterThan(0);
 }
 
 fn testBuddyConcurrent(expect: *testing.ModernTest.Expect) !void {
-    var buffer: [4096]u8 align(8) = undefined;
+    var buffer: [8192]u8 align(4096) = undefined;
     const buddy = memory.BuddyAllocator.init(@intFromPtr(&buffer), buffer.len);
 
     // The spinlock should protect concurrent access

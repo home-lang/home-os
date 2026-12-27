@@ -152,9 +152,19 @@ pub const RwSpinlock = struct {
         return self.state.compareExchange(current, new_state, .Acquire, .Acquire) == null;
     }
 
-    /// Release read lock
+    /// Release read lock (CAS-guarded so underflow can never flip WRITER_BIT)
     pub fn releaseRead(self: *RwSpinlock) void {
-        _ = self.state.fetchSub(1, .Release);
+        var current = self.state.load(.Acquire);
+        while (true) {
+            if ((current & WRITER_BIT) != 0 or (current & READER_MASK) == 0) {
+                return;
+            }
+            if (self.state.compareExchange(current, current - 1, .Release, .Acquire)) |actual| {
+                current = actual;
+            } else {
+                break;
+            }
+        }
     }
 
     /// Acquire write lock
@@ -215,15 +225,15 @@ pub const Mutex = struct {
     now_serving: atomic.AtomicU64,
     /// Current owner (for priority inheritance) - pointer to Thread
     owner: atomic.AtomicUsize,
-    /// Internal spinlock serializing priority-inheritance owner dereferences with release()
-    pi_lock: Spinlock,
+    /// IRQ-safe spinlock serializing priority-inheritance owner dereferences with release()
+    pi_lock: IrqSpinlock,
 
     pub fn init() Mutex {
         return .{
             .next_ticket = atomic.AtomicU64.init(0),
             .now_serving = atomic.AtomicU64.init(0),
             .owner = atomic.AtomicUsize.init(0),
-            .pi_lock = Spinlock.init(),
+            .pi_lock = IrqSpinlock.init(),
         };
     }
 
@@ -233,10 +243,10 @@ pub const Mutex = struct {
 
         // Check if we need to wait
         if (self.now_serving.load(.Acquire) != ticket) {
-            // We need to wait - implement priority inheritance safely under pi_lock
+            // We need to wait - implement priority inheritance safely under IRQ-safe pi_lock
             const current_thread = @import("thread.zig").getCurrentThread();
             if (current_thread) |waiter| {
-                self.pi_lock.acquire();
+                const saved_irq = self.pi_lock.acquire();
                 const owner_addr = self.owner.load(.Acquire);
                 if (owner_addr != 0) {
                     const Thread = @import("thread.zig").Thread;
@@ -244,7 +254,7 @@ pub const Mutex = struct {
                     // Boost owner's priority if ours is higher while owner cannot exit/release
                     _ = owner.boostPriority(waiter.priority);
                 }
-                self.pi_lock.release();
+                self.pi_lock.release(saved_irq);
             }
 
             // Wait for our turn
@@ -253,15 +263,15 @@ pub const Mutex = struct {
             }
         }
 
-        // We now own the mutex - record ownership under pi_lock
-        self.pi_lock.acquire();
+        // We now own the mutex - record ownership under IRQ-safe pi_lock
+        const saved_irq = self.pi_lock.acquire();
         const current_thread = @import("thread.zig").getCurrentThread();
         if (current_thread) |thread| {
             self.owner.store(@intFromPtr(thread), .Release);
         } else {
             self.owner.store(0, .Release);
         }
-        self.pi_lock.release();
+        self.pi_lock.release(saved_irq);
     }
 
     /// Try to acquire the mutex
@@ -274,15 +284,15 @@ pub const Mutex = struct {
         }
 
         if (self.next_ticket.compareExchange(ticket, ticket + 1, .Acquire, .Relaxed) == null) {
-            // Successfully acquired - record ownership under pi_lock
-            self.pi_lock.acquire();
+            // Successfully acquired - record ownership under IRQ-safe pi_lock
+            const saved_irq = self.pi_lock.acquire();
             const current_thread = @import("thread.zig").getCurrentThread();
             if (current_thread) |thread| {
                 self.owner.store(@intFromPtr(thread), .Release);
             } else {
                 self.owner.store(0, .Release);
             }
-            self.pi_lock.release();
+            self.pi_lock.release(saved_irq);
             return true;
         }
 
@@ -292,14 +302,14 @@ pub const Mutex = struct {
     /// Release the mutex (restore priority if inherited)
     pub fn release(self: *Mutex) void {
         // Serialize clearing ownership and restoring priority with waiters in acquire()
-        self.pi_lock.acquire();
+        const saved_irq = self.pi_lock.acquire();
         const owner_addr = self.owner.swap(0, .AcqRel);
         if (owner_addr != 0) {
             const Thread = @import("thread.zig").Thread;
             const owner: *Thread = @ptrFromInt(owner_addr);
             owner.restorePriority();
         }
-        self.pi_lock.release();
+        self.pi_lock.release(saved_irq);
 
         // Release the mutex
         _ = self.now_serving.fetchAdd(1, .Release);
@@ -477,10 +487,20 @@ pub fn Lazy(comptime T: type) type {
 // ============================================================================
 
 pub const WaitQueue = struct {
+    const MAX_WAITERS: usize = 64;
+
     state: atomic.AtomicU32,
+    waiters_lock: IrqSpinlock,
+    waiters: [MAX_WAITERS]?*anyopaque,
+    waiter_count: usize,
 
     pub fn init() WaitQueue {
-        return .{ .state = atomic.AtomicU32.init(0) };
+        return .{
+            .state = atomic.AtomicU32.init(0),
+            .waiters_lock = IrqSpinlock.init(),
+            .waiters = @splat(null),
+            .waiter_count = 0,
+        };
     }
 
     /// Wait until state changes from expected value
@@ -490,9 +510,73 @@ pub const WaitQueue = struct {
         }
     }
 
-    /// Wake all waiters by changing state
+    /// Enqueue a waiting thread (marks it Blocked so wakeOne/wakeAll can make it Ready)
+    pub fn waitThread(self: *WaitQueue, thr_ptr: *anyopaque) void {
+        const saved_irq = self.waiters_lock.acquire();
+        defer self.waiters_lock.release(saved_irq);
+
+        // Avoid duplicate registration
+        for (self.waiters[0..self.waiter_count]) |w| {
+            if (w == thr_ptr) return;
+        }
+        if (self.waiter_count < MAX_WAITERS) {
+            self.waiters[self.waiter_count] = thr_ptr;
+            self.waiter_count += 1;
+        }
+    }
+
+    /// Wake all waiters by advancing generation state and marking queued threads ready
     pub fn wake(self: *WaitQueue) void {
+        self.wakeAll();
+    }
+
+    /// Wake a single waiting thread (FIFO) and advance generation state
+    pub fn wakeOne(self: *WaitQueue) void {
         _ = self.state.fetchAdd(1, .Release);
+
+        const saved_irq = self.waiters_lock.acquire();
+        var woken: ?*anyopaque = null;
+        if (self.waiter_count > 0) {
+            woken = self.waiters[0];
+            var i: usize = 1;
+            while (i < self.waiter_count) : (i += 1) {
+                self.waiters[i - 1] = self.waiters[i];
+            }
+            self.waiter_count -= 1;
+            self.waiters[self.waiter_count] = null;
+        }
+        self.waiters_lock.release(saved_irq);
+
+        if (woken) |ptr| {
+            const Thread = @import("thread.zig").Thread;
+            const thr: *Thread = @ptrCast(@alignCast(ptr));
+            thr.markReady();
+        }
+    }
+
+    /// Wake all waiting threads and advance generation state
+    pub fn wakeAll(self: *WaitQueue) void {
+        _ = self.state.fetchAdd(1, .Release);
+
+        var local_waiters: [MAX_WAITERS]?*anyopaque = @splat(null);
+        var count: usize = 0;
+
+        const saved_irq = self.waiters_lock.acquire();
+        count = self.waiter_count;
+        for (0..count) |i| {
+            local_waiters[i] = self.waiters[i];
+            self.waiters[i] = null;
+        }
+        self.waiter_count = 0;
+        self.waiters_lock.release(saved_irq);
+
+        const Thread = @import("thread.zig").Thread;
+        for (0..count) |i| {
+            if (local_waiters[i]) |ptr| {
+                const thr: *Thread = @ptrCast(@alignCast(ptr));
+                thr.markReady();
+            }
+        }
     }
 
     /// Set specific state value

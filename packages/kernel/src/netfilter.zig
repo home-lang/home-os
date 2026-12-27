@@ -6,6 +6,7 @@ const sync = @import("sync.zig");
 const atomic = @import("atomic.zig");
 const audit = @import("audit.zig");
 const capabilities = @import("capabilities.zig");
+const timer = @import("timer.zig");
 
 // ============================================================================
 // Packet Filter Rules
@@ -287,6 +288,7 @@ fn logPacket(packet: *const Packet, rule: *const FilterRule) void {
 // ============================================================================
 
 const MAX_CONNTRACK = 256;
+const CONNTRACK_TIMEOUT_TICKS: u64 = 300_000; // 5 minutes at 1ms/tick
 
 pub const ConntrackEntry = struct {
     local_ip: u32,
@@ -295,6 +297,7 @@ pub const ConntrackEntry = struct {
     remote_port: u16,
     protocol: Protocol,
     active: bool,
+    last_seen: u64,
 };
 
 var conntrack_table: [MAX_CONNTRACK]ConntrackEntry = @as([MAX_CONNTRACK]ConntrackEntry, @splat(.{
@@ -304,47 +307,65 @@ var conntrack_table: [MAX_CONNTRACK]ConntrackEntry = @as([MAX_CONNTRACK]Conntrac
     .remote_port = 0,
     .protocol = .ANY,
     .active = false,
+    .last_seen = 0,
 }));
 var conntrack_lock = sync.RwLock.init();
 var allow_established_flag = atomic.AtomicBool.init(false);
 
-/// Track an outbound connection so legitimate return packets are recognized as established
+/// Track an outbound connection so legitimate return packets are recognized as established.
+/// Evicts expired or least-recently-used entries when the table is full.
 pub fn trackConnection(local_ip: u32, remote_ip: u32, local_port: u16, remote_port: u16, protocol: Protocol) !void {
     conntrack_lock.acquireWrite();
     defer conntrack_lock.releaseWrite();
 
-    for (&conntrack_table) |*entry| {
-        if (entry.active and
-            entry.local_ip == local_ip and
-            entry.remote_ip == remote_ip and
-            entry.local_port == local_port and
-            entry.remote_port == remote_port and
-            entry.protocol == protocol)
-        {
-            return;
+    const now = timer.getTicks();
+    var free_slot: ?usize = null;
+    var expired_slot: ?usize = null;
+    var oldest_slot: usize = 0;
+    var oldest_age: u64 = 0;
+
+    for (&conntrack_table, 0..) |*entry, idx| {
+        if (entry.active) {
+            if (entry.local_ip == local_ip and
+                entry.remote_ip == remote_ip and
+                entry.local_port == local_port and
+                entry.remote_port == remote_port and
+                entry.protocol == protocol)
+            {
+                entry.last_seen = now;
+                return;
+            }
+            const age = now -% entry.last_seen;
+            if (age >= CONNTRACK_TIMEOUT_TICKS and expired_slot == null) {
+                expired_slot = idx;
+            }
+            if (age >= oldest_age) {
+                oldest_age = age;
+                oldest_slot = idx;
+            }
+        } else if (free_slot == null) {
+            free_slot = idx;
         }
     }
-    for (&conntrack_table) |*entry| {
-        if (!entry.active) {
-            entry.* = .{
-                .local_ip = local_ip,
-                .remote_ip = remote_ip,
-                .local_port = local_port,
-                .remote_port = remote_port,
-                .protocol = protocol,
-                .active = true,
-            };
-            return;
-        }
-    }
-    return error.ConntrackFull;
+
+    const target_idx = free_slot orelse expired_slot orelse oldest_slot;
+    conntrack_table[target_idx] = .{
+        .local_ip = local_ip,
+        .remote_ip = remote_ip,
+        .local_port = local_port,
+        .remote_port = remote_port,
+        .protocol = protocol,
+        .active = true,
+        .last_seen = now,
+    };
 }
 
 fn isEstablishedPacket(packet: *const Packet) bool {
     conntrack_lock.acquireRead();
     defer conntrack_lock.releaseRead();
 
-    for (conntrack_table) |entry| {
+    const now = timer.getTicks();
+    for (&conntrack_table) |*entry| {
         if (entry.active and
             entry.protocol == packet.protocol and
             entry.remote_ip == packet.src_ip and
@@ -352,6 +373,11 @@ fn isEstablishedPacket(packet: *const Packet) bool {
             entry.remote_port == packet.src_port and
             entry.local_port == packet.dst_port)
         {
+            const last = @atomicLoad(u64, &entry.last_seen, .monotonic);
+            if ((now -% last) >= CONNTRACK_TIMEOUT_TICKS) {
+                return false;
+            }
+            @atomicStore(u64, &entry.last_seen, now, .monotonic);
             return true;
         }
     }

@@ -101,7 +101,7 @@ pub fn isAllowed(operation: LockedOperation) bool {
         .NONE => true, // All operations allowed
 
         .INTEGRITY => switch (operation) {
-            // Integrity mode blocks operations that modify kernel (including raw I/O ports)
+            // Integrity mode blocks operations that modify kernel (including raw I/O ports, KGDB, hibernation)
             .KERNEL_MEM_ACCESS,
             .KERNEL_MEM_IO,
             .UNSIGNED_MODULE,
@@ -111,12 +111,12 @@ pub fn isAllowed(operation: LockedOperation) bool {
             .MSR_ACCESS,
             .IOPORT_ACCESS,
             .PCI_ACCESS,
+            .KGDB,
+            .HIBERNATION,
             .KEXEC,
             => false,
 
             // These are allowed in integrity mode
-            .KGDB,
-            .HIBERNATION,
             .BPF_SYSCALL,
             .PERF_EVENTS,
             .CRASH_DUMPS,

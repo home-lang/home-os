@@ -223,8 +223,8 @@ test "multiboot2: framebuffer structure size" {
 // ============================================================================
 
 test "multiboot2: efi structure sizes" {
-    try testing.expectEqual(@as(usize, 16), @sizeOf(multiboot2.Multiboot2TagEfi32));
-    try testing.expectEqual(@as(usize, 24), @sizeOf(multiboot2.Multiboot2TagEfi64));
+    try testing.expectEqual(@as(usize, 12), @sizeOf(multiboot2.Multiboot2TagEfi32));
+    try testing.expectEqual(@as(usize, 16), @sizeOf(multiboot2.Multiboot2TagEfi64));
 }
 
 // ============================================================================
@@ -240,7 +240,7 @@ fn createMockMultibootInfo(allocator: std.mem.Allocator) ![]align(8) u8 {
     const total_size = header_size + cmdline_tag_size + end_tag_size;
 
     // Allocate aligned memory
-    var buffer = try allocator.alignedAlloc(u8, 8, total_size);
+    var buffer = try allocator.alignedAlloc(u8, .@"8", total_size);
     @memset(buffer, 0);
 
     var offset: usize = 0;

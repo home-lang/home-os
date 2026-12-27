@@ -92,7 +92,10 @@ pub const ModuleSignature = struct {
                 {
                     return error.InvalidSignature;
                 }
-                // Trailing envelope bytes (if any) must be zero
+                // Trailing envelope bytes in both key and signature (if any) must be zero
+                for (public_key.key_data[Ed25519.PublicKey.encoded_length..public_key.key_len]) |b| {
+                    if (b != 0) return error.InvalidSignature;
+                }
                 for (self.signature[Ed25519.Signature.encoded_length..self.signature_len]) |b| {
                     if (b != 0) return error.InvalidSignature;
                 }
@@ -177,8 +180,12 @@ pub const PublicKeyRing = struct {
         };
     }
 
-    /// Add trusted key
+    /// Add trusted key (frozen once kernel lockdown is enabled)
     pub fn addKey(self: *PublicKeyRing, key: PublicKey) !void {
+        if (lockdown.getLevel() != .NONE) {
+            audit.logSecurityViolation("Module signing keyring modification blocked under lockdown");
+            return error.OperationLocked;
+        }
         if (!capabilities.hasCapability(.CAP_SYS_MODULE)) {
             return error.PermissionDenied;
         }
@@ -214,8 +221,12 @@ pub const PublicKeyRing = struct {
         return null;
     }
 
-    /// Remove all keys
+    /// Remove all keys (frozen once kernel lockdown is enabled)
     pub fn clear(self: *PublicKeyRing) !void {
+        if (lockdown.getLevel() != .NONE) {
+            audit.logSecurityViolation("Module signing keyring clear blocked under lockdown");
+            return error.OperationLocked;
+        }
         if (!capabilities.hasCapability(.CAP_SYS_MODULE)) {
             return error.PermissionDenied;
         }
@@ -286,7 +297,7 @@ pub const ModuleVerifier = struct {
                 return error.PermissionDenied;
             }
         }
-        if (lockdown.getMode() != .NONE and @intFromEnum(policy) < @intFromEnum(current)) {
+        if (lockdown.getLevel() != .NONE and @intFromEnum(policy) < @intFromEnum(current)) {
             audit.logSecurityViolation("Module policy downgrade blocked under lockdown");
             return error.PermissionDenied;
         }
@@ -352,25 +363,14 @@ pub const ModuleVerifier = struct {
         audit.logSecurityViolation("Module signature verified");
     }
 
-    /// Check if module loading is allowed (integrates with lockdown)
-    pub fn checkModuleLoad(self: *ModuleVerifier, signature: ?*const ModuleSignature) !void {
-        // Check lockdown mode
+    /// Check if module loading is allowed (integrates with lockdown and requires cryptographic verification)
+    pub fn checkModuleLoad(self: *ModuleVerifier, module_data: []const u8, signature: ?*const ModuleSignature) !void {
+        // Check lockdown mode first
         const is_signed = signature != null;
         try lockdown.checkModuleLoad(is_signed);
 
-        // Enforce signature policy regardless of CAP_SYS_MODULE for REQUIRED/STRICT
-        const pol = self.getPolicy();
-        if (!is_signed) {
-            switch (pol) {
-                .NONE => {},
-                .OPTIONAL => {
-                    if (!capabilities.hasCapability(.CAP_SYS_MODULE)) {
-                        return error.SignatureRequired;
-                    }
-                },
-                .REQUIRED, .STRICT => return error.SignatureRequired,
-            }
-        }
+        // Always perform full cryptographic verification when signed (or enforce policy when unsigned)
+        try self.verifyModule(module_data, signature);
     }
 
     /// Get verification statistics

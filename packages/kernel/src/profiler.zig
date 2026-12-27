@@ -60,7 +60,7 @@ pub const CpuProfile = struct {
 
     pub fn init(allocator: Basics.Allocator) CpuProfile {
         return .{
-            .samples = Basics.ArrayList(CpuSample).init(allocator),
+            .samples = Basics.ArrayList(CpuSample).empty,
             .sample_count = 0,
             .lost_samples = 0,
             .lock = sync.RwLock.init(),
@@ -69,14 +69,14 @@ pub const CpuProfile = struct {
     }
 
     pub fn deinit(self: *CpuProfile) void {
-        self.samples.deinit();
+        self.samples.deinit(self.allocator);
     }
 
     pub fn addSample(self: *CpuProfile, sample: CpuSample) !void {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
-        try self.samples.append(sample);
+        try self.samples.append(self.allocator, sample);
         self.sample_count += 1;
     }
 
@@ -114,13 +114,13 @@ pub const CpuProfile = struct {
         }
 
         // Convert to array and sort
-        var hot_functions = Basics.ArrayList(HotFunction).init(allocator);
-        defer hot_functions.deinit();
+        var hot_functions = Basics.ArrayList(HotFunction).empty;
+        defer hot_functions.deinit(allocator);
 
         const total_samples: f64 = @floatFromInt(self.sample_count);
         var it = function_counts.iterator();
         while (it.next()) |entry| {
-            try hot_functions.append(.{
+            try hot_functions.append(allocator, .{
                 .address = entry.key_ptr.*,
                 .sample_count = entry.value_ptr.*,
                 .percentage = (@as(f64, @floatFromInt(entry.value_ptr.*)) / total_samples) * 100.0,
@@ -135,7 +135,7 @@ pub const CpuProfile = struct {
         }.lessThan);
 
         // Return top N
-        const count = Basics.math.min(top_n, hot_functions.items.len);
+        const count = @min(top_n, hot_functions.items.len);
         const result = try allocator.alloc(HotFunction, count);
         @memcpy(result, hot_functions.items[0..count]);
 
@@ -249,14 +249,15 @@ pub const MemoryProfile = struct {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        var leaks = Basics.ArrayList(MemoryAllocation).init(allocator);
+        var leaks = Basics.ArrayList(MemoryAllocation).empty;
+        errdefer leaks.deinit(allocator);
         var it = self.allocations.valueIterator();
 
         while (it.next()) |alloc| {
-            try leaks.append(alloc.*);
+            try leaks.append(allocator, alloc.*);
         }
 
-        return leaks.toOwnedSlice();
+        return leaks.toOwnedSlice(allocator);
     }
 };
 
@@ -340,11 +341,12 @@ pub const LockProfile = struct {
         self.lock.acquireRead();
         defer self.lock.releaseRead();
 
-        var list = Basics.ArrayList(LockContention).init(allocator);
+        var list = Basics.ArrayList(LockContention).empty;
+        errdefer list.deinit(allocator);
         var it = self.locks.valueIterator();
 
         while (it.next()) |contention| {
-            try list.append(contention.*);
+            try list.append(allocator, contention.*);
         }
 
         // Sort by wait time (descending)
@@ -354,7 +356,7 @@ pub const LockProfile = struct {
             }
         }.lessThan);
 
-        return list.toOwnedSlice();
+        return list.toOwnedSlice(allocator);
     }
 };
 
@@ -439,7 +441,7 @@ pub const Profiler = struct {
         if (process.getCurrentProcess()) |proc| {
             sample.process_id = proc.pid;
         }
-        if (thread.current()) |thr| {
+        if (thread.getCurrentThread()) |thr| {
             sample.thread_id = thr.tid;
         }
 
@@ -511,7 +513,7 @@ pub const Profiler = struct {
         defer self.allocator.free(contentions);
 
         Basics.debug.print("\nLock Contention (Top 5):\n", .{});
-        const lock_count = Basics.math.min(5, contentions.len);
+        const lock_count = @min(5, contentions.len);
         for (contentions[0..lock_count], 0..) |contention, i| {
             Basics.debug.print("  {d}. Lock 0x{x:0>16}\n", .{ i + 1, contention.lock_address });
             Basics.debug.print("     Wait time: {d} ns\n", .{contention.wait_time_ns});

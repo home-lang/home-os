@@ -285,7 +285,7 @@ pub const PageMapper = struct {
         assembly.invlpg(virt);
     }
 
-    /// Unmap a virtual address
+    /// Unmap a virtual address (handles 1GB and 2MB huge pages safely without dereferencing them as tables)
     pub fn unmap(self: *PageMapper, virt: u64) !void {
         const vaddr = VirtualAddress.fromU64(virt);
 
@@ -299,16 +299,76 @@ pub const PageMapper = struct {
         const pdpt: *PDPT = @ptrFromInt(@as(usize, @intCast(pml4e.getAddress())));
         const pdpte = pdpt.entries[vaddr.pdpt_index];
         if (!pdpte.present) return error.NotMapped;
+        if (pdpte.huge) {
+            // 1GB huge page leaf
+            pdpt.entries[vaddr.pdpt_index] = Basics.mem.zeroes(PageTableEntry);
+            assembly.invlpg(virt);
+            return;
+        }
 
         const pd: *PD = @ptrFromInt(@as(usize, @intCast(pdpte.getAddress())));
         const pde = pd.entries[vaddr.pd_index];
         if (!pde.present) return error.NotMapped;
+        if (pde.huge) {
+            // 2MB huge page leaf
+            pd.entries[vaddr.pd_index] = Basics.mem.zeroes(PageTableEntry);
+            assembly.invlpg(virt);
+            return;
+        }
 
         const pt: *PT = @ptrFromInt(@as(usize, @intCast(pde.getAddress())));
         pt.entries[vaddr.pt_index] = Basics.mem.zeroes(PageTableEntry);
 
         // Invalidate TLB entry
         assembly.invlpg(virt);
+    }
+
+    /// Unified helper: translate virtual address to physical address
+    pub fn getPhysicalAddress(self: *const PageMapper, virt: u64) !u64 {
+        return self.translate(virt);
+    }
+
+    /// Unified helper: map a page using explicit PageFlags
+    pub fn mapPage(self: *PageMapper, virt: u64, phys: u64, flags: PageFlags) !void {
+        try self.map(virt, phys, .{
+            .writable = flags.writable,
+            .user = flags.user,
+            .write_through = flags.write_through,
+            .cache_disable = flags.cache_disable,
+            .no_execute = flags.no_execute,
+        });
+        if (flags.available1 != 0 or flags.available2 != 0 or flags.global) {
+            const pte = try self.getEntryMut(virt);
+            pte.available1 = flags.available1;
+            pte.available2 = flags.available2;
+            pte.global = flags.global;
+            assembly.invlpg(virt);
+        }
+    }
+
+    /// Unified helper: unmap a single page
+    pub fn unmapPage(self: *PageMapper, virt: u64) !void {
+        return self.unmap(virt);
+    }
+
+    /// Unified helper: read leaf page table flags
+    pub fn getPageFlags(self: *PageMapper, virt: u64) !PageFlags {
+        const pte = try self.getEntry(virt);
+        return pte.*;
+    }
+
+    /// Unified helper: update leaf PTE flags (creating intermediate tables if needed) and invalidate TLB
+    pub fn updatePageFlags(self: *PageMapper, virt: u64, new_flags: PageFlags) !void {
+        if (self.getEntryMut(virt)) |pte| {
+            pte.* = new_flags;
+            assembly.invlpg(virt);
+            return;
+        } else |_| {}
+
+        if (!new_flags.present) {
+            return error.PageNotMapped;
+        }
+        try self.mapPage(virt, new_flags.getAddress(), new_flags);
     }
 
     /// Translate virtual address to physical address
@@ -525,8 +585,8 @@ pub fn tlbShootdownAll(address: u64) void {
     }
 
     const expected_acks: usize = online_cpus - 1;
-    tlb_shootdown_lock.acquire();
-    defer tlb_shootdown_lock.release();
+    const saved_irq = tlb_shootdown_lock.acquire();
+    defer tlb_shootdown_lock.release(saved_irq);
 
     var request = TlbShootdownRequest.init(address, false, memory.PAGE_SIZE, 0);
     tlb_shootdown_ptr.store(@intFromPtr(&request), .Release);
@@ -559,8 +619,8 @@ pub fn tlbShootdownRange(address: u64, size: u64) void {
     }
 
     const expected_acks: usize = online_cpus - 1;
-    tlb_shootdown_lock.acquire();
-    defer tlb_shootdown_lock.release();
+    const saved_irq = tlb_shootdown_lock.acquire();
+    defer tlb_shootdown_lock.release(saved_irq);
 
     var request = TlbShootdownRequest.init(address, true, size, 0);
     tlb_shootdown_ptr.store(@intFromPtr(&request), .Release);

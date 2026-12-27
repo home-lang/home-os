@@ -76,17 +76,20 @@ pub const PageRefCount = struct {
         return self.refcounts[index].fetchAdd(1, .Relaxed);
     }
 
-    /// Decrement reference count, returns true if page should be freed
+    /// Decrement reference count with AcqRel ordering, returns true if page should be freed
     pub fn release(self: *PageRefCount, phys_addr: u64) !bool {
         const index = try self.getPageIndex(phys_addr);
-        const old_count = self.refcounts[index].fetchSub(1, .Release);
-
-        if (old_count == 0) {
-            // Underflow - this is a bug!
-            return error.RefCountUnderflow;
+        var cur = self.refcounts[index].load(.Acquire);
+        while (true) {
+            if (cur == 0) {
+                return error.RefCountUnderflow;
+            }
+            if (self.refcounts[index].compareExchange(cur, cur - 1, .AcqRel, .Acquire)) |actual| {
+                cur = actual;
+            } else {
+                return cur == 1;
+            }
         }
-
-        return old_count == 1; // Was 1, now 0 - page should be freed
     }
 
     /// Get current reference count
@@ -174,6 +177,11 @@ fn markVmaCow(page_mapper: *paging.PageMapper, vma: *process.Vma) !void {
 
         // Update page table entry
         try page_mapper.updatePageFlags(addr, new_flags);
+    }
+
+    // Flush TLB across all CPUs so no stale RW TLB entry can corrupt the forked child
+    if (vma.end > vma.start) {
+        paging.tlbShootdownRange(vma.start, vma.end - vma.start);
     }
 }
 
@@ -281,13 +289,15 @@ fn allocatePhysicalPage() !u64 {
     if (global_page_allocator) |alloc| {
         return try alloc.allocPage();
     }
-    return error.NoPageAllocator;
+    return try memory.allocateFrame();
 }
 
 fn freePhysicalPage(addr: u64) void {
     if (global_page_allocator) |alloc| {
         alloc.freePage(addr);
+        return;
     }
+    memory.freeFrame(addr);
 }
 
 // ============================================================================

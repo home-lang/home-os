@@ -77,7 +77,7 @@ export fn sys_getpid(args: syscall.SyscallArgs) callconv(.c) u64 {
 export fn sys_getppid(args: syscall.SyscallArgs) callconv(.c) u64 {
     _ = args;
     const current = process.getCurrentProcess() orelse return returnError(error.InvalidArgument);
-    return current.parent_pid orelse 0;
+    return current.ppid;
 }
 
 export fn sys_getuid(args: syscall.SyscallArgs) callconv(.c) u64 {
@@ -111,19 +111,32 @@ export fn sys_setuid(args: syscall.SyscallArgs) callconv(.c) u64 {
     current.lock.acquire();
     defer current.lock.release();
 
+    const had_root_uid = (current.uid == 0 or current.euid == 0 or current.saved_uid == 0);
+
     // Process with CAP_SETUID can set to any UID
     if (capabilities.canSetUid()) {
         current.uid = uid;
         current.euid = uid;
         current.saved_uid = uid;
         current.fsuid = uid;
+        // Dropping from root to non-root must clear all capabilities so the process
+        // cannot trivially call setuid(0) to escalate back to root.
+        if (had_root_uid and uid != 0) {
+            current.capabilities = 0;
+            current.cap_permitted = 0;
+            current.cap_inheritable = 0;
+        }
         return 0;
     }
 
     // Without CAP_SETUID, can only set to real, effective, or saved UID
     if (uid == current.uid or uid == current.euid or uid == current.saved_uid) {
+        const was_euid_root = current.euid == 0;
         current.euid = uid;
         current.fsuid = uid;
+        if (was_euid_root and uid != 0) {
+            current.capabilities = 0;
+        }
         return 0;
     }
 
@@ -163,17 +176,25 @@ export fn sys_seteuid(args: syscall.SyscallArgs) callconv(.c) u64 {
     current.lock.acquire();
     defer current.lock.release();
 
-    // Root can set to any effective UID
-    if (current.euid == 0) {
+    const was_euid_root = current.euid == 0;
+
+    // Process with CAP_SETUID can set to any effective UID
+    if (capabilities.canSetUid()) {
         current.euid = euid;
         current.fsuid = euid;
+        if (was_euid_root and euid != 0) {
+            current.capabilities = 0;
+        }
         return 0;
     }
 
-    // Non-root can only set to real, effective, or saved UID
+    // Without CAP_SETUID, can only set to real, effective, or saved UID
     if (euid == current.uid or euid == current.euid or euid == current.saved_uid) {
         current.euid = euid;
         current.fsuid = euid;
+        if (was_euid_root and euid != 0) {
+            current.capabilities = 0;
+        }
         return 0;
     }
 
@@ -187,14 +208,14 @@ export fn sys_setegid(args: syscall.SyscallArgs) callconv(.c) u64 {
     current.lock.acquire();
     defer current.lock.release();
 
-    // Root can set to any effective GID
-    if (current.euid == 0) {
+    // Process with CAP_SETGID can set to any effective GID
+    if (capabilities.canSetGid()) {
         current.egid = egid;
         current.fsgid = egid;
         return 0;
     }
 
-    // Non-root can only set to real, effective, or saved GID
+    // Without CAP_SETGID, can only set to real, effective, or saved GID
     if (egid == current.gid or egid == current.egid or egid == current.saved_gid) {
         current.egid = egid;
         current.fsgid = egid;
@@ -310,9 +331,9 @@ export fn sys_kill(args: syscall.SyscallArgs) callconv(.c) u64 {
         return returnError(error.NoSuchProcess);
     }
 
-    // Check signal permission (root can signal anyone)
-    if (current.euid != 0) {
-        // Non-root can only signal processes with same uid/euid
+    // Check signal permission via CAP_KILL capability (honors capability drops)
+    if (!capabilities.canKillAnyProcess()) {
+        // Without CAP_KILL, can only signal processes with same uid/euid
         if (target.uid != current.euid and target.euid != current.euid) {
             return returnError(error.AccessDenied);
         }
@@ -412,24 +433,36 @@ export fn sys_open(args: syscall.SyscallArgs) callconv(.c) u64 {
     const flags = @as(i32, @bitCast(@as(u32, @truncate(args.arg2))));
     const mode = @as(u32, @truncate(args.arg3));
 
-    // Validate path pointer
-    vmm.validateUserPointer(pathname_ptr, vmm.MAX_PATH_LEN, false) catch |err| {
+    const current = process.getCurrentProcess() orelse return returnError(error.NoProcess);
+
+    // Copy NUL-terminated path safely page-by-page so short paths near page ends succeed
+    const path_slice = vmm.copyStringFromUser(current.allocator, pathname_ptr, vmm.MAX_PATH_LEN) catch |err| {
         return returnError(err);
     };
-
-    // Bounded NUL search within [0..vmm.MAX_PATH_LEN) to avoid OOB scan
-    const raw_path: [*]const u8 = @ptrFromInt(pathname_ptr);
-    const nul_pos = Basics.mem.indexOfScalar(u8, raw_path[0..vmm.MAX_PATH_LEN], 0) orelse {
-        return returnError(error.InvalidArgument);
-    };
-    const path_slice = raw_path[0..nul_pos];
+    defer current.allocator.free(path_slice);
 
     // Sanitize path to prevent directory traversal
     vmm.sanitizePath(path_slice) catch |err| {
         return returnError(err);
     };
 
-    const fd = vfs.open(path_slice, flags, mode) catch |err| {
+    // Translate POSIX open flags to VFS OpenFlags
+    const acc_mode = flags & 0x3;
+    const open_flags = vfs.OpenFlags{
+        .read = (acc_mode == 0 or acc_mode == 2),
+        .write = (acc_mode == 1 or acc_mode == 2),
+        .create = (flags & 0o100) != 0,
+        .exclusive = (flags & 0o200) != 0,
+        .no_ctty = (flags & 0o400) != 0,
+        .truncate = (flags & 0o1000) != 0,
+        .append = (flags & 0o2000) != 0,
+        .nonblock = (flags & 0o4000) != 0,
+        .directory = (flags & 0o200000) != 0,
+        .no_follow = (flags & 0o400000) != 0,
+        .cloexec = (flags & 0o2000000) != 0,
+    };
+
+    const file = vfs.open(path_slice, open_flags, @truncate(mode), current) catch |err| {
         // Log file access denials for security monitoring
         if (err == error.AccessDenied or err == error.PermissionDenied) {
             audit.logFileAccess(path_slice, true);
@@ -441,10 +474,24 @@ export fn sys_open(args: syscall.SyscallArgs) callconv(.c) u64 {
         return returnError(err);
     };
 
+    const fd = current.allocateFd() orelse {
+        file.release();
+        return returnError(error.TooManyOpenFiles);
+    };
+
+    current.setFd(fd, .{
+        .fd = fd,
+        .file_ptr = file,
+        .flags = @bitCast(flags),
+    }) catch |err| {
+        file.release();
+        return returnError(err);
+    };
+
     // Log successful file access (if configured)
     audit.logFileAccess(path_slice, false);
 
-    return @as(u64, @bitCast(@as(i64, fd)));
+    return fd;
 }
 
 export fn sys_close(args: syscall.SyscallArgs) callconv(.c) u64 {
@@ -729,7 +776,7 @@ export fn sys_unshare(args: syscall.SyscallArgs) callconv(.c) u64 {
         };
 
         // Release old namespaces
-        old_ns.release();
+        old_ns.release(current.allocator);
 
         // Set new namespaces
         current.namespaces = new_ns;
@@ -761,7 +808,8 @@ export fn sys_setns(args: syscall.SyscallArgs) callconv(.c) u64 {
     const current = process.getCurrentProcess() orelse return returnError(error.NoProcess);
 
     // Look up the namespace file descriptor
-    const ns_file = current.getFile(@intCast(ns_fd)) orelse return returnError(error.BadFileDescriptor);
+    const ns_file_raw = current.getFile(@intCast(ns_fd)) orelse return returnError(error.BadFileDescriptor);
+    const ns_file: *vfs.File = @ptrCast(@alignCast(ns_file_raw));
 
     // Verify private_data is a tagged NamespaceFileInfo (prevents type confusion with pipes/sockets/etc.)
     if (ns_file.private_data) |priv| {
@@ -780,7 +828,7 @@ export fn sys_setns(args: syscall.SyscallArgs) callconv(.c) u64 {
         const old_ns = current.namespaces orelse return returnError(error.InvalidArgument);
 
         // COW-clone NamespaceSet so sibling/parent processes sharing old_ns are never mutated
-        const new_ns = namespaces.NamespaceSet.clone(current.allocator, old_ns, 0) catch |err| {
+        const new_ns = old_ns.clone(current.allocator, 0) catch |err| {
             return returnError(err);
         };
 

@@ -162,15 +162,15 @@ fn initMemoryManagement(mb_info: *const multiboot2.Multiboot2Info) void {
         panic("No memory map provided by bootloader");
     };
 
-    // Find usable memory regions
+    // Find usable memory regions (saturating arithmetic prevents overflow on malformed mmap)
     var total_memory: u64 = 0;
     var usable_memory: u64 = 0;
 
     const entries = mmap.entries();
     for (entries) |entry| {
-        total_memory += entry.length;
+        total_memory +|= entry.length;
         if (entry.type == multiboot2.MULTIBOOT_MEMORY_AVAILABLE) {
-            usable_memory += entry.length;
+            usable_memory +|= entry.length;
         }
     }
 
@@ -181,25 +181,51 @@ fn initMemoryManagement(mb_info: *const multiboot2.Multiboot2Info) void {
     printU64(usable_memory / 1024 / 1024);
     println(" MB");
 
-    // Initialize physical memory allocator using memory map
-    var pmm_initialized = false;
+    // Compute reserved floor covering low memory, kernel image, Multiboot2 info, and modules
+    var reserved_end: u64 = 16 * 1024 * 1024; // Reserve low 16 MiB (BIOS/ISA/DMA + kernel image)
+    const mb_start: u64 = @intFromPtr(mb_info.first_tag) -| 8;
+    const mb_end: u64 = mb_start +| @as(u64, mb_info.total_size);
+    if (mb_end > reserved_end) {
+        reserved_end = mb_end;
+    }
+
+    // Also reserve past any Multiboot2 module or framebuffer/ACPI regions below 4 GiB
     const frame_entries = mmap.entries();
     for (frame_entries) |entry| {
-        if (entry.type == multiboot2.MULTIBOOT_MEMORY_AVAILABLE and entry.length >= 64 * 1024 * 1024) {
-            const end_addr = entry.base_addr +| entry.length;
-            const start_addr = @max(entry.base_addr, @as(u64, 16 * 1024 * 1024));
-            if (end_addr <= start_addr) continue;
-
-            memory.initPhysicalAllocator(@intCast(start_addr), @intCast(end_addr)) catch {
-                panic("Failed to initialize physical memory allocator");
-            };
-            pmm_initialized = true;
-            break;
+        if (entry.type != multiboot2.MULTIBOOT_MEMORY_AVAILABLE) {
+            const r_end = entry.base_addr +| entry.length;
+            if (entry.base_addr < 0x1_0000_0000 and r_end > reserved_end and r_end < 0x8000_0000) {
+                reserved_end = r_end;
+            }
         }
     }
-    if (!pmm_initialized) {
-        panic("No usable RAM region >= 64 MiB found for physical memory allocator");
+    reserved_end = (reserved_end +| (memory.PAGE_SIZE - 1)) & ~@as(u64, memory.PAGE_SIZE - 1);
+
+    // Select the largest usable RAM region after excluding reserved ranges
+    var best_start: u64 = 0;
+    var best_end: u64 = 0;
+    var best_len: u64 = 0;
+
+    for (frame_entries) |entry| {
+        if (entry.type != multiboot2.MULTIBOOT_MEMORY_AVAILABLE) continue;
+        const end_addr = entry.base_addr +| entry.length;
+        const start_addr = @max(entry.base_addr, reserved_end);
+        if (end_addr <= start_addr) continue;
+        const avail = end_addr - start_addr;
+        if (avail > best_len) {
+            best_len = avail;
+            best_start = start_addr;
+            best_end = end_addr;
+        }
     }
+
+    if (best_len < memory.PAGE_SIZE) {
+        panic("No usable RAM region found after excluding kernel/Multiboot2/ACPI ranges");
+    }
+
+    memory.initPhysicalAllocator(@intCast(best_start), @intCast(best_end)) catch {
+        panic("Failed to initialize physical memory allocator");
+    };
     println("✓ Physical memory allocator initialized");
 
     // Initialize kernel heap allocator

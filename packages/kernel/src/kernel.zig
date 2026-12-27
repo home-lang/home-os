@@ -88,6 +88,24 @@ pub const thread = @import("thread.zig");
 /// Scheduler
 pub const sched = @import("sched.zig");
 
+/// Virtual memory manager & user-copy validation
+pub const vmm = @import("vmm.zig");
+
+/// Virtual File System
+pub const vfs = @import("vfs.zig");
+
+/// System call handler implementations
+pub const syscall_handlers = @import("syscall_handlers.zig");
+
+/// POSIX capabilities
+pub const capabilities = @import("capabilities.zig");
+
+/// Seccomp syscall filtering
+pub const seccomp = @import("seccomp.zig");
+
+/// Kernel lockdown mode
+pub const lockdown = @import("lockdown.zig");
+
 // ============================================================================
 // Re-exports for Convenience
 // ============================================================================
