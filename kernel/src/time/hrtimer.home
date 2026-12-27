@@ -757,32 +757,49 @@ export fn hrtimer_start_periodic(timer_id: u32, interval_ns: u64): u32 {
     return rc
 }
 
-// Cancel timer
+// Cancel timer (waits for any in-flight callback to finish before returning, preventing caller UAF)
 export fn hrtimer_cancel(timer_id: u32): u32 {
-    if timer_id < timer_used.len {
-        if timer_id < timers.len {
-            spinlock.spinlock_acquire_irq(&hrtimer_lock)
-            if timer_used[timer_id] == 0 {
-                spinlock.spinlock_release_irq(&hrtimer_lock)
-                return 1
-            }
+    if timer_id >= timer_used.len or timer_id >= timers.len {
+        return 1
+    }
 
-            var timer: *HrTimer = &timers[timer_id]
-
-            if timer.state == HRTIMER_STATE_ENQUEUED {
-                rb_remove(timer.base, timer_id)
-                if cpu_base.active_count > 0 {
-                    cpu_base.active_count = cpu_base.active_count - 1
-                }
-            }
-
-            timer.state = HRTIMER_STATE_INACTIVE
-            timer.active = 0
-            total_cancels = total_cancels + 1
-
+    loop {
+        spinlock.spinlock_acquire_irq(&hrtimer_lock)
+        if timer_used[timer_id] == 0 {
             spinlock.spinlock_release_irq(&hrtimer_lock)
-            return 0
+            return 1
         }
+
+        var timer: *HrTimer = &timers[timer_id]
+
+        if timer.state == HRTIMER_STATE_CALLBACK {
+            // Prevent periodic restart and wait outside lock for callback to finish
+            timer.active = 0
+            spinlock.spinlock_release_irq(&hrtimer_lock)
+            continue
+        }
+
+        var was_leftmost: u32 = 0
+        if timer.state == HRTIMER_STATE_ENQUEUED {
+            if rb_get_leftmost(timer.base) == timer_id {
+                was_leftmost = 1
+            }
+            rb_remove(timer.base, timer_id)
+            if cpu_base.active_count > 0 {
+                cpu_base.active_count = cpu_base.active_count - 1
+            }
+        }
+
+        timer.state = HRTIMER_STATE_INACTIVE
+        timer.active = 0
+        total_cancels = total_cancels + 1
+
+        if was_leftmost != 0 {
+            program_next_event()
+        }
+
+        spinlock.spinlock_release_irq(&hrtimer_lock)
+        return 0
     }
     return 1
 }
@@ -928,7 +945,20 @@ fn run_expired_timers(base: u32) {
     }
 }
 
-// Program hardware timer for next event
+// Convert a clock base's expiry timestamp to monotonic nanoseconds (saturating at [0, MAX_U64])
+fn base_expires_to_monotonic(base: u32, expires: u64): u64 {
+    if base >= cpu_base.bases.len { return expires }
+    let off: i64 = cpu_base.bases[base].offset
+    if off >= 0 {
+        let uoff: u64 = @as(u64, off)
+        return if expires > uoff { expires - uoff } else { 0 }
+    } else {
+        let mag: u64 = 0 -% @bitCast(off, u64)
+        return if expires > 0xFFFFFFFFFFFFFFFF - mag { 0xFFFFFFFFFFFFFFFF } else { expires + mag }
+    }
+}
+
+// Program hardware timer for next event (converting all bases to MONOTONIC before comparing)
 fn program_next_event() {
     var earliest: u64 = 0xFFFFFFFFFFFFFFFF
     var found: u32 = 0
@@ -937,9 +967,9 @@ fn program_next_event() {
     while i < HRTIMER_MAX_CLOCK_BASES {
         let lm: u32 = rb_get_leftmost(i)
         if lm < timers.len {
-            var expires: u64 = timers[lm].expires
-            if expires < earliest {
-                earliest = expires
+            let mono_expires: u64 = base_expires_to_monotonic(i, timers[lm].expires)
+            if mono_expires < earliest {
+                earliest = mono_expires
                 found = 1
             }
         }
@@ -977,7 +1007,7 @@ export fn hrtimer_get_active_count(): u32 {
     return cpu_base.active_count
 }
 
-// Get next expiration time
+// Get next expiration time (monotonic nanoseconds)
 export fn hrtimer_get_next_expiry(): u64 {
     var earliest: u64 = 0xFFFFFFFFFFFFFFFF
 
@@ -987,9 +1017,9 @@ export fn hrtimer_get_next_expiry(): u64 {
     while i < HRTIMER_MAX_CLOCK_BASES {
         let lm: u32 = rb_get_leftmost(i)
         if lm < timers.len {
-            var expires: u64 = timers[lm].expires
-            if expires < earliest {
-                earliest = expires
+            let mono_expires: u64 = base_expires_to_monotonic(i, timers[lm].expires)
+            if mono_expires < earliest {
+                earliest = mono_expires
             }
         }
         i = i + 1
@@ -1017,35 +1047,35 @@ export fn hrtimer_callback_running(timer_id: u32): u32 {
     return 0
 }
 
-// Get remaining time until expiration
+// Get remaining time until expiration (protected by hrtimer_lock)
 export fn hrtimer_get_remaining(timer_id: u32): u64 {
-    if timer_id < timer_used.len {
-        if timer_id < timers.len {
-            if timer_used[timer_id] != 0 {
-                var timer: *HrTimer = &timers[timer_id]
-                if timer.state != HRTIMER_STATE_ENQUEUED {
-                    return 0
-                }
-
-                var now: u64 = get_base_time(timer.base)
-                if timer.expires <= now {
-                    return 0
-                }
-
-                return timer.expires - now
-            }
-        }
+    if timer_id >= timer_used.len or timer_id >= timers.len {
+        return 0
     }
-    return 0
+    spinlock.spinlock_acquire_irq(&hrtimer_lock)
+    if timer_used[timer_id] == 0 {
+        spinlock.spinlock_release_irq(&hrtimer_lock)
+        return 0
+    }
+    var timer: *HrTimer = &timers[timer_id]
+    if timer.state != HRTIMER_STATE_ENQUEUED {
+        spinlock.spinlock_release_irq(&hrtimer_lock)
+        return 0
+    }
+    let now: u64 = get_base_time(timer.base)
+    let rem: u64 = if timer.expires > now { timer.expires - now } else { 0 }
+    spinlock.spinlock_release_irq(&hrtimer_lock)
+    return rem
 }
 
-// Set clock offset (for REALTIME, TAI)
+// Set clock offset (for REALTIME, TAI) under IRQ-safe hrtimer_lock and reprogram hardware timer
 export fn hrtimer_set_offset(base: u32, offset_ns: i64) {
     if base < cpu_base.bases.len {
-        spinlock.spinlock_acquire(&cpu_base.bases[base].lock)
+        spinlock.spinlock_acquire_irq(&hrtimer_lock)
         cpu_base.bases[base].offset = offset_ns
         cpu_base.clock_was_set = 1
-        spinlock.spinlock_release(&cpu_base.bases[base].lock)
+        program_next_event()
+        spinlock.spinlock_release_irq(&hrtimer_lock)
     }
 }
 
@@ -1061,33 +1091,42 @@ fn nanosleep_noop_callback(timer: *HrTimer): u32 {
     return HRTIMER_NORESTART
 }
 
-// Nanosleep implementation
+// Nanosleep implementation (avoids check-then-hlt lost-wakeup and IRQ-disabled hang)
 export fn hrtimer_nanosleep(nsec: u64) {
-    // Create a temporary timer that does nothing
+    if nsec == 0 { return }
+    let start_ns: u64 = hrtimer_get_ns()
+    let deadline: u64 = if nsec > 0xFFFFFFFFFFFFFFFF - start_ns { 0xFFFFFFFFFFFFFFFF } else { start_ns + nsec }
+
     var timer_id: u32 = hrtimer_create(@ptrFromInt(@intFromPtr(&nanosleep_noop_callback)), 0, HRTIMER_BASE_MONOTONIC)
     if timer_id == NIL {
         return
     }
 
-    // Start with relative time
-    hrtimer_start(timer_id, nsec, HRTIMER_MODE_REL)
+    let _ = hrtimer_start(timer_id, deadline, HRTIMER_MODE_ABS)
 
-    // Wait for expiration
-    while hrtimer_is_active(timer_id) != 0 {
+    while hrtimer_get_ns() < deadline {
+        spinlock.spinlock_acquire_irq(&hrtimer_lock)
+        let active: u32 = if timer_id < timers.len { timers[timer_id].active } else { 0 }
+        spinlock.spinlock_release_irq(&hrtimer_lock)
+        if active == 0 { break }
+        foundation.sti()
         foundation.hlt()
     }
 
+    let _ = hrtimer_cancel(timer_id)
     hrtimer_destroy(timer_id)
 }
 
-// Microsleep
+// Microsleep (saturating u64 multiply)
 export fn hrtimer_usleep(usec: u64) {
-    hrtimer_nanosleep(usec * 1000)
+    let ns: u64 = if usec > 0xFFFFFFFFFFFFFFFF / 1000 { 0xFFFFFFFFFFFFFFFF } else { usec * 1000 }
+    hrtimer_nanosleep(ns)
 }
 
-// Millisleep
+// Millisleep (saturating u64 multiply)
 export fn hrtimer_msleep(msec: u64) {
-    hrtimer_nanosleep(msec * 1000000)
+    let ns: u64 = if msec > 0xFFFFFFFFFFFFFFFF / 1000000 { 0xFFFFFFFFFFFFFFFF } else { msec * 1000000 }
+    hrtimer_nanosleep(ns)
 }
 
 // Get current monotonic time in nanoseconds
