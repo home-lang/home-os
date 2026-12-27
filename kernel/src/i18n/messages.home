@@ -22,6 +22,8 @@ const MAX_CATALOGS: u32 = 64
 const MAX_MESSAGES_PER_CATALOG: u32 = 4096
 const HASH_TABLE_SIZE: u32 = 1024
 const MAX_DOMAINS: u32 = 32
+const MAX_POOL_SIZE: u32 = 4 * 1024 * 1024  // 4 MiB string pool ceiling
+const MAX_KEY_SCAN: u32 = 1024
 
 // Plural categories (CLDR)
 const PLURAL_ZERO: u8 = 0
@@ -149,16 +151,17 @@ fn msg_realloc_pool(old_pool: *u8, old_size: u32, new_size: u32): *u8 {
     return @ptrFromInt(raw)
 }
 
-// DJB2 hash function for message keys
+// DJB2 hash function for message keys (bounded scan to prevent unbounded reads)
 fn hash_key(key: *u8): u32 {
     if key == null { return 5381 }
     let kbase: u64 = @intFromPtr(key)
     var hash: u32 = 5381
     var i: u32 = 0
-    while msg_rd_u8(kbase, i) != 0 {
+    while i < MAX_KEY_SCAN and msg_rd_u8(kbase, i) != 0 {
         hash = ((hash << 5) + hash) + (msg_rd_u8(kbase, i) as u32)
         i = i + 1
     }
+    if hash == 0 { return 1 }
     return hash
 }
 
@@ -315,12 +318,16 @@ export fn msg_catalog_create(locale: *u8, domain: *u8): *MessageCatalog {
     // Initialize
     memory.memset(raw_cat, 0, @sizeOf(MessageCatalog))
 
-    // Copy locale and domain
+    // Copy locale and domain (guarding null pointers and zero lengths)
     let loc_len: u32 = msg_strlen(locale, 15)
-    memory.memcpy(@intFromPtr(&cat.locale_code), @intFromPtr(locale), @as(u64, loc_len))
+    if locale != null and loc_len > 0 {
+        memory.memcpy(@intFromPtr(&cat.locale_code), @intFromPtr(locale), @as(u64, loc_len))
+    }
 
     let dom_len: u32 = msg_strlen(domain, 31)
-    memory.memcpy(@intFromPtr(&cat.domain), @intFromPtr(domain), @as(u64, dom_len))
+    if domain != null and dom_len > 0 {
+        memory.memcpy(@intFromPtr(&cat.domain), @intFromPtr(domain), @as(u64, dom_len))
+    }
 
     // Set plural rule
     cat.plural_rule = get_plural_rule(locale)
@@ -352,9 +359,10 @@ fn find_catalog(locale: *u8, domain: *u8): *MessageCatalog {
     return null
 }
 
-// Load catalog from binary data
+// Load catalog from binary data (strictly validates all untrusted HMSG header bounds)
 export fn msg_catalog_load(data: *u8, size: u32): *MessageCatalog {
-    if data == null or size < @sizeOf(CatalogHeader) {
+    let hdr_sz: u32 = @sizeOf(CatalogHeader) as u32
+    if data == null or size < hdr_sz {
         return null
     }
 
@@ -372,35 +380,125 @@ export fn msg_catalog_load(data: *u8, size: u32): *MessageCatalog {
         return null
     }
 
+    // Validate message_count and string_pool_size limits
+    let msg_count: u32 = header.message_count
+    let pool_size: u32 = header.string_pool_size
+    if msg_count > HASH_TABLE_SIZE or pool_size > MAX_POOL_SIZE {
+        return null
+    }
+
+    let size64: u64 = @as(u64, size)
+    let hdr_sz64: u64 = @as(u64, hdr_sz)
+
+    // Overflow-safe validation of hash table region against input size
+    if msg_count > 0 {
+        let ht_off64: u64 = @as(u64, header.hash_table_offset)
+        let entry_sz64: u64 = @sizeOf(HashEntry) as u64
+        let ht_bytes64: u64 = @as(u64, msg_count) * entry_sz64
+        if ht_off64 < hdr_sz64 or ht_off64 > size64 or ht_bytes64 > size64 - ht_off64 {
+            return null
+        }
+        // Messages require a non-empty string pool
+        if pool_size == 0 {
+            return null
+        }
+    }
+
+    // Overflow-safe validation of string pool region and trailing NUL termination
+    if pool_size > 0 {
+        let sp_off64: u64 = @as(u64, header.string_pool_offset)
+        let sp_sz64: u64 = @as(u64, pool_size)
+        if sp_off64 < hdr_sz64 or sp_off64 > size64 or sp_sz64 > size64 - sp_off64 {
+            return null
+        }
+        // Require final byte of string pool to be NUL so no string read can overrun pool
+        let last_byte: u8 = msg_rd_u8(@intFromPtr(data) + sp_off64, pool_size - 1)
+        if last_byte != 0 {
+            return null
+        }
+    }
+
+    // Copy bounded NUL-terminated locale and domain from untrusted header
+    var loc_buf: [16]u8 = [0; 16]
+    var dom_buf: [32]u8 = [0; 32]
+    var ci: u32 = 0
+    while ci < 15 {
+        let ch: u8 = msg_rd_u8(@intFromPtr(&header.locale_code), ci)
+        loc_buf[ci] = ch
+        if ch == 0 { break }
+        ci = ci + 1
+    }
+    loc_buf[15] = 0
+    ci = 0
+    while ci < 31 {
+        let ch: u8 = msg_rd_u8(@intFromPtr(&header.domain), ci)
+        dom_buf[ci] = ch
+        if ch == 0 { break }
+        ci = ci + 1
+    }
+    dom_buf[31] = 0
+
     // Create catalog
-    let cat = msg_catalog_create(&header.locale_code, &header.domain)
+    let cat = msg_catalog_create(&loc_buf[0], &dom_buf[0])
     if cat == null {
         return null
     }
 
-    // Load hash table
-    if header.hash_table_offset > 0 and header.message_count > 0 {
-        let hash_base: u64 = @intFromPtr(data) + header.hash_table_offset as u64
+    // Load string pool first
+    if pool_size > 0 {
+        let raw_pool: u64 = memory.kmalloc(@as(u64, pool_size))
+        if raw_pool == 0 {
+            msg_catalog_free(cat)
+            return null
+        }
+        cat.string_pool = @ptrFromInt(raw_pool)
+        memory.memcpy(raw_pool, @intFromPtr(data) + @as(u64, header.string_pool_offset), @as(u64, pool_size))
+        cat.string_pool_size = pool_size
+    }
+
+    // Load and validate every hash table entry before inserting into probed hash table
+    if msg_count > 0 {
+        let hash_base: u64 = @intFromPtr(data) + @as(u64, header.hash_table_offset)
+        var loaded_count: u32 = 0
         var i: u32 = 0
-        while i < header.message_count and i < HASH_TABLE_SIZE {
-            let idx: u32 = i
-            if idx < cat.hash_table.len {
-                let src_entry: u64 = hash_base + @as(u64, idx) * @sizeOf(HashEntry)
-                memory.memcpy(@intFromPtr(&cat.hash_table[idx]), src_entry, @sizeOf(HashEntry))
+        while i < msg_count {
+            var entry: HashEntry = undefined
+            let src_entry: u64 = hash_base + @as(u64, i) * (@sizeOf(HashEntry) as u64)
+            memory.memcpy(@intFromPtr(&entry), src_entry, @sizeOf(HashEntry))
+
+            if entry.key_hash != 0 {
+                // Validate string_offset and plural_offset against string_pool_size
+                if entry.string_offset >= pool_size {
+                    msg_catalog_free(cat)
+                    return null
+                }
+                if (entry.flags & MSG_HAS_PLURAL) != 0 and entry.plural_offset >= pool_size {
+                    msg_catalog_free(cat)
+                    return null
+                }
+
+                // Insert into linear-probed bucket matching lookup_in_catalog
+                var slot: u32 = entry.key_hash % HASH_TABLE_SIZE
+                var attempts: u32 = 0
+                var placed: bool = false
+                while attempts < HASH_TABLE_SIZE {
+                    if cat.hash_table[slot].key_hash == 0 {
+                        cat.hash_table[slot] = entry
+                        loaded_count = loaded_count + 1
+                        placed = true
+                        break
+                    }
+                    slot = (slot + 1) % HASH_TABLE_SIZE
+                    attempts = attempts + 1
+                }
+                if not placed {
+                    msg_catalog_free(cat)
+                    return null
+                }
             }
             i = i + 1
         }
-        cat.hash_count = header.message_count
-    }
-
-    // Load string pool
-    if header.string_pool_size > 0 {
-        let raw_pool: u64 = memory.kmalloc(@as(u64, header.string_pool_size))
-        if raw_pool != 0 {
-            cat.string_pool = @ptrFromInt(raw_pool)
-            memory.memcpy(raw_pool, @intFromPtr(data) + @as(u64, header.string_pool_offset), @as(u64, header.string_pool_size))
-            cat.string_pool_size = header.string_pool_size
-        }
+        cat.hash_count = loaded_count
     }
 
     return cat
@@ -409,11 +507,12 @@ export fn msg_catalog_load(data: *u8, size: u32): *MessageCatalog {
 // Add message to catalog
 export fn msg_catalog_add(cat: *MessageCatalog, key: *u8, value: *u8): bool {
     let ht_sz: u32 = HASH_TABLE_SIZE
-    if cat == null or ht_sz == 0 or cat.hash_count >= ht_sz {
+    if cat == null or key == null or value == null or ht_sz == 0 or cat.hash_count >= ht_sz {
         return false
     }
 
-    let hash = hash_key(key) % ht_sz
+    let key_h: u32 = hash_key(key)
+    let hash = key_h % ht_sz
 
     // Linear probing for collision
     var idx = hash
@@ -422,19 +521,27 @@ export fn msg_catalog_add(cat: *MessageCatalog, key: *u8, value: *u8): bool {
         let cur: u32 = idx
         if cur < cat.hash_table.len {
             if cat.hash_table[cur].key_hash == 0 {
-                // Found empty slot
-                cat.hash_table[cur].key_hash = hash_key(key)
-
-                // Store value in string pool
+                // Overflow-check string pool growth BEFORE mutating hash_table
                 let val_len: u32 = msg_strlen(value, 1023) + 1
+                if val_len > MAX_POOL_SIZE or cat.string_pool_size > MAX_POOL_SIZE - val_len {
+                    return false
+                }
                 let new_pool_size: u32 = cat.string_pool_size + val_len
                 let new_pool: *u8 = msg_realloc_pool(cat.string_pool, cat.string_pool_size, new_pool_size)
                 if new_pool == null {
                     return false
                 }
 
-                memory.memcpy(@intFromPtr(new_pool) + @as(u64, cat.string_pool_size), @intFromPtr(value), @as(u64, val_len))
-                cat.hash_table[cur].string_offset = cat.string_pool_size
+                let str_off: u32 = cat.string_pool_size
+                memory.memcpy(@intFromPtr(new_pool) + @as(u64, str_off), @intFromPtr(value), @as(u64, val_len - 1))
+                msg_wr_u8(@intFromPtr(new_pool) + @as(u64, str_off), val_len - 1, 0)
+
+                // Commit hash entry only after pool allocation succeeds
+                cat.hash_table[cur].key_hash = key_h
+                cat.hash_table[cur].string_offset = str_off
+                cat.hash_table[cur].plural_offset = 0
+                cat.hash_table[cur].flags = 0
+                cat.hash_table[cur].plural_count = 0
                 cat.string_pool = new_pool
                 cat.string_pool_size = new_pool_size
                 cat.hash_count = cat.hash_count + 1
@@ -457,11 +564,12 @@ export fn msg_catalog_add_plural(
     plural: *u8
 ): bool {
     let ht_sz: u32 = HASH_TABLE_SIZE
-    if cat == null or ht_sz == 0 or cat.hash_count >= ht_sz {
+    if cat == null or key == null or singular == null or plural == null or ht_sz == 0 or cat.hash_count >= ht_sz {
         return false
     }
 
-    let hash = hash_key(key) % ht_sz
+    let key_h: u32 = hash_key(key)
+    let hash = key_h % ht_sz
 
     var idx = hash
     var attempts: u32 = 0
@@ -469,14 +577,13 @@ export fn msg_catalog_add_plural(
         let cur: u32 = idx
         if cur < cat.hash_table.len {
             if cat.hash_table[cur].key_hash == 0 {
-                cat.hash_table[cur].key_hash = hash_key(key)
-                cat.hash_table[cur].flags = MSG_HAS_PLURAL
-                cat.hash_table[cur].plural_count = 2
-
-                // Store singular
+                // Overflow-check pool growth BEFORE mutating hash_table
                 let sing_len: u32 = msg_strlen(singular, 1023) + 1
                 let plur_len: u32 = msg_strlen(plural, 1023) + 1
                 let total_len: u32 = sing_len + plur_len
+                if total_len > MAX_POOL_SIZE or cat.string_pool_size > MAX_POOL_SIZE - total_len {
+                    return false
+                }
 
                 let new_pool_size: u32 = cat.string_pool_size + total_len
                 let new_pool: *u8 = msg_realloc_pool(cat.string_pool, cat.string_pool_size, new_pool_size)
@@ -484,12 +591,20 @@ export fn msg_catalog_add_plural(
                     return false
                 }
 
-                memory.memcpy(@intFromPtr(new_pool) + @as(u64, cat.string_pool_size), @intFromPtr(singular), @as(u64, sing_len))
-                cat.hash_table[cur].string_offset = cat.string_pool_size
+                let base_off: u32 = cat.string_pool_size
+                memory.memcpy(@intFromPtr(new_pool) + @as(u64, base_off), @intFromPtr(singular), @as(u64, sing_len - 1))
+                msg_wr_u8(@intFromPtr(new_pool) + @as(u64, base_off), sing_len - 1, 0)
 
-                memory.memcpy(@intFromPtr(new_pool) + @as(u64, cat.string_pool_size) + @as(u64, sing_len), @intFromPtr(plural), @as(u64, plur_len))
-                cat.hash_table[cur].plural_offset = cat.string_pool_size + sing_len
+                let plur_off: u32 = base_off + sing_len
+                memory.memcpy(@intFromPtr(new_pool) + @as(u64, plur_off), @intFromPtr(plural), @as(u64, plur_len - 1))
+                msg_wr_u8(@intFromPtr(new_pool) + @as(u64, plur_off), plur_len - 1, 0)
 
+                // Commit hash entry only after pool allocation succeeds
+                cat.hash_table[cur].key_hash = key_h
+                cat.hash_table[cur].flags = MSG_HAS_PLURAL
+                cat.hash_table[cur].plural_count = 2
+                cat.hash_table[cur].string_offset = base_off
+                cat.hash_table[cur].plural_offset = plur_off
                 cat.string_pool = new_pool
                 cat.string_pool_size = new_pool_size
                 cat.hash_count = cat.hash_count + 1
@@ -557,21 +672,27 @@ export fn msg_catalog_free(cat: *MessageCatalog): void {
 export fn msg_set_locale(locale: *u8): void {
     let len: u32 = msg_strlen(locale, 15)
     memory.memset(@intFromPtr(&registry.current_locale), 0, 16)
-    memory.memcpy(@intFromPtr(&registry.current_locale), @intFromPtr(locale), @as(u64, len))
+    if locale != null and len > 0 {
+        memory.memcpy(@intFromPtr(&registry.current_locale), @intFromPtr(locale), @as(u64, len))
+    }
 }
 
 // Set fallback locale
 export fn msg_set_fallback(locale: *u8): void {
     let len: u32 = msg_strlen(locale, 15)
     memory.memset(@intFromPtr(&registry.fallback_locale), 0, 16)
-    memory.memcpy(@intFromPtr(&registry.fallback_locale), @intFromPtr(locale), @as(u64, len))
+    if locale != null and len > 0 {
+        memory.memcpy(@intFromPtr(&registry.fallback_locale), @intFromPtr(locale), @as(u64, len))
+    }
 }
 
 // Set current domain
 export fn msg_set_domain(domain: *u8): void {
     let len: u32 = msg_strlen(domain, 31)
     memory.memset(@intFromPtr(&registry.current_domain), 0, 32)
-    memory.memcpy(@intFromPtr(&registry.current_domain), @intFromPtr(domain), @as(u64, len))
+    if domain != null and len > 0 {
+        memory.memcpy(@intFromPtr(&registry.current_domain), @intFromPtr(domain), @as(u64, len))
+    }
 }
 
 // Get current locale
@@ -584,10 +705,10 @@ export fn msg_get_domain(): *u8 {
     return &registry.current_domain
 }
 
-// Lookup message in catalog
+// Lookup message in catalog (bounds-checked against string_pool_size)
 fn lookup_in_catalog(cat: *MessageCatalog, key: *u8): *u8 {
     let ht_sz: u32 = HASH_TABLE_SIZE
-    if cat == null or cat.string_pool == null or ht_sz == 0 {
+    if cat == null or key == null or cat.string_pool == null or cat.string_pool_size == 0 or ht_sz == 0 {
         return null
     }
 
@@ -601,6 +722,9 @@ fn lookup_in_catalog(cat: *MessageCatalog, key: *u8): *u8 {
         if cur < cat.hash_table.len {
             let entry = &cat.hash_table[cur]
             if entry.key_hash == target_hash {
+                if entry.string_offset >= cat.string_pool_size {
+                    return null
+                }
                 return @ptrFromInt(@intFromPtr(cat.string_pool) + entry.string_offset as u64) as *u8
             }
             if entry.key_hash == 0 {
@@ -614,10 +738,10 @@ fn lookup_in_catalog(cat: *MessageCatalog, key: *u8): *u8 {
     return null
 }
 
-// Lookup plural in catalog
+// Lookup plural in catalog (bounds-checked against string_pool_size)
 fn lookup_plural_in_catalog(cat: *MessageCatalog, key: *u8, n: u64): *u8 {
     let ht_sz: u32 = HASH_TABLE_SIZE
-    if cat == null or cat.string_pool == null or ht_sz == 0 {
+    if cat == null or key == null or cat.string_pool == null or cat.string_pool_size == 0 or ht_sz == 0 {
         return null
     }
 
@@ -634,11 +758,14 @@ fn lookup_plural_in_catalog(cat: *MessageCatalog, key: *u8, n: u64): *u8 {
                 if (entry.flags & MSG_HAS_PLURAL) != 0 {
                     let plural_idx = eval_plural_rule(cat.plural_rule, n)
                     if plural_idx == PLURAL_ONE {
+                        if entry.string_offset >= cat.string_pool_size { return null }
                         return @ptrFromInt(@intFromPtr(cat.string_pool) + entry.string_offset as u64) as *u8
                     } else {
+                        if entry.plural_offset >= cat.string_pool_size { return null }
                         return @ptrFromInt(@intFromPtr(cat.string_pool) + entry.plural_offset as u64) as *u8
                     }
                 } else {
+                    if entry.string_offset >= cat.string_pool_size { return null }
                     return @ptrFromInt(@intFromPtr(cat.string_pool) + entry.string_offset as u64) as *u8
                 }
             }
@@ -720,6 +847,8 @@ export fn dngettext(domain: *u8, singular: *u8, plural: *u8, n: u64): *u8 {
 
 // Get translated message with context
 export fn pgettext(context: *u8, key: *u8): *u8 {
+    if key == null { return null }
+    if context == null { return gettext(key) }
     // Build context|key string
     var full_key: [256]u8 = [0; 256]
     let ctx_len: u32 = msg_strlen(context, 254)
@@ -729,11 +858,16 @@ export fn pgettext(context: *u8, key: *u8): *u8 {
         return key
     }
 
-    memory.memcpy(@intFromPtr(&full_key), @intFromPtr(context), @as(u64, ctx_len))
+    if ctx_len > 0 {
+        memory.memcpy(@intFromPtr(&full_key), @intFromPtr(context), @as(u64, ctx_len))
+    }
     if ctx_len < full_key.len {
         full_key[ctx_len] = '|'
     }
-    memory.memcpy(@intFromPtr(&full_key) + @as(u64, ctx_len) + 1, @intFromPtr(key), @as(u64, key_len) + 1)
+    if key_len > 0 {
+        memory.memcpy(@intFromPtr(&full_key) + @as(u64, ctx_len) + 1, @intFromPtr(key), @as(u64, key_len))
+    }
+    msg_wr_u8(@intFromPtr(&full_key), ctx_len + 1 + key_len, 0)
 
     let result = gettext(&full_key)
 
@@ -806,19 +940,39 @@ export fn format_number_locale(value: i64, buffer: *u8, max_len: u32): u32 {
 // Catalog Serialization
 // ============================================
 
-// Save catalog to binary format
+// Save catalog to binary format (overflow-safe u64 sizing, serializes all active hash buckets)
 export fn msg_catalog_save(cat: *MessageCatalog, buffer: *u8, max_size: u32): u32 {
     if cat == null or buffer == null {
         return 0
     }
 
-    let header_size = @sizeOf(CatalogHeader) as u32
-    let hash_size = cat.hash_count * @sizeOf(HashEntry) as u32
-    let total_size = header_size + hash_size + cat.string_pool_size
+    // Count all active entries across the entire hash table (not just 0..hash_count)
+    var active_count: u32 = 0
+    var scan: u32 = 0
+    while scan < HASH_TABLE_SIZE and scan < cat.hash_table.len {
+        if cat.hash_table[scan].key_hash != 0 {
+            active_count = active_count + 1
+        }
+        scan = scan + 1
+    }
 
-    if total_size > max_size {
+    let pool_size: u32 = if cat.string_pool != null { cat.string_pool_size } else { 0 }
+    if active_count > 0 and pool_size == 0 {
         return 0
     }
+
+    let header_size64: u64 = @sizeOf(CatalogHeader) as u64
+    let entry_size64: u64 = @sizeOf(HashEntry) as u64
+    let hash_size64: u64 = @as(u64, active_count) * entry_size64
+    let total_size64: u64 = header_size64 + hash_size64 + @as(u64, pool_size)
+
+    if total_size64 > @as(u64, max_size) or total_size64 > 0xFFFFFFFF {
+        return 0
+    }
+
+    let header_size: u32 = header_size64 as u32
+    let hash_size: u32 = hash_size64 as u32
+    let total_size: u32 = total_size64 as u32
 
     // Write header
     let header = buffer as *CatalogHeader
@@ -831,26 +985,27 @@ export fn msg_catalog_save(cat: *MessageCatalog, buffer: *u8, max_size: u32): u3
     header.flags = 0
     memory.memcpy(@intFromPtr(&header.locale_code), @intFromPtr(&cat.locale_code), 16)
     memory.memcpy(@intFromPtr(&header.domain), @intFromPtr(&cat.domain), 32)
-    header.message_count = cat.hash_count
+    header.message_count = active_count
     header.hash_table_offset = header_size
     header.string_pool_offset = header_size + hash_size
-    header.string_pool_size = cat.string_pool_size
+    header.string_pool_size = pool_size
     header.plural_rules_offset = 0
 
-    // Write hash table
+    // Write all active hash table entries from any bucket
     var i: u32 = 0
-    var write_pos = header_size
-    while i < cat.hash_count {
-        let idx: u32 = i
-        if idx < cat.hash_table.len {
-            memory.memcpy(@intFromPtr(buffer) + @as(u64, write_pos), @intFromPtr(&cat.hash_table[idx]), @sizeOf(HashEntry))
+    var write_pos: u64 = header_size64
+    while i < HASH_TABLE_SIZE and i < cat.hash_table.len {
+        if cat.hash_table[i].key_hash != 0 {
+            memory.memcpy(@intFromPtr(buffer) + write_pos, @intFromPtr(&cat.hash_table[i]), @sizeOf(HashEntry))
+            write_pos = write_pos + entry_size64
         }
-        write_pos = write_pos + @sizeOf(HashEntry) as u32
         i = i + 1
     }
 
-    // Write string pool
-    memory.memcpy(@intFromPtr(buffer) + @as(u64, write_pos), @intFromPtr(cat.string_pool), @as(u64, cat.string_pool_size))
+    // Write string pool only if non-null and non-empty
+    if cat.string_pool != null and pool_size > 0 {
+        memory.memcpy(@intFromPtr(buffer) + write_pos, @intFromPtr(cat.string_pool), @as(u64, pool_size))
+    }
 
     return total_size
 }

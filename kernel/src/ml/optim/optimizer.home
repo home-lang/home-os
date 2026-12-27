@@ -25,6 +25,8 @@ export struct Optimizer {
     num_groups: u32
     step_count: u64
     optimizer_type: u32
+    default_lr: f64
+    default_weight_decay: f64
     state: *void  // Optimizer-specific state
 }
 
@@ -39,6 +41,8 @@ fn optimizer_init(opt: *Optimizer, opt_type: u32): void {
     opt.num_groups = 0
     opt.step_count = 0
     opt.optimizer_type = opt_type
+    opt.default_lr = 0.001
+    opt.default_weight_decay = 0.0
     opt.state = null
 
     var i: u32 = 0
@@ -56,15 +60,25 @@ export fn optimizer_add_params(opt: *Optimizer, mod: *module.Module, lr: f64): v
         return
     }
 
-    let group = &opt.param_groups[opt.num_groups]
-    group.lr = lr
+    let gidx: u32 = opt.num_groups
+    let group = &opt.param_groups[gidx]
+    // Preserve group 0 lr configured at optimizer creation; propagate default weight_decay to all groups
+    if gidx == 0 {
+        if group.lr <= 0.0 {
+            group.lr = if lr > 0.0 { lr } else { opt.default_lr }
+        }
+    } else {
+        group.lr = if lr > 0.0 { lr } else { opt.default_lr }
+    }
+    group.weight_decay = opt.default_weight_decay
     group.num_params = 0
 
-    // Collect parameters from module
+    // Collect parameters from module and retain each tensor
     var i: u32 = 0
     while i < mod.param_count and group.num_params < MAX_PARAMS_PER_GROUP {
         let param = mod.parameters[i].data
         if param != null and param.requires_grad {
+            tensor.tensor_retain(param)
             group.params[group.num_params] = param
             group.num_params = group.num_params + 1
         }
@@ -89,6 +103,7 @@ fn optimizer_add_params_recursive(group: *ParamGroup, mod: *module.Module): void
     while i < mod.param_count and group.num_params < MAX_PARAMS_PER_GROUP {
         let param = mod.parameters[i].data
         if param != null and param.requires_grad {
+            tensor.tensor_retain(param)
             group.params[group.num_params] = param
             group.num_params = group.num_params + 1
         }
@@ -147,12 +162,17 @@ export fn SGD_momentum(lr: f64, momentum: f64): *Optimizer {
 }
 
 export fn sgd_create(lr: f64, momentum: f64, dampening: f64, weight_decay: f64, nesterov: bool): *Optimizer {
+    if lr < 0.0 or lr != lr or momentum < 0.0 or momentum != momentum or weight_decay < 0.0 or weight_decay != weight_decay {
+        return null
+    }
     let opt = basics.alloc(Optimizer) as *Optimizer
     if opt == null {
         return null
     }
 
     optimizer_init(opt, OPT_SGD)
+    opt.default_lr = lr
+    opt.default_weight_decay = weight_decay
     opt.param_groups[0].lr = lr
     opt.param_groups[0].weight_decay = weight_decay
 
@@ -210,10 +230,14 @@ export fn sgd_step(opt: *Optimizer): void {
             }
 
             if state.momentum != 0.0 {
-                // Get or create momentum buffer
+                // Get or create momentum buffer (guard OOM)
                 var buf = state.momentum_buffers[g][p]
                 if buf == null {
                     buf = tensor.tensor_clone(grad)
+                    if buf == null {
+                        p = p + 1
+                        continue
+                    }
                     state.momentum_buffers[g][p] = buf
                 } else {
                     // buf = momentum * buf + (1 - dampening) * grad
@@ -264,12 +288,19 @@ export fn Adam(lr: f64): *Optimizer {
 }
 
 export fn adam_create(lr: f64, beta1: f64, beta2: f64, eps: f64, weight_decay: f64, amsgrad: bool): *Optimizer {
+    if lr < 0.0 or lr != lr or beta1 < 0.0 or beta1 >= 1.0 or beta1 != beta1 or
+       beta2 < 0.0 or beta2 >= 1.0 or beta2 != beta2 or eps < 0.0 or eps != eps or
+       weight_decay < 0.0 or weight_decay != weight_decay {
+        return null
+    }
     let opt = basics.alloc(Optimizer) as *Optimizer
     if opt == null {
         return null
     }
 
     optimizer_init(opt, OPT_ADAM)
+    opt.default_lr = lr
+    opt.default_weight_decay = weight_decay
     opt.param_groups[0].lr = lr
     opt.param_groups[0].weight_decay = weight_decay
 
@@ -336,17 +367,32 @@ export fn adam_step(opt: *Optimizer): void {
                 tensor_add_scaled(grad, param, weight_decay)
             }
 
-            // Initialize moment buffers if needed
+            // Initialize moment buffers if needed (with full OOM cleanup)
             if state.m[g][p] == null {
-                state.m[g][p] = tensor.tensor_zeros_like(param)
-                state.v[g][p] = tensor.tensor_zeros_like(param)
+                let new_m = tensor.tensor_zeros_like(param)
+                let new_v = tensor.tensor_zeros_like(param)
+                var new_vmax: *tensor.Tensor = null
                 if state.amsgrad {
-                    state.v_max[g][p] = tensor.tensor_zeros_like(param)
+                    new_vmax = tensor.tensor_zeros_like(param)
                 }
+                if new_m == null or new_v == null or (state.amsgrad and new_vmax == null) {
+                    if new_m != null { tensor.tensor_release(new_m) }
+                    if new_v != null { tensor.tensor_release(new_v) }
+                    if new_vmax != null { tensor.tensor_release(new_vmax) }
+                    p = p + 1
+                    continue
+                }
+                state.m[g][p] = new_m
+                state.v[g][p] = new_v
+                state.v_max[g][p] = new_vmax
             }
 
             let m = state.m[g][p]
             let v = state.v[g][p]
+            if m == null or v == null or (state.amsgrad and state.v_max[g][p] == null) {
+                p = p + 1
+                continue
+            }
 
             // m = beta1 * m + (1 - beta1) * grad
             tensor_scale(m, beta1)
@@ -382,7 +428,15 @@ export fn adam_step(opt: *Optimizer): void {
 
 fn adam_update_param(param: *tensor.Tensor, m: *tensor.Tensor, v: *tensor.Tensor,
                       step_size: f64, bias_correction2: f64, eps: f64): void {
-    if param.dtype != tensor.DTYPE_F32 {
+    if param == null or m == null or v == null {
+        return
+    }
+    if param.dtype != tensor.DTYPE_F32 or m.dtype != tensor.DTYPE_F32 or v.dtype != tensor.DTYPE_F32 {
+        return
+    }
+
+    let numel = tensor.tensor_numel(param)
+    if tensor.tensor_numel(m) != numel or tensor.tensor_numel(v) != numel {
         return
     }
 
@@ -390,9 +444,11 @@ fn adam_update_param(param: *tensor.Tensor, m: *tensor.Tensor, v: *tensor.Tensor
     let m_base: u64 = @intFromPtr(m.data)
     let v_base: u64 = @intFromPtr(v.data)
 
-    let numel = tensor.tensor_numel(param)
+    if bias_correction2 <= 0.0 or bias_correction2 != bias_correction2 {
+        return
+    }
     let bc2_sqrt: f64 = @sqrt(bias_correction2)
-    if bc2_sqrt == 0 {
+    if bc2_sqrt <= 0.0 or bc2_sqrt != bc2_sqrt {
         return
     }
 
@@ -401,8 +457,14 @@ fn adam_update_param(param: *tensor.Tensor, m: *tensor.Tensor, v: *tensor.Tensor
         let pv: f32 = unsafe { @as(*f32, @ptrFromInt(p_base + i * 4)).* }
         let mv: f32 = unsafe { @as(*f32, @ptrFromInt(m_base + i * 4)).* }
         let vv: f32 = unsafe { @as(*f32, @ptrFromInt(v_base + i * 4)).* }
-        let denom: f64 = @sqrt(vv as f64) / bc2_sqrt + eps
-        if denom != 0 {
+        var vf: f64 = vv as f64
+        if vf != vf {
+            i = i + 1
+            continue
+        }
+        if vf < 0.0 { vf = 0.0 }
+        let denom: f64 = @sqrt(vf) / bc2_sqrt + eps
+        if denom > 0.0 and denom == denom {
             unsafe { @as(*f32, @ptrFromInt(p_base + i * 4)).* = pv - (step_size * (mv as f64) / denom) as f32 }
         }
         i = i + 1
@@ -418,12 +480,19 @@ export fn AdamW(lr: f64): *Optimizer {
 }
 
 export fn adamw_create(lr: f64, beta1: f64, beta2: f64, eps: f64, weight_decay: f64): *Optimizer {
+    if lr < 0.0 or lr != lr or beta1 < 0.0 or beta1 >= 1.0 or beta1 != beta1 or
+       beta2 < 0.0 or beta2 >= 1.0 or beta2 != beta2 or eps < 0.0 or eps != eps or
+       weight_decay < 0.0 or weight_decay != weight_decay {
+        return null
+    }
     let opt = basics.alloc(Optimizer) as *Optimizer
     if opt == null {
         return null
     }
 
     optimizer_init(opt, OPT_ADAMW)
+    opt.default_lr = lr
+    opt.default_weight_decay = weight_decay
     opt.param_groups[0].lr = lr
     opt.param_groups[0].weight_decay = weight_decay
 
@@ -489,14 +558,26 @@ export fn adamw_step(opt: *Optimizer): void {
                 tensor_add_scaled(param, param, -lr * weight_decay)
             }
 
-            // Initialize moment buffers
+            // Initialize moment buffers (with OOM cleanup)
             if state.m[g][p] == null {
-                state.m[g][p] = tensor.tensor_zeros_like(param)
-                state.v[g][p] = tensor.tensor_zeros_like(param)
+                let new_m = tensor.tensor_zeros_like(param)
+                let new_v = tensor.tensor_zeros_like(param)
+                if new_m == null or new_v == null {
+                    if new_m != null { tensor.tensor_release(new_m) }
+                    if new_v != null { tensor.tensor_release(new_v) }
+                    p = p + 1
+                    continue
+                }
+                state.m[g][p] = new_m
+                state.v[g][p] = new_v
             }
 
             let m = state.m[g][p]
             let v = state.v[g][p]
+            if m == null or v == null {
+                p = p + 1
+                continue
+            }
 
             // Update moments
             tensor_scale(m, beta1)
@@ -539,12 +620,19 @@ export fn RMSprop(lr: f64): *Optimizer {
 
 export fn rmsprop_create(lr: f64, alpha: f64, eps: f64, weight_decay: f64,
                           momentum: f64, centered: bool): *Optimizer {
+    if lr < 0.0 or lr != lr or alpha < 0.0 or alpha > 1.0 or alpha != alpha or
+       eps < 0.0 or eps != eps or momentum < 0.0 or momentum != momentum or
+       weight_decay < 0.0 or weight_decay != weight_decay {
+        return null
+    }
     let opt = basics.alloc(Optimizer) as *Optimizer
     if opt == null {
         return null
     }
 
     optimizer_init(opt, OPT_RMSPROP)
+    opt.default_lr = lr
+    opt.default_weight_decay = weight_decay
     opt.param_groups[0].lr = lr
     opt.param_groups[0].weight_decay = weight_decay
 
@@ -601,18 +689,34 @@ export fn rmsprop_step(opt: *Optimizer): void {
                 tensor_add_scaled(grad, param, weight_decay)
             }
 
-            // Initialize state
+            // Initialize state (with full OOM cleanup)
             if state.square_avg[g][p] == null {
-                state.square_avg[g][p] = tensor.tensor_zeros_like(param)
+                let new_sq = tensor.tensor_zeros_like(param)
+                var new_mom: *tensor.Tensor = null
+                var new_ga: *tensor.Tensor = null
                 if state.momentum > 0.0 {
-                    state.momentum_buffer[g][p] = tensor.tensor_zeros_like(param)
+                    new_mom = tensor.tensor_zeros_like(param)
                 }
                 if state.centered {
-                    state.grad_avg[g][p] = tensor.tensor_zeros_like(param)
+                    new_ga = tensor.tensor_zeros_like(param)
                 }
+                if new_sq == null or (state.momentum > 0.0 and new_mom == null) or (state.centered and new_ga == null) {
+                    if new_sq != null { tensor.tensor_release(new_sq) }
+                    if new_mom != null { tensor.tensor_release(new_mom) }
+                    if new_ga != null { tensor.tensor_release(new_ga) }
+                    p = p + 1
+                    continue
+                }
+                state.square_avg[g][p] = new_sq
+                state.momentum_buffer[g][p] = new_mom
+                state.grad_avg[g][p] = new_ga
             }
 
             let square_avg = state.square_avg[g][p]
+            if square_avg == null {
+                p = p + 1
+                continue
+            }
 
             // square_avg = alpha * square_avg + (1 - alpha) * grad^2
             tensor_scale(square_avg, state.alpha)
@@ -622,12 +726,20 @@ export fn rmsprop_step(opt: *Optimizer): void {
 
             if state.centered {
                 let grad_avg = state.grad_avg[g][p]
+                if grad_avg == null {
+                    p = p + 1
+                    continue
+                }
                 // grad_avg = alpha * grad_avg + (1 - alpha) * grad
                 tensor_scale(grad_avg, state.alpha)
                 tensor_add_scaled(grad_avg, grad, 1.0 - state.alpha)
 
                 // avg = square_avg - grad_avg^2
                 avg = tensor.tensor_clone(square_avg)
+                if avg == null {
+                    p = p + 1
+                    continue
+                }
                 tensor_sub_squared(avg, grad_avg)
             } else {
                 avg = square_avg
@@ -635,13 +747,15 @@ export fn rmsprop_step(opt: *Optimizer): void {
 
             if state.momentum > 0.0 {
                 let buf = state.momentum_buffer[g][p]
-                // buf = momentum * buf + grad / sqrt(avg + eps)
-                tensor_scale(buf, state.momentum)
-                rmsprop_add_normalized(buf, grad, avg, state.eps)
-                // param = param - lr * buf
-                tensor_add_scaled(param, buf, -lr)
+                if buf != null {
+                    // buf = momentum * buf + grad / sqrt(max(avg, 0) + eps)
+                    tensor_scale(buf, state.momentum)
+                    rmsprop_add_normalized(buf, grad, avg, state.eps)
+                    // param = param - lr * buf
+                    tensor_add_scaled(param, buf, -lr)
+                }
             } else {
-                // param = param - lr * grad / sqrt(avg + eps)
+                // param = param - lr * grad / sqrt(max(avg, 0) + eps)
                 rmsprop_update(param, grad, avg, lr, state.eps)
             }
 
@@ -659,7 +773,15 @@ export fn rmsprop_step(opt: *Optimizer): void {
 
 fn rmsprop_add_normalized(dst: *tensor.Tensor, grad: *tensor.Tensor,
                            avg: *tensor.Tensor, eps: f64): void {
-    if dst.dtype != tensor.DTYPE_F32 {
+    if dst == null or grad == null or avg == null {
+        return
+    }
+    if dst.dtype != tensor.DTYPE_F32 or grad.dtype != tensor.DTYPE_F32 or avg.dtype != tensor.DTYPE_F32 {
+        return
+    }
+
+    let numel = tensor.tensor_numel(dst)
+    if tensor.tensor_numel(grad) != numel or tensor.tensor_numel(avg) != numel {
         return
     }
 
@@ -667,15 +789,19 @@ fn rmsprop_add_normalized(dst: *tensor.Tensor, grad: *tensor.Tensor,
     let g_base: u64 = @intFromPtr(grad.data)
     let a_base: u64 = @intFromPtr(avg.data)
 
-    let numel = tensor.tensor_numel(dst)
-
     var i: u64 = 0
     while i < numel {
         let dv: f32 = unsafe { @as(*f32, @ptrFromInt(d_base + i * 4)).* }
         let gv: f32 = unsafe { @as(*f32, @ptrFromInt(g_base + i * 4)).* }
         let av: f32 = unsafe { @as(*f32, @ptrFromInt(a_base + i * 4)).* }
-        let denom = basics.sqrt((av as f64) + eps)
-        if denom != 0 {
+        var rad: f64 = (av as f64) + eps
+        if rad != rad {
+            i = i + 1
+            continue
+        }
+        if rad < 0.0 { rad = 0.0 }
+        let denom = basics.sqrt(rad)
+        if denom > 0.0 and denom == denom {
             unsafe { @as(*f32, @ptrFromInt(d_base + i * 4)).* = dv + ((gv as f64) / denom) as f32 }
         }
         i = i + 1
@@ -684,7 +810,15 @@ fn rmsprop_add_normalized(dst: *tensor.Tensor, grad: *tensor.Tensor,
 
 fn rmsprop_update(param: *tensor.Tensor, grad: *tensor.Tensor,
                    avg: *tensor.Tensor, lr: f64, eps: f64): void {
-    if param.dtype != tensor.DTYPE_F32 {
+    if param == null or grad == null or avg == null {
+        return
+    }
+    if param.dtype != tensor.DTYPE_F32 or grad.dtype != tensor.DTYPE_F32 or avg.dtype != tensor.DTYPE_F32 {
+        return
+    }
+
+    let numel = tensor.tensor_numel(param)
+    if tensor.tensor_numel(grad) != numel or tensor.tensor_numel(avg) != numel {
         return
     }
 
@@ -692,15 +826,19 @@ fn rmsprop_update(param: *tensor.Tensor, grad: *tensor.Tensor,
     let g_base: u64 = @intFromPtr(grad.data)
     let a_base: u64 = @intFromPtr(avg.data)
 
-    let numel = tensor.tensor_numel(param)
-
     var i: u64 = 0
     while i < numel {
         let pv: f32 = unsafe { @as(*f32, @ptrFromInt(p_base + i * 4)).* }
         let gv: f32 = unsafe { @as(*f32, @ptrFromInt(g_base + i * 4)).* }
         let av: f32 = unsafe { @as(*f32, @ptrFromInt(a_base + i * 4)).* }
-        let denom = basics.sqrt((av as f64) + eps)
-        if denom != 0 {
+        var rad: f64 = (av as f64) + eps
+        if rad != rad {
+            i = i + 1
+            continue
+        }
+        if rad < 0.0 { rad = 0.0 }
+        let denom = basics.sqrt(rad)
+        if denom > 0.0 and denom == denom {
             unsafe { @as(*f32, @ptrFromInt(p_base + i * 4)).* = pv - (lr * (gv as f64) / denom) as f32 }
         }
         i = i + 1
@@ -713,13 +851,16 @@ fn rmsprop_update(param: *tensor.Tensor, grad: *tensor.Tensor,
 
 // dst = dst + scale * src
 fn tensor_add_scaled(dst: *tensor.Tensor, src: *tensor.Tensor, scale: f64): void {
-    if dst == null or src == null or dst.dtype != tensor.DTYPE_F32 {
+    if dst == null or src == null or dst.dtype != tensor.DTYPE_F32 or src.dtype != tensor.DTYPE_F32 {
+        return
+    }
+    let numel = tensor.tensor_numel(dst)
+    if tensor.tensor_numel(src) != numel {
         return
     }
 
     let d_base: u64 = @intFromPtr(dst.data)
     let s_base: u64 = @intFromPtr(src.data)
-    let numel = tensor.tensor_numel(dst)
 
     var i: u64 = 0
     while i < numel {
@@ -749,13 +890,16 @@ fn tensor_scale(dst: *tensor.Tensor, scale: f64): void {
 
 // dst = dst + scale * src^2
 fn tensor_add_squared_scaled(dst: *tensor.Tensor, src: *tensor.Tensor, scale: f64): void {
-    if dst == null or src == null or dst.dtype != tensor.DTYPE_F32 {
+    if dst == null or src == null or dst.dtype != tensor.DTYPE_F32 or src.dtype != tensor.DTYPE_F32 {
+        return
+    }
+    let numel = tensor.tensor_numel(dst)
+    if tensor.tensor_numel(src) != numel {
         return
     }
 
     let d_base: u64 = @intFromPtr(dst.data)
     let s_base: u64 = @intFromPtr(src.data)
-    let numel = tensor.tensor_numel(dst)
 
     var i: u64 = 0
     while i < numel {
@@ -768,13 +912,16 @@ fn tensor_add_squared_scaled(dst: *tensor.Tensor, src: *tensor.Tensor, scale: f6
 
 // dst = dst - src^2
 fn tensor_sub_squared(dst: *tensor.Tensor, src: *tensor.Tensor): void {
-    if dst == null or src == null or dst.dtype != tensor.DTYPE_F32 {
+    if dst == null or src == null or dst.dtype != tensor.DTYPE_F32 or src.dtype != tensor.DTYPE_F32 {
+        return
+    }
+    let numel = tensor.tensor_numel(dst)
+    if tensor.tensor_numel(src) != numel {
         return
     }
 
     let d_base: u64 = @intFromPtr(dst.data)
     let s_base: u64 = @intFromPtr(src.data)
-    let numel = tensor.tensor_numel(dst)
 
     var i: u64 = 0
     while i < numel {
@@ -787,13 +934,16 @@ fn tensor_sub_squared(dst: *tensor.Tensor, src: *tensor.Tensor): void {
 
 // dst = max(dst, src)
 fn tensor_max_(dst: *tensor.Tensor, src: *tensor.Tensor): void {
-    if dst == null or src == null or dst.dtype != tensor.DTYPE_F32 {
+    if dst == null or src == null or dst.dtype != tensor.DTYPE_F32 or src.dtype != tensor.DTYPE_F32 {
+        return
+    }
+    let numel = tensor.tensor_numel(dst)
+    if tensor.tensor_numel(src) != numel {
         return
     }
 
     let d_base: u64 = @intFromPtr(dst.data)
     let s_base: u64 = @intFromPtr(src.data)
-    let numel = tensor.tensor_numel(dst)
 
     var i: u64 = 0
     while i < numel {
@@ -848,6 +998,21 @@ export fn optimizer_set_lr(opt: *Optimizer, lr: f64): void {
 export fn optimizer_free(opt: *Optimizer): void {
     if opt == null {
         return
+    }
+
+    // Release retained parameter tensors across all groups
+    var rg: u32 = 0
+    while rg < opt.num_groups and rg < MAX_PARAM_GROUPS {
+        var rp: u32 = 0
+        while rp < opt.param_groups[rg].num_params and rp < MAX_PARAMS_PER_GROUP {
+            if opt.param_groups[rg].params[rp] != null {
+                tensor.tensor_release(opt.param_groups[rg].params[rp])
+                opt.param_groups[rg].params[rp] = null
+            }
+            rp = rp + 1
+        }
+        opt.param_groups[rg].num_params = 0
+        rg = rg + 1
     }
 
     // Free state-specific resources
