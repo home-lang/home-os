@@ -67,19 +67,26 @@ var evictions: u64 = 0
 // Global time counter
 var current_time: u64 = 0
 
-// Initialize read-ahead cache (frees any previously allocated cache buffers safely under IRQ lock)
+// Initialize read-ahead cache (detaches buffers under IRQ lock and frees outside lock)
 export fn readahead_init() {
+  var to_free: [MAX_CACHE_ENTRIES]u64 = [0; MAX_CACHE_ENTRIES]
+  var free_count: u32 = 0
+
   let irq_flags: u64 = readahead_lock_irq()
   var i: u32 = 0
   while i < cache_entry_count and i < cache_entries.len {
     let idx: u32 = i
     if idx < cache_entries.len {
       if cache_entries[idx].state != CACHE_STATE_FREE and cache_entries[idx].data != 0 {
-        memory.kfree(cache_entries[idx].data)
+        if free_count < to_free.len {
+          to_free[free_count] = cache_entries[idx].data
+          free_count = free_count + 1
+        }
         cache_entries[idx].data = 0
       }
       cache_entries[idx].state = CACHE_STATE_FREE
       cache_entries[idx].ref_count = 0
+      cache_entries[idx].size = 0
       cache_entries[idx].prev = 0
       cache_entries[idx].next = 0
     } else {
@@ -100,6 +107,15 @@ export fn readahead_init() {
   bytes_prefetched = 0
   evictions = 0
   readahead_unlock_irq(irq_flags)
+
+  // Free detached cache buffers with interrupts enabled and no spinlock held.
+  var f: u32 = 0
+  while f < free_count and f < to_free.len {
+    if to_free[f] != 0 {
+      memory.kfree(to_free[f])
+    }
+    f = f + 1
+  }
 
   foundation.serial_write_string("[Read-Ahead] Cache initialized\n")
 }
@@ -206,18 +222,17 @@ fn update_access_pattern(window: *ReadAheadWindow, offset: u64) {
   window.last_offset = offset
 }
 
-// Find cache entry
-fn find_cache_entry(file_id: u64, offset: u64): *CacheEntry {
+// Find cache entry by exact page offset (matches VALID or READING to prevent duplicates)
+fn find_cache_entry_page(file_id: u64, page_offset: u64): *CacheEntry {
   var i: u32 = 0
   while i < cache_entry_count and i < cache_entries.len {
     let idx: u32 = i
     if idx < cache_entries.len {
       let entry: *CacheEntry = &cache_entries[idx]
 
-      if entry.state == CACHE_STATE_VALID &&
+      if (entry.state == CACHE_STATE_VALID or entry.state == CACHE_STATE_READING) &&
          entry.file_id == file_id &&
-         entry.offset <= offset &&
-         (offset - entry.offset) < entry.size {
+         entry.offset == page_offset {
         return entry
       }
     }
@@ -225,6 +240,16 @@ fn find_cache_entry(file_id: u64, offset: u64): *CacheEntry {
     i = i + 1
   }
 
+  return 0
+}
+
+// Find cache entry covering an arbitrary byte offset
+fn find_cache_entry(file_id: u64, offset: u64): *CacheEntry {
+  let page_off: u64 = offset & ~(@as(u64, PAGE_SIZE) - 1)
+  let entry: *CacheEntry = find_cache_entry_page(file_id, page_off)
+  if entry != 0 and entry.state == CACHE_STATE_VALID {
+    return entry
+  }
   return 0
 }
 
@@ -268,16 +293,21 @@ fn lru_touch(entry: *CacheEntry) {
   }
 }
 
-// Evict oldest unpinned LRU entry
-fn evict_lru_entry(): *CacheEntry {
+// Evict oldest unpinned LRU entry. Returns detached buffer via out_old_data so
+// caller calls memory.kfree() AFTER dropping readahead_lock_irq().
+fn evict_lru_entry(out_old_data: *u64): *CacheEntry {
+  if out_old_data != 0 { out_old_data.* = 0 }
   var entry: *CacheEntry = lru_tail
   while entry != 0 {
-    if entry.ref_count == 0 {
+    if entry.ref_count == 0 and entry.state != CACHE_STATE_READING {
       lru_remove(entry)
       if entry.data != 0 {
-        memory.kfree(entry.data)
+        if out_old_data != 0 {
+          out_old_data.* = entry.data
+        }
         entry.data = 0
       }
+      entry.size = 0
       entry.state = CACHE_STATE_FREE
       evictions = evictions + 1
       return entry
@@ -287,13 +317,15 @@ fn evict_lru_entry(): *CacheEntry {
   return 0
 }
 
-// Allocate cache entry
-fn allocate_cache_entry(): *CacheEntry {
+// Allocate cache entry under lock. Any evicted buffer is returned in out_old_data
+// for deferred kfree() outside the lock.
+fn allocate_cache_entry(out_old_data: *u64): *CacheEntry {
+  if out_old_data != 0 { out_old_data.* = 0 }
   // Find free entry
   var i: u32 = 0
   while i < cache_entry_count and i < cache_entries.len {
     let idx: u32 = i
-    if idx < cache_entries.len and cache_entries[idx].state == CACHE_STATE_FREE {
+    if idx < cache_entries.len and cache_entries[idx].state == CACHE_STATE_FREE and cache_entries[idx].ref_count == 0 {
       return &cache_entries[idx]
     }
     i = i + 1
@@ -305,6 +337,8 @@ fn allocate_cache_entry(): *CacheEntry {
     let entry: *CacheEntry = &cache_entries[slot]
     cache_entry_count = slot + 1
     entry.state = CACHE_STATE_FREE
+    entry.ref_count = 0
+    entry.size = 0
     entry.prev = 0
     entry.next = 0
     entry.data = 0
@@ -312,11 +346,12 @@ fn allocate_cache_entry(): *CacheEntry {
   }
 
   // Evict LRU entry
-  return evict_lru_entry()
+  return evict_lru_entry(out_old_data)
 }
 
 // Read a page from the backing VFS descriptor using positional vfs_pread so
 // the shared FD seek offset is never mutated. Always zeroes unread tail bytes.
+// MUST be called with readahead_lock_irq() RELEASED (interrupts enabled).
 fn read_backing_page(file_id: u64, page_offset: u64, dst: u64): u32 {
   if dst == 0 or file_id == 0 or file_id > 0xFFFFFFFE { return 0 }
   let fd: u32 = @truncate(file_id, u32)
@@ -332,49 +367,108 @@ fn read_backing_page(file_id: u64, page_offset: u64, dst: u64): u32 {
   return @truncate(got, u32)
 }
 
-// Populate a single page entry from the backing store. Returns entry or 0 on I/O failure.
+// Populate a single page entry from the backing store WITHOUT holding the IRQ
+// spinlock across kmalloc, kfree, or synchronous vfs_pread.
+// Returns a pinned (ref_count >= 1) VALID CacheEntry, or 0 on EOF/error.
 fn populate_cache_page(file_id: u64, page_offset: u64): *CacheEntry {
-  let entry: *CacheEntry = allocate_cache_entry()
-  if entry == 0 { return 0 }
-
   let buf: u64 = memory.kmalloc(@as(u64, PAGE_SIZE))
-  if buf == 0 {
-    entry.state = CACHE_STATE_FREE
-    return 0
+  if buf == 0 { return 0 }
+
+  var entry: *CacheEntry = 0
+  var evicted_buf: u64 = 0
+  var retries: u32 = 0
+
+  loop {
+    let irq_flags: u64 = readahead_lock_irq()
+    let existing: *CacheEntry = find_cache_entry_page(file_id, page_offset)
+    if existing != 0 {
+      if existing.state == CACHE_STATE_VALID {
+        existing.ref_count = existing.ref_count + 1
+        existing.last_access = current_time
+        existing.access_count = existing.access_count + 1
+        lru_touch(existing)
+        readahead_unlock_irq(irq_flags)
+        memory.kfree(buf)
+        return existing
+      }
+      // Another thread is currently reading this exact page; wait outside lock.
+      readahead_unlock_irq(irq_flags)
+      retries = retries + 1
+      if retries > 100000 {
+        memory.kfree(buf)
+        return 0
+      }
+      foundation.cpu_pause()
+      continue
+    }
+
+    evicted_buf = 0
+    entry = allocate_cache_entry(&evicted_buf)
+    if entry == 0 {
+      readahead_unlock_irq(irq_flags)
+      if evicted_buf != 0 { memory.kfree(evicted_buf) }
+      memory.kfree(buf)
+      return 0
+    }
+
+    entry.file_id = file_id
+    entry.offset = page_offset
+    entry.data = buf
+    entry.size = 0
+    entry.state = CACHE_STATE_READING
+    entry.ref_count = 1
+    entry.last_access = current_time
+    entry.access_count = 0
+    readahead_unlock_irq(irq_flags)
+    break
   }
 
-  entry.file_id = file_id
-  entry.offset = page_offset
-  entry.data = buf
-  entry.size = 0
-  entry.state = CACHE_STATE_READING
-  entry.last_access = current_time
-  entry.access_count = 0
+  // Free any evicted buffer outside the spinlock.
+  if evicted_buf != 0 {
+    memory.kfree(evicted_buf)
+  }
 
+  // Perform blocking VFS read with interrupts enabled and lock released.
   let got: u32 = read_backing_page(file_id, page_offset, buf)
+
+  let irq_flags2: u64 = readahead_lock_irq()
   if got == 0 {
-    memory.kfree(buf)
     entry.data = 0
+    entry.size = 0
     entry.state = CACHE_STATE_FREE
+    if entry.ref_count > 0 { entry.ref_count = entry.ref_count - 1 }
+    readahead_unlock_irq(irq_flags2)
+    memory.kfree(buf)
     return 0
   }
 
   entry.size = got
   entry.state = CACHE_STATE_VALID
   lru_touch(entry)
+  // Return with entry.ref_count pinned (>= 1); caller must unpin after use.
+  readahead_unlock_irq(irq_flags2)
   return entry
 }
 
-// Trigger read-ahead
-fn trigger_readahead(window: *ReadAheadWindow, offset: u64) {
-  if window.strategy == STRATEGY_RANDOM {
+fn unpin_cache_entry(entry: *CacheEntry) {
+  if entry == 0 { return }
+  let irq_flags: u64 = readahead_lock_irq()
+  if entry.ref_count > 0 {
+    entry.ref_count = entry.ref_count - 1
+  }
+  readahead_unlock_irq(irq_flags)
+}
+
+// Trigger read-ahead OUTSIDE the IRQ spinlock so prefetch I/O never blocks IRQs.
+fn trigger_readahead(file_id: u64, strategy: u32, window_size: u32, stride: u64, offset: u64) {
+  if strategy == STRATEGY_RANDOM {
     return  // Don't prefetch for random access
   }
 
-  let pages_to_prefetch: u32 = window.window_size
+  let pages_to_prefetch: u32 = if window_size > READAHEAD_MAX_PAGES { READAHEAD_MAX_PAGES } else { window_size }
   let page_aligned: u64 = offset & ~(@as(u64, PAGE_SIZE) - 1)
-  let step: u64 = if window.strategy == STRATEGY_STRIDE {
-    window.stride
+  let step: u64 = if strategy == STRATEGY_STRIDE and stride > 0 {
+    stride
   } else {
     @as(u64, PAGE_SIZE)
   }
@@ -385,25 +479,36 @@ fn trigger_readahead(window: *ReadAheadWindow, offset: u64) {
   loop {
     if i >= pages_to_prefetch { break }
 
-    let delta: u64 = @as(u64, i) * @as(u64, PAGE_SIZE)
-    if delta > 0xFFFFFFFFFFFFFFFF - next_offset { break }
-    let prefetch_offset: u64 = next_offset + delta
+    if step != 0 and @as(u64, i) > (0xFFFFFFFFFFFFFFFF - next_offset) / step { break }
+    let delta: u64 = @as(u64, i) * step
+    let raw_offset: u64 = next_offset + delta
+    let prefetch_offset: u64 = raw_offset & ~(@as(u64, PAGE_SIZE) - 1)
 
-    // Check if already cached
-    if find_cache_entry(window.file_id, prefetch_offset) != 0 {
+    // Check if already cached or being read under lock
+    let chk_flags: u64 = readahead_lock_irq()
+    let already: *CacheEntry = find_cache_entry_page(file_id, prefetch_offset)
+    readahead_unlock_irq(chk_flags)
+    if already != 0 {
       i = i + 1
       continue
     }
 
-    let entry: *CacheEntry = populate_cache_page(window.file_id, prefetch_offset)
+    let entry: *CacheEntry = populate_cache_page(file_id, prefetch_offset)
     if entry == 0 { break }
 
-    bytes_prefetched = bytes_prefetched + @as(u64, entry.size)
-    if entry.size < PAGE_SIZE { break }  // Hit EOF
+    let upd_flags: u64 = readahead_lock_irq()
+    let sz: u32 = entry.size
+    bytes_prefetched = bytes_prefetched + @as(u64, sz)
+    if entry.ref_count > 0 { entry.ref_count = entry.ref_count - 1 }
+    readahead_unlock_irq(upd_flags)
+
+    if sz < PAGE_SIZE { break }  // Hit EOF
     i = i + 1
   }
 
+  let trig_flags: u64 = readahead_lock_irq()
   readahead_triggers = readahead_triggers + 1
+  readahead_unlock_irq(trig_flags)
 }
 
 var readahead_lock_flag: u32 = 0
@@ -422,68 +527,133 @@ fn readahead_unlock_irq(flags: u64) {
   foundation.irq_restore(flags)
 }
 
-// Public read interface with read-ahead (handles cross-page reads and real backing I/O)
+// Public read interface with read-ahead (drops lock around backing I/O & allocations,
+// handles short final pages at EOF cleanly without creating duplicate cache entries).
 export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32 {
   if buffer == 0 or size == 0 { return 1 }
-  let irq_flags: u64 = readahead_lock_irq()
-  let res: u32 = readahead_read_locked(file_id, offset, size, buffer)
-  readahead_unlock_irq(irq_flags)
-  return res
-}
 
-fn readahead_read_locked(file_id: u64, offset: u64, size: u32, buffer: u64): u32 {
+  // Step 1: Update window/pattern under lock and snapshot prefetch parameters.
+  let init_flags: u64 = readahead_lock_irq()
   current_time = current_time + 1
 
   let window: *ReadAheadWindow = get_or_create_window(file_id)
   if window == 0 {
     cache_misses = cache_misses + 1
+    readahead_unlock_irq(init_flags)
     return 1
   }
 
   update_access_pattern(window, offset)
+  let strategy: u32 = window.strategy
+  let window_size: u32 = window.window_size
+  let stride: u64 = window.stride
+  readahead_unlock_irq(init_flags)
 
   var remaining: u32 = size
   var cur_off: u64 = offset
   var dst_off: u64 = 0
+  var eof_reached: u32 = 0
 
   while remaining > 0 {
-    var entry: *CacheEntry = find_cache_entry(file_id, cur_off)
-    if entry != 0 {
-      cache_hits = cache_hits + 1
-      entry.last_access = current_time
-      entry.access_count = entry.access_count + 1
-      lru_touch(entry)
-    } else {
-      cache_misses = cache_misses + 1
-      let page_off: u64 = cur_off & ~(@as(u64, PAGE_SIZE) - 1)
-      entry = populate_cache_page(file_id, page_off)
-      if entry == 0 {
-        return 1
+    let page_off: u64 = cur_off & ~(@as(u64, PAGE_SIZE) - 1)
+    var entry: *CacheEntry = 0
+    var entry_data: u64 = 0
+    var entry_off: u64 = 0
+    var entry_size: u32 = 0
+
+    // Look up page under lock and pin it via ref_count so it cannot be evicted
+    // or freed while we copy out of it without the lock.
+    var wait_spins: u32 = 0
+    loop {
+      let f: u64 = readahead_lock_irq()
+      let found: *CacheEntry = find_cache_entry_page(file_id, page_off)
+      if found != 0 {
+        if found.state == CACHE_STATE_VALID {
+          cache_hits = cache_hits + 1
+          found.ref_count = found.ref_count + 1
+          found.last_access = current_time
+          found.access_count = found.access_count + 1
+          lru_touch(found)
+          entry = found
+          entry_data = found.data
+          entry_off = found.offset
+          entry_size = found.size
+          readahead_unlock_irq(f)
+          break
+        }
+        // Page is currently CACHE_STATE_READING; wait outside lock.
+        readahead_unlock_irq(f)
+        wait_spins = wait_spins + 1
+        if wait_spins > 100000 { return 1 }
+        foundation.cpu_pause()
+        continue
       }
+      cache_misses = cache_misses + 1
+      readahead_unlock_irq(f)
+      break
     }
 
-    if entry.data == 0 or cur_off < entry.offset { return 1 }
-    let in_entry_off: u64 = cur_off - entry.offset
-    if in_entry_off >= @as(u64, entry.size) { return 1 }
+    if entry == 0 {
+      entry = populate_cache_page(file_id, page_off)
+      if entry == 0 {
+        // EOF on subsequent page after reading earlier bytes: return short read cleanly.
+        if dst_off > 0 {
+          eof_reached = 1
+          break
+        }
+        return 1
+      }
+      let snap_flags: u64 = readahead_lock_irq()
+      entry_data = entry.data
+      entry_off = entry.offset
+      entry_size = entry.size
+      readahead_unlock_irq(snap_flags)
+    }
 
-    let avail: u32 = entry.size - @as(u32, in_entry_off)
+    if entry_data == 0 or cur_off < entry_off {
+      unpin_cache_entry(entry)
+      return 1
+    }
+    let in_entry_off: u64 = cur_off - entry_off
+    if in_entry_off >= @as(u64, entry_size) {
+      // Requested offset is at or past EOF in this short final page.
+      unpin_cache_entry(entry)
+      if dst_off > 0 {
+        eof_reached = 1
+        break
+      }
+      return 1
+    }
+
+    let avail: u32 = entry_size - @as(u32, in_entry_off)
     let copy_size: u32 = if remaining > avail { avail } else { remaining }
-    memory.mem_copy(buffer + dst_off, entry.data + in_entry_off, copy_size)
+    memory.mem_copy(buffer + dst_off, entry_data + in_entry_off, copy_size)
+
+    unpin_cache_entry(entry)
 
     cur_off = cur_off + @as(u64, copy_size)
     dst_off = dst_off + @as(u64, copy_size)
     remaining = remaining - copy_size
+
+    // Short final page at EOF: stop cleanly instead of looping back to the same page.
+    if entry_size < PAGE_SIZE and (in_entry_off + @as(u64, copy_size)) >= @as(u64, entry_size) {
+      eof_reached = 1
+      break
+    }
   }
 
-  if window.strategy == STRATEGY_SEQUENTIAL or window.strategy == STRATEGY_STRIDE {
-    trigger_readahead(window, cur_off)
+  if eof_reached == 0 and (strategy == STRATEGY_SEQUENTIAL or strategy == STRATEGY_STRIDE) {
+    trigger_readahead(file_id, strategy, window_size, stride, cur_off)
   }
 
   return 0
 }
 
-// Invalidate cache entries for a file under IRQ-safe readahead lock
+// Invalidate cache entries for a file under IRQ-safe readahead lock, freeing buffers outside lock
 export fn readahead_invalidate(file_id: u64) {
+  var to_free: [MAX_CACHE_ENTRIES]u64 = [0; MAX_CACHE_ENTRIES]
+  var free_count: u32 = 0
+
   let irq_flags: u64 = readahead_lock_irq()
   var i: u32 = 0
   while i < cache_entry_count and i < cache_entries.len {
@@ -491,12 +661,17 @@ export fn readahead_invalidate(file_id: u64) {
     if idx < cache_entries.len {
       let entry: *CacheEntry = &cache_entries[idx]
 
-      if entry.file_id == file_id && entry.state != CACHE_STATE_FREE && entry.ref_count == 0 {
+      if entry.file_id == file_id && entry.state != CACHE_STATE_FREE &&
+         entry.state != CACHE_STATE_READING && entry.ref_count == 0 {
         lru_remove(entry)
         if entry.data != 0 {
-          memory.kfree(entry.data)
+          if free_count < to_free.len {
+            to_free[free_count] = entry.data
+            free_count = free_count + 1
+          }
           entry.data = 0
         }
+        entry.size = 0
         entry.state = CACHE_STATE_FREE
       }
     }
@@ -514,41 +689,24 @@ export fn readahead_invalidate(file_id: u64) {
     i = i + 1
   }
   readahead_unlock_irq(irq_flags)
+
+  var f: u32 = 0
+  while f < free_count and f < to_free.len {
+    if to_free[f] != 0 {
+      memory.kfree(to_free[f])
+    }
+    f = f + 1
+  }
 }
 
-// Print statistics
+// Print statistics (snapshots counters under lock before serial I/O)
 export fn readahead_print_stats() {
-  foundation.serial_write_string("\n[Read-Ahead] Statistics:\n")
-
-  foundation.serial_write_string("  Cache hits: ")
-  foundation.serial_write_u64(cache_hits)
-  foundation.serial_write_string("\n")
-
-  foundation.serial_write_string("  Cache misses: ")
-  foundation.serial_write_u64(cache_misses)
-  foundation.serial_write_string("\n")
-
-  let total: u64 = cache_hits + cache_misses
-  if total > 0 {
-    let hit_rate: u64 = (cache_hits * 100) / total
-    foundation.serial_write_string("  Hit rate: ")
-    foundation.serial_write_u64(hit_rate)
-    foundation.serial_write_string("%\n")
-  }
-
-  foundation.serial_write_string("  Read-ahead triggers: ")
-  foundation.serial_write_u64(readahead_triggers)
-  foundation.serial_write_string("\n")
-
-  foundation.serial_write_string("  Bytes prefetched: ")
-  foundation.serial_write_u64(bytes_prefetched / 1024)
-  foundation.serial_write_string(" KB\n")
-
-  foundation.serial_write_string("  Evictions: ")
-  foundation.serial_write_u64(evictions)
-  foundation.serial_write_string("\n")
-
-  foundation.serial_write_string("  Active windows: ")
+  let irq_flags: u64 = readahead_lock_irq()
+  let hits: u64 = cache_hits
+  let misses: u64 = cache_misses
+  let triggers: u64 = readahead_triggers
+  let prefetched: u64 = bytes_prefetched
+  let evict_cnt: u64 = evictions
   var active_count: u32 = 0
   var i: u32 = 0
   while i < window_count and i < windows.len {
@@ -558,6 +716,39 @@ export fn readahead_print_stats() {
     }
     i = i + 1
   }
+  readahead_unlock_irq(irq_flags)
+
+  foundation.serial_write_string("\n[Read-Ahead] Statistics:\n")
+
+  foundation.serial_write_string("  Cache hits: ")
+  foundation.serial_write_u64(hits)
+  foundation.serial_write_string("\n")
+
+  foundation.serial_write_string("  Cache misses: ")
+  foundation.serial_write_u64(misses)
+  foundation.serial_write_string("\n")
+
+  let total: u64 = hits + misses
+  if total > 0 {
+    let hit_rate: u64 = (hits * 100) / total
+    foundation.serial_write_string("  Hit rate: ")
+    foundation.serial_write_u64(hit_rate)
+    foundation.serial_write_string("%\n")
+  }
+
+  foundation.serial_write_string("  Read-ahead triggers: ")
+  foundation.serial_write_u64(triggers)
+  foundation.serial_write_string("\n")
+
+  foundation.serial_write_string("  Bytes prefetched: ")
+  foundation.serial_write_u64(prefetched / 1024)
+  foundation.serial_write_string(" KB\n")
+
+  foundation.serial_write_string("  Evictions: ")
+  foundation.serial_write_u64(evict_cnt)
+  foundation.serial_write_string("\n")
+
+  foundation.serial_write_string("  Active windows: ")
   foundation.serial_write_u64(active_count)
   foundation.serial_write_string("\n")
 }

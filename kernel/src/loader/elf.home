@@ -4,6 +4,7 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/filesystem.home" as filesystem
+import "../sync/mutex.home" as mutex
 
 const ELF_MAGIC: u32 = 0x464C457F  // "\x7FELF"
 
@@ -12,14 +13,14 @@ const PT_LOAD: u32 = 1
 const PT_DYNAMIC: u32 = 2
 const PT_INTERP: u32 = 3
 
-struct ElfHeader {
+extern struct ElfHeader {
   magic: u32,
   class: u8,
   data: u8,
   version: u8,
   osabi: u8,
   abiversion: u8,
-  pad: [u8; 7],
+  pad: [7]u8,
   type: u16,
   machine: u16,
   version2: u32,
@@ -35,7 +36,7 @@ struct ElfHeader {
   shstrndx: u16
 }
 
-struct ElfProgramHeader {
+extern struct ElfProgramHeader {
   type: u32,
   flags: u32,
   offset: u64,
@@ -46,7 +47,64 @@ struct ElfProgramHeader {
   align: u64
 }
 
+fn read_u16_le(buf: *u8, off: u32): u16 {
+  let base: u64 = @intFromPtr(buf) + @as(u64, off)
+  let b0: u16 = @as(u16, unsafe { @as(*u8, @ptrFromInt(base)).* })
+  let b1: u16 = @as(u16, unsafe { @as(*u8, @ptrFromInt(base + 1)).* })
+  return b0 | (b1 << 8)
+}
+
+fn read_u32_le(buf: *u8, off: u32): u32 {
+  let base: u64 = @intFromPtr(buf) + @as(u64, off)
+  let b0: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base)).* })
+  let b1: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + 1)).* })
+  let b2: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + 2)).* })
+  let b3: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + 3)).* })
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn read_u64_le(buf: *u8, off: u32): u64 {
+  let lo: u64 = @as(u64, read_u32_le(buf, off))
+  let hi: u64 = @as(u64, read_u32_le(buf, off + 4))
+  return lo | (hi << 32)
+}
+
+fn decode_elf_header(buf: *u8, out: *ElfHeader) {
+  let base: u64 = @intFromPtr(buf)
+  out.magic = read_u32_le(buf, 0)
+  out.class = unsafe { @as(*u8, @ptrFromInt(base + 4)).* }
+  out.data = unsafe { @as(*u8, @ptrFromInt(base + 5)).* }
+  out.version = unsafe { @as(*u8, @ptrFromInt(base + 6)).* }
+  out.osabi = unsafe { @as(*u8, @ptrFromInt(base + 7)).* }
+  out.abiversion = unsafe { @as(*u8, @ptrFromInt(base + 8)).* }
+  out.type = read_u16_le(buf, 16)
+  out.machine = read_u16_le(buf, 18)
+  out.version2 = read_u32_le(buf, 20)
+  out.entry = read_u64_le(buf, 24)
+  out.phoff = read_u64_le(buf, 32)
+  out.shoff = read_u64_le(buf, 40)
+  out.flags = read_u32_le(buf, 48)
+  out.ehsize = read_u16_le(buf, 52)
+  out.phentsize = read_u16_le(buf, 54)
+  out.phnum = read_u16_le(buf, 56)
+  out.shentsize = read_u16_le(buf, 58)
+  out.shnum = read_u16_le(buf, 60)
+  out.shstrndx = read_u16_le(buf, 62)
+}
+
+fn decode_elf_phdr(buf: *u8, out: *ElfProgramHeader) {
+  out.type = read_u32_le(buf, 0)
+  out.flags = read_u32_le(buf, 4)
+  out.offset = read_u64_le(buf, 8)
+  out.vaddr = read_u64_le(buf, 16)
+  out.paddr = read_u64_le(buf, 24)
+  out.filesz = read_u64_le(buf, 32)
+  out.memsz = read_u64_le(buf, 40)
+  out.align = read_u64_le(buf, 48)
+}
+
 export fn elf_init() {
+  ensure_elf_mutex()
   foundation.serial_write_string("[ELF] Loader initialized\n")
 }
 
@@ -54,7 +112,9 @@ export fn elf_init() {
 const PAGE_PRESENT: u64 = 0x1
 const PAGE_WRITE: u64 = 0x2
 const PAGE_USER: u64 = 0x4
+const PAGE_HUGE: u64 = 0x80
 const PAGE_NX: u64 = @as(u64, 1) << 63
+const PTE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
 
 // ELF program header permission flags.
 const PF_X: u32 = 0x1
@@ -70,16 +130,29 @@ const PAGE_SIZE: u64 = 4096
 const USER_ADDR_MIN: u64 = 0x0000_0000_4000_0000
 const USER_ADDR_MAX: u64 = 0x0000_0000_5000_0000
 
-// Header scratch and per-load page rollback tracker protected by elf_lock.
-var elf_lock_flag: u32 = 0
+// Sleeping mutex serializing ELF loads across blocking VFS I/O (never spins across I/O).
+var elf_mutex: mutex.Mutex = undefined
+var elf_mutex_state: u32 = 0  // 0 = uninit, 1 = init, 2 = ready
+
+fn ensure_elf_mutex() {
+  if foundation.atomic_load_u32(@intFromPtr(&elf_mutex_state)) == 2 { return }
+  if foundation.atomic_cas_u32(@intFromPtr(&elf_mutex_state), 0, 1) == 1 {
+    mutex.mutex_init(&elf_mutex)
+    foundation.atomic_store_u32(@intFromPtr(&elf_mutex_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&elf_mutex_state)) != 2 {
+      foundation.cpu_pause()
+    }
+  }
+}
 
 fn elf_lock_acquire() {
-  while foundation.atomic_cas_u32(@intFromPtr(&elf_lock_flag), 0, 1) == 0 {}
+  ensure_elf_mutex()
+  mutex.mutex_lock(&elf_mutex)
 }
 
 fn elf_lock_release() {
-  foundation.memory_barrier()
-  foundation.atomic_store_u32(@intFromPtr(&elf_lock_flag), 0)
+  mutex.mutex_unlock(&elf_mutex)
 }
 
 var header_buf: [64]u8 = undefined
@@ -89,7 +162,53 @@ var tracked_vaddrs: [MAX_TRACKED_LOAD_PAGES]u64 = undefined
 var tracked_phys: [MAX_TRACKED_LOAD_PAGES]u64 = undefined
 var tracked_page_count: u32 = 0
 
-fn rollback_loaded_pages() {
+fn active_cr3_pml4(): u64 {
+  if @targetIs("x86_64") {
+    let cr3: u64 = foundation.read_cr3() & PTE_ADDR_MASK
+    if cr3 != 0 { return cr3 }
+  }
+  return memory.vmm_kernel_space()
+}
+
+fn set_pte_in_space(pml4: u64, virt: u64, pte_val: u64) {
+  if pml4 == 0 { return }
+  if pml4 == memory.vmm_kernel_space() {
+    let _ = memory.memory_set_pte(virt, pte_val)
+    return
+  }
+  let pml4_idx: u32 = @truncate((virt >> 39) & 0x1FF, u32)
+  let pdpt_idx: u32 = @truncate((virt >> 30) & 0x1FF, u32)
+  let pd_idx: u32 = @truncate((virt >> 21) & 0x1FF, u32)
+  let pt_idx: u32 = @truncate((virt >> 12) & 0x1FF, u32)
+
+  let pml4e: u64 = unsafe { @as(*u64, @ptrFromInt(pml4 + @as(u64, pml4_idx) * 8)).* }
+  if (pml4e & PAGE_PRESENT) == 0 { return }
+  let pdpt: u64 = pml4e & PTE_ADDR_MASK
+
+  let pdpte: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt + @as(u64, pdpt_idx) * 8)).* }
+  if (pdpte & PAGE_PRESENT) == 0 or (pdpte & PAGE_HUGE) != 0 { return }
+  let pd: u64 = pdpte & PTE_ADDR_MASK
+
+  let pde: u64 = unsafe { @as(*u64, @ptrFromInt(pd + @as(u64, pd_idx) * 8)).* }
+  if (pde & PAGE_PRESENT) == 0 or (pde & PAGE_HUGE) != 0 { return }
+  let pt: u64 = pde & PTE_ADDR_MASK
+
+  unsafe { @as(*u64, @ptrFromInt(pt + @as(u64, pt_idx) * 8)).* = pte_val }
+  if @targetIs("x86_64") and pml4 == active_cr3_pml4() {
+    foundation.invlpg(virt)
+  }
+}
+
+fn unmap_page_in_space(pml4: u64, virt: u64) {
+  if pml4 == 0 { return }
+  if pml4 == memory.vmm_kernel_space() {
+    memory.vmm_unmap_page(virt)
+    return
+  }
+  set_pte_in_space(pml4, virt, 0)
+}
+
+fn rollback_loaded_pages(target_pml4: u64) {
   var i: u32 = 0
   while i < tracked_page_count and i < MAX_TRACKED_LOAD_PAGES {
     let idx: u32 = i
@@ -98,7 +217,7 @@ fn rollback_loaded_pages() {
         let va: u64 = tracked_vaddrs[idx]
         let pa: u64 = tracked_phys[idx]
         if va != 0 {
-          let _ = memory.vmm_unmap_page(va)
+          unmap_page_in_space(target_pml4, va)
         }
         if pa != 0 {
           memory.pmm_free_page(pa)
@@ -119,10 +238,10 @@ fn page_base(addr: u64): u64 {
   return addr & 0xFFFFFFFFFFFFF000
 }
 
-// Map `bytes` of user-accessible memory covering [vaddr, vaddr+bytes), and
-// return the physical address corresponding to `vaddr` itself.
-fn map_segment(vaddr: u64, bytes: u64, phdr_flags: u32): u64 {
-  if bytes == 0 { return 0 }
+// Map `bytes` of user-accessible memory covering [vaddr, vaddr+bytes) into `target_pml4`,
+// and return the physical address corresponding to `vaddr` itself.
+fn map_segment(target_pml4: u64, vaddr: u64, bytes: u64, phdr_flags: u32): u64 {
+  if target_pml4 == 0 or bytes == 0 { return 0 }
   if vaddr < USER_ADDR_MIN or vaddr >= USER_ADDR_MAX { return 0 }
   // Enforce W^X: reject segments that request both writable and executable.
   if (phdr_flags & PF_W) != 0 and (phdr_flags & PF_X) != 0 {
@@ -145,7 +264,7 @@ fn map_segment(vaddr: u64, bytes: u64, phdr_flags: u32): u64 {
   var addr: u64 = base
 
   while addr < end {
-    var phys: u64 = memory.vmm_get_kernel_physical(addr)
+    var phys: u64 = memory.vmm_space_physical(target_pml4, addr)
 
     if phys == 0 {
       let slot: u32 = tracked_page_count
@@ -161,7 +280,12 @@ fn map_segment(vaddr: u64, bytes: u64, phdr_flags: u32): u64 {
         z = z + 1
       }
 
-      if memory.vmm_map_page(addr, phys, page_flags) != 0 {
+      let map_rc: u32 = if target_pml4 == memory.vmm_kernel_space() {
+        memory.vmm_map_page(addr, phys, page_flags)
+      } else {
+        memory.vmm_map_page_in(target_pml4, addr, phys, page_flags)
+      }
+      if map_rc != 0 {
         memory.pmm_free_page(phys)
         return 0
       }
@@ -193,7 +317,7 @@ fn map_segment(vaddr: u64, bytes: u64, phdr_flags: u32): u64 {
         return 0
       }
       // Merge permissions cleanly on a shared boundary page without granting W+X.
-      let cur_pte: u64 = memory.memory_get_pte(addr)
+      let cur_pte: u64 = memory.vmm_space_pte(target_pml4, addr)
       let want_w: u64 = page_flags & PAGE_WRITE
       let cur_x: u32 = if (cur_pte & PAGE_NX) == 0 { 1 } else { 0 }
       let want_x: u32 = if (page_flags & PAGE_NX) == 0 { 1 } else { 0 }
@@ -204,7 +328,7 @@ fn map_segment(vaddr: u64, bytes: u64, phdr_flags: u32): u64 {
       var merged: u64 = cur_pte | want_w
       if want_x == 1 { merged = merged & ~PAGE_NX }
       if merged != cur_pte {
-        let _ = memory.memory_set_pte(addr, merged)
+        set_pte_in_space(target_pml4, addr, merged)
       }
     }
 
@@ -217,15 +341,15 @@ fn map_segment(vaddr: u64, bytes: u64, phdr_flags: u32): u64 {
   return first_phys
 }
 
-// Zero [vaddr, vaddr + len) across mapped pages (for .bss on reused pages).
-fn zero_segment_range(vaddr: u64, len: u64): u32 {
+// Zero [vaddr, vaddr + len) across mapped pages in `target_pml4` (for .bss on reused pages).
+fn zero_segment_range(target_pml4: u64, vaddr: u64, len: u64): u32 {
   var remaining: u64 = len
   var at: u64 = vaddr
   while remaining > 0 {
     let page_offset: u64 = at & 0xFFF
     var chunk: u64 = PAGE_SIZE - page_offset
     if chunk > remaining { chunk = remaining }
-    let page_phys: u64 = memory.vmm_get_kernel_physical(page_base(at))
+    let page_phys: u64 = memory.vmm_space_physical(target_pml4, page_base(at))
     if page_phys == 0 { return 1 }
     var z: u64 = 0
     while z < chunk {
@@ -238,21 +362,24 @@ fn zero_segment_range(vaddr: u64, len: u64): u32 {
   return 0
 }
 
-// Load an ELF64 executable and return its entry point, or 0.
-//
-// Segments are mapped where they ask to be, with user permissions, and the
-// file's bytes are written through the physical address — the whole of low
-// memory is identity-mapped, so that reaches the same storage the new virtual
-// mapping does, without depending on which page tables are live.
-export fn elf_load(path: u64): u64 {
-  if path == 0 { return 0 }
+// Load an ELF64 executable into a specific process page table (`target_pml4`)
+// and return its entry point, or 0 on failure.
+export fn elf_load_into_space(path: u64, target_pml4: u64): u64 {
+  if path == 0 or target_pml4 == 0 { return 0 }
   elf_lock_acquire()
-  let res: u64 = elf_load_locked(path)
+  let res: u64 = elf_load_locked(path, target_pml4)
   elf_lock_release()
   return res
 }
 
-fn elf_load_locked(path: u64): u64 {
+// Load an ELF64 executable into the active CR3 address space and return its entry point, or 0.
+export fn elf_load(path: u64): u64 {
+  if path == 0 { return 0 }
+  let target_pml4: u64 = active_cr3_pml4()
+  return elf_load_into_space(path, target_pml4)
+}
+
+fn elf_load_locked(path: u64, target_pml4: u64): u64 {
   var fd: u32 = filesystem.vfs_open(path, 0)
   if fd == 0 or fd == 0xFFFFFFFF {
     foundation.serial_write_string("[ELF] cannot open\n")
@@ -266,7 +393,8 @@ fn elf_load_locked(path: u64): u64 {
     return 0
   }
 
-  let header: *ElfHeader = @ptrFromInt(@intFromPtr(&header_buf))
+  var header: ElfHeader = undefined
+  decode_elf_header(&header_buf[0], &header)
 
   // Check what the loader actually assumes, by name, rather than only the
   // magic: a 32-bit or big-endian or non-x86-64 image would otherwise be
@@ -323,7 +451,7 @@ fn elf_load_locked(path: u64): u64 {
     var phdr_offset: u64 = header.phoff + (@as(u64, i) * @as(u64, header.phentsize))
     if phdr_offset < header.phoff {
       foundation.serial_write_string("[ELF] program header offset overflow\n")
-      rollback_loaded_pages()
+      rollback_loaded_pages(target_pml4)
       var c_ovf: u32 = filesystem.vfs_close(fd)
       return 0
     }
@@ -331,19 +459,20 @@ fn elf_load_locked(path: u64): u64 {
     var seek: u64 = filesystem.vfs_lseek(fd, phdr_offset, 0)
     if seek != phdr_offset {
       foundation.serial_write_string("[ELF] program header seek failed\n")
-      rollback_loaded_pages()
+      rollback_loaded_pages(target_pml4)
       var c_sk: u32 = filesystem.vfs_close(fd)
       return 0
     }
     var pgot: u64 = filesystem.vfs_read(fd, @intFromPtr(&phdr_buf), 56)
     if pgot < 56 {
       foundation.serial_write_string("[ELF] truncated program header table\n")
-      rollback_loaded_pages()
+      rollback_loaded_pages(target_pml4)
       var c_tr: u32 = filesystem.vfs_close(fd)
       return 0
     }
 
-    let phdr: *ElfProgramHeader = @ptrFromInt(@intFromPtr(&phdr_buf))
+    var phdr: ElfProgramHeader = undefined
+    decode_elf_phdr(&phdr_buf[0], &phdr)
 
     if phdr.type == PT_LOAD {
       if phdr.memsz == 0 {
@@ -352,27 +481,27 @@ fn elf_load_locked(path: u64): u64 {
       }
       if phdr.memsz > 0x10000000 {
         foundation.serial_write_string("[ELF] segment too large\n")
-        rollback_loaded_pages()
+        rollback_loaded_pages(target_pml4)
         var c6: u32 = filesystem.vfs_close(fd)
         return 0
       }
       if phdr.filesz > phdr.memsz {
         foundation.serial_write_string("[ELF] filesz exceeds memsz\n")
-        rollback_loaded_pages()
+        rollback_loaded_pages(target_pml4)
         var c7: u32 = filesystem.vfs_close(fd)
         return 0
       }
       if phdr.filesz > 0xFFFFFFFFFFFFFFFF - phdr.offset {
         foundation.serial_write_string("[ELF] file offset + filesz overflow\n")
-        rollback_loaded_pages()
+        rollback_loaded_pages(target_pml4)
         var c7b: u32 = filesystem.vfs_close(fd)
         return 0
       }
 
-      var phys: u64 = map_segment(phdr.vaddr, phdr.memsz, phdr.flags)
+      var phys: u64 = map_segment(target_pml4, phdr.vaddr, phdr.memsz, phdr.flags)
       if phys == 0 {
         foundation.serial_write_string("[ELF] could not map segment\n")
-        rollback_loaded_pages()
+        rollback_loaded_pages(target_pml4)
         var c8: u32 = filesystem.vfs_close(fd)
         return 0
       }
@@ -381,7 +510,7 @@ fn elf_load_locked(path: u64): u64 {
         var s2: u64 = filesystem.vfs_lseek(fd, phdr.offset, 0)
         if s2 != phdr.offset {
           foundation.serial_write_string("[ELF] segment seek failed\n")
-          rollback_loaded_pages()
+          rollback_loaded_pages(target_pml4)
           var c8b: u32 = filesystem.vfs_close(fd)
           return 0
         }
@@ -393,10 +522,10 @@ fn elf_load_locked(path: u64): u64 {
           var chunk: u64 = PAGE_SIZE - page_offset
           if chunk > remaining { chunk = remaining }
 
-          let page_phys: u64 = memory.vmm_get_kernel_physical(page_base(at))
+          let page_phys: u64 = memory.vmm_space_physical(target_pml4, page_base(at))
           if page_phys == 0 {
             foundation.serial_write_string("[ELF] segment page vanished\n")
-            rollback_loaded_pages()
+            rollback_loaded_pages(target_pml4)
             var c9: u32 = filesystem.vfs_close(fd)
             return 0
           }
@@ -404,7 +533,7 @@ fn elf_load_locked(path: u64): u64 {
           let got: u64 = filesystem.vfs_read(fd, page_phys + page_offset, chunk)
           if got < chunk {
             foundation.serial_write_string("[ELF] short segment read\n")
-            rollback_loaded_pages()
+            rollback_loaded_pages(target_pml4)
             var c10: u32 = filesystem.vfs_close(fd)
             return 0
           }
@@ -416,9 +545,9 @@ fn elf_load_locked(path: u64): u64 {
 
       // Explicitly zero [vaddr + filesz, vaddr + memsz) so .bss on reused pages is clean.
       if phdr.memsz > phdr.filesz {
-        if zero_segment_range(phdr.vaddr + phdr.filesz, phdr.memsz - phdr.filesz) != 0 {
+        if zero_segment_range(target_pml4, phdr.vaddr + phdr.filesz, phdr.memsz - phdr.filesz) != 0 {
           foundation.serial_write_string("[ELF] failed to zero bss tail\n")
-          rollback_loaded_pages()
+          rollback_loaded_pages(target_pml4)
           var c11: u32 = filesystem.vfs_close(fd)
           return 0
         }
@@ -440,7 +569,7 @@ fn elf_load_locked(path: u64): u64 {
 
   if loaded == 0 or entry_in_exec_segment == 0 {
     foundation.serial_write_string("[ELF] no loadable executable segment covering entry\n")
-    rollback_loaded_pages()
+    rollback_loaded_pages(target_pml4)
     return 0
   }
 

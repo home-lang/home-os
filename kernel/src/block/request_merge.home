@@ -46,21 +46,41 @@ var merged_requests: u64 = 0
 var merge_operations: u64 = 0
 var barrier_splits: u64 = 0
 
+var rm_lock_flag: u32 = 0
+
+fn rm_lock_irq(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&rm_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  return flags
+}
+
+fn rm_unlock_irq(flags: u64) {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&rm_lock_flag), 0)
+  foundation.irq_restore(flags)
+}
+
 // Initialize block layer
 export fn block_merge_init() {
+  let irq_flags: u64 = rm_lock_irq()
   queue_count = 0
   total_requests = 0
   merged_requests = 0
   merge_operations = 0
   barrier_splits = 0
+  rm_unlock_irq(irq_flags)
 
   foundation.serial_write_string("[Block Merge] Subsystem initialized\n")
 }
 
 // Create request queue for a device
 export fn block_create_queue(device_id: u32, max_merge_size: u32): u32 {
+  let irq_flags: u64 = rm_lock_irq()
   let qslot: u32 = queue_count
   if qslot >= MAX_QUEUES or qslot >= queues.len {
+    rm_unlock_irq(irq_flags)
     foundation.serial_write_string("[Block Merge] Maximum queues reached\n")
     return 0xFFFFFFFF
   }
@@ -69,18 +89,20 @@ export fn block_create_queue(device_id: u32, max_merge_size: u32): u32 {
   queue.head = 0
   queue.tail = 0
   queue.count = 0
-  queue.max_merge_size = if max_merge_size > 0 { max_merge_size } else { MAX_MERGE_SIZE }
+  let effective_merge: u32 = if max_merge_size > 0 { max_merge_size } else { MAX_MERGE_SIZE }
+  queue.max_merge_size = effective_merge
   queue.device_id = device_id
 
   let id: u32 = queue_count
   queue_count = queue_count + 1
+  rm_unlock_irq(irq_flags)
 
   foundation.serial_write_string("[Block Merge] Created queue ")
   foundation.serial_write_u64(id)
   foundation.serial_write_string(" for device ")
   foundation.serial_write_u64(device_id)
   foundation.serial_write_string(" (max merge: ")
-  foundation.serial_write_u64(queue.max_merge_size)
+  foundation.serial_write_u64(effective_merge)
   foundation.serial_write_string(" blocks)\n")
 
   return id
@@ -162,15 +184,31 @@ fn merge_backward(queue: *RequestQueue, prev: *BlockRequest, existing: *BlockReq
   return existing
 }
 
-// Try to merge request with existing ones in queue; returns merged-away node to free outside lock.
+// Try to merge request with existing ones in queue strictly AFTER the last
+// barrier or flush request so writes are never reordered past a barrier/flush.
+// Returns merged-away node to free outside lock.
 fn try_merge_with_queue(queue: *RequestQueue, new_req: *BlockRequest): *BlockRequest {
   if queue.head == 0 { return 0 }
+  if (new_req.flags & REQ_FLAG_BARRIER) != 0 or new_req.type == REQ_TYPE_FLUSH { return 0 }
 
-  var current: *BlockRequest = queue.head
-  var prev: *BlockRequest = 0
+  // Locate the first request strictly after the last barrier/flush in the queue.
+  var scan_start: *BlockRequest = queue.head
+  var scan_prev: *BlockRequest = 0
+  var walk: *BlockRequest = queue.head
+  while walk != 0 {
+    if (walk.flags & REQ_FLAG_BARRIER) != 0 or walk.type == REQ_TYPE_FLUSH {
+      scan_prev = walk
+      scan_start = walk.next
+    }
+    walk = walk.next
+  }
+
+  var current: *BlockRequest = scan_start
+  var prev: *BlockRequest = scan_prev
 
   loop {
     if current == 0 { break }
+    if (current.flags & REQ_FLAG_BARRIER) != 0 or current.type == REQ_TYPE_FLUSH { break }
 
     // Try forward merge (current + new_req)
     if can_merge_requests(current, new_req) == 1 {
@@ -195,17 +233,6 @@ fn try_merge_with_queue(queue: *RequestQueue, new_req: *BlockRequest): *BlockReq
   return 0  // No merge possible
 }
 
-var rm_lock_flag: u32 = 0
-
-fn rm_lock() {
-  while foundation.atomic_cas_u32(@intFromPtr(&rm_lock_flag), 0, 1) == 0 {}
-}
-
-fn rm_unlock() {
-  foundation.memory_barrier()
-  foundation.atomic_store_u32(@intFromPtr(&rm_lock_flag), 0)
-}
-
 // Submit a block request (pre-allocates BlockRequest and frees merged-away nodes OUTSIDE IRQ-disabled rm_lock)
 export fn block_submit_request(
   queue_id: u32,
@@ -215,11 +242,11 @@ export fn block_submit_request(
   buffer: u64,
   flags: u32
 ): u32 {
-  if queue_id >= queue_count or queue_id >= queues.len {
+  if queue_id >= MAX_QUEUES or queue_id >= queues.len {
     foundation.serial_write_string("[Block Merge] Invalid queue ID\n")
     return 1
   }
-  if block_count == 0 or buffer == 0 {
+  if type != REQ_TYPE_FLUSH and (block_count == 0 or buffer == 0) {
     return 1
   }
 
@@ -237,29 +264,27 @@ export fn block_submit_request(
   req.next = 0
   req.merged_count = 0
 
-  let irq_flags: u64 = foundation.irq_save()
-  rm_lock()
+  let irq_flags: u64 = rm_lock_irq()
   if queue_id >= queue_count or queue_id >= queues.len {
-    rm_unlock()
-    foundation.irq_restore(irq_flags)
+    rm_unlock_irq(irq_flags)
     memory.kfree(req)
+    foundation.serial_write_string("[Block Merge] Invalid queue ID\n")
     return 1
   }
   let queue: *RequestQueue = &queues[queue_id]
 
   total_requests = total_requests + 1
 
-  // Try to merge with existing requests
+  // Try to merge with existing requests (never merge barriers or flushes)
   var retired: *BlockRequest = 0
-  if (flags & REQ_FLAG_BARRIER) == 0 && (flags & REQ_FLAG_MERGEABLE) != 0 {
+  if type != REQ_TYPE_FLUSH and (flags & REQ_FLAG_BARRIER) == 0 && (flags & REQ_FLAG_MERGEABLE) != 0 {
     retired = try_merge_with_queue(queue, req)
     if retired != 0 {
-      rm_unlock()
-      foundation.irq_restore(irq_flags)
+      rm_unlock_irq(irq_flags)
       memory.kfree(retired)
       return 0  // Successfully merged
     }
-  } else if (flags & REQ_FLAG_BARRIER) != 0 {
+  } else if type == REQ_TYPE_FLUSH or (flags & REQ_FLAG_BARRIER) != 0 {
     barrier_splits = barrier_splits + 1
   }
 
@@ -274,22 +299,21 @@ export fn block_submit_request(
 
   queue.count = queue.count + 1
 
-  rm_unlock()
-  foundation.irq_restore(irq_flags)
+  rm_unlock_irq(irq_flags)
   return 0
 }
 
 // Get next request from queue
 export fn block_get_next_request(queue_id: u32): *BlockRequest {
-  if queue_id >= queue_count or queue_id >= queues.len { return 0 }
-
-  let irq_flags: u64 = foundation.irq_save()
-  rm_lock()
+  let irq_flags: u64 = rm_lock_irq()
+  if queue_id >= queue_count or queue_id >= queues.len {
+    rm_unlock_irq(irq_flags)
+    return 0
+  }
   let queue: *RequestQueue = &queues[queue_id]
 
   if queue.head == 0 {
-    rm_unlock()
-    foundation.irq_restore(irq_flags)
+    rm_unlock_irq(irq_flags)
     return 0
   }
 
@@ -303,8 +327,7 @@ export fn block_get_next_request(queue_id: u32): *BlockRequest {
   queue.count = queue.count - 1
 
   req.next = 0
-  rm_unlock()
-  foundation.irq_restore(irq_flags)
+  rm_unlock_irq(irq_flags)
   return req
 }
 
@@ -316,52 +339,73 @@ export fn block_complete_request(req: *BlockRequest) {
 
 // Get queue stats
 export fn block_get_queue_depth(queue_id: u32): u32 {
-  if queue_id >= queue_count or queue_id >= queues.len { return 0 }
-  return queues[queue_id].count
+  let irq_flags: u64 = rm_lock_irq()
+  if queue_id >= queue_count or queue_id >= queues.len {
+    rm_unlock_irq(irq_flags)
+    return 0
+  }
+  let depth: u32 = queues[queue_id].count
+  rm_unlock_irq(irq_flags)
+  return depth
 }
 
-// Print statistics
+// Print statistics (snapshots under lock before serial I/O)
 export fn block_merge_print_stats() {
+  var q_dev_ids: [MAX_QUEUES]u32 = [0; MAX_QUEUES]
+  var q_counts: [MAX_QUEUES]u32 = [0; MAX_QUEUES]
+
+  let irq_flags: u64 = rm_lock_irq()
+  let tot_req: u64 = total_requests
+  let mrg_req: u64 = merged_requests
+  let mrg_ops: u64 = merge_operations
+  let bar_spl: u64 = barrier_splits
+  let q_cnt: u32 = if queue_count < MAX_QUEUES { queue_count } else { MAX_QUEUES }
+  var s: u32 = 0
+  while s < q_cnt and s < queues.len {
+    q_dev_ids[s] = queues[s].device_id
+    q_counts[s] = queues[s].count
+    s = s + 1
+  }
+  rm_unlock_irq(irq_flags)
+
   foundation.serial_write_string("\n[Block Merge] Statistics:\n")
 
   foundation.serial_write_string("  Total requests: ")
-  foundation.serial_write_u64(total_requests)
+  foundation.serial_write_u64(tot_req)
   foundation.serial_write_string("\n")
 
   foundation.serial_write_string("  Merged requests: ")
-  foundation.serial_write_u64(merged_requests)
+  foundation.serial_write_u64(mrg_req)
   foundation.serial_write_string("\n")
 
-  if total_requests > 0 {
-    let merge_rate: u64 = (merged_requests * 100) / total_requests
+  if tot_req > 0 {
+    let merge_rate: u64 = (mrg_req * 100) / tot_req
     foundation.serial_write_string("  Merge rate: ")
     foundation.serial_write_u64(merge_rate)
     foundation.serial_write_string("%\n")
   }
 
   foundation.serial_write_string("  Merge operations: ")
-  foundation.serial_write_u64(merge_operations)
+  foundation.serial_write_u64(mrg_ops)
   foundation.serial_write_string("\n")
 
   foundation.serial_write_string("  Barrier splits: ")
-  foundation.serial_write_u64(barrier_splits)
+  foundation.serial_write_u64(bar_spl)
   foundation.serial_write_string("\n")
 
   // Per-queue stats
   foundation.serial_write_string("\n  Per-queue status:\n")
   var i: u32 = 0
   loop {
-    if i >= queue_count { break }
+    if i >= q_cnt { break }
     let qi: u32 = i
-    if qi < queues.len {
-      let queue: *RequestQueue = &queues[qi]
-
+    if qi < q_dev_ids.len and qi < q_counts.len {
       foundation.serial_write_string("    Queue ")
       foundation.serial_write_u64(qi)
       foundation.serial_write_string(" (device ")
-      foundation.serial_write_u64(queue.device_id)
+      foundation.serial_write_u64(q_dev_ids[qi])
       foundation.serial_write_string("): ")
-      foundation.serial_write_u64(queue.count)
+      foundation.serial_write_u64(q_counts[qi])
       foundation.serial_write_string(" pending requests\n")
     }
 
@@ -371,11 +415,9 @@ export fn block_merge_print_stats() {
 
 // Flush all requests in queue: detach atomically under IRQ-safe rm_lock, then free outside lock.
 export fn block_flush_queue(queue_id: u32): u32 {
-  let irq_flags: u64 = foundation.irq_save()
-  rm_lock()
+  let irq_flags: u64 = rm_lock_irq()
   if queue_id >= queue_count or queue_id >= queues.len {
-    rm_unlock()
-    foundation.irq_restore(irq_flags)
+    rm_unlock_irq(irq_flags)
     return 1
   }
 
@@ -385,8 +427,7 @@ export fn block_flush_queue(queue_id: u32): u32 {
   queue.head = 0
   queue.tail = 0
   queue.count = 0
-  rm_unlock()
-  foundation.irq_restore(irq_flags)
+  rm_unlock_irq(irq_flags)
 
   foundation.serial_write_string("[Block Merge] Flushing queue ")
   foundation.serial_write_u64(queue_id)

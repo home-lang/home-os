@@ -4,6 +4,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 
 // BCM2835 Memory Map
 // The BCM2835 uses a different bus address space
@@ -355,37 +356,46 @@ var dma_transfers: u64 = 0
 var uart_rx_bytes: u64 = 0
 var uart_tx_bytes: u64 = 0
 
-// Helper functions
+// Runtime peripheral base (defaults to 0x20000000 for BCM2835; 0x3F000000 for BCM2836/BCM2837)
+var active_peri_base: u64 = BCM2835_PERI_BASE
+
+export fn bcm2835_set_peripheral_base(base: u64) {
+  if base != 0 {
+    active_peri_base = base
+  }
+}
+
+// Helper functions (offset from runtime active_peri_base to support BCM2835/2836/2837)
 fn gpio_read(offset: u32): u32 {
-  return memory.read_u32(GPIO_BASE + offset as u64)
+  return memory.read_u32(active_peri_base + 0x200000 + offset as u64)
 }
 
 fn gpio_write(offset: u32, value: u32) {
-  memory.write_u32(GPIO_BASE + offset as u64, value)
+  memory.write_u32(active_peri_base + 0x200000 + offset as u64, value)
 }
 
 fn uart_read(offset: u32): u32 {
-  return memory.read_u32(UART0_BASE + offset as u64)
+  return memory.read_u32(active_peri_base + 0x201000 + offset as u64)
 }
 
 fn uart_write(offset: u32, value: u32) {
-  memory.write_u32(UART0_BASE + offset as u64, value)
+  memory.write_u32(active_peri_base + 0x201000 + offset as u64, value)
 }
 
 fn timer_read(offset: u32): u32 {
-  return memory.read_u32(TIMER_BASE + offset as u64)
+  return memory.read_u32(active_peri_base + 0x003000 + offset as u64)
 }
 
 fn timer_write(offset: u32, value: u32) {
-  memory.write_u32(TIMER_BASE + offset as u64, value)
+  memory.write_u32(active_peri_base + 0x003000 + offset as u64, value)
 }
 
 fn mbox_read_reg(offset: u32): u32 {
-  return memory.read_u32(MBOX_BASE + offset as u64)
+  return memory.read_u32(active_peri_base + 0x00B880 + offset as u64)
 }
 
 fn mbox_write_reg(offset: u32, value: u32) {
-  memory.write_u32(MBOX_BASE + offset as u64, value)
+  memory.write_u32(active_peri_base + 0x00B880 + offset as u64, value)
 }
 
 fn delay_cycles(count: u32) {
@@ -648,13 +658,19 @@ fn bcm2835_timer_init() {
   foundation.serial_write_string("[BCM2835] System timer initialized\n")
 }
 
-// Get system timer counter (64-bit, 1MHz)
+// Get system timer counter (64-bit, 1MHz) using hi-lo-hi rollover retry to prevent torn reads
 export fn bcm2835_timer_read(): u64 {
-  // Read low first, then high
-  let lo: u32 = timer_read(TIMER_CLO)
-  let hi: u32 = timer_read(TIMER_CHI)
+  var hi1: u32 = 0
+  var lo: u32 = 0
+  var hi2: u32 = 0
+  loop {
+    hi1 = timer_read(TIMER_CHI)
+    lo = timer_read(TIMER_CLO)
+    hi2 = timer_read(TIMER_CHI)
+    if hi1 == hi2 { break }
+  }
 
-  return (hi as u64 << 32) | lo as u64
+  return (@as(u64, hi1) << 32) | @as(u64, lo)
 }
 
 // Set timer compare value (channel 1 or 3, 0/2 are GPU)
@@ -726,45 +742,132 @@ export fn bcm2835_irq_pending(irq: u32): u32 {
   return 0
 }
 
-// Mailbox functions
-export fn bcm2835_mbox_write(channel: u32, data: u32) {
-  // Wait for mailbox not full
-  while (mbox_read_reg(MBOX_STATUS) & MBOX_FULL) != 0 {}
+// Static 64-byte-aligned DMA buffer + CAS-guarded IRQ-safe lock for VideoCore mailbox
+var bcm2835_mbox_dma_buf: [u32; 32] align(64) = undefined
+var bcm2835_mbox_lock: spinlock.Spinlock = undefined
+var bcm2835_mbox_lock_state: u32 = 0
 
-  // Write data with channel in lower 4 bits
+fn bcm2835_mbox_lock_acquire() {
+  if spinlock.atomic_cmpxchg_u32(&bcm2835_mbox_lock_state, 0, 1) == 0 {
+    spinlock.spinlock_init(&bcm2835_mbox_lock)
+    spinlock.atomic_store_u32(&bcm2835_mbox_lock_state, 2)
+  } else {
+    while bcm2835_mbox_lock_state != 2 {
+      foundation.cpu_pause()
+    }
+  }
+  spinlock.spinlock_acquire_irq(&bcm2835_mbox_lock)
+}
+
+fn bcm2835_mbox_lock_release() {
+  spinlock.spinlock_release_irq(&bcm2835_mbox_lock)
+}
+
+fn bcm2835_dcache_clean(addr: u64, size: u32) {
+  if @targetIs("aarch64") {
+    var line: u64 = addr & ~@as(u64, 63)
+    let end: u64 = addr + @as(u64, size)
+    while line < end {
+      asm volatile ("dc cvac, %[p]" : : [p] "r" (line) : "memory")
+      line = line + 64
+    }
+    asm volatile ("dsb sy" : : : "memory")
+  } else {
+    foundation.memory_barrier()
+  }
+}
+
+fn bcm2835_dcache_invalidate(addr: u64, size: u32) {
+  if @targetIs("aarch64") {
+    var line: u64 = addr & ~@as(u64, 63)
+    let end: u64 = addr + @as(u64, size)
+    while line < end {
+      asm volatile ("dc ivac, %[p]" : : [p] "r" (line) : "memory")
+      line = line + 64
+    }
+    asm volatile ("dsb sy" : : : "memory")
+  } else {
+    foundation.memory_barrier()
+  }
+}
+
+// Mailbox functions (bounded waits)
+export fn bcm2835_mbox_write(channel: u32, data: u32) {
+  var timeout: u32 = 1000000
+  while timeout > 0 and (mbox_read_reg(MBOX_STATUS) & MBOX_FULL) != 0 {
+    timeout = timeout - 1
+  }
+  if timeout == 0 { return }
+  foundation.memory_barrier()
   mbox_write_reg(MBOX_WRITE, (data & 0xFFFFFFF0) | (channel & 0x0F))
 }
 
 export fn bcm2835_mbox_read(channel: u32): u32 {
-  loop {
-    // Wait for mailbox not empty
-    while (mbox_read_reg(MBOX_STATUS) & MBOX_EMPTY) != 0 {}
+  var attempts: u32 = 0
+  while attempts < 1024 {
+    var timeout: u32 = 1000000
+    while timeout > 0 and (mbox_read_reg(MBOX_STATUS) & MBOX_EMPTY) != 0 {
+      timeout = timeout - 1
+    }
+    if timeout == 0 { return 0 }
 
-    // Read data
     let data: u32 = mbox_read_reg(MBOX_READ)
-
-    // Check channel
     if (data & 0x0F) == channel {
+      foundation.memory_barrier()
       return data & 0xFFFFFFF0
     }
+    attempts = attempts + 1
   }
+  return 0
 }
 
-// Property mailbox call
+// Property mailbox call using locked 64-byte-aligned DMA buffer with VA->PA & D-cache maintenance
 export fn bcm2835_mbox_call(buffer: *u32): u32 {
-  if @intFromPtr(buffer) == 0 { return 0 }
-  // Convert to bus address
-  let addr: u32 = (@intFromPtr(buffer) + BCM2835_BUS_OFFSET) as u32
+  let buf_addr: u64 = @intFromPtr(buffer)
+  if buf_addr == 0 { return 0 }
+  let byte_len: u32 = unsafe { @as(*u32, @ptrFromInt(buf_addr)).* }
+  if byte_len < 12 or byte_len > 128 or (byte_len & 3) != 0 { return 0 }
 
-  // Write to property channel
-  bcm2835_mbox_write(MBOX_CH_PROP, addr)
+  bcm2835_mbox_lock_acquire()
 
-  // Read response
-  let response: u32 = bcm2835_mbox_read(MBOX_CH_PROP)
-  let _ = response
+  let words: u32 = byte_len / 4
+  var i: u32 = 0
+  while i < words and i < bcm2835_mbox_dma_buf.len {
+    bcm2835_mbox_dma_buf[i] = unsafe { @as(*u32, @ptrFromInt(buf_addr + @as(u64, i) * 4)).* }
+    i = i + 1
+  }
 
-  // Check response code via volatile DMA read
-  return unsafe { @as(*volatile u32, @ptrFromInt(@intFromPtr(buffer) + 4)).* }
+  let dma_va: u64 = @intFromPtr(&bcm2835_mbox_dma_buf[0])
+  let phys_page: u64 = memory.vmm_get_kernel_physical(dma_va)
+  let dma_pa: u64 = if phys_page != 0 { (phys_page & ~@as(u64, 0xFFF)) | (dma_va & 0xFFF) } else { dma_va }
+  if dma_pa > 0x3FFFFFFF {
+    bcm2835_mbox_lock_release()
+    return 0
+  }
+
+  bcm2835_dcache_clean(dma_va, byte_len)
+  // Uncached GPU bus alias: 0xC0000000 on BCM2836/2837 (0x3F000000), 0x40000000 on BCM2835
+  let bus_alias: u64 = if active_peri_base == BCM2835_PERI_BASE { BCM2835_BUS_OFFSET } else { 0xC0000000 }
+  let bus_addr: u32 = ((dma_pa & 0x3FFFFFFF) | bus_alias) as u32
+
+  bcm2835_mbox_write(MBOX_CH_PROP, bus_addr)
+  let reply: u32 = bcm2835_mbox_read(MBOX_CH_PROP)
+  if reply == 0 {
+    bcm2835_mbox_lock_release()
+    return 0
+  }
+
+  bcm2835_dcache_invalidate(dma_va, byte_len)
+
+  i = 0
+  while i < words and i < bcm2835_mbox_dma_buf.len {
+    unsafe { @as(*u32, @ptrFromInt(buf_addr + @as(u64, i) * 4)).* = bcm2835_mbox_dma_buf[i] }
+    i = i + 1
+  }
+
+  let resp: u32 = bcm2835_mbox_dma_buf[1]
+  bcm2835_mbox_lock_release()
+  return resp
 }
 
 // Get board revision via mailbox
@@ -1033,15 +1136,15 @@ export fn bcm2835_reboot() {
 
 // Get base addresses
 export fn bcm2835_get_peripheral_base(): u64 {
-  return BCM2835_PERI_BASE
+  return active_peri_base
 }
 
 export fn bcm2835_get_gpio_base(): u64 {
-  return GPIO_BASE
+  return active_peri_base + 0x200000
 }
 
 export fn bcm2835_get_uart_base(): u64 {
-  return UART0_BASE
+  return active_peri_base + 0x201000
 }
 
 // Print statistics

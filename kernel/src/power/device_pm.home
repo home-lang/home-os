@@ -58,28 +58,27 @@ const MAX_WAKE_SOURCES: usize = 32
 const DEVICE_NAME_LEN: usize = 64
 export const INVALID_DEVICE_ID: u32 = 0xFFFFFFFF
 
-struct Spinlock {
-    locked: u32,
-}
+var device_pm_lock: spinlock.Spinlock = undefined
+var device_pm_lock_state: u32 = 0  // 0 = uninit, 1 = init, 2 = ready
 
-impl Spinlock {
-    fn new(): Spinlock {
-        return Spinlock { locked: 0 }
-    }
-
-    fn init(&mut self) {
-        self.locked = 0
-    }
-
-    fn lock(&mut self) {
-        while spinlock.atomic_cmpxchg_u32(&self.locked, 0, 1) != 0 {
-            asm!("pause")
+fn dpm_lock(): void {
+    if spinlock.atomic_cmpxchg_u32(&device_pm_lock_state, 0, 1) == 0 {
+        spinlock.spinlock_init(&device_pm_lock)
+        spinlock.atomic_store_u32(&device_pm_lock_state, 2)
+    } else {
+        while device_pm_lock_state != 2 {
+            if @targetIs("x86_64") {
+                asm volatile ("pause")
+            } else {
+                asm volatile ("yield")
+            }
         }
     }
+    spinlock.spinlock_acquire_irq(&device_pm_lock)
+}
 
-    fn unlock(&mut self) {
-        spinlock.atomic_store_u32(&self.locked, 0)
-    }
+fn dpm_unlock(): void {
+    spinlock.spinlock_release_irq(&device_pm_lock)
 }
 
 // =============================================================================
@@ -298,8 +297,6 @@ struct DevicePMState {
     suspend_fail_count: u64,
     resume_count: u64,
     total_suspend_time: u64,
-
-    lock: Spinlock,
 }
 
 var DEVICE_PM: DevicePMState = DevicePMState {
@@ -321,7 +318,6 @@ var DEVICE_PM: DevicePMState = DevicePMState {
     suspend_fail_count: 0,
     resume_count: 0,
     total_suspend_time: 0,
-    lock: Spinlock::new(),
 }
 
 // =============================================================================
@@ -329,7 +325,18 @@ var DEVICE_PM: DevicePMState = DevicePMState {
 // =============================================================================
 
 export fn device_pm_init(): i32 {
-    DEVICE_PM.lock.init()
+    if spinlock.atomic_cmpxchg_u32(&device_pm_lock_state, 0, 1) == 0 {
+        spinlock.spinlock_init(&device_pm_lock)
+        spinlock.atomic_store_u32(&device_pm_lock_state, 2)
+    } else {
+        while device_pm_lock_state != 2 {
+            if @targetIs("x86_64") {
+                asm volatile ("pause")
+            } else {
+                asm volatile ("yield")
+            }
+        }
+    }
     return 0
 }
 
@@ -344,11 +351,11 @@ export fn device_pm_register(
     parent_id: u32,
     ops: DevicePMOps
 ): i32 {
-    DEVICE_PM.lock.lock()
+    dpm_lock()
 
     let slot: usize = DEVICE_PM.device_count
     if slot >= MAX_DEVICES {
-        DEVICE_PM.lock.unlock()
+        dpm_unlock()
         return -1
     }
 
@@ -398,17 +405,17 @@ export fn device_pm_register(
     DEVICE_PM.devices[slot] = dev
     DEVICE_PM.device_active[slot] = true
     DEVICE_PM.device_count = slot + 1
-    DEVICE_PM.lock.unlock()
+    dpm_unlock()
 
     return @as(i32, id)
 }
 
 export fn device_pm_unregister(id: u32): i32 {
-    DEVICE_PM.lock.lock()
+    dpm_lock()
 
     let idx: usize = @as(usize, id)
     if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES {
-        DEVICE_PM.lock.unlock()
+        dpm_unlock()
         return -1
     }
 
@@ -448,311 +455,566 @@ export fn device_pm_unregister(id: u32): i32 {
     }
 
     DEVICE_PM.device_active[idx] = false
-    DEVICE_PM.lock.unlock()
+    dpm_unlock()
     return 0
 }
 
 // =============================================================================
-// Runtime PM
+// Runtime PM (all state transitions locked; driver callbacks run OUTSIDE lock)
 // =============================================================================
 
 export fn pm_runtime_enable(id: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
     DEVICE_PM.devices[idx].runtime_enabled = true
+    dpm_unlock()
     return 0
 }
 
 export fn pm_runtime_disable(id: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
     DEVICE_PM.devices[idx].runtime_enabled = false
-    if DEVICE_PM.devices[idx].runtime_state == RuntimePMState::Suspended {
-        pm_runtime_resume(id)
+    let need_resume: bool = DEVICE_PM.devices[idx].runtime_state == RuntimePMState::Suspended
+    dpm_unlock()
+    if need_resume {
+        let _ = pm_runtime_resume(id)
     }
     return 0
 }
 
 export fn pm_runtime_get(id: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
     DEVICE_PM.devices[idx].usage_count += 1
-    if DEVICE_PM.devices[idx].runtime_state == RuntimePMState::Suspended {
+    let need_resume: bool = DEVICE_PM.devices[idx].runtime_state == RuntimePMState::Suspended
+    dpm_unlock()
+    if need_resume {
         return pm_runtime_resume(id)
     }
     return 0
 }
 
 export fn pm_runtime_put(id: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
     if DEVICE_PM.devices[idx].usage_count > 0 {
         DEVICE_PM.devices[idx].usage_count -= 1
     }
     if DEVICE_PM.devices[idx].usage_count == 0 and DEVICE_PM.devices[idx].runtime_enabled and DEVICE_PM.devices[idx].runtime_auto {
         DEVICE_PM.devices[idx].last_busy_time = get_time_us()
     }
+    dpm_unlock()
     return 0
 }
 
 export fn pm_runtime_suspend(id: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
 
     if !DEVICE_PM.devices[idx].runtime_enabled or DEVICE_PM.devices[idx].usage_count > 0 {
+        dpm_unlock()
         return -1
     }
 
     if DEVICE_PM.devices[idx].runtime_state == RuntimePMState::Suspended {
+        dpm_unlock()
         return 0
     }
 
     DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Suspending
+    let has_cb: bool = DEVICE_PM.devices[idx].ops.has_runtime_suspend
+    let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.runtime_suspend
+    dpm_unlock()
 
-    if DEVICE_PM.devices[idx].ops.has_runtime_suspend {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.runtime_suspend
+    // Execute driver callback OUTSIDE spinlock
+    if has_cb {
         let result: i32 = cb(id)
         if result != 0 {
-            DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Error
+            dpm_lock()
+            if idx < MAX_DEVICES and DEVICE_PM.device_active[idx] {
+                DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Error
+            }
+            dpm_unlock()
             return result
         }
     }
 
-    DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Suspended
-    DEVICE_PM.devices[idx].power_state = DevicePowerState::D3hot
-    DEVICE_PM.devices[idx].runtime_suspend_count += 1
-    DEVICE_PM.devices[idx].last_suspend_time = get_time_us()
-
+    dpm_lock()
+    if idx < MAX_DEVICES and DEVICE_PM.device_active[idx] {
+        DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Suspended
+        DEVICE_PM.devices[idx].power_state = DevicePowerState::D3hot
+        DEVICE_PM.devices[idx].runtime_suspend_count += 1
+        DEVICE_PM.devices[idx].last_suspend_time = get_time_us()
+    }
+    dpm_unlock()
     return 0
 }
 
 export fn pm_runtime_resume(id: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
 
     if DEVICE_PM.devices[idx].runtime_state == RuntimePMState::Active {
+        dpm_unlock()
         return 0
     }
 
-    // Resume parent first
-    if DEVICE_PM.devices[idx].has_parent {
-        pm_runtime_resume(DEVICE_PM.devices[idx].parent_id)
+    let has_parent: bool = DEVICE_PM.devices[idx].has_parent
+    let parent_id: u32 = DEVICE_PM.devices[idx].parent_id
+    dpm_unlock()
+
+    // Resume parent first outside lock
+    if has_parent {
+        let _ = pm_runtime_resume(parent_id)
     }
 
+    dpm_lock()
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
+    if DEVICE_PM.devices[idx].runtime_state == RuntimePMState::Active {
+        dpm_unlock()
+        return 0
+    }
     DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Resuming
+    let has_cb: bool = DEVICE_PM.devices[idx].ops.has_runtime_resume
+    let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.runtime_resume
+    dpm_unlock()
 
-    if DEVICE_PM.devices[idx].ops.has_runtime_resume {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.runtime_resume
+    // Execute driver callback OUTSIDE spinlock
+    if has_cb {
         let result: i32 = cb(id)
         if result != 0 {
-            DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Error
+            dpm_lock()
+            if idx < MAX_DEVICES and DEVICE_PM.device_active[idx] {
+                DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Error
+            }
+            dpm_unlock()
             return result
         }
     }
 
-    DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Active
-    DEVICE_PM.devices[idx].power_state = DevicePowerState::D0
-    DEVICE_PM.devices[idx].runtime_resume_count += 1
+    dpm_lock()
+    if idx < MAX_DEVICES and DEVICE_PM.device_active[idx] {
+        DEVICE_PM.devices[idx].runtime_state = RuntimePMState::Active
+        DEVICE_PM.devices[idx].power_state = DevicePowerState::D0
+        DEVICE_PM.devices[idx].runtime_resume_count += 1
 
-    if DEVICE_PM.devices[idx].last_suspend_time > 0 {
-        let now: u64 = get_time_us()
-        if now >= DEVICE_PM.devices[idx].last_suspend_time {
-            DEVICE_PM.devices[idx].total_suspend_time += now - DEVICE_PM.devices[idx].last_suspend_time
+        if DEVICE_PM.devices[idx].last_suspend_time > 0 {
+            let now: u64 = get_time_us()
+            if now >= DEVICE_PM.devices[idx].last_suspend_time {
+                DEVICE_PM.devices[idx].total_suspend_time += now - DEVICE_PM.devices[idx].last_suspend_time
+            }
         }
     }
-
+    dpm_unlock()
     return 0
 }
 
 export fn pm_runtime_set_autosuspend_delay(id: u32, delay_ms: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
     DEVICE_PM.devices[idx].auto_suspend_delay = delay_ms
+    dpm_unlock()
     return 0
 }
 
 export fn pm_runtime_use_autosuspend(id: u32, enable: bool): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
     DEVICE_PM.devices[idx].runtime_auto = enable
+    dpm_unlock()
     return 0
 }
 
 // =============================================================================
-// System PM
+// System PM (phase-by-phase *_all() functions; snapshots callbacks under lock
+// and executes all driver callbacks OUTSIDE device_pm_lock to prevent deadlock)
 // =============================================================================
 
-export fn device_pm_suspend_all(): i32 {
-    DEVICE_PM.lock.lock()
-    DEVICE_PM.suspend_in_progress = true
+export fn device_pm_prepare_all(): i32 {
+    dpm_lock()
+    var limit: usize = DEVICE_PM.device_count
+    if limit > MAX_DEVICES { limit = MAX_DEVICES }
+    dpm_unlock()
 
-    // Suspend devices in reverse order (children before parents)
-    var i: usize = DEVICE_PM.device_count
-    if i > MAX_DEVICES { i = MAX_DEVICES }
+    var i: usize = limit
     while i > 0 {
         i -= 1
         let idx: usize = i
-        if idx < MAX_DEVICES {
-            if DEVICE_PM.device_active[idx] and DEVICE_PM.devices[idx].power_state == DevicePowerState::D0 {
-                let result: i32 = suspend_device_at(idx)
-                if result != 0 {
-                    // Resume already suspended devices on failure
-                    var resume_limit: usize = DEVICE_PM.device_count
-                    if resume_limit > MAX_DEVICES { resume_limit = MAX_DEVICES }
-                    var j: usize = idx + 1
-                    while j < resume_limit {
-                        let j_idx: usize = j
-                        if j_idx < MAX_DEVICES {
-                            if DEVICE_PM.device_active[j_idx] {
-                                resume_device_at(j_idx)
-                            }
-                        }
-                        j += 1
-                    }
-                    DEVICE_PM.suspend_in_progress = false
-                    DEVICE_PM.suspend_fail_count += 1
-                    DEVICE_PM.lock.unlock()
-                    return result
+        dpm_lock()
+        var active: bool = idx < MAX_DEVICES and DEVICE_PM.device_active[idx]
+        var id: u32 = INVALID_DEVICE_ID
+        var has_cb: bool = false
+        var cb: DevicePMCallback = @ptrFromInt(@intFromPtr(&noop_pm_callback))
+        if active {
+            id = DEVICE_PM.devices[idx].id
+            has_cb = DEVICE_PM.devices[idx].ops.has_prepare
+            cb = DEVICE_PM.devices[idx].ops.prepare
+        }
+        dpm_unlock()
+
+        if active and has_cb {
+            let result: i32 = cb(id)
+            if result != 0 {
+                // Roll back already-prepared devices via complete()
+                var j: usize = idx + 1
+                while j < limit {
+                    let j_idx: usize = j
+                    dpm_lock()
+                    let j_active: bool = j_idx < MAX_DEVICES and DEVICE_PM.device_active[j_idx]
+                    let j_id: u32 = if j_active { DEVICE_PM.devices[j_idx].id } else { INVALID_DEVICE_ID }
+                    let j_has: bool = if j_active { DEVICE_PM.devices[j_idx].ops.has_complete } else { false }
+                    let j_cb: DevicePMVoidCallback = if j_active { DEVICE_PM.devices[j_idx].ops.complete } else { @ptrFromInt(@intFromPtr(&noop_pm_void_callback)) }
+                    dpm_unlock()
+                    if j_active and j_has { j_cb(j_id) }
+                    j += 1
                 }
+                return result
             }
         }
     }
+    return 0
+}
 
+export fn device_pm_suspend_all(): i32 {
+    dpm_lock()
+    DEVICE_PM.suspend_in_progress = true
+    var limit: usize = DEVICE_PM.device_count
+    if limit > MAX_DEVICES { limit = MAX_DEVICES }
+    dpm_unlock()
+
+    // Suspend devices in reverse order (children before parents)
+    var i: usize = limit
+    while i > 0 {
+        i -= 1
+        let idx: usize = i
+        dpm_lock()
+        let should_suspend: bool = idx < MAX_DEVICES and DEVICE_PM.device_active[idx] and
+                                   DEVICE_PM.devices[idx].power_state == DevicePowerState::D0
+        var id: u32 = INVALID_DEVICE_ID
+        var has_cb: bool = false
+        var cb: DevicePMCallback = @ptrFromInt(@intFromPtr(&noop_pm_callback))
+        if should_suspend {
+            id = DEVICE_PM.devices[idx].id
+            has_cb = DEVICE_PM.devices[idx].ops.has_suspend
+            cb = DEVICE_PM.devices[idx].ops.suspend
+        }
+        dpm_unlock()
+
+        if should_suspend {
+            var result: i32 = 0
+            if has_cb {
+                result = cb(id)
+            }
+            if result != 0 {
+                // Resume already-suspended devices on failure (outside lock)
+                var j: usize = idx + 1
+                while j < limit {
+                    let j_idx: usize = j
+                    dpm_lock()
+                    let j_active: bool = j_idx < MAX_DEVICES and DEVICE_PM.device_active[j_idx] and
+                                         DEVICE_PM.devices[j_idx].power_state != DevicePowerState::D0
+                    let j_id: u32 = if j_active { DEVICE_PM.devices[j_idx].id } else { INVALID_DEVICE_ID }
+                    let j_has: bool = if j_active { DEVICE_PM.devices[j_idx].ops.has_resume } else { false }
+                    let j_cb: DevicePMCallback = if j_active { DEVICE_PM.devices[j_idx].ops.resume } else { @ptrFromInt(@intFromPtr(&noop_pm_callback)) }
+                    dpm_unlock()
+                    if j_active {
+                        if j_has { let _ = j_cb(j_id) }
+                        dpm_lock()
+                        if j_idx < MAX_DEVICES and DEVICE_PM.device_active[j_idx] {
+                            DEVICE_PM.devices[j_idx].power_state = DevicePowerState::D0
+                        }
+                        dpm_unlock()
+                    }
+                    j += 1
+                }
+                dpm_lock()
+                DEVICE_PM.suspend_in_progress = false
+                DEVICE_PM.suspend_fail_count += 1
+                dpm_unlock()
+                return result
+            }
+            dpm_lock()
+            if idx < MAX_DEVICES and DEVICE_PM.device_active[idx] {
+                DEVICE_PM.devices[idx].power_state = DevicePowerState::D3hot
+                DEVICE_PM.devices[idx].suspend_count += 1
+                DEVICE_PM.devices[idx].last_suspend_time = get_time_us()
+            }
+            dpm_unlock()
+        }
+    }
+
+    dpm_lock()
     DEVICE_PM.suspend_in_progress = false
     DEVICE_PM.suspend_success_count += 1
-    DEVICE_PM.lock.unlock()
+    dpm_unlock()
+    return 0
+}
+
+export fn device_pm_suspend_late_all(): i32 {
+    dpm_lock()
+    var limit: usize = DEVICE_PM.device_count
+    if limit > MAX_DEVICES { limit = MAX_DEVICES }
+    dpm_unlock()
+
+    var i: usize = limit
+    while i > 0 {
+        i -= 1
+        let idx: usize = i
+        dpm_lock()
+        let active: bool = idx < MAX_DEVICES and DEVICE_PM.device_active[idx]
+        let id: u32 = if active { DEVICE_PM.devices[idx].id } else { INVALID_DEVICE_ID }
+        let has_cb: bool = if active { DEVICE_PM.devices[idx].ops.has_suspend_late } else { false }
+        let cb: DevicePMCallback = if active { DEVICE_PM.devices[idx].ops.suspend_late } else { @ptrFromInt(@intFromPtr(&noop_pm_callback)) }
+        dpm_unlock()
+
+        if active and has_cb {
+            let result: i32 = cb(id)
+            if result != 0 {
+                // Roll back already late-suspended devices via resume_early
+                var j: usize = idx + 1
+                while j < limit {
+                    let j_idx: usize = j
+                    dpm_lock()
+                    let j_active: bool = j_idx < MAX_DEVICES and DEVICE_PM.device_active[j_idx]
+                    let j_id: u32 = if j_active { DEVICE_PM.devices[j_idx].id } else { INVALID_DEVICE_ID }
+                    let j_has: bool = if j_active { DEVICE_PM.devices[j_idx].ops.has_resume_early } else { false }
+                    let j_cb: DevicePMCallback = if j_active { DEVICE_PM.devices[j_idx].ops.resume_early } else { @ptrFromInt(@intFromPtr(&noop_pm_callback)) }
+                    dpm_unlock()
+                    if j_active and j_has { let _ = j_cb(j_id) }
+                    j += 1
+                }
+                return result
+            }
+        }
+    }
+    return 0
+}
+
+export fn device_pm_suspend_noirq_all(): i32 {
+    dpm_lock()
+    var limit: usize = DEVICE_PM.device_count
+    if limit > MAX_DEVICES { limit = MAX_DEVICES }
+    dpm_unlock()
+
+    var i: usize = limit
+    while i > 0 {
+        i -= 1
+        let idx: usize = i
+        dpm_lock()
+        let active: bool = idx < MAX_DEVICES and DEVICE_PM.device_active[idx]
+        let id: u32 = if active { DEVICE_PM.devices[idx].id } else { INVALID_DEVICE_ID }
+        let has_cb: bool = if active { DEVICE_PM.devices[idx].ops.has_suspend_noirq } else { false }
+        let cb: DevicePMCallback = if active { DEVICE_PM.devices[idx].ops.suspend_noirq } else { @ptrFromInt(@intFromPtr(&noop_pm_callback)) }
+        dpm_unlock()
+
+        if active and has_cb {
+            let result: i32 = cb(id)
+            if result != 0 {
+                // Roll back already noirq-suspended devices via resume_noirq
+                var j: usize = idx + 1
+                while j < limit {
+                    let j_idx: usize = j
+                    dpm_lock()
+                    let j_active: bool = j_idx < MAX_DEVICES and DEVICE_PM.device_active[j_idx]
+                    let j_id: u32 = if j_active { DEVICE_PM.devices[j_idx].id } else { INVALID_DEVICE_ID }
+                    let j_has: bool = if j_active { DEVICE_PM.devices[j_idx].ops.has_resume_noirq } else { false }
+                    let j_cb: DevicePMCallback = if j_active { DEVICE_PM.devices[j_idx].ops.resume_noirq } else { @ptrFromInt(@intFromPtr(&noop_pm_callback)) }
+                    dpm_unlock()
+                    if j_active and j_has { let _ = j_cb(j_id) }
+                    j += 1
+                }
+                return result
+            }
+        }
+    }
+    return 0
+}
+
+export fn device_pm_resume_noirq_all(): i32 {
+    dpm_lock()
+    var limit: usize = DEVICE_PM.device_count
+    if limit > MAX_DEVICES { limit = MAX_DEVICES }
+    dpm_unlock()
+
+    var i: usize = 0
+    while i < limit {
+        let idx: usize = i
+        dpm_lock()
+        let active: bool = idx < MAX_DEVICES and DEVICE_PM.device_active[idx]
+        let id: u32 = if active { DEVICE_PM.devices[idx].id } else { INVALID_DEVICE_ID }
+        let has_cb: bool = if active { DEVICE_PM.devices[idx].ops.has_resume_noirq } else { false }
+        let cb: DevicePMCallback = if active { DEVICE_PM.devices[idx].ops.resume_noirq } else { @ptrFromInt(@intFromPtr(&noop_pm_callback)) }
+        dpm_unlock()
+
+        if active and has_cb {
+            let _ = cb(id)
+        }
+        i += 1
+    }
+    return 0
+}
+
+export fn device_pm_resume_early_all(): i32 {
+    dpm_lock()
+    var limit: usize = DEVICE_PM.device_count
+    if limit > MAX_DEVICES { limit = MAX_DEVICES }
+    dpm_unlock()
+
+    var i: usize = 0
+    while i < limit {
+        let idx: usize = i
+        dpm_lock()
+        let active: bool = idx < MAX_DEVICES and DEVICE_PM.device_active[idx]
+        let id: u32 = if active { DEVICE_PM.devices[idx].id } else { INVALID_DEVICE_ID }
+        let has_cb: bool = if active { DEVICE_PM.devices[idx].ops.has_resume_early } else { false }
+        let cb: DevicePMCallback = if active { DEVICE_PM.devices[idx].ops.resume_early } else { @ptrFromInt(@intFromPtr(&noop_pm_callback)) }
+        dpm_unlock()
+
+        if active and has_cb {
+            let _ = cb(id)
+        }
+        i += 1
+    }
     return 0
 }
 
 export fn device_pm_resume_all(): i32 {
-    DEVICE_PM.lock.lock()
+    dpm_lock()
     DEVICE_PM.resume_in_progress = true
-
-    // Resume devices in order (parents before children)
     var limit: usize = DEVICE_PM.device_count
     if limit > MAX_DEVICES { limit = MAX_DEVICES }
+    dpm_unlock()
+
+    // Resume devices in order (parents before children)
     var i: usize = 0
     while i < limit {
         let idx: usize = i
-        if idx < MAX_DEVICES {
-            if DEVICE_PM.device_active[idx] and DEVICE_PM.devices[idx].power_state != DevicePowerState::D0 {
-                resume_device_at(idx)
+        dpm_lock()
+        let should_resume: bool = idx < MAX_DEVICES and DEVICE_PM.device_active[idx] and
+                                  DEVICE_PM.devices[idx].power_state != DevicePowerState::D0
+        let id: u32 = if should_resume { DEVICE_PM.devices[idx].id } else { INVALID_DEVICE_ID }
+        let has_cb: bool = if should_resume { DEVICE_PM.devices[idx].ops.has_resume } else { false }
+        let cb: DevicePMCallback = if should_resume { DEVICE_PM.devices[idx].ops.resume } else { @ptrFromInt(@intFromPtr(&noop_pm_callback)) }
+        dpm_unlock()
+
+        if should_resume {
+            if has_cb {
+                let _ = cb(id)
             }
+            dpm_lock()
+            if idx < MAX_DEVICES and DEVICE_PM.device_active[idx] {
+                DEVICE_PM.devices[idx].power_state = DevicePowerState::D0
+                DEVICE_PM.devices[idx].resume_count += 1
+                if DEVICE_PM.devices[idx].last_suspend_time > 0 {
+                    let now: u64 = get_time_us()
+                    if now >= DEVICE_PM.devices[idx].last_suspend_time {
+                        DEVICE_PM.devices[idx].total_suspend_time += now - DEVICE_PM.devices[idx].last_suspend_time
+                    }
+                }
+            }
+            dpm_unlock()
         }
         i += 1
     }
 
+    dpm_lock()
     DEVICE_PM.resume_in_progress = false
     DEVICE_PM.resume_count += 1
-    DEVICE_PM.lock.unlock()
+    dpm_unlock()
     return 0
 }
 
-fn suspend_device_at(idx: usize): i32 {
-    if idx >= MAX_DEVICES { return -1 }
-    let id: u32 = DEVICE_PM.devices[idx].id
+export fn device_pm_complete_all(): i32 {
+    dpm_lock()
+    var limit: usize = DEVICE_PM.device_count
+    if limit > MAX_DEVICES { limit = MAX_DEVICES }
+    dpm_unlock()
 
-    if DEVICE_PM.devices[idx].ops.has_prepare {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.prepare
-        let result: i32 = cb(id)
-        if result != 0 { return result }
-    }
+    var i: usize = 0
+    while i < limit {
+        let idx: usize = i
+        dpm_lock()
+        let active: bool = idx < MAX_DEVICES and DEVICE_PM.device_active[idx]
+        let id: u32 = if active { DEVICE_PM.devices[idx].id } else { INVALID_DEVICE_ID }
+        let has_cb: bool = if active { DEVICE_PM.devices[idx].ops.has_complete } else { false }
+        let cb: DevicePMVoidCallback = if active { DEVICE_PM.devices[idx].ops.complete } else { @ptrFromInt(@intFromPtr(&noop_pm_void_callback)) }
+        dpm_unlock()
 
-    if DEVICE_PM.devices[idx].ops.has_suspend {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.suspend
-        let result: i32 = cb(id)
-        if result != 0 { return result }
-    }
-
-    if DEVICE_PM.devices[idx].ops.has_suspend_late {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.suspend_late
-        let result: i32 = cb(id)
-        if result != 0 { return result }
-    }
-
-    if DEVICE_PM.devices[idx].ops.has_suspend_noirq {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.suspend_noirq
-        let result: i32 = cb(id)
-        if result != 0 { return result }
-    }
-
-    DEVICE_PM.devices[idx].power_state = DevicePowerState::D3hot
-    DEVICE_PM.devices[idx].suspend_count += 1
-    DEVICE_PM.devices[idx].last_suspend_time = get_time_us()
-    return 0
-}
-
-fn resume_device_at(idx: usize): i32 {
-    if idx >= MAX_DEVICES { return -1 }
-    let id: u32 = DEVICE_PM.devices[idx].id
-
-    if DEVICE_PM.devices[idx].ops.has_resume_noirq {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.resume_noirq
-        let result: i32 = cb(id)
-        if result != 0 { return result }
-    }
-
-    if DEVICE_PM.devices[idx].ops.has_resume_early {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.resume_early
-        let result: i32 = cb(id)
-        if result != 0 { return result }
-    }
-
-    if DEVICE_PM.devices[idx].ops.has_resume {
-        let cb: DevicePMCallback = DEVICE_PM.devices[idx].ops.resume
-        let result: i32 = cb(id)
-        if result != 0 { return result }
-    }
-
-    if DEVICE_PM.devices[idx].ops.has_complete {
-        let cb: DevicePMVoidCallback = DEVICE_PM.devices[idx].ops.complete
-        cb(id)
-    }
-
-    DEVICE_PM.devices[idx].power_state = DevicePowerState::D0
-    DEVICE_PM.devices[idx].resume_count += 1
-
-    if DEVICE_PM.devices[idx].last_suspend_time > 0 {
-        let now: u64 = get_time_us()
-        if now >= DEVICE_PM.devices[idx].last_suspend_time {
-            DEVICE_PM.devices[idx].total_suspend_time += now - DEVICE_PM.devices[idx].last_suspend_time
+        if active and has_cb {
+            cb(id)
         }
+        i += 1
     }
-
     return 0
 }
 
 // =============================================================================
-// Wake Source Management
+// Wake Source Management (protected by device_pm_lock)
 // =============================================================================
 
 export fn device_pm_set_wakeup(id: u32, capable: bool): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
 
     if capable {
         DEVICE_PM.devices[idx].wake_flags = DEVICE_PM.devices[idx].wake_flags | WAKE_CAPABLE
     } else {
         DEVICE_PM.devices[idx].wake_flags = DEVICE_PM.devices[idx].wake_flags & ~WAKE_CAPABLE
     }
+    dpm_unlock()
     return 0
 }
 
 export fn device_pm_enable_wakeup(id: u32, enable: bool): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
 
     if (DEVICE_PM.devices[idx].wake_flags & WAKE_CAPABLE) == 0 {
+        dpm_unlock()
         return -1  // Not capable
     }
 
@@ -807,15 +1069,20 @@ export fn device_pm_enable_wakeup(id: u32, enable: bool): i32 {
             i += 1
         }
     }
+    dpm_unlock()
     return 0
 }
 
 export fn device_pm_set_wake_irq(id: u32, irq: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return -1 }
-    if !DEVICE_PM.device_active[idx] { return -1 }
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return -1
+    }
     DEVICE_PM.devices[idx].has_wake_irq = true
     DEVICE_PM.devices[idx].wake_irq = irq
+    dpm_unlock()
     return 0
 }
 
@@ -824,35 +1091,53 @@ export fn device_pm_set_wake_irq(id: u32, irq: u32): i32 {
 // =============================================================================
 
 export fn device_pm_get_state(id: u32): DevicePowerState {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return DevicePowerState::D0 }
-    if !DEVICE_PM.device_active[idx] { return DevicePowerState::D0 }
-    return DEVICE_PM.devices[idx].power_state
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return DevicePowerState::D0
+    }
+    let st: DevicePowerState = DEVICE_PM.devices[idx].power_state
+    dpm_unlock()
+    return st
 }
 
 export fn device_pm_get_runtime_state(id: u32): RuntimePMState {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return RuntimePMState::Active }
-    if !DEVICE_PM.device_active[idx] { return RuntimePMState::Active }
-    return DEVICE_PM.devices[idx].runtime_state
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return RuntimePMState::Active
+    }
+    let rt: RuntimePMState = DEVICE_PM.devices[idx].runtime_state
+    dpm_unlock()
+    return rt
 }
 
 export fn device_pm_get_usage_count(id: u32): i32 {
+    dpm_lock()
     let idx: usize = @as(usize, id)
-    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES { return 0 }
-    if !DEVICE_PM.device_active[idx] { return 0 }
-    return DEVICE_PM.devices[idx].usage_count
+    if idx >= DEVICE_PM.device_count or idx >= MAX_DEVICES or !DEVICE_PM.device_active[idx] {
+        dpm_unlock()
+        return 0
+    }
+    let cnt: i32 = DEVICE_PM.devices[idx].usage_count
+    dpm_unlock()
+    return cnt
 }
 
 export fn device_pm_is_suspended(): bool {
-    return DEVICE_PM.system_state != SystemPowerState::S0
+    dpm_lock()
+    let susp: bool = DEVICE_PM.system_state != SystemPowerState::S0
+    dpm_unlock()
+    return susp
 }
 
 export fn device_pm_get_last_wake_source(): u32 {
-    if DEVICE_PM.has_last_wake_source {
-        return DEVICE_PM.last_wake_source
-    }
-    return INVALID_DEVICE_ID
+    dpm_lock()
+    let src: u32 = if DEVICE_PM.has_last_wake_source { DEVICE_PM.last_wake_source } else { INVALID_DEVICE_ID }
+    dpm_unlock()
+    return src
 }
 
 // =============================================================================
@@ -860,9 +1145,14 @@ export fn device_pm_get_last_wake_source(): u32 {
 // =============================================================================
 
 fn get_time_us(): u64 {
-    var lo: u32 = 0
-    var hi: u32 = 0
-    asm!("rdtsc", out("eax") lo, out("edx") hi)
-    let tsc: u64 = (@as(u64, hi) << 32) | @as(u64, lo)
-    return tsc / 1000
+    if @targetIs("x86_64") {
+        var lo: u32 = 0
+        var hi: u32 = 0
+        asm!("rdtsc", out("eax") lo, out("edx") hi)
+        let tsc: u64 = (@as(u64, hi) << 32) | @as(u64, lo)
+        return tsc / 1000
+    }
+    var cnt: u64 = 0
+    asm volatile ("mrs %0, cntvct_el0" : "=r" (cnt))
+    return cnt / 54
 }

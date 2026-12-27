@@ -132,27 +132,62 @@ export fn hibernate_set_auth_key(key: *u8): void {
     hib_auth_key_set = 1
 }
 
-// Compute keyed SHA-256 authentication tag over the critical header metadata
-// (resume_entry, resume_cr3, resume_stack, pfn_map bounds, total_pages) and
-// the rolling page-image digest.
-fn compute_hibernate_auth_tag(hdr: *HibernateHeader, page_digest: u64, out_tag: *u8): void {
-    var ctx: sha256.Sha256Context = undefined
-    sha256.sha256_init(&ctx)
-    sha256.sha256_update(&ctx, @intFromPtr(&hib_auth_key[0]), 32)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.magic[0]), 8)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.version), 4)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.arch), 4)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.total_pages), 8)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.kernel_start), 8)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.kernel_end), 8)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.resume_entry), 8)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.resume_cr3), 8)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.resume_stack), 8)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.pfn_map_offset), 8)
-    sha256.sha256_update(&ctx, @intFromPtr(&hdr.pfn_map_entries), 8)
-    var d: u64 = page_digest
-    sha256.sha256_update(&ctx, @intFromPtr(&d), 8)
-    sha256.sha256_final(&ctx, @intFromPtr(out_tag))
+// Streaming HMAC-SHA256 context authenticating header + cpu_state + pfn_map + image pages
+struct HibernateHmac {
+    inner: sha256.Sha256Context
+    opad: [64]u8
+}
+
+fn hib_hmac_init(h: *HibernateHmac): void {
+    var ipad: [64]u8 = [0; 64]
+    var i: u32 = 0
+    while i < 64 {
+        let kb: u8 = if i < 32 { hib_auth_key[i] } else { 0 }
+        ipad[i] = kb ^ 0x36
+        h.opad[i] = kb ^ 0x5C
+        i = i + 1
+    }
+    sha256.sha256_init(&h.inner)
+    sha256.sha256_update(&h.inner, @intFromPtr(&ipad[0]), 64)
+}
+
+fn hib_hmac_update(h: *HibernateHmac, data: u64, len: u64): void {
+    if data == 0 or len == 0 { return }
+    sha256.sha256_update(&h.inner, data, len)
+}
+
+fn hib_hmac_update_header(h: *HibernateHmac, hdr: *HibernateHeader): void {
+    hib_hmac_update(h, @intFromPtr(&hdr.magic[0]), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.version), 4)
+    hib_hmac_update(h, @intFromPtr(&hdr.flags), 4)
+    hib_hmac_update(h, @intFromPtr(&hdr.arch), 4)
+    hib_hmac_update(h, @intFromPtr(&hdr.total_pages), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.kernel_start), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.kernel_end), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.resume_entry), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.resume_cr3), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.resume_stack), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.cpu_state_offset), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.cpu_state_size), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.num_cpus), 4)
+    hib_hmac_update(h, @intFromPtr(&hdr.boot_cpu), 4)
+    hib_hmac_update(h, @intFromPtr(&hdr.pfn_map_offset), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.pfn_map_entries), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.compression), 4)
+    hib_hmac_update(h, @intFromPtr(&hdr.uncompressed_size), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.compressed_size), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.checksum), 8)
+    hib_hmac_update(h, @intFromPtr(&hdr.hibernate_time), 8)
+}
+
+fn hib_hmac_final(h: *HibernateHmac, out_tag: *u8): void {
+    var inner_hash: [32]u8 = [0; 32]
+    sha256.sha256_final(&h.inner, @intFromPtr(&inner_hash[0]))
+    var outer: sha256.Sha256Context = undefined
+    sha256.sha256_init(&outer)
+    sha256.sha256_update(&outer, @intFromPtr(&h.opad[0]), 64)
+    sha256.sha256_update(&outer, @intFromPtr(&inner_hash[0]), 32)
+    sha256.sha256_final(&outer, @intFromPtr(out_tag))
 }
 
 // Set swap device for hibernate (overflow-checked).
@@ -288,31 +323,35 @@ fn write_hibernate_image(): bool {
     let page_data_offset = header_size + cpu_state_size + pfn_map_size
     let aligned_page_data_offset = (page_data_offset + 4095) & ~@as(u64, 4095)
 
-    // Reset rolling checksum for this image.
+    // Reset rolling checksum and streaming HMAC-SHA256 for this image.
     hib_checksum_lo = 0
     hib_checksum_hi = 0
+    var hmac: HibernateHmac = undefined
+    hib_hmac_init(&hmac)
 
     hib_ctx.header.cpu_state_offset = header_size
     hib_ctx.header.cpu_state_size = cpu_state_size
     hib_ctx.header.pfn_map_offset = header_size + cpu_state_size
     hib_ctx.header.pfn_map_entries = hib_ctx.page_count
 
-    // Write header
+    // Write placeholder header
     if !write_to_swap(0, &hib_ctx.header as *void, 4096) {
         return false
     }
 
-    // Write CPU states
+    // Write CPU states and feed every byte into HMAC-SHA256
     var cpu_offset = header_size
     var cpu_id: u32 = 0
     while cpu_id < hib_ctx.header.num_cpus {
         let state = cpu_state.get_cpu_state(cpu_id)
-        if state != null {
-            if !write_to_swap(cpu_offset, state as *void, CPU_STATE_SIZE) {
-                return false
-            }
-            cpu_offset = cpu_offset + CPU_STATE_SIZE
+        if state == null {
+            return false
         }
+        if !write_to_swap(cpu_offset, state as *void, CPU_STATE_SIZE) {
+            return false
+        }
+        hib_hmac_update(&hmac, @intFromPtr(state), CPU_STATE_SIZE)
+        cpu_offset = cpu_offset + CPU_STATE_SIZE
         cpu_id = cpu_id + 1
     }
 
@@ -333,7 +372,7 @@ fn write_hibernate_image(): bool {
                 basics.print("hibernate: Saveable page count grew past snapshot reserve; aborting\n")
                 return false
             }
-            // Write page entry
+            // Write page entry and authenticate it in HMAC-SHA256
             var entry: PageEntry
             entry.pfn = pfn
             entry.flags = flags
@@ -342,16 +381,16 @@ fn write_hibernate_image(): bool {
             if !write_to_swap(pfn_map_pos, &entry as *void, @sizeOf(PageEntry)) {
                 return false
             }
+            hib_hmac_update(&hmac, @intFromPtr(&entry), @sizeOf(PageEntry) as u64)
             pfn_map_pos = pfn_map_pos + @sizeOf(PageEntry) as u64
 
-            // Write page data and fold it into the rolling checksum.
-            // Every byte of every saved page now contributes
-            // to the integrity digest.
+            // Write page data and fold every byte into checksum + HMAC-SHA256.
             let page_addr: u64 = kernel.pfn_to_virt(pfn) as u64
             if !write_to_swap(page_data_pos, page_addr as *void, 4096) {
                 return false
             }
             update_image_checksum(page_addr, 4096)
+            hib_hmac_update(&hmac, page_addr, 4096)
             page_data_pos = page_data_pos + 4096
 
             hib_ctx.pages_written = hib_ctx.pages_written + 1
@@ -367,11 +406,13 @@ fn write_hibernate_image(): bool {
 
     basics.print("\n")
 
-    // Calculate checksum and cryptographic authentication tag
+    // Finalize header metadata and compute full HMAC-SHA256 covering
+    // cpu_state + pfn_map + image pages + header (including cpu_state_offset/size/num_cpus).
     hib_ctx.header.uncompressed_size = page_data_pos
     hib_ctx.header.compressed_size = page_data_pos  // No compression for now
     hib_ctx.header.checksum = calculate_image_checksum()
-    compute_hibernate_auth_tag(&hib_ctx.header, hib_ctx.header.checksum, &hib_ctx.header.auth_tag[0])
+    hib_hmac_update_header(&hmac, &hib_ctx.header)
+    hib_hmac_final(&hmac, &hib_ctx.header.auth_tag[0])
 
     // Rewrite header with final values
     if !write_to_swap(0, &hib_ctx.header as *void, 4096) {
@@ -534,6 +575,88 @@ export fn pm_hibernate(): i32 {
 // (keeps 4 KiB buffers off the kernel stack).
 var hib_io_page: [4096]u8 = [0; 4096]
 
+// Low-RAM trampoline staging area for pages that overlap live boot stack / hib_ctx / hib_io_page.
+// Pages overlapping live resume structures are staged here in Pass 2 and atomically copied
+// to their final physical destinations right before switching CR3/SP/IP.
+const MAX_DEFERRED_PAGES: u32 = 16
+var hib_trampoline_pages: [65536]u8 = [0; 65536]  // 16 * 4096 bytes
+var hib_deferred_dst: [MAX_DEFERRED_PAGES]u64 = [0; MAX_DEFERRED_PAGES]
+var hib_deferred_src: [MAX_DEFERRED_PAGES]u64 = [0; MAX_DEFERRED_PAGES]
+var hib_deferred_count: u32 = 0
+
+// Final relocation trampoline: copies deferred pages that overlapped live boot stack/ctx
+// to their real destinations and immediately switches page table, stack, and resume entry
+// without touching the old boot stack.
+fn hibernate_trampoline_jump(
+    dst_list: u64,
+    src_list: u64,
+    count: u64,
+    resume_cr3: u64,
+    resume_stack: u64,
+    resume_entry: u64
+): void {
+    if @targetIs("x86_64") {
+        asm volatile (
+            "cli\n"
+            "xorq %%rbx, %%rbx\n"
+            "1:\n"
+            "cmpq %[cnt], %%rbx\n"
+            "jge 2f\n"
+            "movq (%[dsts], %%rbx, 8), %%rdi\n"
+            "movq (%[srcs], %%rbx, 8), %%rsi\n"
+            "movq $512, %%rcx\n"
+            "cld\n"
+            "rep movsq\n"
+            "incq %%rbx\n"
+            "jmp 1b\n"
+            "2:\n"
+            "movq %[cr3], %%cr3\n"
+            "movq %[stk], %%rsp\n"
+            "jmp *%[ent]\n"
+            :
+            : [dsts] "r" (dst_list),
+              [srcs] "r" (src_list),
+              [cnt] "r" (count),
+              [cr3] "r" (resume_cr3),
+              [stk] "r" (resume_stack),
+              [ent] "r" (resume_entry)
+            : "rbx", "rcx", "rdi", "rsi", "memory"
+        )
+    } else {
+        asm volatile (
+            "msr daifset, #0xf\n"
+            "mov x9, #0\n"
+            "1:\n"
+            "cmp x9, %[cnt]\n"
+            "b.ge 2f\n"
+            "ldr x10, [%[dsts], x9, lsl #3]\n"
+            "ldr x11, [%[srcs], x9, lsl #3]\n"
+            "mov x12, #512\n"
+            "3:\n"
+            "ldr x13, [x11], #8\n"
+            "str x13, [x10], #8\n"
+            "subs x12, x12, #1\n"
+            "b.ne 3b\n"
+            "add x9, x9, #1\n"
+            "b 1b\n"
+            "2:\n"
+            "dsb sy\n"
+            "msr ttbr1_el1, %[cr3]\n"
+            "isb\n"
+            "mov sp, %[stk]\n"
+            "br %[ent]\n"
+            :
+            : [dsts] "r" (dst_list),
+              [srcs] "r" (src_list),
+              [cnt] "r" (count),
+              [cr3] "r" (resume_cr3),
+              [stk] "r" (resume_stack),
+              [ent] "r" (resume_entry)
+            : "x9", "x10", "x11", "x12", "x13", "memory"
+        )
+    }
+}
+
 // Check for hibernate image on boot
 export fn hibernate_check_image(): bool {
     if !read_from_swap(0, &hib_io_page as *void, 4096) {
@@ -561,10 +684,16 @@ export fn hibernate_check_image(): bool {
     return true
 }
 
-// Resume from hibernate (strictly verifies header, bounds, PFNs, and full
-// image checksum BEFORE overwriting a single page of live physical RAM).
+// Resume from hibernate (strictly validates bounds and verifies full HMAC-SHA256
+// over header + cpu_state + pfn_map + all pages BEFORE touching live RAM).
 export fn hibernate_resume(): bool {
     basics.print("hibernate: Resuming from hibernate image...\n")
+
+    // Fail closed if no sealed authentication key is provisioned.
+    if hib_auth_key_set == 0 {
+        basics.print("hibernate: No sealed authentication key; refusing untrusted image\n")
+        return false
+    }
 
     // Read header
     if !read_from_swap(0, &hib_ctx.header as *void, 4096) {
@@ -572,7 +701,7 @@ export fn hibernate_resume(): bool {
         return false
     }
 
-    // Validate header magic, version, CPU count, and PFN table bounds
+    // Validate header magic, version, CPU count, cpu_state bounds, and PFN table bounds
     if basics.memcmp(&hib_ctx.header.magic, &HIBERNATE_MAGIC, 8) != 0 {
         basics.print("hibernate: Invalid magic\n")
         return false
@@ -581,32 +710,75 @@ export fn hibernate_resume(): bool {
         basics.print("hibernate: Unsupported version\n")
         return false
     }
-    if hib_ctx.header.num_cpus > 64 {
+    if hib_ctx.header.num_cpus == 0 or hib_ctx.header.num_cpus > 64 {
         basics.print("hibernate: Invalid CPU count\n")
         return false
     }
+
+    // Validate cpu_state_offset and cpu_state_size against swap_size without overflow
+    let expected_cpu_size: u64 = @as(u64, hib_ctx.header.num_cpus) * CPU_STATE_SIZE
+    if hib_ctx.header.cpu_state_offset < 4096 or
+       hib_ctx.header.cpu_state_size != expected_cpu_size or
+       hib_ctx.header.cpu_state_offset > hib_ctx.swap_size or
+       hib_ctx.header.cpu_state_size > hib_ctx.swap_size - hib_ctx.header.cpu_state_offset {
+        basics.print("hibernate: Invalid cpu_state bounds\n")
+        return false
+    }
+
+    // Validate pfn_map_offset BEFORE subtracting it (prevents u64 underflow on > 0xFFFFFFFFFFFFF000)
+    if hib_ctx.header.pfn_map_offset > 0xFFFFFFFFFFFFF000 or
+       hib_ctx.header.pfn_map_offset < hib_ctx.header.cpu_state_offset + hib_ctx.header.cpu_state_size or
+       hib_ctx.header.pfn_map_offset >= hib_ctx.swap_size {
+        basics.print("hibernate: Invalid pfn_map_offset\n")
+        return false
+    }
+
     let total_pages: u64 = kernel.get_total_pages() as u64
     let entry_sz: u64 = @sizeOf(PageEntry) as u64
     if entry_sz == 0 {
         basics.print("hibernate: Invalid PageEntry size\n")
         return false
     }
+    let avail_after_map: u64 = 0xFFFFFFFFFFFFF000 - hib_ctx.header.pfn_map_offset
     if hib_ctx.header.pfn_map_entries > total_pages or
-       hib_ctx.header.pfn_map_entries > (0xFFFFFFFFFFFFFFFF - hib_ctx.header.pfn_map_offset - 4095) / entry_sz {
+       hib_ctx.header.pfn_map_entries > avail_after_map / entry_sz {
         basics.print("hibernate: Invalid pfn_map_entries\n")
+        return false
+    }
+    let pfn_map_bytes: u64 = hib_ctx.header.pfn_map_entries * entry_sz
+    if pfn_map_bytes > hib_ctx.swap_size - hib_ctx.header.pfn_map_offset {
+        basics.print("hibernate: PFN map exceeds swap size\n")
         return false
     }
 
     hib_ctx.state = HIB_RESUME
 
     let expected_checksum = hib_ctx.header.checksum
-    let page_data_start = ((hib_ctx.header.pfn_map_offset +
-                           hib_ctx.header.pfn_map_entries * entry_sz) + 4095) & ~@as(u64, 4095)
+    let page_data_start = ((hib_ctx.header.pfn_map_offset + pfn_map_bytes) + 4095) & ~@as(u64, 4095)
+    if page_data_start > hib_ctx.swap_size or
+       hib_ctx.header.pfn_map_entries > (hib_ctx.swap_size - page_data_start) / 4096 {
+        basics.print("hibernate: Page data region exceeds swap size\n")
+        return false
+    }
 
-    // Pass 1: Verify every PageEntry PFN bound and full image checksum into scratch buffer
-    // BEFORE touching live physical RAM.
+    // Pass 1: Stream full HMAC-SHA256 over saved cpu_state + pfn_map + all image pages + header
+    // into scratch buffer BEFORE overwriting any live CPU state or physical RAM.
     hib_checksum_lo = 0
     hib_checksum_hi = 0
+    var hmac: HibernateHmac = undefined
+    hib_hmac_init(&hmac)
+
+    var verify_cpu_pos: u64 = hib_ctx.header.cpu_state_offset
+    var vcpu: u32 = 0
+    while vcpu < hib_ctx.header.num_cpus {
+        if !read_from_swap(verify_cpu_pos, &hib_io_page as *void, CPU_STATE_SIZE) {
+            return false
+        }
+        hib_hmac_update(&hmac, @intFromPtr(&hib_io_page[0]), CPU_STATE_SIZE)
+        verify_cpu_pos = verify_cpu_pos + CPU_STATE_SIZE
+        vcpu = vcpu + 1
+    }
+
     var verify_map_pos = hib_ctx.header.pfn_map_offset
     var verify_data_pos = page_data_start
     var vi: u64 = 0
@@ -619,12 +791,14 @@ export fn hibernate_resume(): bool {
             basics.print("hibernate: Out-of-bounds PFN in image; aborting\n")
             return false
         }
+        hib_hmac_update(&hmac, @intFromPtr(&ventry), entry_sz)
         verify_map_pos = verify_map_pos + entry_sz
 
         if !read_from_swap(verify_data_pos, &hib_io_page as *void, 4096) {
             return false
         }
         update_image_checksum(&hib_io_page as u64, 4096)
+        hib_hmac_update(&hmac, @intFromPtr(&hib_io_page[0]), 4096)
         verify_data_pos = verify_data_pos + 4096
         vi = vi + 1
     }
@@ -636,16 +810,12 @@ export fn hibernate_resume(): bool {
         return false
     }
 
-    // Cryptographically authenticate header (including resume_entry/cr3/stack) + page digest
-    // BEFORE trusting or overwriting any RAM. Fail closed if no auth key is provisioned.
-    if hib_auth_key_set == 0 {
-        basics.print("hibernate: No sealed authentication key; refusing untrusted image\n")
-        return false
-    }
+    // Finalize HMAC-SHA256 over all critical header fields (including cpu_state_offset/size/num_cpus)
+    hib_hmac_update_header(&hmac, &hib_ctx.header)
     var expected_tag: [32]u8 = [0; 32]
-    compute_hibernate_auth_tag(&hib_ctx.header, actual_checksum, &expected_tag[0])
+    hib_hmac_final(&hmac, &expected_tag[0])
     if sha256.sha256_compare(@intFromPtr(&expected_tag[0]), @intFromPtr(&hib_ctx.header.auth_tag[0])) == 0 {
-        basics.print("hibernate: Image authentication tag mismatch; aborting resume\n")
+        basics.print("hibernate: HMAC-SHA256 verification failed; aborting resume\n")
         return false
     }
 
@@ -659,7 +829,7 @@ export fn hibernate_resume(): bool {
         return false
     }
 
-    // Read CPU states (only after cryptographic image authentication succeeds)
+    // Read authenticated CPU states
     var cpu_offset = hib_ctx.header.cpu_state_offset
     var cpu_id: u32 = 0
     while cpu_id < hib_ctx.header.num_cpus {
@@ -673,9 +843,9 @@ export fn hibernate_resume(): bool {
         cpu_id = cpu_id + 1
     }
 
-    // Snapshot resume parameters into local registers/excluded state and compute
-    // excluded live pages (hib_ctx, active stack, and hib_io_page) so Pass 2
-    // cannot clobber the active resume loop or stack in-place.
+    // Snapshot resume parameters and compute live resume ranges. Pages overlapping
+    // these ranges are staged into hib_trampoline_pages during Pass 2 and relocated
+    // atomically by hibernate_trampoline_jump() instead of being silently dropped.
     let saved_resume_cr3: u64 = hib_ctx.header.resume_cr3
     let saved_resume_stack: u64 = hib_ctx.header.resume_stack
     let saved_resume_entry: u64 = hib_ctx.header.resume_entry
@@ -683,8 +853,12 @@ export fn hibernate_resume(): bool {
     let hib_ctx_hi: u64 = ((@intFromPtr(&hib_ctx) + @sizeOf(HibernateContext) + 4095) & ~@as(u64, 4095))
     let cur_stack_page: u64 = (kernel.get_current_stack() as u64) & ~@as(u64, 4095)
     let io_page_addr: u64 = @intFromPtr(&hib_io_page) & ~@as(u64, 4095)
+    let tramp_lo: u64 = @intFromPtr(&hib_trampoline_pages[0]) & ~@as(u64, 4095)
+    let tramp_hi: u64 = ((@intFromPtr(&hib_trampoline_pages[0]) + 65536 + 4095) & ~@as(u64, 4095))
 
-    // Pass 2: Restore verified pages into physical RAM (skipping live trampoline/stack/ctx pages)
+    hib_deferred_count = 0
+
+    // Pass 2: Restore verified pages into physical RAM, staging overlapping live pages for trampoline copy
     basics.print("hibernate: Restoring ")
     basics.print_int(hib_ctx.header.pfn_map_entries as i32)
     basics.print(" pages...\n")
@@ -709,11 +883,25 @@ export fn hibernate_resume(): bool {
         let is_live_self: bool = (page_addr >= hib_ctx_lo and page_addr < hib_ctx_hi) or
                                  page_addr == cur_stack_page or
                                  page_addr == (cur_stack_page - 4096) or
-                                 page_addr == io_page_addr
+                                 page_addr == io_page_addr or
+                                 (page_addr >= tramp_lo and page_addr < tramp_hi)
         if !is_live_self {
             if !read_from_swap(page_data_pos, page_addr as *void, 4096) {
                 return false
             }
+        } else {
+            if hib_deferred_count >= MAX_DEFERRED_PAGES {
+                basics.print("hibernate: Too many overlapping live pages for trampoline staging\n")
+                return false
+            }
+            let slot: u32 = hib_deferred_count
+            let stage_addr: u64 = @intFromPtr(&hib_trampoline_pages[0]) + (@as(u64, slot) * 4096)
+            if !read_from_swap(page_data_pos, stage_addr as *void, 4096) {
+                return false
+            }
+            hib_deferred_dst[slot] = page_addr
+            hib_deferred_src[slot] = stage_addr
+            hib_deferred_count = slot + 1
         }
         page_data_pos = page_data_pos + 4096
 
@@ -731,35 +919,19 @@ export fn hibernate_resume(): bool {
     // trust a half-invalidated image.
     invalidate_hibernate_image()
 
-    // Restore CPU state, CR3/TTBR1, and resume_stack, then transfer to resume_entry.
-    basics.print("hibernate: Jumping to resume entry...\n")
+    // Restore CPU states, relocate staged overlapping pages via trampoline, and jump to resume_entry.
+    basics.print("hibernate: Jumping to resume entry via trampoline...\n")
 
     cpu_state.restore_all_cpu_states()
 
-    if @targetIs("x86_64") {
-        asm volatile (
-            "mov %[cr3], %%cr3\n"
-            "mov %[stk], %%rsp\n"
-            "jmp *%[ent]\n"
-            :
-            : [cr3] "r" (saved_resume_cr3),
-              [stk] "r" (saved_resume_stack),
-              [ent] "r" (saved_resume_entry)
-            : "memory"
-        )
-    } else {
-        asm volatile (
-            "msr ttbr1_el1, %[ttbr]\n"
-            "isb\n"
-            "mov sp, %[stk]\n"
-            "br %[ent]\n"
-            :
-            : [ttbr] "r" (saved_resume_cr3),
-              [stk] "r" (saved_resume_stack),
-              [ent] "r" (saved_resume_entry)
-            : "memory"
-        )
-    }
+    hibernate_trampoline_jump(
+        @intFromPtr(&hib_deferred_dst[0]),
+        @intFromPtr(&hib_deferred_src[0]),
+        @as(u64, hib_deferred_count),
+        saved_resume_cr3,
+        saved_resume_stack,
+        saved_resume_entry
+    )
 
     // Should not reach here
     return true

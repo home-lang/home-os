@@ -86,28 +86,38 @@ struct EcReadResult {
     value: u8,
 }
 
-struct Spinlock {
-    locked: u32,
-}
+var battery_lock: spinlock.Spinlock = undefined
+var ec_lock: spinlock.Spinlock = undefined
+var battery_locks_state: u32 = 0
 
-impl Spinlock {
-    fn new(): Spinlock {
-        return Spinlock { locked: 0 }
-    }
-
-    fn init(&mut self) {
-        self.locked = 0
-    }
-
-    fn lock(&mut self) {
-        while spinlock.atomic_cmpxchg_u32(&self.locked, 0, 1) != 0 {
-            asm!("pause")
+fn ensure_battery_locks() {
+    if spinlock.atomic_cmpxchg_u32(&battery_locks_state, 0, 1) == 0 {
+        spinlock.spinlock_init(&battery_lock)
+        spinlock.spinlock_init(&ec_lock)
+        spinlock.atomic_store_u32(&battery_locks_state, 2)
+    } else {
+        while battery_locks_state != 2 {
+            if @targetIs("x86_64") { asm!("pause") } else { asm volatile ("yield") }
         }
     }
+}
 
-    fn unlock(&mut self) {
-        spinlock.atomic_store_u32(&self.locked, 0)
-    }
+fn bat_lock() {
+    ensure_battery_locks()
+    spinlock.spinlock_acquire_irq(&battery_lock)
+}
+
+fn bat_unlock() {
+    spinlock.spinlock_release_irq(&battery_lock)
+}
+
+fn ec_bus_lock() {
+    ensure_battery_locks()
+    spinlock.spinlock_acquire(&ec_lock)
+}
+
+fn ec_bus_unlock() {
+    spinlock.spinlock_release(&ec_lock)
 }
 
 // =============================================================================
@@ -258,8 +268,6 @@ struct BatteryState {
     total_time_on_ac: u64,         // Seconds
     last_full_charge_time: u64,    // Unix timestamp
     last_state_change: u64,        // Unix timestamp
-
-    lock: Spinlock,
 }
 
 var BATTERY: BatteryState = BatteryState {
@@ -287,7 +295,6 @@ var BATTERY: BatteryState = BatteryState {
     total_time_on_ac: 0,
     last_full_charge_time: 0,
     last_state_change: 0,
-    lock: Spinlock::new(),
 }
 
 // =============================================================================
@@ -354,21 +361,44 @@ fn ec_wait_write(): bool {
 }
 
 fn ec_read(addr: u8): EcReadResult {
-    if !ec_wait_write() { return EcReadResult { ok: false, value: 0 } }
+    ec_bus_lock()
+    if !ec_wait_write() {
+        ec_bus_unlock()
+        return EcReadResult { ok: false, value: 0 }
+    }
     outb(EC_CMD, EC_READ_CMD)
-    if !ec_wait_write() { return EcReadResult { ok: false, value: 0 } }
+    if !ec_wait_write() {
+        ec_bus_unlock()
+        return EcReadResult { ok: false, value: 0 }
+    }
     outb(EC_DATA, addr)
-    if !ec_wait_read() { return EcReadResult { ok: false, value: 0 } }
-    return EcReadResult { ok: true, value: inb(EC_DATA) }
+    if !ec_wait_read() {
+        ec_bus_unlock()
+        return EcReadResult { ok: false, value: 0 }
+    }
+    let val: u8 = inb(EC_DATA)
+    ec_bus_unlock()
+    return EcReadResult { ok: true, value: val }
 }
 
 fn ec_write(addr: u8, val: u8): bool {
-    if !ec_wait_write() { return false }
+    ec_bus_lock()
+    if !ec_wait_write() {
+        ec_bus_unlock()
+        return false
+    }
     outb(EC_CMD, EC_WRITE_CMD)
-    if !ec_wait_write() { return false }
+    if !ec_wait_write() {
+        ec_bus_unlock()
+        return false
+    }
     outb(EC_DATA, addr)
-    if !ec_wait_write() { return false }
+    if !ec_wait_write() {
+        ec_bus_unlock()
+        return false
+    }
     outb(EC_DATA, val)
+    ec_bus_unlock()
     return true
 }
 
@@ -377,7 +407,7 @@ fn ec_write(addr: u8, val: u8): bool {
 // =============================================================================
 
 export fn battery_init(): i32 {
-    BATTERY.lock.init()
+    ensure_battery_locks()
 
     // Detect AC adapter
     detect_ac_adapter()
@@ -415,182 +445,221 @@ fn detect_batteries() {
     BATTERY.battery_count = 1
 }
 
-// =============================================================================
-// Battery Update
-// =============================================================================
-
-export fn battery_update(): i32 {
-    BATTERY.lock.lock()
-
-    // Update AC adapter status
-    update_ac_status()
-
-    // Update each battery
-    var limit: usize = BATTERY.battery_count
-    if limit > MAX_BATTERIES { limit = MAX_BATTERIES }
-    var i: usize = 0
-    while i < limit {
-        let idx: usize = i
-        if idx < MAX_BATTERIES {
-            if BATTERY.battery_present[idx] and BATTERY.batteries[idx].present {
-                update_battery_at(idx)
-            }
-        }
-        i += 1
-    }
-
-    BATTERY.lock.unlock()
-    return 0
+// Raw EC sample collected outside battery_lock so slow EC polling never holds IRQ lock
+struct EcBatterySample {
+    has_rem: bool,
+    remaining_capacity: u32,
+    has_rate: bool,
+    present_rate: i32,
+    has_volt: bool,
+    present_voltage: u32,
+    has_state: bool,
+    state: u32,
+    has_temp: bool,
+    temperature: i32,
 }
 
-fn update_ac_status() {
-    let was_online: bool = BATTERY.ac_adapter.online
-
-    // Try to read from EC (vendor-specific)
-    let status = ec_read(0x10)
-    if status.ok {
-        BATTERY.ac_adapter.online = (status.value & 0x01) != 0
+fn poll_ec_battery_sample(): EcBatterySample {
+    var s: EcBatterySample = EcBatterySample {
+        has_rem: false, remaining_capacity: 0,
+        has_rate: false, present_rate: 0,
+        has_volt: false, present_voltage: 0,
+        has_state: false, state: 0,
+        has_temp: false, temperature: 0,
     }
 
-    // Fire events on state change
-    if was_online != BATTERY.ac_adapter.online {
-        if BATTERY.ac_adapter.online {
-            fire_power_event(PowerEvent::ACPlugged, 0)
-        } else {
-            fire_power_event(PowerEvent::ACUnplugged, 0)
-        }
-    }
-}
-
-fn update_battery_at(idx: usize) {
-    if idx >= MAX_BATTERIES { return }
-
-    // Remaining capacity (2 bytes)
     let rem_lo = ec_read(0x20)
     if rem_lo.ok {
         let rem_hi = ec_read(0x21)
         if rem_hi.ok {
-            BATTERY.batteries[idx].remaining_capacity = @as(u32, rem_lo.value) | (@as(u32, rem_hi.value) << 8)
+            s.has_rem = true
+            s.remaining_capacity = @as(u32, rem_lo.value) | (@as(u32, rem_hi.value) << 8)
         }
     }
 
-    // Present rate (2 bytes, signed)
     let rate_lo = ec_read(0x22)
     if rate_lo.ok {
         let rate_hi = ec_read(0x23)
         if rate_hi.ok {
             let raw_rate: u16 = @as(u16, rate_lo.value) | (@as(u16, rate_hi.value) << 8)
-            BATTERY.batteries[idx].present_rate = @as(i32, @as(i16, raw_rate))
+            s.has_rate = true
+            s.present_rate = @as(i32, @as(i16, raw_rate))
         }
     }
 
-    // Present voltage (2 bytes)
     let volt_lo = ec_read(0x24)
     if volt_lo.ok {
         let volt_hi = ec_read(0x25)
         if volt_hi.ok {
-            BATTERY.batteries[idx].present_voltage = @as(u32, volt_lo.value) | (@as(u32, volt_hi.value) << 8)
+            s.has_volt = true
+            s.present_voltage = @as(u32, volt_lo.value) | (@as(u32, volt_hi.value) << 8)
         }
     }
 
-    // Battery state flags
     let state_res = ec_read(0x26)
     if state_res.ok {
-        BATTERY.batteries[idx].state = @as(u32, state_res.value)
+        s.has_state = true
+        s.state = @as(u32, state_res.value)
     }
 
-    // Temperature (2 bytes, in 0.1K)
-    // Combine as unsigned 16-bit first, then sign-extend to i32
     let temp_lo = ec_read(0x28)
     if temp_lo.ok {
         let temp_hi = ec_read(0x29)
         if temp_hi.ok {
             let raw_u16: u16 = @as(u16, temp_lo.value) | (@as(u16, temp_hi.value) << 8)
             let temp_dk: i32 = @as(i32, @as(i16, raw_u16))
-            BATTERY.batteries[idx].temperature = temp_dk - 2732
+            s.has_temp = true
+            s.temperature = temp_dk - 2732
         }
     }
+    return s
+}
 
-    // Calculate percentage using u64 to prevent u32 multiplication overflow
-    let full_cap: u64 = @as(u64, BATTERY.batteries[idx].full_charge_capacity)
-    if full_cap > 0 {
-        let rem_cap: u64 = @as(u64, BATTERY.batteries[idx].remaining_capacity)
-        var pct: u64 = (rem_cap * 100) / full_cap
-        if pct > 100 { pct = 100 }
-        BATTERY.batteries[idx].percentage = @as(u8, pct)
+// =============================================================================
+// Battery Update (EC polling and event callbacks execute OUTSIDE battery_lock)
+// =============================================================================
+
+export fn battery_update(): i32 {
+    var pending_events: [8]PowerEvent = [PowerEvent::ACPlugged; 8]
+    var pending_data: [8]u64 = [0; 8]
+    var pending_count: usize = 0
+
+    // 1. Poll AC status from EC OUTSIDE battery_lock
+    let ac_ec = ec_read(0x10)
+    bat_lock()
+    let was_online: bool = BATTERY.ac_adapter.online
+    if ac_ec.ok {
+        BATTERY.ac_adapter.online = (ac_ec.value & 0x01) != 0
     }
-
-    // Determine charge status
-    let old_status: ChargeStatus = BATTERY.batteries[idx].charge_status
-    if (BATTERY.batteries[idx].state & BATTERY_STATE_CHARGING) != 0 {
-        BATTERY.batteries[idx].charge_status = ChargeStatus::Charging
-    } else if (BATTERY.batteries[idx].state & BATTERY_STATE_DISCHARGING) != 0 {
-        BATTERY.batteries[idx].charge_status = ChargeStatus::Discharging
-    } else if BATTERY.batteries[idx].percentage >= 98 {
-        BATTERY.batteries[idx].charge_status = ChargeStatus::Full
-    } else {
-        BATTERY.batteries[idx].charge_status = ChargeStatus::NotCharging
+    if was_online != BATTERY.ac_adapter.online and pending_count < 8 {
+        pending_events[pending_count] = if BATTERY.ac_adapter.online { PowerEvent::ACPlugged } else { PowerEvent::ACUnplugged }
+        pending_data[pending_count] = 0
+        pending_count += 1
     }
+    var limit: usize = BATTERY.battery_count
+    if limit > MAX_BATTERIES { limit = MAX_BATTERIES }
+    bat_unlock()
 
-    // Calculate time remaining (with explicit division-by-zero and i64 guards)
-    let present_rate: i64 = @as(i64, BATTERY.batteries[idx].present_rate)
-    if present_rate != 0 {
-        if present_rate < 0 {
-            let rate: u64 = @as(u64, -present_rate)
-            if rate > 0 {
-                let rem64: u64 = @as(u64, BATTERY.batteries[idx].remaining_capacity)
-                BATTERY.batteries[idx].time_to_empty = @as(u32, (rem64 * 60) / rate)
-            } else {
-                BATTERY.batteries[idx].time_to_empty = 0
-            }
-            BATTERY.batteries[idx].time_to_full = 0
-        } else {
-            let rate: u64 = @as(u64, present_rate)
-            if rate > 0 {
-                if BATTERY.batteries[idx].full_charge_capacity > BATTERY.batteries[idx].remaining_capacity {
-                    let remaining_to_full: u64 = @as(u64, BATTERY.batteries[idx].full_charge_capacity - BATTERY.batteries[idx].remaining_capacity)
-                    BATTERY.batteries[idx].time_to_full = @as(u32, (remaining_to_full * 60) / rate)
+    // 2. Poll each battery from EC outside battery_lock, apply state under battery_lock
+    var i: usize = 0
+    while i < limit {
+        let idx: usize = i
+        bat_lock()
+        let active: bool = idx < MAX_BATTERIES and BATTERY.battery_present[idx] and BATTERY.batteries[idx].present
+        bat_unlock()
+
+        if active {
+            let sample = poll_ec_battery_sample()
+
+            bat_lock()
+            if idx < MAX_BATTERIES and BATTERY.battery_present[idx] and BATTERY.batteries[idx].present {
+                if sample.has_rem { BATTERY.batteries[idx].remaining_capacity = sample.remaining_capacity }
+                if sample.has_rate { BATTERY.batteries[idx].present_rate = sample.present_rate }
+                if sample.has_volt { BATTERY.batteries[idx].present_voltage = sample.present_voltage }
+                if sample.has_state { BATTERY.batteries[idx].state = sample.state }
+                if sample.has_temp { BATTERY.batteries[idx].temperature = sample.temperature }
+
+                // Calculate percentage using u64 to prevent u32 multiplication overflow
+                let full_cap: u64 = @as(u64, BATTERY.batteries[idx].full_charge_capacity)
+                if full_cap > 0 {
+                    let rem_cap: u64 = @as(u64, BATTERY.batteries[idx].remaining_capacity)
+                    var pct: u64 = (rem_cap * 100) / full_cap
+                    if pct > 100 { pct = 100 }
+                    BATTERY.batteries[idx].percentage = @as(u8, pct)
+                }
+
+                // Determine charge status
+                let old_status: ChargeStatus = BATTERY.batteries[idx].charge_status
+                if (BATTERY.batteries[idx].state & BATTERY_STATE_CHARGING) != 0 {
+                    BATTERY.batteries[idx].charge_status = ChargeStatus::Charging
+                } else if (BATTERY.batteries[idx].state & BATTERY_STATE_DISCHARGING) != 0 {
+                    BATTERY.batteries[idx].charge_status = ChargeStatus::Discharging
+                } else if BATTERY.batteries[idx].percentage >= 98 {
+                    BATTERY.batteries[idx].charge_status = ChargeStatus::Full
                 } else {
+                    BATTERY.batteries[idx].charge_status = ChargeStatus::NotCharging
+                }
+
+                // Calculate time remaining
+                let present_rate: i64 = @as(i64, BATTERY.batteries[idx].present_rate)
+                if present_rate != 0 {
+                    if present_rate < 0 {
+                        let rate: u64 = @as(u64, -present_rate)
+                        if rate > 0 {
+                            let rem64: u64 = @as(u64, BATTERY.batteries[idx].remaining_capacity)
+                            BATTERY.batteries[idx].time_to_empty = @as(u32, (rem64 * 60) / rate)
+                        } else {
+                            BATTERY.batteries[idx].time_to_empty = 0
+                        }
+                        BATTERY.batteries[idx].time_to_full = 0
+                    } else {
+                        let rate: u64 = @as(u64, present_rate)
+                        if rate > 0 and BATTERY.batteries[idx].full_charge_capacity > BATTERY.batteries[idx].remaining_capacity {
+                            let remaining_to_full: u64 = @as(u64, BATTERY.batteries[idx].full_charge_capacity - BATTERY.batteries[idx].remaining_capacity)
+                            BATTERY.batteries[idx].time_to_full = @as(u32, (remaining_to_full * 60) / rate)
+                        } else {
+                            BATTERY.batteries[idx].time_to_full = 0
+                        }
+                        BATTERY.batteries[idx].time_to_empty = 0
+                    }
+                } else {
+                    BATTERY.batteries[idx].time_to_empty = 0
                     BATTERY.batteries[idx].time_to_full = 0
                 }
-            } else {
-                BATTERY.batteries[idx].time_to_full = 0
+
+                // Determine health based on capacity degradation
+                let design_cap: u64 = @as(u64, BATTERY.batteries[idx].design_capacity)
+                if design_cap > 0 {
+                    let health_pct: u64 = (@as(u64, BATTERY.batteries[idx].full_charge_capacity) * 100) / design_cap
+                    if health_pct >= 80 {
+                        BATTERY.batteries[idx].health = BatteryHealth::Good
+                    } else if health_pct >= 60 {
+                        BATTERY.batteries[idx].health = BatteryHealth::Fair
+                    } else if health_pct >= 40 {
+                        BATTERY.batteries[idx].health = BatteryHealth::Poor
+                    } else {
+                        BATTERY.batteries[idx].health = BatteryHealth::Critical
+                    }
+                }
+
+                // Queue events to fire AFTER releasing battery_lock
+                if BATTERY.batteries[idx].percentage <= BATTERY.thresholds.critical_level {
+                    if (BATTERY.batteries[idx].state & BATTERY_STATE_CRITICAL) == 0 {
+                        BATTERY.batteries[idx].state = BATTERY.batteries[idx].state | BATTERY_STATE_CRITICAL
+                        if pending_count < 8 {
+                            pending_events[pending_count] = PowerEvent::BatteryCritical
+                            pending_data[pending_count] = @as(u64, BATTERY.batteries[idx].percentage)
+                            pending_count += 1
+                        }
+                    }
+                } else if BATTERY.batteries[idx].percentage <= BATTERY.thresholds.warning_level {
+                    if pending_count < 8 {
+                        pending_events[pending_count] = PowerEvent::BatteryLow
+                        pending_data[pending_count] = @as(u64, BATTERY.batteries[idx].percentage)
+                        pending_count += 1
+                    }
+                }
+
+                if old_status != ChargeStatus::Full and BATTERY.batteries[idx].charge_status == ChargeStatus::Full {
+                    if pending_count < 8 {
+                        pending_events[pending_count] = PowerEvent::BatteryFull
+                        pending_data[pending_count] = 0
+                        pending_count += 1
+                    }
+                }
             }
-            BATTERY.batteries[idx].time_to_empty = 0
+            bat_unlock()
         }
-    } else {
-        BATTERY.batteries[idx].time_to_empty = 0
-        BATTERY.batteries[idx].time_to_full = 0
+        i += 1
     }
 
-    // Determine health based on capacity degradation
-    let design_cap: u64 = @as(u64, BATTERY.batteries[idx].design_capacity)
-    if design_cap > 0 {
-        let health_pct: u64 = (@as(u64, BATTERY.batteries[idx].full_charge_capacity) * 100) / design_cap
-        if health_pct >= 80 {
-            BATTERY.batteries[idx].health = BatteryHealth::Good
-        } else if health_pct >= 60 {
-            BATTERY.batteries[idx].health = BatteryHealth::Fair
-        } else if health_pct >= 40 {
-            BATTERY.batteries[idx].health = BatteryHealth::Poor
-        } else {
-            BATTERY.batteries[idx].health = BatteryHealth::Critical
-        }
+    // 3. Fire queued power events OUTSIDE battery_lock
+    var e: usize = 0
+    while e < pending_count and e < 8 {
+        fire_power_event(pending_events[e], pending_data[e])
+        e += 1
     }
-
-    // Check for events
-    if BATTERY.batteries[idx].percentage <= BATTERY.thresholds.critical_level {
-        if (BATTERY.batteries[idx].state & BATTERY_STATE_CRITICAL) == 0 {
-            BATTERY.batteries[idx].state = BATTERY.batteries[idx].state | BATTERY_STATE_CRITICAL
-            fire_power_event(PowerEvent::BatteryCritical, @as(u64, BATTERY.batteries[idx].percentage))
-        }
-    } else if BATTERY.batteries[idx].percentage <= BATTERY.thresholds.warning_level {
-        fire_power_event(PowerEvent::BatteryLow, @as(u64, BATTERY.batteries[idx].percentage))
-    }
-
-    if old_status != ChargeStatus::Full and BATTERY.batteries[idx].charge_status == ChargeStatus::Full {
-        fire_power_event(PowerEvent::BatteryFull, 0)
-    }
+    return 0
 }
 
 // =============================================================================
@@ -598,29 +667,42 @@ fn update_battery_at(idx: usize) {
 // =============================================================================
 
 export fn battery_register_event_handler(handler: PowerEventHandler): i32 {
+    bat_lock()
     let idx: usize = BATTERY.handler_count
     if idx >= MAX_EVENT_HANDLERS {
+        bat_unlock()
         return -1
     }
     BATTERY.event_handlers[idx] = handler
     BATTERY.handler_valid[idx] = true
     BATTERY.handler_count = idx + 1
+    bat_unlock()
     return 0
 }
 
 fn fire_power_event(event: PowerEvent, data: u64) {
+    var handlers_snap: [MAX_EVENT_HANDLERS]PowerEventHandler = [noop_event_handler; MAX_EVENT_HANDLERS]
+    var snap_count: usize = 0
+
+    bat_lock()
     var limit: usize = BATTERY.handler_count
     if limit > MAX_EVENT_HANDLERS { limit = MAX_EVENT_HANDLERS }
     var i: usize = 0
     while i < limit {
         let idx: usize = i
-        if idx < MAX_EVENT_HANDLERS {
-            if BATTERY.handler_valid[idx] {
-                let handler: PowerEventHandler = BATTERY.event_handlers[idx]
-                handler(event, data)
-            }
+        if idx < MAX_EVENT_HANDLERS and BATTERY.handler_valid[idx] {
+            handlers_snap[snap_count] = BATTERY.event_handlers[idx]
+            snap_count += 1
         }
         i += 1
+    }
+    bat_unlock()
+
+    var h: usize = 0
+    while h < snap_count and h < MAX_EVENT_HANDLERS {
+        let handler: PowerEventHandler = handlers_snap[h]
+        handler(event, data)
+        h += 1
     }
 }
 
@@ -731,18 +813,22 @@ export fn battery_get_power_source(): PowerSource {
 // =============================================================================
 
 export fn battery_set_thresholds(warning: u8, critical: u8, low: u8) {
+    bat_lock()
     BATTERY.thresholds.warning_level = warning
     BATTERY.thresholds.critical_level = critical
     BATTERY.thresholds.low_level = low
+    bat_unlock()
 }
 
 export fn battery_set_charge_thresholds(start: u8, stop: u8) {
+    bat_lock()
     BATTERY.thresholds.charge_start = start
     BATTERY.thresholds.charge_stop = stop
+    bat_unlock()
 
-    // Write to EC to configure charge thresholds (vendor-specific)
-    ec_write(0x30, start)
-    ec_write(0x31, stop)
+    // Write to EC under ec_bus_lock (inside ec_write) without holding battery_lock
+    let _ = ec_write(0x30, start)
+    let _ = ec_write(0x31, stop)
 }
 
 // =============================================================================

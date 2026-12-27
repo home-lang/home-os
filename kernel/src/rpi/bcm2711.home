@@ -5,6 +5,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 
 // BCM2711 Memory Map
 // Different from previous SoCs - 35-bit address space
@@ -242,6 +243,8 @@ const IRQ_HDMI0: u32 = 168
 const IRQ_HDMI1: u32 = 169
 
 // PCIe Register Offsets
+const PCIE_EXT_CFG_DATA: u32 = 0x8000
+const PCIE_EXT_CFG_INDEX: u32 = 0x9000
 const PCIE_MISC_CTRL: u32 = 0x4008
 const PCIE_MISC_STATUS: u32 = 0x4068
 const PCIE_MISC_REVISION: u32 = 0x406C
@@ -695,19 +698,40 @@ fn bcm2711_pcie_init() {
   bcm2711_pcie_scan()
 }
 
-// PCIe configuration space access
+// PCIe configuration space access via Broadcom STB RC registers:
+// Bus 0 Dev 0 Fn 0 maps directly at PCIE_BASE + offset; downstream devices use
+// PCIE_EXT_CFG_INDEX (+0x9000) and PCIE_EXT_CFG_DATA (+0x8000), NOT PCIE_MEM_BASE.
 fn bcm2711_pcie_config_read(bus: u32, dev: u32, func: u32, offset: u32): u32 {
   if pcie_initialized == 0 { return 0xFFFFFFFF }
+  if bus > 255 or dev > 31 or func > 7 or offset >= 4096 { return 0xFFFFFFFF }
+  let reg_off: u32 = offset & 0xFFC
 
-  let addr: u64 = PCIE_MEM_BASE + (bus << 20) as u64 + (dev << 15) as u64 + (func << 12) as u64 + offset as u64
-  return memory.read_u32(addr)
+  if bus == 0 {
+    if dev != 0 or func != 0 { return 0xFFFFFFFF }
+    return pcie_read(reg_off)
+  }
+
+  let idx: u32 = ((bus & 0xFF) << 20) | ((dev & 0x1F) << 15) | ((func & 0x7) << 12)
+  pcie_write(PCIE_EXT_CFG_INDEX, idx)
+  foundation.memory_barrier()
+  return pcie_read(PCIE_EXT_CFG_DATA + reg_off)
 }
 
 fn bcm2711_pcie_config_write(bus: u32, dev: u32, func: u32, offset: u32, value: u32) {
   if pcie_initialized == 0 { return }
+  if bus > 255 or dev > 31 or func > 7 or offset >= 4096 { return }
+  let reg_off: u32 = offset & 0xFFC
 
-  let addr: u64 = PCIE_MEM_BASE + (bus << 20) as u64 + (dev << 15) as u64 + (func << 12) as u64 + offset as u64
-  memory.write_u32(addr, value)
+  if bus == 0 {
+    if dev != 0 or func != 0 { return }
+    pcie_write(reg_off, value)
+    return
+  }
+
+  let idx: u32 = ((bus & 0xFF) << 20) | ((dev & 0x1F) << 15) | ((func & 0x7) << 12)
+  pcie_write(PCIE_EXT_CFG_INDEX, idx)
+  foundation.memory_barrier()
+  pcie_write(PCIE_EXT_CFG_DATA + reg_off, value)
 }
 
 // Scan PCIe bus
@@ -754,36 +778,131 @@ fn bcm2711_pcie_scan() {
   }
 }
 
-// Mailbox functions
+// Static 64-byte-aligned DMA buffer + CAS-guarded IRQ-safe lock for VideoCore mailbox
+var bcm2711_mbox_dma_buf: [u32; 32] align(64) = undefined
+var bcm2711_mbox_lock: spinlock.Spinlock = undefined
+var bcm2711_mbox_lock_state: u32 = 0
+
+fn bcm2711_mbox_lock_acquire() {
+  if spinlock.atomic_cmpxchg_u32(&bcm2711_mbox_lock_state, 0, 1) == 0 {
+    spinlock.spinlock_init(&bcm2711_mbox_lock)
+    spinlock.atomic_store_u32(&bcm2711_mbox_lock_state, 2)
+  } else {
+    while bcm2711_mbox_lock_state != 2 {
+      foundation.cpu_pause()
+    }
+  }
+  spinlock.spinlock_acquire_irq(&bcm2711_mbox_lock)
+}
+
+fn bcm2711_mbox_lock_release() {
+  spinlock.spinlock_release_irq(&bcm2711_mbox_lock)
+}
+
+fn bcm2711_dcache_clean(addr: u64, size: u32) {
+  if @targetIs("aarch64") {
+    var line: u64 = addr & ~@as(u64, 63)
+    let end: u64 = addr + @as(u64, size)
+    while line < end {
+      asm volatile ("dc cvac, %[p]" : : [p] "r" (line) : "memory")
+      line = line + 64
+    }
+    asm volatile ("dsb sy" : : : "memory")
+  } else {
+    foundation.memory_barrier()
+  }
+}
+
+fn bcm2711_dcache_invalidate(addr: u64, size: u32) {
+  if @targetIs("aarch64") {
+    var line: u64 = addr & ~@as(u64, 63)
+    let end: u64 = addr + @as(u64, size)
+    while line < end {
+      asm volatile ("dc ivac, %[p]" : : [p] "r" (line) : "memory")
+      line = line + 64
+    }
+    asm volatile ("dsb sy" : : : "memory")
+  } else {
+    foundation.memory_barrier()
+  }
+}
+
+// Mailbox functions (bounded waits)
 export fn bcm2711_mbox_write(channel: u32, data: u32) {
-  while (mbox_read_reg(MBOX_STATUS) & MBOX_FULL) != 0 {}
+  var timeout: u32 = 1000000
+  while timeout > 0 and (mbox_read_reg(MBOX_STATUS) & MBOX_FULL) != 0 {
+    timeout = timeout - 1
+  }
+  if timeout == 0 { return }
+  foundation.memory_barrier()
   mbox_write_reg(MBOX_WRITE, (data & 0xFFFFFFF0) | (channel & 0x0F))
 }
 
 export fn bcm2711_mbox_read(channel: u32): u32 {
-  loop {
-    while (mbox_read_reg(MBOX_STATUS) & MBOX_EMPTY) != 0 {}
+  var attempts: u32 = 0
+  while attempts < 1024 {
+    var timeout: u32 = 1000000
+    while timeout > 0 and (mbox_read_reg(MBOX_STATUS) & MBOX_EMPTY) != 0 {
+      timeout = timeout - 1
+    }
+    if timeout == 0 { return 0 }
 
     let data: u32 = mbox_read_reg(MBOX_READ)
     if (data & 0x0F) == channel {
+      foundation.memory_barrier()
       return data & 0xFFFFFFF0
     }
+    attempts = attempts + 1
   }
+  return 0
 }
 
-// Property mailbox call
+// Property mailbox call using locked 64-byte-aligned DMA buffer with VA->PA & D-cache maintenance
 export fn bcm2711_mbox_call(buffer: *u32): u32 {
   let buf_addr: u64 = @intFromPtr(buffer)
   if buf_addr == 0 { return 0 }
+  let byte_len: u32 = unsafe { @as(*u32, @ptrFromInt(buf_addr)).* }
+  if byte_len < 12 or byte_len > 128 or (byte_len & 3) != 0 { return 0 }
+
+  bcm2711_mbox_lock_acquire()
   mbox_calls = mbox_calls + 1
 
-  // Data must be 16-byte aligned
-  let addr: u32 = (buf_addr & 0xFFFFFFFF) as u32
+  let words: u32 = byte_len / 4
+  var i: u32 = 0
+  while i < words and i < bcm2711_mbox_dma_buf.len {
+    bcm2711_mbox_dma_buf[i] = unsafe { @as(*u32, @ptrFromInt(buf_addr + @as(u64, i) * 4)).* }
+    i = i + 1
+  }
 
-  bcm2711_mbox_write(MBOX_CH_PROP, addr)
-  bcm2711_mbox_read(MBOX_CH_PROP)
+  let dma_va: u64 = @intFromPtr(&bcm2711_mbox_dma_buf[0])
+  let phys_page: u64 = memory.vmm_get_kernel_physical(dma_va)
+  let dma_pa: u64 = if phys_page != 0 { (phys_page & ~@as(u64, 0xFFF)) | (dma_va & 0xFFF) } else { dma_va }
+  if dma_pa > 0x3FFFFFFF {
+    bcm2711_mbox_lock_release()
+    return 0
+  }
 
-  return unsafe { @as(*volatile u32, @ptrFromInt(buf_addr + 4)).* }
+  bcm2711_dcache_clean(dma_va, byte_len)
+  let bus_addr: u32 = ((dma_pa & 0x3FFFFFFF) | 0xC0000000) as u32
+
+  bcm2711_mbox_write(MBOX_CH_PROP, bus_addr)
+  let reply: u32 = bcm2711_mbox_read(MBOX_CH_PROP)
+  if reply == 0 {
+    bcm2711_mbox_lock_release()
+    return 0
+  }
+
+  bcm2711_dcache_invalidate(dma_va, byte_len)
+
+  i = 0
+  while i < words and i < bcm2711_mbox_dma_buf.len {
+    unsafe { @as(*u32, @ptrFromInt(buf_addr + @as(u64, i) * 4)).* = bcm2711_mbox_dma_buf[i] }
+    i = i + 1
+  }
+
+  let resp: u32 = bcm2711_mbox_dma_buf[1]
+  bcm2711_mbox_lock_release()
+  return resp
 }
 
 // Get board revision

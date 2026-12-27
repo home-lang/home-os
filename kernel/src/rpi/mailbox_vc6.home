@@ -132,16 +132,21 @@ const POWER_I2C2: u32 = 0x00000006
 const POWER_SPI: u32 = 0x00000007
 const POWER_CCP2TX: u32 = 0x00000008
 
-// Mailbox buffer (16-byte aligned) and IRQ-safe serialization lock
+// Mailbox buffer (64-byte cache-line aligned so dc ivac never clobbers adjacent
+// mailbox_lock in .bss) and CAS-guarded IRQ-safe serialization lock
 const MAILBOX_BUFFER_SIZE: u32 = 1024
-var mailbox_buffer: [MAILBOX_BUFFER_SIZE]u8 align(16) = undefined
+var mailbox_buffer: [MAILBOX_BUFFER_SIZE]u8 align(64) = undefined
 var mailbox_lock: spinlock.Spinlock = undefined
-var mailbox_lock_init: u32 = 0
+var mailbox_lock_state: u32 = 0  // 0 = uninit, 1 = initializing, 2 = ready
 
 fn ensure_mailbox_lock() {
-  if mailbox_lock_init == 0 {
+  if spinlock.atomic_cmpxchg_u32(&mailbox_lock_state, 0, 1) == 0 {
     spinlock.spinlock_init(&mailbox_lock)
-    mailbox_lock_init = 1
+    spinlock.atomic_store_u32(&mailbox_lock_state, 2)
+  } else {
+    while mailbox_lock_state != 2 {
+      foundation.cpu_pause()
+    }
   }
 }
 
@@ -288,12 +293,21 @@ export fn mailbox_property_call(buffer: *u8, size: u32): u32 {
   let buffer_addr: u64 = @intFromPtr(&mailbox_buffer)
   let mbox_ptr: *u8 = @as(*u8, @ptrFromInt(buffer_addr))
 
-  // Copy buffer to aligned mailbox buffer and flush CPU D-cache to RAM before GPU DMA
+  // Translate virtual buffer address to physical RAM address before GPU DMA
+  let phys_page: u64 = memory.vmm_get_kernel_physical(buffer_addr)
+  let dma_pa: u64 = if phys_page != 0 { (phys_page & ~@as(u64, 0xFFF)) | (buffer_addr & 0xFFF) } else { buffer_addr }
+  if dma_pa > 0x3FFFFFFF {
+    mailbox_errors = mailbox_errors + 1
+    spinlock.spinlock_release_irq(&mailbox_lock)
+    return 1
+  }
+
+  // Copy buffer to 64-byte aligned mailbox buffer and flush CPU D-cache to RAM before GPU DMA
   memory.memcpy(mbox_ptr, buffer, size)
   mailbox_dcache_clean(buffer_addr, size)
 
-  // Send via property channel
-  if mailbox_send(MBOX_CH_PROPERTY, buffer_addr) != 0 {
+  // Send physical address via property channel (mailbox_send adds 0xC0000000 GPU bus alias)
+  if mailbox_send(MBOX_CH_PROPERTY, dma_pa) != 0 {
     mailbox_errors = mailbox_errors + 1
     spinlock.spinlock_release_irq(&mailbox_lock)
     return 1
@@ -526,6 +540,23 @@ export fn mailbox_print_stats() {
   }
 }
 
+// BCM2711 Power Management Watchdog registers for ARM64 reset
+const BCM2711_PM_BASE: u64 = 0xFE100000
+const BCM2711_PM_RSTC: u64 = BCM2711_PM_BASE + 0x1C
+const BCM2711_PM_WDOG: u64 = BCM2711_PM_BASE + 0x24
+const BCM2711_PM_PASSWORD: u32 = 0x5A000000
+const BCM2711_PM_RSTC_WRCFG_FULL_RESET: u32 = 0x00000020
+
 export fn mailbox_reboot() {
-  foundation.cpu_reboot()
+  if @targetIs("aarch64") {
+    // Trigger BCM2711 PM watchdog full reset
+    memory.write_u32(BCM2711_PM_WDOG, BCM2711_PM_PASSWORD | 10)
+    let cur: u32 = memory.read_u32(BCM2711_PM_RSTC)
+    memory.write_u32(BCM2711_PM_RSTC, BCM2711_PM_PASSWORD | (cur & ~@as(u32, 0x30)) | BCM2711_PM_RSTC_WRCFG_FULL_RESET)
+    loop {
+      asm volatile ("wfe")
+    }
+  } else {
+    foundation.cpu_reboot()
+  }
 }

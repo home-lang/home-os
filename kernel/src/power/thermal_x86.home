@@ -16,9 +16,13 @@ const MSR_IA32_PACKAGE_THERM_INTERRUPT: u32 = 0x1B2
 const MSR_TEMPERATURE_TARGET: u32 = 0x1A2
 const MSR_IA32_THERM_CONTROL: u32 = 0x19A
 
-// AMD Thermal MSRs
-const MSR_AMD_HARDWARE_THERMAL_CTRL: u32 = 0xC0010015
-const MSR_AMD_REPORTED_TEMP_CTRL: u32 = 0xC0010419
+// AMD PCI Config / SMN Thermal registers (AMD temperature is NOT an MSR)
+const PCI_CONFIG_ADDR: u16 = 0xCF8
+const PCI_CONFIG_DATA: u16 = 0xCFC
+const AMD_K10_F3X_REPORTED_TEMP: u32 = 0xA4      // Bus 0 Dev 0x18 Fn 3 Offset 0xA4
+const AMD_SMN_INDEX_REG: u32 = 0x60              // Bus 0 Dev 0 Fn 0 NB_SMN_INDEX
+const AMD_SMN_DATA_REG: u32 = 0x64               // Bus 0 Dev 0 Fn 0 NB_SMN_DATA
+const AMD_ZEN_THM_TCON_CUR_TMP: u32 = 0x00059800 // Family 17h/19h SMN thermal register
 
 // Thermal Status bits
 const THERM_STATUS_PROCHOT: u32 = 1 << 0
@@ -106,34 +110,23 @@ struct PackageTempReading {
     power_limit: bool,
 }
 
-struct Spinlock {
-    locked: u32,
+var thermal_lock: spinlock.Spinlock = undefined
+var thermal_lock_state: u32 = 0
+
+fn thermal_lock_acquire() {
+    if spinlock.atomic_cmpxchg_u32(&thermal_lock_state, 0, 1) == 0 {
+        spinlock.spinlock_init(&thermal_lock)
+        spinlock.atomic_store_u32(&thermal_lock_state, 2)
+    } else {
+        while thermal_lock_state != 2 {
+            if @targetIs("x86_64") { asm!("pause") } else { asm volatile ("yield") }
+        }
+    }
+    spinlock.spinlock_acquire_irq(&thermal_lock)
 }
 
-impl Spinlock {
-    fn new(): Spinlock {
-        return Spinlock { locked: 0 }
-    }
-
-    fn init(&mut self) {
-        self.locked = 0
-    }
-
-    fn lock_irqsave(&mut self): u64 {
-        var flags: u64 = 0
-        asm!("pushfq; pop {}; cli", out(reg) flags)
-        while spinlock.atomic_cmpxchg_u32(&self.locked, 0, 1) != 0 {
-            asm!("pause")
-        }
-        return flags
-    }
-
-    fn unlock_irqrestore(&mut self, flags: u64) {
-        spinlock.atomic_store_u32(&self.locked, 0)
-        if (flags & (1 << 9)) != 0 {
-            asm!("sti")
-        }
-    }
+fn thermal_lock_release() {
+    spinlock.spinlock_release_irq(&thermal_lock)
 }
 
 struct ThermalSensor {
@@ -233,8 +226,6 @@ struct ThermalState {
     total_throttle_events: u64,
     max_temp_seen: i32,
     time_in_throttle: u64,
-
-    lock: Spinlock,
 }
 
 var THERMAL: ThermalState = ThermalState {
@@ -254,12 +245,39 @@ var THERMAL: ThermalState = ThermalState {
     total_throttle_events: 0,
     max_temp_seen: 0,
     time_in_throttle: 0,
-    lock: Spinlock::new(),
 }
 
 // =============================================================================
-// MSR Access
+// MSR & PCI Config Access
 // =============================================================================
+
+fn outl(port: u16, val: u32) {
+    if @targetIs("x86_64") {
+        asm!("outl %eax, %dx", in("eax") val, in("dx") port)
+    }
+}
+
+fn inl(port: u16): u32 {
+    var val: u32 = 0
+    if @targetIs("x86_64") {
+        asm!("inl %dx, %eax", out("eax") val, in("dx") port)
+    }
+    return val
+}
+
+fn pci_cfg_read32(bus: u32, dev: u32, func: u32, reg: u32): u32 {
+    let addr: u32 = 0x80000000 | ((bus & 0xFF) << 16) | ((dev & 0x1F) << 11) |
+                    ((func & 0x7) << 8) | (reg & 0xFC)
+    outl(PCI_CONFIG_ADDR, addr)
+    return inl(PCI_CONFIG_DATA)
+}
+
+fn pci_cfg_write32(bus: u32, dev: u32, func: u32, reg: u32, val: u32) {
+    let addr: u32 = 0x80000000 | ((bus & 0xFF) << 16) | ((dev & 0x1F) << 11) |
+                    ((func & 0x7) << 8) | (reg & 0xFC)
+    outl(PCI_CONFIG_ADDR, addr)
+    outl(PCI_CONFIG_DATA, val)
+}
 
 fn rdmsr(msr: u32): u64 {
     var lo: u32 = 0
@@ -298,13 +316,27 @@ fn is_amd(): bool {
 }
 
 fn has_digital_thermal_sensor(): bool {
+    let max_leaf = cpuid(0)
+    if max_leaf.eax < 6 { return false }
     let res = cpuid(6)
     return (res.eax & 1) != 0
 }
 
 fn has_package_thermal(): bool {
+    let max_leaf = cpuid(0)
+    if max_leaf.eax < 6 { return false }
     let res = cpuid(6)
     return (res.eax & (1 << 6)) != 0
+}
+
+fn get_amd_family(): u32 {
+    let res = cpuid(1)
+    let base_fam: u32 = (res.eax >> 8) & 0xF
+    if base_fam == 0xF {
+        let ext_fam: u32 = (res.eax >> 20) & 0xFF
+        return base_fam + ext_fam
+    }
+    return base_fam
 }
 
 // =============================================================================
@@ -354,10 +386,29 @@ fn read_intel_package_temp(tj_max: i32): PackageTempReading {
 }
 
 fn read_amd_temp(): i32 {
-    let status: u64 = rdmsr(MSR_AMD_REPORTED_TEMP_CTRL)
-    let temp: i32 = @as(i32, (status >> 21) & 0x7FF)
-    // Temperature is in 0.125°C increments
-    return temp / 8
+    // AMD exposes CPU die temperature via PCI Config Space (K10/Fam15h: B0:D18:F3 reg 0xA4)
+    // or SMN via Northbridge root complex (Zen Fam17h+: B0:D0:F0 SMN 0x00059800).
+    // Never execute rdmsr(0xC0010419) which raises #GP on all AMD CPUs.
+    let family: u32 = get_amd_family()
+    var raw: u32 = 0
+    if family >= 0x17 {
+        // Zen / Family 17h+: read THM_TCON_CUR_TMP via PCI SMN index/data
+        pci_cfg_write32(0, 0, 0, AMD_SMN_INDEX_REG, AMD_ZEN_THM_TCON_CUR_TMP)
+        raw = pci_cfg_read32(0, 0, 0, AMD_SMN_DATA_REG)
+        if raw == 0xFFFFFFFF { return 0 }
+        var temp_c: i32 = @as(i32, (raw >> 21) & 0x7FF) / 8
+        // Bit 19 (CUR_TEMP_RANGE_SEL) shifts scale by -49°C when set
+        if (raw & (1 << 19)) != 0 {
+            temp_c = temp_c - 49
+        }
+        return temp_c
+    } else if family >= 0x10 {
+        // K10 / Family 10h-16h: read F3xA4 Reported Temperature Control Register
+        raw = pci_cfg_read32(0, 0x18, 3, AMD_K10_F3X_REPORTED_TEMP)
+        if raw == 0xFFFFFFFF { return 0 }
+        return @as(i32, (raw >> 21) & 0x7FF) / 8
+    }
+    return 0
 }
 
 // =============================================================================
@@ -395,10 +446,16 @@ fn get_throttle_level(zone: ThermalZone): u8 {
 // =============================================================================
 
 export fn thermal_init(): i32 {
-    THERMAL.lock.init()
+    if spinlock.atomic_cmpxchg_u32(&thermal_lock_state, 0, 1) == 0 {
+        spinlock.spinlock_init(&thermal_lock)
+        spinlock.atomic_store_u32(&thermal_lock_state, 2)
+    }
 
-    if !has_digital_thermal_sensor() {
-        return -1  // No thermal sensor support
+    if is_intel() and !has_digital_thermal_sensor() {
+        return -1  // No Intel thermal sensor support
+    }
+    if !is_intel() and !is_amd() {
+        return -1
     }
 
     let tj_max: i32 = get_tj_max()
@@ -453,7 +510,7 @@ fn enable_thermal_interrupts() {
 // =============================================================================
 
 export fn thermal_update(): i32 {
-    let irq_flags: u64 = (THERMAL.lock.lock_irqsave()) as u64
+    thermal_lock_acquire()
 
     // Update per-CPU temperatures
     var s_limit: usize = THERMAL.sensor_count
@@ -508,27 +565,29 @@ export fn thermal_update(): i32 {
         i += 1
     }
 
-    // Update package temperature
-    var p_limit: usize = THERMAL.package_count
-    if p_limit > MAX_PACKAGES { p_limit = MAX_PACKAGES }
-    var p: usize = 0
-    while p < p_limit {
-        let p_idx: usize = p
-        if p_idx < MAX_PACKAGES {
-            if THERMAL.package_active[p_idx] {
-                let pkg_read = read_intel_package_temp(THERMAL.packages[p_idx].tj_max)
-                THERMAL.packages[p_idx].current_temp = pkg_read.temp
-                THERMAL.packages[p_idx].power_limit_throttled = pkg_read.power_limit
-                THERMAL.packages[p_idx].current_zone = determine_zone(pkg_read.temp)
+    // Update package temperature (Intel package thermal MSR)
+    if is_intel() {
+        var p_limit: usize = THERMAL.package_count
+        if p_limit > MAX_PACKAGES { p_limit = MAX_PACKAGES }
+        var p: usize = 0
+        while p < p_limit {
+            let p_idx: usize = p
+            if p_idx < MAX_PACKAGES {
+                if THERMAL.package_active[p_idx] {
+                    let pkg_read = read_intel_package_temp(THERMAL.packages[p_idx].tj_max)
+                    THERMAL.packages[p_idx].current_temp = pkg_read.temp
+                    THERMAL.packages[p_idx].power_limit_throttled = pkg_read.power_limit
+                    THERMAL.packages[p_idx].current_zone = determine_zone(pkg_read.temp)
+                }
             }
+            p += 1
         }
-        p += 1
     }
 
     // Update cooling devices based on temperature
     update_cooling()
 
-    THERMAL.lock.unlock_irqrestore(irq_flags)
+    thermal_lock_release()
     return 0
 }
 
@@ -590,9 +649,11 @@ fn update_cooling() {
 export fn thermal_interrupt_handler() {
     // Per Intel SDM Vol 3B, IA32_THERM_STATUS sticky log bits (1,3,5,7,9,11,13,15)
     // are cleared by writing 0 to those bit positions (not writing back 1s).
-    let status: u64 = rdmsr(MSR_IA32_THERM_STATUS)
-    wrmsr(MSR_IA32_THERM_STATUS, status & ~@as(u64, 0xAAAA))
-    thermal_update()
+    if is_intel() {
+        let status: u64 = rdmsr(MSR_IA32_THERM_STATUS)
+        wrmsr(MSR_IA32_THERM_STATUS, status & ~@as(u64, 0xAAAA))
+    }
+    let _ = thermal_update()
 }
 
 // =============================================================================

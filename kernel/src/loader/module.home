@@ -5,6 +5,7 @@ import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/process.home" as process
 import "../security/capabilities.home" as capabilities
+import "../security/hardened_usercopy.home" as usercopy
 import "../crypto/ed25519.home" as ed25519
 import "../sync/spinlock.home" as spinlock
 
@@ -35,6 +36,39 @@ fn module_lock_acquire() {
   spinlock.spinlock_acquire(&module_lock)
 }
 
+// Copy `len` bytes from user or kernel source into kernel destination using
+// SMAP-safe copy_from_user when the source lies in userspace.
+fn copy_input_bytes(dst: u64, src: u64, len: u64): u32 {
+  if dst == 0 or src == 0 or len == 0 { return 1 }
+  if usercopy.is_user_address(src) {
+    let copied: i64 = usercopy.copy_from_user(dst, src, len)
+    if copied < 0 or @as(u64, copied) != len { return 1 }
+    return 0
+  }
+  memory.mem_copy(dst, src, len)
+  return 0
+}
+
+// Copy NUL-terminated string from user or kernel source into kernel buffer.
+fn copy_input_cstr(dst: u64, src: u64, max_len: u64): u32 {
+  if dst == 0 or src == 0 or max_len == 0 { return 1 }
+  if usercopy.is_user_address(src) {
+    let copied: i64 = usercopy.strncpy_from_user(dst, src, max_len)
+    if copied < 0 { return 1 }
+    unsafe { @as(*u8, @ptrFromInt(dst + max_len - 1)).* = 0 }
+    return 0
+  }
+  var i: u64 = 0
+  while i < max_len - 1 {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(src + i)).* }
+    unsafe { @as(*u8, @ptrFromInt(dst + i)).* = ch }
+    if ch == 0 { return 0 }
+    i = i + 1
+  }
+  unsafe { @as(*u8, @ptrFromInt(dst + max_len - 1)).* = 0 }
+  return 0
+}
+
 export fn module_add_trusted_key(pubkey: u64): u32 {
   if pubkey == 0 { return 1 }
   let caller_pid: u32 = process.sys_getpid()
@@ -42,6 +76,12 @@ export fn module_add_trusted_key(pubkey: u64): u32 {
     foundation.serial_write_string("[Module] DENIED: caller lacks CAP_SYS_MODULE for key install\n")
     return 1
   }
+  var key_buf: [32]u8 = [0; 32]
+  if copy_input_bytes(@intFromPtr(&key_buf[0]), pubkey, 32) != 0 {
+    foundation.serial_write_string("[Module] DENIED: invalid pubkey pointer\n")
+    return 1
+  }
+
   module_lock_acquire()
   if trusted_mod_key_count >= MAX_TRUSTED_MOD_KEYS {
     spinlock.spinlock_release(&module_lock)
@@ -51,8 +91,8 @@ export fn module_add_trusted_key(pubkey: u64): u32 {
   var i: u32 = 0
   while i < 32 {
     let dst_idx: u32 = base + i
-    if dst_idx < trusted_mod_keys.len {
-      trusted_mod_keys[dst_idx] = unsafe { @as(*u8, @ptrFromInt(pubkey + @as(u64, i))).* }
+    if dst_idx < trusted_mod_keys.len and i < key_buf.len {
+      trusted_mod_keys[dst_idx] = key_buf[i]
     }
     i = i + 1
   }
@@ -66,10 +106,10 @@ export fn module_set_enforce_signatures(enforce: u32) {
   if enforce != 0 { module_enforce_sig = 1 }
 }
 
-// Must be called with module_lock held so trusted_mod_keys and trusted_mod_key_count
-// cannot race with concurrent module_add_trusted_key() calls. Always operates on a
+// Verifies Ed25519 signature against a snapshot of trusted keys OUTSIDE module_lock
+// so verifying a multi-megabyte module never holds a spinlock. Always operates on a
 // kernel-private copy `data` (never caller-controlled memory) to prevent TOCTOU.
-fn module_verify_signature_locked(data: u64, size: u32): u32 {
+fn module_verify_signature_snapshot(data: u64, size: u32, keys_ptr: u64, key_count: u32): u32 {
   if size <= MOD_SIG_TRAILER_LEN { return 0 }
   let payload_len: u32 = size - MOD_SIG_TRAILER_LEN
   let sig_ptr: u64 = data + @as(u64, payload_len)
@@ -86,11 +126,11 @@ fn module_verify_signature_locked(data: u64, size: u32): u32 {
     }
     m = m + 1
   }
-  if trusted_mod_key_count == 0 { return 0 }
+  if key_count == 0 { return 0 }
   var k: u32 = 0
-  while k < trusted_mod_key_count and k < MAX_TRUSTED_MOD_KEYS {
+  while k < key_count and k < MAX_TRUSTED_MOD_KEYS {
     let key_off: u64 = @as(u64, k) * 32
-    if ed25519.ed25519_verify(data, @as(u64, payload_len), sig_ptr, @intFromPtr(&trusted_mod_keys) + key_off) == 1 {
+    if ed25519.ed25519_verify(data, @as(u64, payload_len), sig_ptr, keys_ptr + key_off) == 1 {
       return 1
     }
     k = k + 1
@@ -111,14 +151,7 @@ var modules: [Module; 32] = undefined
 var module_count: u32 = 0
 
 export fn module_init() {
-  if foundation.atomic_cas_u32(@intFromPtr(&module_lock_state), 0, 1) == 1 {
-    spinlock.spinlock_init(&module_lock)
-    foundation.atomic_store_u32(@intFromPtr(&module_lock_state), 2)
-  } else {
-    while foundation.atomic_load_u32(@intFromPtr(&module_lock_state)) != 2 {
-      foundation.cpu_pause()
-    }
-  }
+  module_lock_acquire()
   var i: u32 = 0
   while i < MAX_MODULES {
     let idx: u32 = i
@@ -133,6 +166,7 @@ export fn module_init() {
     i = i + 1
   }
   module_count = 0
+  spinlock.spinlock_release(&module_lock)
   foundation.serial_write_string("[Module] Kernel module system initialized\n")
 }
 
@@ -146,30 +180,50 @@ export fn module_load(name: u64, data: u64, size: u32): u32 {
     return 0xFFFFFFFF
   }
 
-  // Copy caller-supplied module bytes into kernel-private memory FIRST so the
-  // Ed25519 signature check cannot be bypassed by a concurrent TOCTOU write.
+  // Copy module name via SMAP-safe usercopy outside module_lock.
+  var name_buf: [64]u8 = [0; 64]
+  if copy_input_cstr(@intFromPtr(&name_buf[0]), name, 64) != 0 {
+    foundation.serial_write_string("[Module] DENIED: invalid module name pointer\n")
+    return 0xFFFFFFFF
+  }
+
+  // Copy caller-supplied module bytes into kernel-private memory FIRST via
+  // SMAP-safe copy_from_user so Ed25519 verification cannot be bypassed by TOCTOU.
   var mem: u64 = memory.kmalloc(size)
   if mem == 0 {
     return 0xFFFFFFFF
   }
 
-  var i: u32 = 0
-  while i < size {
-    unsafe { @as(*u8, @ptrFromInt(mem + i)).* = @as(*u8, @ptrFromInt(data + i)).* }
-    i = i + 1
+  if copy_input_bytes(mem, data, @as(u64, size)) != 0 {
+    memory.kfree(mem)
+    foundation.serial_write_string("[Module] DENIED: failed to copy module image\n")
+    return 0xFFFFFFFF
   }
 
-  // Acquire module_lock to verify signature against trusted_mod_keys and claim a slot.
+  // Snapshot signature enforcement and trusted keys under module_lock, then
+  // drop module_lock BEFORE running Ed25519 over up to 16MB.
+  var keys_snapshot: [256]u8 = [0; 256]
   module_lock_acquire()
-  if module_enforce_sig != 0 {
-    if module_verify_signature_locked(mem, size) == 0 {
-      spinlock.spinlock_release(&module_lock)
+  let enforce: u32 = module_enforce_sig
+  let key_cnt: u32 = if trusted_mod_key_count <= MAX_TRUSTED_MOD_KEYS { trusted_mod_key_count } else { MAX_TRUSTED_MOD_KEYS }
+  var kb: u32 = 0
+  let total_key_bytes: u32 = key_cnt * 32
+  while kb < total_key_bytes and kb < keys_snapshot.len and kb < trusted_mod_keys.len {
+    keys_snapshot[kb] = trusted_mod_keys[kb]
+    kb = kb + 1
+  }
+  spinlock.spinlock_release(&module_lock)
+
+  if enforce != 0 {
+    if module_verify_signature_snapshot(mem, size, @intFromPtr(&keys_snapshot[0]), key_cnt) == 0 {
       memory.kfree(mem)
       foundation.serial_write_string("[Module] DENIED: missing or invalid module signature\n")
       return 0xFFFFFFFF
     }
   }
 
+  // Re-acquire module_lock only to claim and populate the module slot.
+  module_lock_acquire()
   var idx: u32 = 0xFFFFFFFF
   var s: u32 = 0
   while s < MAX_MODULES {
@@ -189,27 +243,27 @@ export fn module_load(name: u64, data: u64, size: u32): u32 {
     return 0xFFFFFFFF
   }
 
-  i = 0
-  while i < 63 {
-    modules[slot].name[i] = unsafe { @as(*u8, @ptrFromInt(name + i)).* }
-    if modules[slot].name[i] == 0 { break }
+  var i: u32 = 0
+  while i < 64 {
+    modules[slot].name[i] = name_buf[i]
     i = i + 1
   }
-  modules[slot].name[i] = 0
-  
+  modules[slot].name[63] = 0
+
   modules[slot].base = mem
   modules[slot].size = size
   modules[slot].init = 0
   modules[slot].exit = 0
   modules[slot].loaded = 1
-  
+
   if slot >= module_count { module_count = slot + 1 }
   spinlock.spinlock_release(&module_lock)
-  
+
+  // Print from stack-local name_buf after unlocking so we never read modules[slot].name unlocked.
   foundation.serial_write_string("[Module] Loaded: ")
-  foundation.serial_write_string(@intFromPtr(&modules[slot].name[0]))
+  foundation.serial_write_string(@intFromPtr(&name_buf[0]))
   foundation.serial_write_string("\n")
-  
+
   return slot
 }
 
@@ -221,34 +275,42 @@ export fn module_unload(module_id: u32): u32 {
   }
   if module_id >= MAX_MODULES or module_id >= modules.len { return 1 }
 
+  var unloaded_name: [64]u8 = [0; 64]
   module_lock_acquire()
   if modules[module_id].loaded == 0 {
     spinlock.spinlock_release(&module_lock)
     return 1
   }
-  
-  if modules[module_id].exit != 0 {
-    // Call exit function (stub)
+
+  var c: u32 = 0
+  while c < 64 {
+    unloaded_name[c] = modules[module_id].name[c]
+    c = c + 1
   }
-  
+  unloaded_name[63] = 0
+
   let base_to_free: u64 = modules[module_id].base
   modules[module_id].base = 0
   modules[module_id].size = 0
+  modules[module_id].init = 0
+  modules[module_id].exit = 0
+  modules[module_id].name[0] = 0
   modules[module_id].loaded = 0
   spinlock.spinlock_release(&module_lock)
 
   if base_to_free != 0 {
     memory.kfree(base_to_free)
   }
-  
+
   foundation.serial_write_string("[Module] Unloaded: ")
-  foundation.serial_write_string(@intFromPtr(&modules[module_id].name[0]))
+  foundation.serial_write_string(@intFromPtr(&unloaded_name[0]))
   foundation.serial_write_string("\n")
-  
+
   return 0
 }
 
 export fn module_get_count(): u32 {
+  module_lock_acquire()
   var active: u32 = 0
   var i: u32 = 0
   while i < MAX_MODULES {
@@ -258,21 +320,34 @@ export fn module_get_count(): u32 {
     }
     i = i + 1
   }
+  spinlock.spinlock_release(&module_lock)
   return active
 }
 
 export fn module_list() {
   foundation.serial_write_string("\nLoaded modules:\n")
-  
+
+  var name_copy: [64]u8 = [0; 64]
   var i: u32 = 0
   while i < MAX_MODULES {
     let idx: u32 = i
-    if idx < modules.len {
-      if modules[idx].loaded == 1 {
-        foundation.serial_write_string("  ")
-        foundation.serial_write_string(@intFromPtr(&modules[idx].name[0]))
-        foundation.serial_write_string("\n")
+    var is_loaded: u32 = 0
+    module_lock_acquire()
+    if idx < modules.len and modules[idx].loaded == 1 {
+      is_loaded = 1
+      var c: u32 = 0
+      while c < 64 {
+        name_copy[c] = modules[idx].name[c]
+        c = c + 1
       }
+      name_copy[63] = 0
+    }
+    spinlock.spinlock_release(&module_lock)
+
+    if is_loaded == 1 {
+      foundation.serial_write_string("  ")
+      foundation.serial_write_string(@intFromPtr(&name_copy[0]))
+      foundation.serial_write_string("\n")
     }
     i = i + 1
   }
