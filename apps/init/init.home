@@ -88,6 +88,7 @@ struct Service {
     restart_on_abort: u32,    // Restart even on SIGABRT
     notify_socket: [128]u8,   // For sd_notify style readiness
     ready: u32,               // Service reported ready
+    has_run: u32,             // Whether TYPE_ONCE / TYPE_WAIT already ran
 
     enabled: u32,
 }
@@ -132,6 +133,23 @@ fn advance_time_ms(ms: u32) void {
     monotonic_time += ms
 }
 
+// Sleep for `ms` milliseconds and update `monotonic_time` from clock_gettime;
+// only fall back to advance_time_ms when clock_gettime fails AND usleep completed.
+fn sleep_tick_ms(ms: u32) void {
+    let sleep_ret: i32 = syscalls.sys_usleep(@as(u64, ms) * 1000)
+    var ts: syscalls.Timespec = syscalls.Timespec { tv_sec: 0, tv_nsec: 0 }
+    if (syscalls.sys_clock_gettime(syscalls.CLOCK_MONOTONIC, &ts) == 0 and ts.tv_sec >= 0) {
+        let sec_ms: u64 = @as(u64, @intCast(ts.tv_sec)) * 1000
+        let nsec_clamped: i64 = if (ts.tv_nsec >= 0) ts.tv_nsec else 0
+        let now_ms: u64 = sec_ms + (@as(u64, @intCast(nsec_clamped)) / 1000000)
+        if (now_ms >= monotonic_time) {
+            monotonic_time = now_ms
+        }
+    } else if (sleep_ret == 0) {
+        advance_time_ms(ms)
+    }
+}
+
 // ============================================================================
 // Initialization
 // ============================================================================
@@ -159,6 +177,7 @@ export fn init_initialize() void {
             init_state.services[idx].failure_index = 0
             init_state.services[idx].current_backoff_ms = RESTART_DELAY_INITIAL_MS
             init_state.services[idx].ready = 0
+            init_state.services[idx].has_run = 0
         }
         i += 1
     }
@@ -282,6 +301,7 @@ export fn register_service(
     service.failure_index = 0
     service.restart_on_abort = 0
     service.ready = 0
+    service.has_run = 0
     service.enabled = 1
 
     init_state.num_services = idx + 1
@@ -342,6 +362,7 @@ export fn start_service(idx: u32) i32 {
     // Parent
     service.pid = pid
     service.state = SERVICE_STATE_RUNNING
+    service.has_run = 1
     service.ready = if (service.service_type == SERVICE_TYPE_ONCE) @as(u32, 1) else @as(u32, 0)
 
     serial.write_string("[INIT] Service started with PID ")
@@ -396,13 +417,17 @@ export fn stop_service(idx: u32) i32 {
             serial.write_string("[INIT] Warning: Failed to send SIGTERM\n")
         }
 
-        // Wait up to 5 seconds
-        var waited: u32 = 0
-        while (waited < 5000) {
+        // Wait up to 5 seconds using monotonic clock (with bounded iteration guard)
+        let stop_deadline_start: u64 = get_monotonic_time()
+        var wait_iters: u32 = 0
+        while (wait_iters < 500) {
+            let elapsed: u64 = get_monotonic_time() - stop_deadline_start
+            if (elapsed >= 5000) break
+
             var status: i32 = 0
             var wpid: i32 = syscalls.sys_waitpid(service.pid, &status, syscalls.WNOHANG)
 
-            if (wpid == service.pid or wpid < 0) {
+            if (wpid == service.pid or (wpid < 0 and wpid != syscalls.EINTR)) {
                 // Child exited or already reaped (ECHILD); do not SIGKILL a potentially reused PID
                 service.state = SERVICE_STATE_STOPPED
                 service.pid = -1
@@ -410,17 +435,19 @@ export fn stop_service(idx: u32) i32 {
                 return 0
             }
 
-            _ = syscalls.sys_usleep(100000)
-            advance_time_ms(100)
-            waited += 100
+            sleep_tick_ms(100)
+            wait_iters += 1
         }
 
-        // Force kill
+        // Force kill and reap cleanly (retrying waitpid on EINTR)
         serial.write_string("[INIT] Sending SIGKILL\n")
         _ = syscalls.sys_kill(service.pid, syscalls.SIGKILL)
 
         var status: i32 = 0
-        _ = syscalls.sys_waitpid(service.pid, &status, 0)
+        var kill_wpid: i32 = syscalls.EINTR
+        while (kill_wpid == syscalls.EINTR) {
+            kill_wpid = syscalls.sys_waitpid(service.pid, &status, 0)
+        }
     }
 
     service.state = SERVICE_STATE_STOPPED
@@ -666,8 +693,11 @@ fn change_runlevel(new_level: u32) void {
         }
 
         var in_new_level: u32 = (service.runlevels >> new_level) & 1
+        let already_ran_once: u32 = if ((service.service_type == SERVICE_TYPE_ONCE or
+                                         service.service_type == SERVICE_TYPE_WAIT) and
+                                        service.has_run == 1) @as(u32, 1) else @as(u32, 0)
 
-        if (in_new_level == 1 and service.state == SERVICE_STATE_STOPPED) {
+        if (in_new_level == 1 and service.state == SERVICE_STATE_STOPPED and already_ran_once == 0) {
             _ = start_service(idx)
         }
 
@@ -729,8 +759,7 @@ fn init_main_loop() void {
             change_runlevel(init_state.target_runlevel)
         }
 
-        _ = syscalls.sys_usleep(100000)  // 100ms
-        advance_time_ms(100)
+        sleep_tick_ms(100)  // 100ms
     }
 }
 
@@ -746,13 +775,15 @@ fn init_shutdown() void {
         let idx: u32 = i
         if (idx >= init_state.services.len) break
         if (init_state.services[idx].state == SERVICE_STATE_RUNNING or
-            init_state.services[idx].state == SERVICE_STATE_STARTING) {
+            init_state.services[idx].state == SERVICE_STATE_STARTING or
+            init_state.services[idx].state == SERVICE_STATE_BACKOFF) {
             _ = stop_service(idx)
         }
         i += 1
     }
 
     serial.write_string("[INIT] Syncing filesystems...\n")
+    syscalls.sys_sync()
 
     serial.write_string("[INIT] Unmounting filesystems...\n")
     _ = syscalls.sys_umount("/tmp")
