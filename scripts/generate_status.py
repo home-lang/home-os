@@ -239,7 +239,7 @@ PHASE_GATE_PROBES = {
     "libc-suite": ("milestone", "libc-suite: every check passed"),
     "shell-suite": ("script", "den-conform"),
     "coreutils-suite": ("coreutils", None),
-    "pantry-local-install": ("milestone", "[pantry] REFUSED: Ed25519 signature does not verify"),
+    "pantry-local-install": ("milestone", "[pantry] REFUSED: signature does not verify"),
 }
 
 
