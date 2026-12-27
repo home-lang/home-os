@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 
 // Driver states
 const DRIVER_STATE_PENDING: u32 = 0
@@ -37,10 +38,30 @@ struct DriverDescriptor {
 }
 
 const MAX_DRIVERS: u32 = 256
+const MAX_DEPS: u32 = 8
 
 var drivers: [MAX_DRIVERS]DriverDescriptor = undefined
 var driver_count: u32 = 0
 var initialized: u32 = 0
+var driver_lock: spinlock.Spinlock = undefined
+var driver_lock_state: u32 = 0
+
+fn ensure_driver_lock() {
+  if foundation.atomic_load_u32(@intFromPtr(&driver_lock_state)) == 2 {
+    foundation.memory_barrier_acquire()
+    return
+  }
+  if foundation.atomic_cas_u32(@intFromPtr(&driver_lock_state), 0, 1) == 1 {
+    spinlock.spinlock_init(&driver_lock)
+    foundation.memory_barrier_release()
+    foundation.atomic_store_u32(@intFromPtr(&driver_lock_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&driver_lock_state)) != 2 {
+      foundation.cpu_pause()
+    }
+    foundation.memory_barrier_acquire()
+  }
+}
 
 // Statistics
 var total_init_time_us: u64 = 0
@@ -94,21 +115,18 @@ export fn driver_framework_init() {
   driver_init_system()
 }
 
-// These delegate to the existing driver_init_by_priority further down, which
-// already reports what it initialized and honours dependencies.
-//
-// Storage runs at HIGH priority: the filesystem phase that follows cannot
-// mount anything without it.
+// Storage runs at HIGH priority, network at NORMAL, USB at LOW so each phase
+// initializes its distinct tier and returns the actual initialized driver count.
 export fn driver_init_storage(): u32 {
-  return driver_init_by_priority(DRIVER_PRIORITY_HIGH)
+  return driver_init_by_priority_count(DRIVER_PRIORITY_HIGH)
 }
 
 export fn driver_init_network(): u32 {
-  return driver_init_by_priority(DRIVER_PRIORITY_NORMAL)
+  return driver_init_by_priority_count(DRIVER_PRIORITY_NORMAL)
 }
 
 export fn driver_init_usb(): u32 {
-  return driver_init_by_priority(DRIVER_PRIORITY_NORMAL)
+  return driver_init_by_priority_count(DRIVER_PRIORITY_LOW)
 }
 
 // Register a driver
@@ -124,9 +142,21 @@ export fn driver_register(
     foundation.serial_write_string("[Driver Init] System not initialized\n")
     return 0xFFFFFFFF
   }
+  if @intFromPtr(name) == 0 or @intFromPtr(init_fn) == 0 {
+    foundation.serial_write_string("[Driver Init] Invalid null name or init_fn\n")
+    return 0xFFFFFFFF
+  }
+  if dep_count > MAX_DEPS {
+    foundation.serial_write_string("[Driver Init] Dependency count exceeds MAX_DEPS\n")
+    return 0xFFFFFFFF
+  }
+
+  ensure_driver_lock()
+  spinlock.spinlock_acquire(&driver_lock)
 
   let slot: u32 = driver_count
   if slot >= MAX_DRIVERS or slot >= drivers.len {
+    spinlock.spinlock_release(&driver_lock)
     foundation.serial_write_string("[Driver Init] Maximum drivers reached\n")
     return 0xFFFFFFFF
   }
@@ -142,24 +172,21 @@ export fn driver_register(
   driver.init_time_us = 0
 
   // Copy dependencies
-  if dependencies != 0 && dep_count > 0 {
+  if @intFromPtr(dependencies) != 0 && dep_count > 0 {
     var i: u32 = 0
-    loop {
-      if i >= dep_count { break }
-      if i >= 8 { break }  // Max 8 dependencies
-
+    while i < dep_count and i < MAX_DEPS {
       unsafe {
         let dep_ptr: *u32 = dependencies + i
         driver.dependencies[i] = *dep_ptr
       }
       driver.dep_count = driver.dep_count + 1
-
       i = i + 1
     }
   }
 
   let id: u32 = slot
   driver_count = slot + 1
+  spinlock.spinlock_release(&driver_lock)
 
   return id
 }
@@ -194,8 +221,19 @@ fn driver_deps_satisfied(driver: *DriverDescriptor): u32 {
 // Initialize a single driver
 fn driver_init_single(driver: *DriverDescriptor): u32 {
   foundation.serial_write_string("[Driver Init] Initializing ")
-  foundation.serial_write_string(driver.name)
+  if @intFromPtr(driver.name) != 0 {
+    foundation.serial_write_string(driver.name)
+  } else {
+    foundation.serial_write_string("(unnamed)")
+  }
   foundation.serial_write_string("...")
+
+  if @intFromPtr(driver.init_fn) == 0 {
+    driver.state = DRIVER_STATE_FAILED
+    failed_driver_count = failed_driver_count + 1
+    foundation.serial_write_string(" FAILED (null init_fn)\n")
+    return if (driver.flags & DRIVER_FLAG_OPTIONAL) == 0 { 1 } else { 0 }
+  }
 
   driver.state = DRIVER_STATE_INITIALIZING
 
@@ -232,6 +270,43 @@ fn driver_init_single(driver: *DriverDescriptor): u32 {
     foundation.serial_write_string("[Driver Init] Optional driver failed, continuing\n")
     return 0
   }
+}
+
+// Initialize drivers at `priority` and return the count of newly initialized drivers.
+fn driver_init_by_priority_count(priority: u32): u32 {
+  if initialized == 0 { return 0 }
+  ensure_driver_lock()
+  var init_count: u32 = 0
+  var initialized_any: u32 = 1
+  var iterations: u32 = 0
+  var max_iterations: u32 = driver_count + 10
+
+  while initialized_any != 0 and iterations < max_iterations {
+    initialized_any = 0
+    iterations = iterations + 1
+
+    var i: u32 = 0
+    while i < driver_count and i < drivers.len {
+      let driver: *DriverDescriptor = &drivers[i]
+      if driver.priority == priority and
+         driver.state == DRIVER_STATE_PENDING and
+         (driver.flags & DRIVER_FLAG_LAZY) == 0 and
+         driver_deps_satisfied(driver) != 0 {
+        let res: u32 = driver_init_single(driver)
+        if res == 0 and driver.state == DRIVER_STATE_INITIALIZED {
+          init_count = init_count + 1
+          initialized_any = 1
+          if (driver.flags & DRIVER_FLAG_ASYNC) != 0 {
+            parallel_driver_count = parallel_driver_count + 1
+          } else {
+            sequential_driver_count = sequential_driver_count + 1
+          }
+        }
+      }
+      i = i + 1
+    }
+  }
+  return init_count
 }
 
 // Initialize drivers by priority level

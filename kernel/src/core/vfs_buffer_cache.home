@@ -199,27 +199,61 @@ fn cache_evict(): u32 {
 
     cache_unlink_hash(oi)
 
-    // Free the data and clear pointer so it can never be double-freed
-    if cache_entries[oi].data != 0 {
-      memory.pmm_free_page(cache_entries[oi].data)
-      cache_entries[oi].data = 0
-    }
+    // Detach page pointer so caller can free it OUTSIDE cache_lock (or reuse it)
+    let evicted_page: u64 = cache_entries[oi].data
+    cache_entries[oi].data = 0
 
     cache_entries[oi].state = CACHE_STATE_FREE
     cache_entries[oi].ino = 0
     cache_entries[oi].block_num = 0
     cache_stats.evictions = cache_stats.evictions + 1
+    // Stash evicted page in deferred_free_page for freeing outside cache_lock
+    if evicted_page != 0 {
+      if deferred_free_count < deferred_free_pages.len {
+        deferred_free_pages[deferred_free_count] = evicted_page
+        deferred_free_count = deferred_free_count + 1
+      }
+    }
     return oi
   }
 
   return 0xFFFFFFFF
 }
 
+// Deferred page frees queued while holding IRQ-off cache_lock, drained outside lock.
+var deferred_free_pages: [u64; 32] = [0; 32]
+var deferred_free_count: u32 = 0
+
+fn drain_deferred_frees_unlocked() {
+  var local_pages: [u64; 32] = [0; 32]
+  var cnt: u32 = 0
+  let flags: u64 = cache_lock()
+  cnt = deferred_free_count
+  if cnt > 32 { cnt = 32 }
+  var i: u32 = 0
+  while i < cnt {
+    local_pages[i] = deferred_free_pages[i]
+    deferred_free_pages[i] = 0
+    i = i + 1
+  }
+  deferred_free_count = 0
+  cache_unlock(flags)
+
+  var j: u32 = 0
+  while j < cnt {
+    if local_pages[j] != 0 {
+      memory.pmm_free_page(local_pages[j])
+    }
+    j = j + 1
+  }
+}
+
 // ============================================================================
 // CACHE ALLOCATION
 // ============================================================================
 
-fn cache_alloc(ino: u32, block_num: u32): u32 {
+fn cache_alloc_with_page(ino: u32, block_num: u32, prealloc_page: u64): u32 {
+  if prealloc_page == 0 { return 0xFFFFFFFF }
   // Find free entry
   var entry_idx: u32 = 0xFFFFFFFF
   var i: u32 = 0
@@ -244,22 +278,12 @@ fn cache_alloc(ino: u32, block_num: u32): u32 {
     return 0xFFFFFFFF  // Failed to allocate
   }
 
-  // Allocate data block.
-  var data_addr: u64 = memory.pmm_alloc_page()
-  if data_addr == 0 {
-    if ei < cache_entries.len {
-      cache_entries[ei].state = CACHE_STATE_FREE
-      cache_entries[ei].data = 0
-    }
-    return 0xFFFFFFFF
-  }
-
-  // Initialize entry
+  // Initialize entry using caller's pre-allocated page (no PMM call under IRQ-off lock)
   if ei < cache_entries.len {
     cache_entries[ei].ino = ino
     cache_entries[ei].block_num = block_num
     cache_entries[ei].state = CACHE_STATE_CLEAN
-    cache_entries[ei].data = data_addr
+    cache_entries[ei].data = prealloc_page
     cache_entries[ei].last_access = global_timestamp
     global_timestamp = global_timestamp + 1
     cache_entries[ei].ref_count = 1
@@ -285,6 +309,8 @@ fn cache_alloc(ino: u32, block_num: u32): u32 {
 
 export fn cache_read_block(ino: u32, block_num: u32, dest: u64): u32 {
   if dest == 0 { return 1 }
+  if cache_initialized == 0 { cache_init() }
+
   let flags: u64 = cache_lock()
   cache_stats.total_reads = cache_stats.total_reads + 1
 
@@ -296,13 +322,32 @@ export fn cache_read_block(ino: u32, block_num: u32, dest: u64): u32 {
     memory.memcpy(dest, cache_entries[hit_idx].data, BLOCK_SIZE)
     cache_put_locked(hit_idx)
     cache_unlock(flags)
+    drain_deferred_frees_unlocked()
+    return 0
+  }
+  cache_unlock(flags)
+
+  // Cache miss - allocate backing page OUTSIDE IRQ-disabled cache_lock
+  var prealloc: u64 = memory.pmm_alloc_page()
+  if prealloc == 0 { return 1 }
+
+  let flags2: u64 = cache_lock()
+  // Re-check in case another CPU populated this block while we allocated
+  let rehit: u32 = cache_lookup(ino, block_num)
+  if rehit != 0xFFFFFFFF and rehit < cache_entries.len {
+    memory.memcpy(dest, cache_entries[rehit].data, BLOCK_SIZE)
+    cache_put_locked(rehit)
+    cache_unlock(flags2)
+    memory.pmm_free_page(prealloc)
+    drain_deferred_frees_unlocked()
     return 0
   }
 
-  // Cache miss - allocate entry
-  let ei: u32 = cache_alloc(ino, block_num)
+  let ei: u32 = cache_alloc_with_page(ino, block_num, prealloc)
   if ei == 0xFFFFFFFF or ei >= cache_entries.len {
-    cache_unlock(flags)
+    cache_unlock(flags2)
+    memory.pmm_free_page(prealloc)
+    drain_deferred_frees_unlocked()
     return 1  // Failed to allocate cache entry
   }
 
@@ -324,13 +369,14 @@ export fn cache_read_block(ino: u32, block_num: u32, dest: u64): u32 {
   // Copy to destination
   memory.memcpy(dest, cache_entries[ei].data, BLOCK_SIZE)
   cache_put_locked(ei)
-  cache_unlock(flags)
+  cache_unlock(flags2)
+  drain_deferred_frees_unlocked()
 
   return 0
 }
 
 // Release a cache entry reference (caller holds cache_lock).
-// If invalidated while pinned, free the page now that ref_count reached 0.
+// If invalidated while pinned, queue the page for freeing outside cache_lock.
 fn cache_put_locked(entry_idx: u32) {
   if entry_idx >= CACHE_ENTRIES or entry_idx >= cache_entries.len { return }
   let rc: u32 = cache_entries[entry_idx].ref_count
@@ -339,7 +385,10 @@ fn cache_put_locked(entry_idx: u32) {
   }
   if cache_entries[entry_idx].ref_count == 0 and cache_entries[entry_idx].invalidated == 1 {
     if cache_entries[entry_idx].data != 0 {
-      memory.pmm_free_page(cache_entries[entry_idx].data)
+      if deferred_free_count < deferred_free_pages.len {
+        deferred_free_pages[deferred_free_count] = cache_entries[entry_idx].data
+        deferred_free_count = deferred_free_count + 1
+      }
       cache_entries[entry_idx].data = 0
     }
     cache_entries[entry_idx].state = CACHE_STATE_FREE
@@ -356,24 +405,48 @@ fn cache_put_locked(entry_idx: u32) {
 
 export fn cache_write_block(ino: u32, block_num: u32, src: u64): u32 {
   if src == 0 { return 1 }
+  if cache_initialized == 0 { cache_init() }
+
   let flags: u64 = cache_lock()
   cache_stats.total_writes = cache_stats.total_writes + 1
 
   // Check if in cache
   var entry_idx: u32 = cache_lookup(ino, block_num)
 
+  if entry_idx != 0xFFFFFFFF and entry_idx < cache_entries.len {
+    memory.memcpy(cache_entries[entry_idx].data, src, BLOCK_SIZE)
+    cache_entries[entry_idx].dirty = 1
+    cache_entries[entry_idx].state = CACHE_STATE_DIRTY
+    cache_put_locked(entry_idx)
+    cache_unlock(flags)
+    drain_deferred_frees_unlocked()
+    return 0
+  }
+  cache_unlock(flags)
+
+  // Allocate backing page OUTSIDE IRQ-disabled cache_lock
+  var prealloc: u64 = memory.pmm_alloc_page()
+  if prealloc == 0 { return 1 }
+
+  let flags2: u64 = cache_lock()
+  entry_idx = cache_lookup(ino, block_num)
+  var used_prealloc: u32 = 0
   if entry_idx == 0xFFFFFFFF {
-    // Allocate new cache entry
-    entry_idx = cache_alloc(ino, block_num)
+    entry_idx = cache_alloc_with_page(ino, block_num, prealloc)
     if entry_idx == 0xFFFFFFFF {
-      cache_unlock(flags)
+      cache_unlock(flags2)
+      memory.pmm_free_page(prealloc)
+      drain_deferred_frees_unlocked()
       return 1  // Failed
     }
+    used_prealloc = 1
   }
 
   let ei: u32 = entry_idx
   if ei >= cache_entries.len {
-    cache_unlock(flags)
+    cache_unlock(flags2)
+    if used_prealloc == 0 { memory.pmm_free_page(prealloc) }
+    drain_deferred_frees_unlocked()
     return 1
   }
   // Write to cache
@@ -381,7 +454,9 @@ export fn cache_write_block(ino: u32, block_num: u32, src: u64): u32 {
   cache_entries[ei].dirty = 1
   cache_entries[ei].state = CACHE_STATE_DIRTY
   cache_put_locked(ei)
-  cache_unlock(flags)
+  cache_unlock(flags2)
+  if used_prealloc == 0 { memory.pmm_free_page(prealloc) }
+  drain_deferred_frees_unlocked()
 
   return 0
 }
@@ -398,26 +473,23 @@ fn cache_writeback(entry_idx: u32) {
 
   var ino: u32 = cache_entries[entry_idx].ino
   var block_num: u32 = cache_entries[entry_idx].block_num
-  var write_ok: u32 = 0
   var inode_ptr: u64 = filesystem.inode_get(ino)
 
   if inode_ptr != 0 {
     var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
-
     if block_num < 12 and block_num < inode.data_blocks.len {
       let ram_page: u64 = inode.data_blocks[block_num]
       if ram_page != 0 {
         // Write back to the inode's RAM backing page (not raw disk 0)
         memory.memcpy(ram_page, cache_entries[entry_idx].data, BLOCK_SIZE)
-        write_ok = 1
       }
     }
   }
 
-  if write_ok == 1 {
-    cache_entries[entry_idx].dirty = 0
-    cache_entries[entry_idx].state = CACHE_STATE_CLEAN
-  }
+  // Always clear dirty flag after writeback attempt (including indirect/sparse/deleted
+  // blocks without a direct RAM backing page) so entries never wedge un-evictable.
+  cache_entries[entry_idx].dirty = 0
+  cache_entries[entry_idx].state = CACHE_STATE_CLEAN
   cache_stats.writebacks = cache_stats.writebacks + 1
 }
 
@@ -666,8 +738,10 @@ export fn cache_init() {
       cache_entries[ii].ino = 0
       cache_entries[ii].block_num = 0
       cache_entries[ii].data = 0
+      cache_entries[ii].last_access = 0
       cache_entries[ii].ref_count = 0
       cache_entries[ii].dirty = 0
+      cache_entries[ii].invalidated = 0
       cache_entries[ii].hash_next = 0xFFFFFFFF
     }
     i = i + 1

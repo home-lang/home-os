@@ -28,7 +28,7 @@ const TASK_STATE_BLOCKED: u32 = 2
 const TASK_STATE_ZOMBIE: u32 = 3
 
 // Load Balancing
-const LOAD_BALANCE_INTERVAL: u64 = 1000  // Milliseconds
+const LOAD_BALANCE_INTERVAL: u64 = 100   // Ticks (~1000ms at 100 Hz)
 const LOAD_IMBALANCE_THRESHOLD: u32 = 25  // Percentage difference
 
 // Task structure (simplified - references process.home)
@@ -39,6 +39,7 @@ struct Task {
   time_slice: u32
   cpu_affinity: u64  // Bitmask of allowed CPUs
   last_cpu: u32
+  on_cpu: u32        // 1 while task's stack is still active on a CPU
   vruntime: u64  // Virtual runtime (for CFS-style scheduling)
   next: u64  // Pointer to next task in queue
 }
@@ -139,9 +140,14 @@ fn atomic_fetch_add(ptr: u64, value: u64): u64 {
   return foundation.atomic_fetch_add_u64(ptr, value)
 }
 
-// Get current CPU ID (clamped to valid range [0, MAX_CPUS))
+// Get current CPU ID (architecture-dispatched and clamped to [0, MAX_CPUS))
 fn smp_current_cpu(): u32 {
-  let id: u32 = apic.apic_get_id()
+  var id: u32 = 0
+  if @targetIs("x86_64") {
+    id = apic.apic_get_id()
+  } else {
+    id = foundation.get_cpu_id()
+  }
   if id >= MAX_CPUS { return 0 }
   return id
 }
@@ -209,9 +215,9 @@ export fn smp_init(num_cpus: u32) {
   smp_state.initialized = 1
 }
 
-// Physical trampoline page (0x9000 -> vector 0x09) for AP startup,
-// disjoint from S3 resume trampoline at 0x8000 in s3.s.
-const AP_TRAMPOLINE_PAGE: u32 = 0x09
+// Physical trampoline page (0x7000 -> vector 0x07) for AP startup,
+// matching arch/x86_64/smp.home and disjoint from s3.s's 0x8000 trampoline & 0xA000 save area.
+const AP_TRAMPOLINE_PAGE: u32 = 0x07
 
 // Bring a CPU online using the Intel MP INIT-SIPI-SIPI sequence
 export fn smp_bring_cpu_online(cpu_id: u32): u32 {
@@ -221,27 +227,29 @@ export fn smp_bring_cpu_online(cpu_id: u32): u32 {
 
   var rq: *CPURunQueue = @ptrFromInt(@intFromPtr(&smp_state.run_queues) + (@as(u64, cpu_id) * @sizeOf(CPURunQueue)))
 
-  if rq.state != CPU_STATE_OFFLINE {
+  if foundation.atomic_load_u32(@intFromPtr(&rq.state)) != CPU_STATE_OFFLINE {
     return 2  // CPU already online or booting
   }
 
-  rq.state = CPU_STATE_BOOTING
+  foundation.atomic_store_u32(@intFromPtr(&rq.state), CPU_STATE_BOOTING)
 
-  // Send INIT IPI, wait, then two SIPI IPIs per Intel SDM Vol. 3A §8.4.4.1
-  apic.apic_send_init_ipi(cpu_id)
-  var d: u32 = 0
-  while d < 100000 {
-    foundation.cpu_pause()
-    d = d + 1
-  }
-  apic.apic_send_startup_ipi(cpu_id, AP_TRAMPOLINE_PAGE)
-  d = 0
-  while d < 20000 {
-    foundation.cpu_pause()
-    d = d + 1
-  }
-  if rq.state == CPU_STATE_BOOTING {
+  if @targetIs("x86_64") {
+    // Send INIT IPI, wait, then two SIPI IPIs per Intel SDM Vol. 3A §8.4.4.1
+    apic.apic_send_init_ipi(cpu_id)
+    var d: u32 = 0
+    while d < 100000 {
+      foundation.cpu_pause()
+      d = d + 1
+    }
     apic.apic_send_startup_ipi(cpu_id, AP_TRAMPOLINE_PAGE)
+    d = 0
+    while d < 20000 {
+      foundation.cpu_pause()
+      d = d + 1
+    }
+    if foundation.atomic_load_u32(@intFromPtr(&rq.state)) == CPU_STATE_BOOTING {
+      apic.apic_send_startup_ipi(cpu_id, AP_TRAMPOLINE_PAGE)
+    }
   }
 
   // CPU will call smp_cpu_online() when it's ready
@@ -383,17 +391,31 @@ export fn smp_schedule() {
   }
   spinlock.spinlock_release_irq(&rq.lock)
 
-  // Re-enqueue outgoing preempted task BEFORE switching context (with IRQs masked
-  // around the switch) so it never vanishes when process_switch_context switches away.
+  // Keep outgoing task marked on_cpu = 1 across process_switch_context so no
+  // other CPU's smp_migrate_tasks can steal and run it while its stack is still live.
   let irq_flags: u64 = foundation.irq_save()
-  if requeue_prev != 0 {
+  if current_task != 0 {
     var prev_t: *Task = @ptrFromInt(current_task)
-    prev_t.state = TASK_STATE_RUNNABLE
-    smp_enqueue_task(current_task, cpu_id)
+    foundation.atomic_store_u32(@intFromPtr(&prev_t.on_cpu), 1)
+  }
+  if next_task != 0 {
+    var next_t: *Task = @ptrFromInt(next_task)
+    foundation.atomic_store_u32(@intFromPtr(&next_t.on_cpu), 1)
   }
 
   foundation.atomic_fetch_add_u64(@intFromPtr(&smp_state.context_switches), 1)
   process.process_switch_context(from_pid, to_pid)
+
+  // Now running on the new stack: safe to clear on_cpu and re-enqueue outgoing task.
+  if requeue_prev != 0 {
+    var prev_t: *Task = @ptrFromInt(current_task)
+    foundation.atomic_store_u32(@intFromPtr(&prev_t.on_cpu), 0)
+    prev_t.state = TASK_STATE_RUNNABLE
+    smp_enqueue_task(current_task, cpu_id)
+  } else if current_task != 0 {
+    var prev_t: *Task = @ptrFromInt(current_task)
+    foundation.atomic_store_u32(@intFromPtr(&prev_t.on_cpu), 0)
+  }
   foundation.irq_restore(irq_flags)
 }
 
@@ -402,32 +424,34 @@ export fn smp_balance_load(current_time: u64) {
   var cpu_id: u32 = smp_current_cpu()
   var rq: *CPURunQueue = smp_current_runqueue()
 
-  // Only balance periodically
-  if current_time - rq.last_balance_time < LOAD_BALANCE_INTERVAL {
+  // Guard against underflow and only balance periodically
+  if current_time < rq.last_balance_time or (current_time - rq.last_balance_time) < LOAD_BALANCE_INTERVAL {
     return
   }
 
   rq.last_balance_time = current_time
-  smp_state.load_balance_count = smp_state.load_balance_count + 1
+  _ = foundation.atomic_add_u64(@intFromPtr(&smp_state.load_balance_count), 1)
 
-  // Find most loaded and least loaded CPUs
-  var max_load: u32 = rq.total_tasks
+  // Find most loaded and least loaded CPUs using atomic/volatile reads
+  var cur_tasks: u32 = foundation.atomic_load_u32(@intFromPtr(&rq.total_tasks))
+  var max_load: u32 = cur_tasks
   var max_cpu: u32 = cpu_id
-  var min_load: u32 = rq.total_tasks
+  var min_load: u32 = cur_tasks
   var min_cpu: u32 = cpu_id
 
   var i: u32 = 0
   while i < smp_state.num_cpus and i < MAX_CPUS {
-    if i < 64 and (smp_state.cpu_bitmap & (@as(u64, 1) << i)) != 0 {
+    if i < 64 and (foundation.atomic_load_u64(@intFromPtr(&smp_state.cpu_bitmap)) & (@as(u64, 1) << i)) != 0 {
       var other_rq: *CPURunQueue = @ptrFromInt(@intFromPtr(&smp_state.run_queues) + (@as(u64, i) * @sizeOf(CPURunQueue)))
 
-      if other_rq.state == CPU_STATE_ONLINE {
-        if other_rq.total_tasks > max_load {
-          max_load = other_rq.total_tasks
+      if foundation.atomic_load_u32(@intFromPtr(&other_rq.state)) == CPU_STATE_ONLINE {
+        let other_load: u32 = foundation.atomic_load_u32(@intFromPtr(&other_rq.total_tasks))
+        if other_load > max_load {
+          max_load = other_load
           max_cpu = i
         }
-        if other_rq.total_tasks < min_load {
-          min_load = other_rq.total_tasks
+        if other_load < min_load {
+          min_load = other_load
           min_cpu = i
         }
       }
@@ -463,13 +487,19 @@ fn smp_migrate_tasks(from_cpu: u32, to_cpu: u32, count: u32) {
 
     var task_ptr: *Task = @ptrFromInt(task)
 
+    // Never migrate a task whose stack is still live on another CPU
+    if foundation.atomic_load_u32(@intFromPtr(&task_ptr.on_cpu)) != 0 {
+      smp_enqueue_task(task, from_cpu)
+      continue
+    }
+
     // Check CPU affinity
     if to_cpu < 64 and (task_ptr.cpu_affinity & (@as(u64, 1) << to_cpu)) != 0 {
       // Task can run on target CPU
       task_ptr.last_cpu = to_cpu
       smp_enqueue_task(task, to_cpu)
       migrated = migrated + 1
-      smp_state.migration_count = smp_state.migration_count + 1
+      _ = foundation.atomic_add_u64(@intFromPtr(&smp_state.migration_count), 1)
     } else {
       // Task cannot run on target CPU - re-enqueue on source CPU
       smp_enqueue_task(task, from_cpu)

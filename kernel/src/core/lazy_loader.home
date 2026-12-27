@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 import "./driver_init.home" as driver_init
 
 // Service categories
@@ -46,6 +47,25 @@ const MAX_SERVICES: u32 = 128
 var services: [MAX_SERVICES]ServiceDescriptor = undefined
 var service_count: u32 = 0
 var initialized: u32 = 0
+var lazy_lock: spinlock.Spinlock = undefined
+var lazy_lock_state: u32 = 0
+
+fn ensure_lazy_lock() {
+  if foundation.atomic_load_u32(@intFromPtr(&lazy_lock_state)) == 2 {
+    foundation.memory_barrier_acquire()
+    return
+  }
+  if foundation.atomic_cas_u32(@intFromPtr(&lazy_lock_state), 0, 1) == 1 {
+    spinlock.spinlock_init(&lazy_lock)
+    foundation.memory_barrier_release()
+    foundation.atomic_store_u32(@intFromPtr(&lazy_lock_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&lazy_lock_state)) != 2 {
+      foundation.cpu_pause()
+    }
+    foundation.memory_barrier_acquire()
+  }
+}
 
 // Configuration: which categories to defer
 var defer_categories: u32 = 0
@@ -131,37 +151,62 @@ fn should_defer_service(service: *ServiceDescriptor): u32 {
   return 0
 }
 
-// Load a single service
+// Load a single service (guarding state transitions against concurrent re-entry
+// and keeping deferred_count accurate)
 fn load_service(service: *ServiceDescriptor): u32 {
+  ensure_lazy_lock()
+  spinlock.spinlock_acquire(&lazy_lock)
+  if service.state == SERVICE_STATE_LOADED {
+    spinlock.spinlock_release(&lazy_lock)
+    return 0
+  }
+  if service.state == SERVICE_STATE_LOADING or service.state == SERVICE_STATE_FAILED {
+    spinlock.spinlock_release(&lazy_lock)
+    return 1
+  }
+  let was_deferred: u32 = if service.state == SERVICE_STATE_DEFERRED { 1 } else { 0 }
+  service.state = SERVICE_STATE_LOADING
+  let init_fn: ServiceInitFn = service.init_fn
+  spinlock.spinlock_release(&lazy_lock)
+
   foundation.serial_write_string("[Lazy Loader] Loading ")
-  foundation.serial_write_string(service.name)
+  if @intFromPtr(service.name) != 0 {
+    foundation.serial_write_string(service.name)
+  } else {
+    foundation.serial_write_string("(unnamed)")
+  }
   foundation.serial_write_string("...")
 
-  service.state = SERVICE_STATE_LOADING
-
   var start_time: u64 = driver_init.get_timestamp_us()
-  let init_fn: ServiceInitFn = service.init_fn
-  var result: u32 = init_fn()
+  var result: u32 = if @intFromPtr(init_fn) != 0 { init_fn() } else { 1 }
   var end_time: u64 = driver_init.get_timestamp_us()
 
+  ensure_lazy_lock()
+  spinlock.spinlock_acquire(&lazy_lock)
   if end_time >= start_time {
     service.load_time_us = end_time - start_time
   } else {
     service.load_time_us = 0
   }
+  if was_deferred != 0 and deferred_count > 0 {
+    deferred_count = deferred_count - 1
+  }
 
   if result == 0 {
     service.state = SERVICE_STATE_LOADED
     loaded_count = loaded_count + 1
+    let load_us: u64 = service.load_time_us
+    spinlock.spinlock_release(&lazy_lock)
 
     foundation.serial_write_string(" OK (")
-    foundation.serial_write_u64(service.load_time_us)
+    foundation.serial_write_u64(load_us)
     foundation.serial_write_string(" us)\n")
 
     return 0
   } else {
     service.state = SERVICE_STATE_FAILED
     failed_count = failed_count + 1
+    spinlock.spinlock_release(&lazy_lock)
 
     foundation.serial_write_string(" FAILED\n")
 
@@ -240,7 +285,8 @@ export fn lazy_loader_load_category(category: u32): u32 {
   return 0
 }
 
-// Compare two NUL-terminated C strings by byte contents (bounded to 256 bytes)
+// Compare two NUL-terminated C strings by byte contents (bounded to 256 bytes).
+// Returns 0 if the 256-byte cap is reached without observing NUL on both strings.
 fn cstr_equals(a: *u8, b: *u8): u32 {
   let pa: u64 = @intFromPtr(a)
   let pb: u64 = @intFromPtr(b)
@@ -254,10 +300,10 @@ fn cstr_equals(a: *u8, b: *u8): u32 {
     if ca == 0 { return 1 }
     i = i + 1
   }
-  return 1
+  return 0
 }
 
-// Load a specific service by name
+// Load a specific service by name (refuses re-entry while LOADING or FAILED)
 export fn lazy_loader_load_service(name: *u8): u32 {
   if initialized == 0 { return 1 }
   if @intFromPtr(name) == 0 { return 1 }
@@ -269,11 +315,15 @@ export fn lazy_loader_load_service(name: *u8): u32 {
       let service: *ServiceDescriptor = &services[idx]
 
       if cstr_equals(service.name, name) != 0 {
-        if service.state == SERVICE_STATE_LOADED {
-          foundation.serial_write_string("[Lazy Loader] Already loaded: ")
-          foundation.serial_write_string("[module]")
-          foundation.serial_write_string("\n")
+        ensure_lazy_lock()
+        spinlock.spinlock_acquire(&lazy_lock)
+        let st: u32 = service.state
+        spinlock.spinlock_release(&lazy_lock)
+        if st == SERVICE_STATE_LOADED {
           return 0
+        }
+        if st == SERVICE_STATE_LOADING or st == SERVICE_STATE_FAILED {
+          return 1
         }
 
         return load_service(service)
@@ -290,24 +340,27 @@ export fn lazy_loader_load_service(name: *u8): u32 {
   return 1
 }
 
-// Load all remaining deferred services
+// Load all remaining deferred services in priority order (lowest priority value first)
 export fn lazy_loader_load_all_deferred(): u32 {
   if initialized == 0 { return 1 }
 
   foundation.serial_write_string("\n[Lazy Loader] Loading all deferred services\n")
 
-  var i: u32 = 0
-  while i < service_count {
-    let idx: u32 = i
-    if idx < services.len {
-      let service: *ServiceDescriptor = &services[idx]
-
-      if service.state == SERVICE_STATE_DEFERRED {
-        load_service(service)
+  loop {
+    var best_idx: u32 = 0xFFFFFFFF
+    var best_prio: u32 = 0xFFFFFFFF
+    var i: u32 = 0
+    while i < service_count and i < services.len {
+      if services[i].state == SERVICE_STATE_DEFERRED {
+        if services[i].priority < best_prio {
+          best_prio = services[i].priority
+          best_idx = i
+        }
       }
+      i = i + 1
     }
-
-    i = i + 1
+    if best_idx == 0xFFFFFFFF { break }
+    _ = load_service(&services[best_idx])
   }
 
   foundation.serial_write_string("[Lazy Loader] All deferred services processed\n\n")

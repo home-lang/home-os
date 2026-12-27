@@ -95,15 +95,18 @@ export fn vfs_mmap_set_creds(uid: u32, gid: u32) {
   mmap_current_gid = gid
 }
 
-// Check permissions using current caller credentials (never hardcoded root 0:0)
+// Check permissions using the current task's PCB credentials (per-process, SMP-safe)
 fn vfs_mmap_check_file_perms(inode: *filesystem.Inode, prot: u32, flags: u32): u32 {
+  let cur_pid: u32 = process.process_get_current()
+  let eff_uid: u32 = if cur_pid != 0 { process.process_get_uid(cur_pid) } else { mmap_current_uid }
+  let eff_gid: u32 = if cur_pid != 0 { process.process_get_gid(cur_pid) } else { mmap_current_gid }
   if (prot & PROT_READ) != 0 {
-    if perms.can_read(inode, mmap_current_uid, mmap_current_gid) == 0 {
+    if perms.can_read(inode, eff_uid, eff_gid) == 0 {
       return 0
     }
   }
   if (prot & PROT_WRITE) != 0 and (flags & MAP_SHARED) != 0 {
-    if perms.can_write(inode, mmap_current_uid, mmap_current_gid) == 0 {
+    if perms.can_write(inode, eff_uid, eff_gid) == 0 {
       return 0
     }
   }
@@ -181,6 +184,13 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
   let cur_pid: u32 = process.process_get_current()
   ensure_mmap_lock()
   spinlock.spinlock_acquire(&mmap_lock)
+
+  // Verify a free mapping slot exists BEFORE mutating next_mmap_addr
+  let slot_check: u32 = find_free_mapping_slot_locked()
+  if slot_check == 0xFFFFFFFF {
+    spinlock.spinlock_release(&mmap_lock)
+    return 0xFFFFFFFFFFFFFFFF  // ENOMEM
+  }
 
   var virtual_addr: u64 = addr
   if (flags & MAP_FIXED) != 0 {
@@ -442,7 +452,8 @@ export fn vfs_munmap(addr: u64, length: u64): u32 {
 
 export fn vfs_msync(addr: u64, length: u64, flags: u32): u32 {
   let _fl: u32 = flags
-  let _len: u64 = length
+  let pg_sz: u64 = @as(u64, PAGE_SIZE)
+  if pg_sz == 0 { return 1 }
   let cur_pid: u32 = process.process_get_current()
   ensure_mmap_lock()
   spinlock.spinlock_acquire(&mmap_lock)
@@ -455,10 +466,30 @@ export fn vfs_msync(addr: u64, length: u64, flags: u32): u32 {
         let m_end: u64 = m_start + mappings[idx].length
         if addr >= m_start and addr < m_end {
           let is_shared: u32 = if (mappings[idx].flags & MAP_SHARED) != 0 { 1 } else { 0 }
-          spinlock.spinlock_release(&mmap_lock)
-          if is_shared != 0 {
-            foundation.serial_write_string("[msync] Synced mapping\n")
+          let is_anon: u32 = if (mappings[idx].flags & MAP_ANONYMOUS) != 0 { 1 } else { 0 }
+          if is_shared != 0 and is_anon == 0 {
+            let inode_ptr: u64 = filesystem.inode_get(mappings[idx].ino)
+            if inode_ptr != 0 {
+              var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
+              var sync_len: u64 = if length == 0 { m_end - addr } else { length }
+              if sync_len > m_end - addr { sync_len = m_end - addr }
+              var va: u64 = addr & ~(pg_sz - 1)
+              let sync_end: u64 = addr + sync_len
+              while va < sync_end {
+                let pa: u64 = memory.vmm_get_kernel_physical(va)
+                let file_off: u64 = mappings[idx].file_offset + (va - m_start)
+                let blk: u64 = file_off / pg_sz
+                if pa != 0 and blk < 12 and blk < inode.data_blocks.len {
+                  let dst_page: u64 = inode.data_blocks[blk]
+                  if dst_page != 0 and dst_page != pa {
+                    memory.memcpy(dst_page, pa, pg_sz)
+                  }
+                }
+                va = va + pg_sz
+              }
+            }
           }
+          spinlock.spinlock_release(&mmap_lock)
           return 0
         }
       }
@@ -668,7 +699,25 @@ export fn mmap_handle_page_fault(fault_addr: u64, write_access: u32): u32 {
                 spinlock.spinlock_release(&mmap_lock)
                 return 1
               }
-              memory.pmm_free_page(old_pa)
+              // Only free old_pa if no other active mapping shares the same backing page
+              var shared_elsewhere: u32 = 0
+              var oi: u32 = 0
+              while oi < MAX_MAPPINGS and oi < mappings.len {
+                if oi != idx and mappings[oi].active == 1 {
+                  if (mappings[idx].flags & MAP_ANONYMOUS) == 0 and mappings[oi].ino == mappings[idx].ino {
+                    shared_elsewhere = 1
+                    break
+                  }
+                  if mappings[oi].virtual_addr == mappings[idx].virtual_addr {
+                    shared_elsewhere = 1
+                    break
+                  }
+                }
+                oi = oi + 1
+              }
+              if shared_elsewhere == 0 {
+                memory.pmm_free_page(old_pa)
+              }
               spinlock.spinlock_release(&mmap_lock)
               return 0
             }
@@ -705,16 +754,21 @@ export fn mmap_handle_page_fault(fault_addr: u64, write_access: u32): u32 {
 // ============================================================================
 
 export fn mmap_cleanup_process(pid: u32) {
+  ensure_mmap_lock()
+  spinlock.spinlock_acquire(&mmap_lock)
   var i: u32 = 0
   while i < MAX_MAPPINGS {
     let idx: u32 = i
     if idx < mappings.len {
       if mappings[idx].active == 1 and mappings[idx].pid == pid {
-        vfs_munmap(mappings[idx].virtual_addr, mappings[idx].length)
+        let va: u64 = mappings[idx].virtual_addr
+        let len: u64 = mappings[idx].length
+        _ = vfs_munmap_locked(pid, va, len)
       }
     }
     i = i + 1
   }
+  spinlock.spinlock_release(&mmap_lock)
 }
 
 // ============================================================================

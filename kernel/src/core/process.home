@@ -71,14 +71,30 @@ export struct PCB {
 // GLOBAL STATE
 // ============================================================================
 
+const MAX_PROC_CPUS: u32 = 64
+
 var process_table: [PCB; 256] = undefined
 var pid_slot_cache: [u16; 256] = [0xFFFF; 256]
 var process_count: u32 = 0
-var current_pid: u32 = 0
+var current_pids: [u32; 64] = [0; 64]
 var next_pid: u32 = 1
 var scheduler_initialized: u32 = 0
 var process_lock: spinlock.Spinlock = undefined
 var process_lock_state: u32 = 0
+
+extern fn process_switch(save_slot: u64, next_rsp: u64, next_cr3: u64)
+
+fn get_cur_pid(): u32 {
+  var cpu: u32 = foundation.get_cpu_id()
+  if cpu >= MAX_PROC_CPUS { cpu = 0 }
+  return foundation.atomic_load_u32(@intFromPtr(&current_pids[cpu]))
+}
+
+fn set_cur_pid(pid: u32) {
+  var cpu: u32 = foundation.get_cpu_id()
+  if cpu >= MAX_PROC_CPUS { cpu = 0 }
+  foundation.atomic_store_u32(@intFromPtr(&current_pids[cpu]), pid)
+}
 
 fn ensure_process_lock() {
   if foundation.atomic_load_u32(@intFromPtr(&process_lock_state)) == 2 { return }
@@ -270,17 +286,18 @@ export fn process_tick(pid: u32): u32 {
 
 const USER_ADDR_MAX: u64 = 0x0000_8000_0000_0000
 
-// Check whether current_pid is authorized to signal or debug target slot.
+// Check whether current CPU's PID is authorized to signal or debug target slot.
 fn process_check_caller_privilege(target_slot: u32): u32 {
   if target_slot >= process_table.len { return 0 }
-  let caller_slot: u32 = slot_of(current_pid)
+  let cur_p: u32 = get_cur_pid()
+  let caller_slot: u32 = slot_of(cur_p)
   if caller_slot >= process_table.len {
     // Kernel/boot context (no user PCB) is privileged
-    return if current_pid == 0 { 1 } else { 0 }
+    return if cur_p == 0 { 1 } else { 0 }
   }
   let caller_uid: u32 = process_table[caller_slot].uid
   if caller_uid == 0 { return 1 }
-  if process_table[target_slot].pid == current_pid { return 1 }
+  if process_table[target_slot].pid == cur_p { return 1 }
   if process_table[target_slot].uid == caller_uid { return 1 }
   return 0
 }
@@ -320,15 +337,29 @@ export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
   // Validate caller-supplied `status` pointer BEFORE reaping any zombie so an
   // invalid user pointer returns an error without silently destroying the child.
   if status != 0 {
-    if status < 0x40000000 or status > 0x4FFFFFFC {
+    if status < 0x1000 {
       return 0xFFFFFFFF
     }
-    if @targetIs("x86_64") {
-      let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
-      if cr3 != 0 {
-        if memory.vmm_space_check_page(cr3, status, 1) == 0 or
-           memory.vmm_space_check_page(cr3, status + 3, 1) == 0 {
-          return 0xFFFFFFFF
+    let is_user_ptr: bool = status < USER_ADDR_MAX
+    if is_user_ptr {
+      if status > USER_ADDR_MAX - 4 {
+        return 0xFFFFFFFF
+      }
+      if @targetIs("x86_64") {
+        let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
+        if cr3 != 0 {
+          if memory.vmm_space_check_page(cr3, status, 1) == 0 or
+             memory.vmm_space_check_page(cr3, status + 3, 1) == 0 {
+            return 0xFFFFFFFF
+          }
+        }
+      } else {
+        let cur_p: u32 = get_cur_pid()
+        if cur_p != 0 {
+          if memory.vmm_get_physical(cur_p, status) == 0 or
+             memory.vmm_get_physical(cur_p, status + 3) == 0 {
+            return 0xFFFFFFFF
+          }
         }
       }
     }
@@ -337,6 +368,7 @@ export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
   ensure_process_lock()
   spinlock.spinlock_acquire_irq(&process_lock)
 
+  let caller_pid: u32 = get_cur_pid()
   var slot: u32 = 0xFFFFFFFF
   if pid == 0xFFFFFFFF {
     var has_child: u32 = 0
@@ -344,7 +376,7 @@ export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
     while i < process_table.len {
       let idx: u32 = i
       if idx < process_table.len {
-        if process_table[idx].state != PROCESS_UNUSED and process_table[idx].parent_pid == current_pid {
+        if process_table[idx].state != PROCESS_UNUSED and process_table[idx].parent_pid == caller_pid {
           has_child = 1
           if process_table[idx].state == PROCESS_ZOMBIE {
             slot = idx
@@ -365,7 +397,7 @@ export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
       spinlock.spinlock_release_irq(&process_lock)
       return 0xFFFFFFFF
     }
-    if process_table[found].parent_pid != current_pid {
+    if process_table[found].parent_pid != caller_pid {
       spinlock.spinlock_release_irq(&process_lock)
       return 0xFFFFFFFF
     }
@@ -420,7 +452,7 @@ export fn sys_waitpid(pid: u32, status: u64, options: u32): u32 {
 export fn sys_setuid(uid: u32): u32 {
   ensure_process_lock()
   spinlock.spinlock_acquire_irq(&process_lock)
-  let slot: u32 = slot_of(current_pid)
+  let slot: u32 = slot_of(get_cur_pid())
   if slot >= process_table.len {
     spinlock.spinlock_release_irq(&process_lock)
     return 1
@@ -433,7 +465,7 @@ export fn sys_setuid(uid: u32): u32 {
 export fn sys_setgid(gid: u32): u32 {
   ensure_process_lock()
   spinlock.spinlock_acquire_irq(&process_lock)
-  let slot: u32 = slot_of(current_pid)
+  let slot: u32 = slot_of(get_cur_pid())
   if slot >= process_table.len {
     spinlock.spinlock_release_irq(&process_lock)
     return 1
@@ -535,7 +567,7 @@ export fn process_create(entry_point: u64): u32 {
   }
 
   // Reserve slot as BLOCKED while allocating stack and address space outside lock
-  let parent_snapshot: u32 = current_pid
+  let parent_snapshot: u32 = get_cur_pid()
   process_table[slot].pid = assigned_pid
   process_table[slot].state = PROCESS_BLOCKED
   process_table[slot].parent_pid = 0
@@ -668,7 +700,8 @@ export fn process_destroy(pid: u32): u32 {
       if process_table[idx].pid == pid and process_table[idx].state != PROCESS_UNUSED {
         // Never free the active CR3 or live kernel stack of the currently running
         // task — defer resource reclamation by marking ZOMBIE for the parent/reaper.
-        if pid == current_pid and current_pid != 0 {
+        let cur_p: u32 = get_cur_pid()
+        if pid == cur_p and cur_p != 0 {
           process_table[idx].state = PROCESS_ZOMBIE
           spinlock.spinlock_release_irq(&process_lock)
           scheduler_switch()
@@ -713,10 +746,9 @@ export fn process_destroy(pid: u32): u32 {
 
 export fn scheduler_init() {
   if scheduler_initialized == 1 { return }
-  
-  // Create init process (PID 1)
-  var init_pid: u32 = process_create(0x100000)  // Entry at 1MB
-  
+
+  // Do NOT create a duplicate orphan PID 1 here — kernel_init::init_services()
+  // creates PID 1 once with its real entry point and full capabilities.
   scheduler_initialized = 1
   foundation.serial_write_string("[Scheduler] Initialized\n")
 }
@@ -729,7 +761,7 @@ export fn scheduler_tick() {
     return
   }
 
-  let cur: u32 = slot_of(current_pid)
+  let cur: u32 = slot_of(get_cur_pid())
   if cur >= process_table.len {
     spinlock.spinlock_release_irq(&process_lock)
     return
@@ -750,28 +782,27 @@ export fn scheduler_tick() {
 }
 
 fn switch_hw_context(prev_rsp_addr: u64, prev_rbp_addr: u64, next_rsp: u64, next_rbp: u64, next_cr3: u64) {
+  let _rbp_addr: u64 = prev_rbp_addr
+  let _next_rbp: u64 = next_rbp
   let irq_flags: u64 = foundation.irq_save()
+  if @targetIs("x86_64") {
+    if prev_rsp_addr != 0 and next_rsp != 0 {
+      let cur_cr3: u64 = foundation.read_cr3() & ~@as(u64, 0xFFF)
+      let target_cr3: u64 = if next_cr3 != 0 { next_cr3 } else { cur_cr3 }
+      // Use the naked assembly process_switch(save_slot, next_rsp, next_cr3) which
+      // saves/restores all SysV callee-saved registers (%rbx,%rbp,%r12-%r15) and %rip
+      // around the stack swap, so irq_restore runs on the original stack upon return.
+      if target_cr3 != 0 and next_rsp < 0x40000000 and memory.vmm_space_physical(target_cr3, next_rsp) != 0 {
+        unsafe { process_switch(prev_rsp_addr, next_rsp, target_cr3) }
+        foundation.irq_restore(irq_flags)
+        return
+      }
+    }
+  }
   if next_cr3 != 0 {
     let cur_cr3: u64 = foundation.read_cr3() & ~@as(u64, 0xFFF)
     if next_cr3 != cur_cr3 {
       memory.vmm_switch_user_space(next_cr3)
-    }
-  }
-  if @targetIs("x86_64") {
-    if prev_rsp_addr != 0 and prev_rbp_addr != 0 and next_rsp != 0 and next_rbp != 0 {
-      // Only switch kernel stacks when next_rsp is a live kernel stack pointer
-      let target_cr3: u64 = if next_cr3 != 0 { next_cr3 } else { foundation.read_cr3() & ~@as(u64, 0xFFF) }
-      if target_cr3 != 0 and next_rsp < 0x40000000 and memory.vmm_space_physical(target_cr3, next_rsp) != 0 {
-        asm volatile (
-          "movq %rsp, (%rdi)\n"
-          "movq %rbp, (%rsi)\n"
-          "movq %rdx, %rsp\n"
-          "movq %rcx, %rbp\n"
-          :
-          : "{rdi}"(prev_rsp_addr), "{rsi}"(prev_rbp_addr), "{rdx}"(next_rsp), "{rcx}"(next_rbp)
-          : "memory"
-        )
-      }
     }
   }
   foundation.irq_restore(irq_flags)
@@ -782,7 +813,7 @@ fn scheduler_switch() {
   ensure_process_lock()
   spinlock.spinlock_acquire_irq(&process_lock)
 
-  var start_idx_var: u32 = slot_of(current_pid)
+  var start_idx_var: u32 = slot_of(get_cur_pid())
   if start_idx_var >= process_table.len { start_idx_var = 0 }
   let start_idx: u32 = start_idx_var
 
@@ -821,7 +852,7 @@ fn scheduler_switch() {
   let next_rsp: u64 = process_table[next_slot].rsp
   let next_rbp: u64 = process_table[next_slot].rbp
   let next_cr3: u64 = process_table[next_slot].page_table
-  current_pid = process_table[next_slot].pid
+  set_cur_pid(process_table[next_slot].pid)
 
   spinlock.spinlock_release_irq(&process_lock)
 
@@ -832,7 +863,7 @@ fn scheduler_switch() {
 export fn sys_exit(exit_code: u32) {
   ensure_process_lock()
   spinlock.spinlock_acquire_irq(&process_lock)
-  let slot: u32 = slot_of(current_pid)
+  let slot: u32 = slot_of(get_cur_pid())
   if slot < process_table.len {
     process_table[slot].exit_code = exit_code
     process_table[slot].state = PROCESS_ZOMBIE
@@ -845,11 +876,12 @@ export fn sys_exit(exit_code: u32) {
 
 export fn sys_wait(pid: u32): u32 {
   ensure_process_lock()
-  // Wait for child process (enforce parent ownership) without tight busy-spinning.
+  let caller_pid: u32 = get_cur_pid()
+  // Wait for child process (enforce parent ownership) without raw hlt() deadlock.
   loop {
     spinlock.spinlock_acquire_irq(&process_lock)
     let idx: u32 = slot_of(pid)
-    if idx >= process_table.len or process_table[idx].parent_pid != current_pid {
+    if idx >= process_table.len or process_table[idx].parent_pid != caller_pid {
       spinlock.spinlock_release_irq(&process_lock)
       return 1
     }
@@ -860,12 +892,12 @@ export fn sys_wait(pid: u32): u32 {
     }
     spinlock.spinlock_release_irq(&process_lock)
     scheduler_switch()
-    foundation.hlt()
+    foundation.cpu_pause()
   }
 }
 
 export fn sys_getpid(): u32 {
-  return current_pid
+  return get_cur_pid()
 }
 
 // ============================================================================
@@ -877,19 +909,15 @@ export fn process_get_count(): u32 {
 }
 
 export fn process_get_info(pid: u32): u64 {
-  var i: u32 = 0
-  
-  while i < process_table.len {
-    let idx: u32 = i
-    if idx < process_table.len {
-      if process_table[idx].pid == pid {
-        return @intFromPtr(&process_table[idx])
-      }
-    }
-    i = i + 1
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
+  var res: u64 = 0
+  let idx: u32 = slot_of(pid)
+  if idx < process_table.len {
+    res = @intFromPtr(&process_table[idx])
   }
-  
-  return 0
+  spinlock.spinlock_release_irq(&process_lock)
+  return res
 }
 
 // ============================================================================
@@ -955,7 +983,7 @@ export fn process_kill_threads(pid: u32): u32 {
 }
 
 export fn process_get_current(): u32 {
-  return current_pid
+  return get_cur_pid()
 }
 
 export fn process_wait(pid: u32): u32 {
@@ -1006,20 +1034,26 @@ export fn process_switch_context(from_task: u64, to_task: u64) {
   let next_rsp: u64 = process_table[next_slot].rsp
   let next_rbp: u64 = process_table[next_slot].rbp
   let next_cr3: u64 = process_table[next_slot].page_table
-  current_pid = next_pid_val
+  set_cur_pid(next_pid_val)
   spinlock.spinlock_release_irq(&process_lock)
 
   switch_hw_context(prev_rsp_addr, prev_rbp_addr, next_rsp, next_rbp, next_cr3)
 }
 
 export fn process_get_rss(pid: u32): u64 {
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
   let idx: u32 = slot_of(pid)
-  if idx >= process_table.len { return 0 }
+  if idx >= process_table.len {
+    spinlock.spinlock_release_irq(&process_lock)
+    return 0
+  }
   var heap_bytes: u64 = 0
   if process_table[idx].heap_end > process_table[idx].heap_start {
     heap_bytes = process_table[idx].heap_end - process_table[idx].heap_start
   }
   let stack_bytes: u64 = @as(u64, process_table[idx].stack_pages) * 4096
+  spinlock.spinlock_release_irq(&process_lock)
   return heap_bytes + stack_bytes
 }
 
@@ -1049,33 +1083,46 @@ export fn process_get_name(pid: u32): u64 {
 }
 
 export fn process_set_single_step(pid: u32, enable: u32): u32 {
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
   let idx: u32 = slot_of(pid)
-  if idx >= process_table.len { return 1 }
+  if idx >= process_table.len {
+    spinlock.spinlock_release_irq(&process_lock)
+    return 1
+  }
   if enable != 0 {
     process_table[idx].rflags = process_table[idx].rflags | 0x100
   } else {
     process_table[idx].rflags = process_table[idx].rflags & ~@as(u64, 0x100)
   }
+  spinlock.spinlock_release_irq(&process_lock)
   return 0
 }
 
 export fn process_get_registers(pid: u32): u64 {
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
+  var res: u64 = 0
   let idx: u32 = slot_of(pid)
-  if idx >= process_table.len { return 0 }
-  return @intFromPtr(&process_table[idx].rip)
+  if idx < process_table.len {
+    res = @intFromPtr(&process_table[idx].rip)
+  }
+  spinlock.spinlock_release_irq(&process_lock)
+  return res
 }
 
 export fn process_set_registers(pid: u32, regs: u64): u32 {
-  if regs == 0 { return 1 }
-  let idx: u32 = slot_of(pid)
-  if idx >= process_table.len { return 1 }
-  if process_table[idx].is_kernel != 0 { return 1 }
-  if process_check_caller_privilege(idx) == 0 { return 1 }
+  if regs < 0x1000 or regs > 0xFFFFFFFFFFFFFFFF - 32 { return 1 }
+  let is_user_regs: bool = regs < USER_ADDR_MAX
+  if is_user_regs and regs > USER_ADDR_MAX - 32 { return 1 }
 
+  // Copy register payload outside process_lock with SMAP-safe bracketing
+  if is_user_regs { foundation.asm_stac() }
   let new_rip: u64 = unsafe { @as(*u64, @ptrFromInt(regs)).* }
   let new_rsp: u64 = unsafe { @as(*u64, @ptrFromInt(regs + 8)).* }
   let new_rbp: u64 = unsafe { @as(*u64, @ptrFromInt(regs + 16)).* }
   let raw_rflags: u64 = unsafe { @as(*u64, @ptrFromInt(regs + 24)).* }
+  if is_user_regs { foundation.asm_clac() }
 
   // Reject kernel or non-canonical RIP/RSP addresses
   if new_rip >= USER_ADDR_MAX or new_rsp >= USER_ADDR_MAX { return 1 }
@@ -1084,43 +1131,68 @@ export fn process_set_registers(pid: u32, regs: u64): u32 {
   // clear IOPL, NT, RF, VM, VIF, VIP and force IF=1 and reserved bit 1.
   let safe_rflags: u64 = (raw_rflags & 0x00240FD5) | 0x202
 
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
+  let idx: u32 = slot_of(pid)
+  if idx >= process_table.len or process_table[idx].is_kernel != 0 or process_check_caller_privilege(idx) == 0 {
+    spinlock.spinlock_release_irq(&process_lock)
+    return 1
+  }
   process_table[idx].rip = new_rip
   process_table[idx].rsp = new_rsp
   process_table[idx].rbp = new_rbp
   process_table[idx].rflags = safe_rflags
+  spinlock.spinlock_release_irq(&process_lock)
   return 0
 }
 
 export fn process_read_memory(pid: u32, addr: u64, size: u64): u64 {
-  let idx: u32 = slot_of(pid)
-  if idx >= process_table.len { return 0 }
-  if process_table[idx].is_kernel != 0 { return 0 }
-  if process_check_caller_privilege(idx) == 0 { return 0 }
   if addr < 0x1000 or size == 0 or size > 8 { return 0 }
   if addr > USER_ADDR_MAX or size > USER_ADDR_MAX - addr { return 0 }
   // Reject cross-page reads that could span non-contiguous physical pages.
   if (addr & ~@as(u64, 0xFFF)) != ((addr + size - 1) & ~@as(u64, 0xFFF)) { return 0 }
+
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
+  let idx: u32 = slot_of(pid)
+  if idx >= process_table.len or process_table[idx].is_kernel != 0 or process_check_caller_privilege(idx) == 0 {
+    spinlock.spinlock_release_irq(&process_lock)
+    return 0
+  }
   let phys: u64 = memory.vmm_get_physical(pid, addr)
-  if phys == 0 { return 0 }
-  if size == 1 { return @as(u64, unsafe { @as(*u8, @ptrFromInt(phys)).* }) }
-  if size == 2 { return @as(u64, unsafe { @as(*u16, @ptrFromInt(phys)).* }) }
-  if size == 4 { return @as(u64, unsafe { @as(*u32, @ptrFromInt(phys)).* }) }
-  return unsafe { @as(*u64, @ptrFromInt(phys)).* }
+  var val: u64 = 0
+  if phys != 0 {
+    if size == 1 { val = @as(u64, unsafe { @as(*u8, @ptrFromInt(phys)).* }) }
+    else if size == 2 { val = @as(u64, unsafe { @as(*u16, @ptrFromInt(phys)).* }) }
+    else if size == 4 { val = @as(u64, unsafe { @as(*u32, @ptrFromInt(phys)).* }) }
+    else { val = unsafe { @as(*u64, @ptrFromInt(phys)).* } }
+  }
+  spinlock.spinlock_release_irq(&process_lock)
+  return val
 }
 
 export fn process_write_memory(pid: u32, addr: u64, data: u64, size: u64): u32 {
-  let idx: u32 = slot_of(pid)
-  if idx >= process_table.len { return 1 }
-  if process_table[idx].is_kernel != 0 { return 1 }
-  if process_check_caller_privilege(idx) == 0 { return 1 }
   if addr < 0x1000 or size == 0 or size > 8 { return 1 }
   if addr > USER_ADDR_MAX or size > USER_ADDR_MAX - addr { return 1 }
   if (addr & ~@as(u64, 0xFFF)) != ((addr + size - 1) & ~@as(u64, 0xFFF)) { return 1 }
-  // Trigger COW resolution if this page is shared copy-on-write so we never mutate
-  // pages shared with another process.
-  let _ = memory.vmm_handle_cow(pid, addr & ~@as(u64, 0xFFF))
+
+  ensure_process_lock()
+  spinlock.spinlock_acquire_irq(&process_lock)
+  let idx: u32 = slot_of(pid)
+  if idx >= process_table.len or process_table[idx].is_kernel != 0 or process_check_caller_privilege(idx) == 0 {
+    spinlock.spinlock_release_irq(&process_lock)
+    return 1
+  }
+  // Resolve COW first and ABORT if COW resolution fails so shared pages are never corrupted.
+  if memory.vmm_handle_cow(pid, addr & ~@as(u64, 0xFFF)) != 0 {
+    spinlock.spinlock_release_irq(&process_lock)
+    return 1
+  }
   let phys: u64 = memory.vmm_get_physical(pid, addr)
-  if phys == 0 { return 1 }
+  if phys == 0 {
+    spinlock.spinlock_release_irq(&process_lock)
+    return 1
+  }
   if size == 1 {
     unsafe { @as(*u8, @ptrFromInt(phys)).* = @truncate(data, u8) }
   } else if size == 2 {
@@ -1130,6 +1202,7 @@ export fn process_write_memory(pid: u32, addr: u64, data: u64, size: u64): u32 {
   } else {
     unsafe { @as(*u64, @ptrFromInt(phys)).* = data }
   }
+  spinlock.spinlock_release_irq(&process_lock)
   return 0
 }
 

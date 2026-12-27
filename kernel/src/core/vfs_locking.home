@@ -4,6 +4,7 @@
 import "foundation.home" as foundation
 import "memory.home" as memory
 import "filesystem.home" as filesystem
+import "process.home" as process
 import "../sched/scheduler.home" as scheduler
 import "../sync/spinlock.home" as spinlock
 
@@ -109,7 +110,7 @@ fn check_lock_conflict(ino: u32, lock_type: u32, start: u64, length: u64): u32 {
 
         if overlaps == 1 {
           // Same process can re-lock without conflict
-          if file_locks[idx].pid == current_pid { i = i + 1; continue }
+          if file_locks[idx].pid == get_locking_pid() { i = i + 1; continue }
           if lock_type == LOCK_EXCLUSIVE or file_locks[idx].lock_type == LOCK_EXCLUSIVE {
             lock_stats.lock_conflicts = lock_stats.lock_conflicts + 1
             return 1
@@ -141,11 +142,17 @@ struct LockWaiter {
 var lock_waiters: [LockWaiter; 64] = undefined
 var waiter_count: u32 = 0
 
-// Current process ID (will be set by scheduler)
-var current_pid: u32 = 0
+// Fallback PID only used if per-CPU process_get_current() is 0 (early boot)
+var fallback_pid: u32 = 0
+
+fn get_locking_pid(): u32 {
+  let p: u32 = process.process_get_current()
+  if p != 0 { return p }
+  return foundation.atomic_load_u32(@intFromPtr(&fallback_pid))
+}
 
 export fn set_current_pid(pid: u32) {
-  current_pid = pid
+  foundation.atomic_store_u32(@intFromPtr(&fallback_pid), pid)
 }
 
 export fn vfs_flock(fd: u32, operation: u32): u32 {
@@ -156,12 +163,13 @@ export fn vfs_flock(fd: u32, operation: u32): u32 {
     return 1  // EBADF
   }
 
+  let cur_pid: u32 = get_locking_pid()
   let nonblock: u32 = if (operation & FLOCK_NB) != 0 { 1 } else { 0 }
   let op: u32 = operation & ~FLOCK_NB
 
   if op == FLOCK_UN {
     // Unlock and wake up waiters
-    var result: u32 = vfs_unlock_file(ino, current_pid)
+    var result: u32 = vfs_unlock_file(ino, cur_pid)
     wake_up_waiters(ino)
     return result
   }
@@ -175,53 +183,81 @@ export fn vfs_flock(fd: u32, operation: u32): u32 {
     return 22  // EINVAL
   }
 
-  vfs_lock_acquire()
+  var wait_attempts: u32 = 0
+  loop {
+    vfs_lock_acquire()
 
-  // Check for conflicts
-  var conflict: u32 = check_lock_conflict(ino, lock_type, 0, 0)
-  if conflict == 1 {
-    vfs_lock_release()
-    // Do not leak a waiter slot when returning EAGAIN without actually sleeping;
-    // callers retry non-blockingly or use a blocking wait path that cleans up on wakeup.
-    return 11  // EWOULDBLOCK/EAGAIN
-  }
-
-  // Find free lock slot
-  var i: u32 = 0
-  while i < MAX_LOCKS {
-    let idx: u32 = i
-    if idx < file_locks.len {
-      if file_locks[idx].active == 0 {
-        file_locks[idx].ino = ino
-        file_locks[idx].pid = current_pid
-        file_locks[idx].lock_type = lock_type
-        file_locks[idx].start = 0
-        file_locks[idx].length = 0  // Whole file
-        file_locks[idx].active = 1
-
-        lock_count = lock_count + 1
-        lock_stats.total_locks = lock_stats.total_locks + 1
-
-        if lock_type == LOCK_SHARED {
-          lock_stats.shared_locks = lock_stats.shared_locks + 1
-        } else {
-          lock_stats.exclusive_locks = lock_stats.exclusive_locks + 1
-        }
-
+    // Check for conflicts (excluding locks owned by cur_pid)
+    var conflict: u32 = check_lock_conflict(ino, lock_type, 0, 0)
+    if conflict == 1 {
+      if nonblock != 0 or wait_attempts >= 100 {
         vfs_lock_release()
-        foundation.serial_write_string("[VFS] File locked (type: ")
-        foundation.serial_write_u64(lock_type)
-        foundation.serial_write_string(")\n")
+        return 11  // EWOULDBLOCK/EAGAIN
+      }
+      _ = add_to_wait_queue(ino, cur_pid, lock_type, 0, 0)
+      vfs_lock_release()
+      scheduler.block_current_timeout(10)
+      vfs_lock_acquire()
+      remove_from_wait_queue(cur_pid)
+      vfs_lock_release()
+      wait_attempts = wait_attempts + 1
+      continue
+    }
 
+    // Coalesce/upgrade/downgrade existing whole-file lock owned by cur_pid in place
+    var existing: u32 = 0
+    var e: u32 = 0
+    while e < MAX_LOCKS and e < file_locks.len {
+      if file_locks[e].active == 1 and file_locks[e].ino == ino and
+         file_locks[e].pid == cur_pid and file_locks[e].start == 0 and file_locks[e].length == 0 {
+        let old_type: u32 = file_locks[e].lock_type
+        file_locks[e].lock_type = lock_type
+        existing = 1
+        vfs_lock_release()
+        if old_type == LOCK_EXCLUSIVE and lock_type == LOCK_SHARED {
+          wake_up_waiters(ino)
+        }
         return 0
       }
+      e = e + 1
     }
-    i = i + 1
-  }
 
-  vfs_lock_release()
-  return 28  // ENOSPC — no free lock slots. Use a distinct code so callers
-             // can distinguish "out of resources" from EAGAIN (11).
+    // Find free lock slot
+    var i: u32 = 0
+    while i < MAX_LOCKS {
+      let idx: u32 = i
+      if idx < file_locks.len {
+        if file_locks[idx].active == 0 {
+          file_locks[idx].ino = ino
+          file_locks[idx].pid = cur_pid
+          file_locks[idx].lock_type = lock_type
+          file_locks[idx].start = 0
+          file_locks[idx].length = 0  // Whole file
+          file_locks[idx].active = 1
+
+          lock_count = lock_count + 1
+          lock_stats.total_locks = lock_stats.total_locks + 1
+
+          if lock_type == LOCK_SHARED {
+            lock_stats.shared_locks = lock_stats.shared_locks + 1
+          } else {
+            lock_stats.exclusive_locks = lock_stats.exclusive_locks + 1
+          }
+
+          vfs_lock_release()
+          foundation.serial_write_string("[VFS] File locked (type: ")
+          foundation.serial_write_u64(lock_type)
+          foundation.serial_write_string(")\n")
+
+          return 0
+        }
+      }
+      i = i + 1
+    }
+
+    vfs_lock_release()
+    return 28  // ENOSPC — no free lock slots
+  }
 }
 
 // ============================================================================
@@ -320,9 +356,11 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
     return 1  // EBADF
   }
 
+  let cur_pid: u32 = get_locking_pid()
+
   if lock_type == F_UNLCK {
     // Unlock range and wake waiters
-    var result: u32 = vfs_unlock_range(ino, current_pid, start, length)
+    var result: u32 = vfs_unlock_range(ino, cur_pid, start, length)
     wake_up_waiters(ino)
     return result
   }
@@ -345,6 +383,22 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
     return 11  // EAGAIN
   }
 
+  // Coalesce/upgrade/downgrade existing exact-range lock owned by cur_pid in place
+  var e: u32 = 0
+  while e < MAX_LOCKS and e < file_locks.len {
+    if file_locks[e].active == 1 and file_locks[e].ino == ino and
+       file_locks[e].pid == cur_pid and file_locks[e].start == start and file_locks[e].length == length {
+      let old_type: u32 = file_locks[e].lock_type
+      file_locks[e].lock_type = internal_type
+      vfs_lock_release()
+      if old_type == LOCK_EXCLUSIVE and internal_type == LOCK_SHARED {
+        wake_up_waiters(ino)
+      }
+      return 0
+    }
+    e = e + 1
+  }
+
   // Find free lock slot
   var i: u32 = 0
   while i < MAX_LOCKS {
@@ -352,7 +406,7 @@ export fn vfs_fcntl_lock(fd: u32, cmd: u32, lock_type: u32, start: u64, length: 
     if idx < file_locks.len {
       if file_locks[idx].active == 0 {
         file_locks[idx].ino = ino
-        file_locks[idx].pid = current_pid
+        file_locks[idx].pid = cur_pid
         file_locks[idx].lock_type = internal_type
         file_locks[idx].start = start
         file_locks[idx].length = length
@@ -592,38 +646,48 @@ export fn vfs_get_lock_type(ino: u32): u32 {
 
 export fn vfs_unlock_all_for_process(pid: u32) {
   var wake_inos: [u32; 64] = [0; 64]
-  var wake_ino_cnt: u32 = 0
 
-  vfs_lock_acquire()
-  // Purge exiting PID from lock_waiters[] so stale slots never leak
-  remove_from_wait_queue(pid)
+  // Loop in batches of 64 released inodes so waiters beyond the 64th inode are never deadlocked.
+  loop {
+    var wake_ino_cnt: u32 = 0
+    var has_more: u32 = 0
 
-  var i: u32 = 0
-  while i < MAX_LOCKS {
-    let idx: u32 = i
-    if idx < file_locks.len {
-      if file_locks[idx].active == 1 and file_locks[idx].pid == pid {
-        let unlocked_ino: u32 = file_locks[idx].ino
-        file_locks[idx].active = 0
-        if lock_count > 0 { lock_count = lock_count - 1 }
-        if wake_ino_cnt < wake_inos.len {
+    vfs_lock_acquire()
+    // Purge exiting PID from lock_waiters[] so stale slots never leak
+    remove_from_wait_queue(pid)
+
+    var i: u32 = 0
+    while i < MAX_LOCKS {
+      let idx: u32 = i
+      if idx < file_locks.len {
+        if file_locks[idx].active == 1 and file_locks[idx].pid == pid {
+          if wake_ino_cnt >= wake_inos.len {
+            has_more = 1
+            break
+          }
+          let unlocked_ino: u32 = file_locks[idx].ino
+          file_locks[idx].active = 0
+          if lock_count > 0 { lock_count = lock_count - 1 }
           wake_inos[wake_ino_cnt] = unlocked_ino
           wake_ino_cnt = wake_ino_cnt + 1
         }
       }
+      i = i + 1
     }
-    i = i + 1
-  }
-  vfs_lock_release()
+    vfs_lock_release()
 
-  // Wake any waiters blocked on the released inodes
-  var w: u32 = 0
-  while w < wake_ino_cnt {
-    let wi: u32 = w
-    if wi < wake_inos.len {
-      wake_up_waiters(wake_inos[wi])
+    var w: u32 = 0
+    while w < wake_ino_cnt {
+      let wi: u32 = w
+      if wi < wake_inos.len {
+        wake_up_waiters(wake_inos[wi])
+      }
+      w = w + 1
     }
-    w = w + 1
+
+    if has_more == 0 {
+      break
+    }
   }
 }
 
