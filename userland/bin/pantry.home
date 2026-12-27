@@ -201,6 +201,10 @@ fn cmd_detect(dir: u64): u64 {
   return 1
 }
 
+fn put_hex_nibble(n: u8) {
+  if n < 10 { libc.putc(48 + n) } else { libc.putc(87 + n) }
+}
+
 fn puts_json_escaped(s: u64) {
   if s == 0 { return }
   var i: u32 = 0
@@ -216,7 +220,15 @@ fn puts_json_escaped(s: u64) {
       libc.puts("\\r")
     } else if c == 9 {
       libc.puts("\\t")
-    } else if c >= 32 {
+    } else if c == 8 {
+      libc.puts("\\b")
+    } else if c == 12 {
+      libc.puts("\\f")
+    } else if c < 32 or c == 127 {
+      libc.puts("\\u00")
+      put_hex_nibble((c >> 4) & 0xF)
+      put_hex_nibble(c & 0xF)
+    } else {
       libc.putc(c)
     }
     i = i + 1
@@ -226,16 +238,18 @@ fn puts_json_escaped(s: u64) {
 // Single-quote a value for safe POSIX shell `eval` consumption.
 fn puts_sh_quoted(s: u64) {
   libc.putc(39)
-  var i: u32 = 0
-  while i < 4096 {
-    let c: u8 = unsafe { @as(*u8, @ptrFromInt(s + @as(u64, i))).* }
-    if c == 0 { break }
-    if c == 39 {
-      libc.puts("'\\''")
-    } else {
-      libc.putc(c)
+  if s != 0 {
+    var i: u32 = 0
+    while i < 4096 {
+      let c: u8 = unsafe { @as(*u8, @ptrFromInt(s + @as(u64, i))).* }
+      if c == 0 { break }
+      if c == 39 {
+        libc.puts("'\\''")
+      } else {
+        libc.putc(c)
+      }
+      i = i + 1
     }
-    i = i + 1
   }
   libc.putc(39)
 }
@@ -566,6 +580,104 @@ fn pkg_full_u32(off: u32, total: u32): u32 {
          (@as(u32, pkg_full[off + 3]) << 24)
 }
 
+// Shared HPKG structural validator for cmd_verify, cmd_pkg_install, and cmd_provenance.
+// Validates member headers, safe non-empty names, duplicate names, overflow-safe
+// data_len/data_pad bounds, and exact consumption of body_len (no trailing smuggled bytes).
+// Returns 0 on success, or non-zero error code:
+//   1 = malformed member header, 2 = invalid name len, 3 = NUL in name,
+//   4 = unsafe name, 5 = duplicate name, 6 = name overflows payload,
+//   7 = truncated data len, 8 = data overflows payload, 9 = trailing unparsed bytes.
+fn validate_hpkg_members(members: u32, body_len: u32, total_read: u32): u32 {
+  if members == 0 or members > 64 or body_len < 16 or body_len > total_read {
+    return 1
+  }
+  var seen_offs: [u32; 64] = [0; 64]
+  var seen_lens: [u32; 64] = [0; 64]
+  var at: u32 = 16
+  var m: u32 = 0
+  while m < members {
+    if at > body_len or body_len - at < 4 {
+      return 1
+    }
+    let name_len: u32 = pkg_full_u32(at, total_read)
+    at = at + 4
+    if name_len == 0 or name_len > 64 or name_len > body_len - at {
+      return 2
+    }
+    let name_off: u32 = at
+    var ni: u32 = 0
+    while ni < name_len {
+      let c: u8 = pkg_full_byte(name_off + ni)
+      if c == 0 {
+        return 3
+      }
+      let idx: u32 = ni
+      if idx < member_name_buf.len {
+        member_name_buf[idx] = c
+      }
+      ni = ni + 1
+    }
+    if name_len < member_name_buf.len {
+      member_name_buf[name_len] = 0
+    }
+    if is_safe_pkg_name(@intFromPtr(&member_name_buf)) == 0 {
+      return 4
+    }
+    // Reject duplicate member names within the same archive
+    var prev: u32 = 0
+    while prev < m {
+      if prev < seen_offs.len and prev < seen_lens.len {
+        if seen_lens[prev] == name_len {
+          let p_off: u32 = seen_offs[prev]
+          var eq: u32 = 1
+          var k: u32 = 0
+          while k < name_len {
+            if pkg_full_byte(p_off + k) != pkg_full_byte(name_off + k) {
+              eq = 0
+              break
+            }
+            k = k + 1
+          }
+          if eq == 1 {
+            return 5
+          }
+        }
+      }
+      prev = prev + 1
+    }
+    if m < seen_offs.len and m < seen_lens.len {
+      seen_offs[m] = name_off
+      seen_lens[m] = name_len
+    }
+
+    let name_pad: u32 = (name_len + 3) & ~3
+    if name_pad > body_len - at {
+      return 6
+    }
+    at = at + name_pad
+
+    if body_len - at < 4 {
+      return 7
+    }
+    let data_len: u32 = pkg_full_u32(at, total_read)
+    at = at + 4
+    // Guard data_len against body_len - at BEFORE rounding up to prevent u32 wrap on >= 0xFFFFFFFD
+    if data_len > body_len - at {
+      return 8
+    }
+    let data_pad: u32 = (data_len + 3) & ~3
+    if data_pad > body_len - at {
+      return 8
+    }
+    at = at + data_pad
+    m = m + 1
+  }
+  if at != body_len {
+    return 9
+  }
+  return 0
+}
+
 fn cmd_verify(path: u64): u64 {
   // Require sys_stat to succeed so file size is always known and checked.
   if sys.sys_stat(path, @intFromPtr(&stat_buf)) != 0 {
@@ -631,60 +743,19 @@ fn cmd_verify(path: u64): u64 {
     return 1
   }
 
-  // Validate every member entry's name (using shared is_safe_pkg_name) and data bounds.
-  var at: u32 = 16
-  var m: u32 = 0
-  while m < members {
-    if at > body_len or body_len - at < 4 {
-      libc.error_line("pantry verify: malformed member header")
-      return 1
-    }
-    let name_len: u32 = pkg_full_u32(at, total_read)
-    at = at + 4
-    if name_len == 0 or name_len > 64 or name_len > body_len - at {
-      libc.error_line("pantry verify: invalid member name length")
-      return 1
-    }
-    var ni: u32 = 0
-    while ni < name_len {
-      let c: u8 = pkg_full_byte(at + ni)
-      if c == 0 {
-        libc.error_line("pantry verify: NUL in member name")
-        return 1
-      }
-      let idx: u32 = ni
-      if idx < member_name_buf.len {
-        member_name_buf[idx] = c
-      }
-      ni = ni + 1
-    }
-    if name_len < member_name_buf.len {
-      member_name_buf[name_len] = 0
-    }
-    if is_safe_pkg_name(@intFromPtr(&member_name_buf)) == 0 {
-      libc.error_line("pantry verify: illegal member name rejected")
-      return 1
-    }
-    let name_pad: u32 = (name_len + 3) & ~3
-    if name_pad > body_len - at {
-      libc.error_line("pantry verify: member name overflows payload")
-      return 1
-    }
-    at = at + name_pad
-
-    if body_len - at < 4 {
-      libc.error_line("pantry verify: truncated member data length")
-      return 1
-    }
-    let data_len: u32 = pkg_full_u32(at, total_read)
-    at = at + 4
-    let data_pad: u32 = (data_len + 3) & ~3
-    if data_len > body_len - at or data_pad > body_len - at {
-      libc.error_line("pantry verify: member data overflows payload")
-      return 1
-    }
-    at = at + data_pad
-    m = m + 1
+  // Validate every member entry's header, safe/unique name, overflow-safe data bounds, and exact payload consumption.
+  let vrc: u32 = validate_hpkg_members(members, body_len, total_read)
+  if vrc != 0 {
+    if vrc == 1 { libc.error_line("pantry verify: malformed member header") }
+    else if vrc == 2 { libc.error_line("pantry verify: invalid member name length") }
+    else if vrc == 3 { libc.error_line("pantry verify: NUL in member name") }
+    else if vrc == 4 { libc.error_line("pantry verify: illegal member name rejected") }
+    else if vrc == 5 { libc.error_line("pantry verify: duplicate member name rejected") }
+    else if vrc == 6 { libc.error_line("pantry verify: member name overflows payload") }
+    else if vrc == 7 { libc.error_line("pantry verify: truncated member data length") }
+    else if vrc == 8 { libc.error_line("pantry verify: member data overflows payload") }
+    else { libc.error_line("pantry verify: trailing unparsed bytes in payload rejected") }
+    return 1
   }
 
   // Loop sys_read to load exact 32-byte Ed25519 trust key (handles short reads).
@@ -1812,50 +1883,24 @@ fn cmd_pkg_install(path: u64, dry_run: u32, json_mode: u32): u64 {
     return 1
   }
 
-  // Pass 1: validate ALL members up front before writing a single byte to disk.
-  var pre_at: u32 = 16
-  var pm: u32 = 0
-  while pm < members {
-    if pre_at > body_len or body_len - pre_at < 4 {
-      if json_mode == 1 { libc.puts("{\"ok\":false,\"error\":\"malformed_member\"}\n") }
-      else { libc.error_line("pantry pkg-install: malformed member header") }
-      return 1
+  // Pass 1: validate ALL members up front (names, duplicates, overflow-safe bounds, exact body_len)
+  // before writing a single byte to disk.
+  let vrc: u32 = validate_hpkg_members(members, body_len, total_read)
+  if vrc != 0 {
+    if json_mode == 1 {
+      if vrc == 4 { libc.puts("{\"ok\":false,\"error\":\"unsafe_member_name\"}\n") }
+      else if vrc == 5 { libc.puts("{\"ok\":false,\"error\":\"duplicate_member_name\"}\n") }
+      else if vrc == 2 { libc.puts("{\"ok\":false,\"error\":\"bad_member_name\"}\n") }
+      else if vrc == 9 { libc.puts("{\"ok\":false,\"error\":\"trailing_payload_bytes\"}\n") }
+      else { libc.puts("{\"ok\":false,\"error\":\"malformed_member\"}\n") }
+    } else {
+      if vrc == 4 { libc.error_line("pantry pkg-install: unsafe member name rejected") }
+      else if vrc == 5 { libc.error_line("pantry pkg-install: duplicate member name rejected") }
+      else if vrc == 2 { libc.error_line("pantry pkg-install: invalid member name length") }
+      else if vrc == 9 { libc.error_line("pantry pkg-install: trailing unparsed payload bytes rejected") }
+      else { libc.error_line("pantry pkg-install: malformed member header or data bounds") }
     }
-    let name_len: u32 = pkg_full_u32(pre_at, total_read)
-    pre_at = pre_at + 4
-    if name_len == 0 or name_len > 64 or name_len > body_len - pre_at {
-      if json_mode == 1 { libc.puts("{\"ok\":false,\"error\":\"bad_member_name\"}\n") }
-      else { libc.error_line("pantry pkg-install: invalid member name length") }
-      return 1
-    }
-    var ni: u32 = 0
-    while ni < name_len {
-      let c: u8 = pkg_full_byte(pre_at + ni)
-      if c == 0 { return 1 }
-      let idx: u32 = ni
-      if idx < member_name_buf.len {
-        member_name_buf[idx] = c
-      }
-      ni = ni + 1
-    }
-    if name_len < member_name_buf.len {
-      member_name_buf[name_len] = 0
-    }
-    if is_safe_pkg_name(@intFromPtr(&member_name_buf)) == 0 {
-      if json_mode == 1 { libc.puts("{\"ok\":false,\"error\":\"unsafe_member_name\"}\n") }
-      else { libc.error_line("pantry pkg-install: unsafe member name rejected") }
-      return 1
-    }
-    let name_pad: u32 = (name_len + 3) & ~3
-    if name_pad > body_len - pre_at { return 1 }
-    pre_at = pre_at + name_pad
-    if body_len - pre_at < 4 { return 1 }
-    let data_len: u32 = pkg_full_u32(pre_at, total_read)
-    pre_at = pre_at + 4
-    let data_pad: u32 = (data_len + 3) & ~3
-    if data_len > body_len - pre_at or data_pad > body_len - pre_at { return 1 }
-    pre_at = pre_at + data_pad
-    pm = pm + 1
+    return 1
   }
 
   // Ensure destination prefix exists when not dry-run.
@@ -1863,10 +1908,13 @@ fn cmd_pkg_install(path: u64, dry_run: u32, json_mode: u32): u64 {
     let _ = sys.sys_mkdir(@intFromPtr("/usr/local/pantry"), 0x1ED)
   }
 
-  // Pass 2: extract using write_all; roll back previously written members on error.
-  var written_name_offs: [u32; 64] = [0; 64]
-  var written_name_lens: [u32; 64] = [0; 64]
-  var written_count: u32 = 0
+  // Pass 2a: stage every member to <name>.tmp via write_all so pre-existing files
+  // are never truncated or unlinked if an upgrade write fails mid-archive.
+  var staged_name_offs: [u32; 64] = [0; 64]
+  var staged_name_lens: [u32; 64] = [0; 64]
+  var staged_count: u32 = 0
+  var tmp_name_buf: [u8; 72] = [0; 72]
+  var tmp_path_buf: [u8; 256] = [0; 256]
   var installed: u64 = 0
   var total_bytes: u64 = 0
   var failed: u64 = 0
@@ -1877,15 +1925,19 @@ fn cmd_pkg_install(path: u64, dry_run: u32, json_mode: u32): u64 {
     at = at + 4
     let name_off: u32 = at
     var ni: u32 = 0
-    while ni < name_len {
+    while ni < name_len and ni < 64 {
       let idx: u32 = ni
-      if idx < member_name_buf.len {
-        member_name_buf[idx] = pkg_full_byte(name_off + idx)
+      if idx < tmp_name_buf.len {
+        tmp_name_buf[idx] = pkg_full_byte(name_off + idx)
       }
       ni = ni + 1
     }
-    if name_len < member_name_buf.len {
-      member_name_buf[name_len] = 0
+    if name_len + 4 < tmp_name_buf.len {
+      tmp_name_buf[name_len] = 46      // '.'
+      tmp_name_buf[name_len + 1] = 116 // 't'
+      tmp_name_buf[name_len + 2] = 109 // 'm'
+      tmp_name_buf[name_len + 3] = 112 // 'p'
+      tmp_name_buf[name_len + 4] = 0
     }
     let name_pad: u32 = (name_len + 3) & ~3
     at = at + name_pad
@@ -1895,7 +1947,7 @@ fn cmd_pkg_install(path: u64, dry_run: u32, json_mode: u32): u64 {
     let data_pad: u32 = (data_len + 3) & ~3
 
     if dry_run == 0 {
-      if join_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&member_name_buf)) == 0 {
+      if join_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&tmp_name_buf)) == 0 {
         failed = failed + 1
         break
       }
@@ -1914,13 +1966,12 @@ fn cmd_pkg_install(path: u64, dry_run: u32, json_mode: u32): u64 {
         failed = failed + 1
         break
       }
-      let wc: u32 = written_count
-      if wc < written_name_offs.len and wc < written_name_lens.len {
-        written_name_offs[wc] = name_off
-        written_name_lens[wc] = name_len
-        written_count = wc + 1
+      let sc: u32 = staged_count
+      if sc < staged_name_offs.len and sc < staged_name_lens.len {
+        staged_name_offs[sc] = name_off
+        staged_name_lens[sc] = name_len
+        staged_count = sc + 1
       }
-      installed = installed + 1
       total_bytes = total_bytes + @as(u64, data_len)
     } else {
       total_bytes = total_bytes + @as(u64, data_len)
@@ -1930,27 +1981,107 @@ fn cmd_pkg_install(path: u64, dry_run: u32, json_mode: u32): u64 {
     m = m + 1
   }
 
-  // Roll back any extracted members if a later member failed to write.
-  if failed > 0 and dry_run == 0 {
+  // Pass 2b: commit staged <name>.tmp -> <name> via atomic rename, or unlink ONLY .tmp files on error.
+  if failed == 0 and dry_run == 0 {
+    var ci: u32 = 0
+    while ci < staged_count {
+      let cidx: u32 = ci
+      if cidx < staged_name_offs.len and cidx < staged_name_lens.len {
+        let c_off: u32 = staged_name_offs[cidx]
+        let c_len: u32 = staged_name_lens[cidx]
+        var k: u32 = 0
+        while k < c_len and k < 64 {
+          let ki: u32 = k
+          let ch: u8 = pkg_full_byte(c_off + ki)
+          if ki < member_name_buf.len { member_name_buf[ki] = ch }
+          if ki < tmp_name_buf.len { tmp_name_buf[ki] = ch }
+          k = k + 1
+        }
+        let ke: u32 = k
+        if ke < member_name_buf.len { member_name_buf[ke] = 0 }
+        if ke + 4 < tmp_name_buf.len {
+          tmp_name_buf[ke] = 46
+          tmp_name_buf[ke + 1] = 116
+          tmp_name_buf[ke + 2] = 109
+          tmp_name_buf[ke + 3] = 112
+          tmp_name_buf[ke + 4] = 0
+        }
+        if join_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&tmp_name_buf)) == 0 {
+          failed = failed + 1
+          break
+        }
+        let tlen: u32 = libc.strlen(@intFromPtr(&path_buf))
+        if tlen >= tmp_path_buf.len {
+          failed = failed + 1
+          break
+        }
+        libc.memcpy(@intFromPtr(&tmp_path_buf), @intFromPtr(&path_buf), tlen + 1)
+        if join_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&member_name_buf)) == 0 {
+          failed = failed + 1
+          break
+        }
+        if sys.sys_rename(@intFromPtr(&tmp_path_buf), @intFromPtr(&path_buf)) != 0 {
+          failed = failed + 1
+          break
+        }
+        installed = installed + 1
+      }
+      ci = ci + 1
+    }
+    // Clean up any remaining un-renamed .tmp files if a rename failed (never unlink pre-existing targets)
+    if failed > 0 {
+      var ri: u32 = ci
+      while ri < staged_count {
+        let ridx: u32 = ri
+        if ridx < staged_name_offs.len and ridx < staged_name_lens.len {
+          let r_off: u32 = staged_name_offs[ridx]
+          let r_len: u32 = staged_name_lens[ridx]
+          var k: u32 = 0
+          while k < r_len and k < 64 {
+            let ki: u32 = k
+            if ki < tmp_name_buf.len { tmp_name_buf[ki] = pkg_full_byte(r_off + ki) }
+            k = k + 1
+          }
+          let ke: u32 = k
+          if ke + 4 < tmp_name_buf.len {
+            tmp_name_buf[ke] = 46
+            tmp_name_buf[ke + 1] = 116
+            tmp_name_buf[ke + 2] = 109
+            tmp_name_buf[ke + 3] = 112
+            tmp_name_buf[ke + 4] = 0
+          }
+          if join_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&tmp_name_buf)) == 1 {
+            let _ = sys.sys_unlink(@intFromPtr(&path_buf))
+          }
+        }
+        ri = ri + 1
+      }
+    }
+  } else if failed > 0 and dry_run == 0 {
+    // Staging failed: clean up ONLY the .tmp files so pre-existing installed files stay intact.
     var ri: u32 = 0
-    while ri < written_count {
+    while ri < staged_count {
       let ridx: u32 = ri
-      if ridx < written_name_offs.len and ridx < written_name_lens.len {
-        let r_off: u32 = written_name_offs[ridx]
-        let r_len: u32 = written_name_lens[ridx]
+      if ridx < staged_name_offs.len and ridx < staged_name_lens.len {
+        let r_off: u32 = staged_name_offs[ridx]
+        let r_len: u32 = staged_name_lens[ridx]
         var k: u32 = 0
         while k < r_len and k < 64 {
           let ki: u32 = k
-          if ki < member_name_buf.len {
-            member_name_buf[ki] = pkg_full_byte(r_off + ki)
+          if ki < tmp_name_buf.len {
+            tmp_name_buf[ki] = pkg_full_byte(r_off + ki)
           }
           k = k + 1
         }
         let ke: u32 = k
-        if ke < member_name_buf.len {
-          member_name_buf[ke] = 0
+        if ke + 4 < tmp_name_buf.len {
+          tmp_name_buf[ke] = 46
+          tmp_name_buf[ke + 1] = 116
+          tmp_name_buf[ke + 2] = 109
+          tmp_name_buf[ke + 3] = 112
+          tmp_name_buf[ke + 4] = 0
         }
-        if join_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&member_name_buf)) == 1 {
+        if join_path(@intFromPtr("/usr/local/pantry"), @intFromPtr(&tmp_name_buf)) == 1 {
           let _ = sys.sys_unlink(@intFromPtr(&path_buf))
         }
       }
@@ -4053,7 +4184,7 @@ fn cmd_sbom(dir: u64, json_mode: u32): u64 {
 }
 
 fn cmd_provenance(path: u64, json_mode: u32): u64 {
-  if path == 0 or path_exists(path) == 0 {
+  if path == 0 or unsafe { @as(*u8, @ptrFromInt(path)).* } == 0 or sys.sys_stat(path, @intFromPtr(&stat_buf)) != 0 {
     if json_mode == 1 {
       libc.puts("{\"predicateType\":\"homeos-pantry-provenance/v1\",\"ok\":false,\"error\":\"not_found\"}\n")
     } else {
@@ -4118,6 +4249,16 @@ fn cmd_provenance(path: u64, json_mode: u32): u64 {
       libc.puts("{\"predicateType\":\"homeos-pantry-provenance/v1\",\"ok\":false,\"error\":\"bad_signature_len\"}\n")
     } else {
       libc.error_line("pantry provenance: invalid signature trailer")
+    }
+    return 1
+  }
+
+  // Validate full HPKG member table structure (names, duplicates, bounds, exact body_len)
+  if validate_hpkg_members(members, body_len, total_read) != 0 {
+    if json_mode == 1 {
+      libc.puts("{\"predicateType\":\"homeos-pantry-provenance/v1\",\"ok\":false,\"error\":\"malformed_members\"}\n")
+    } else {
+      libc.error_line("pantry provenance: invalid HPKG member table")
     }
     return 1
   }
@@ -4607,7 +4748,7 @@ fn cmd_verify_all(dir: u64, json_mode: u32): u64 {
   let store_entries: u64 = count_real_entries(@intFromPtr("/usr/local/pantry/store"))
   let cache_entries: u64 = count_real_entries(@intFromPtr("/var/cache/pantry"))
 
-  let ok: u32 = if has_manifest == 1 and manifest_ok == 1 and invalid_keys == 0 { 1 } else { 0 }
+  let ok: u32 = if has_manifest == 1 and manifest_ok == 1 and invalid_keys == 0 and valid_keys > 0 and default_key_ok == 1 { 1 } else { 0 }
 
   if json_mode == 1 {
     libc.puts("{\"dir\":\"")
