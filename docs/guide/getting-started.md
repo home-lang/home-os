@@ -85,20 +85,22 @@ The simplest way to test HomeOS is using QEMU emulation.
 ### Quick Build and Run
 
 ```bash
-cd ~/Code/home-os/kernel
-zig build qemu
+cd ~/Code/home-os
+./scripts/build.sh mvk
+./scripts/boot-test.sh
 ```
 
 This will:
-1. Compile the kernel
-2. Create a bootable ISO
-3. Launch QEMU with the kernel
+1. Compile the Minimum Viable Kernel via the Home compiler
+2. Link and emit `kernel/build/home-kernel.elf` and `kernel/build/home-kernel.bin`
+3. Boot the kernel in QEMU and verify serial output
 
-### Build Only
+### Build Bootable ISO
 
 ```bash
-cd ~/Code/home-os/kernel
-zig build iso    # Create bootable ISO
+cd ~/Code/home-os
+./scripts/build.sh home-zig
+./scripts/run-qemu.sh
 ```
 
 The ISO will be created at `kernel/build/home-os.iso`.
@@ -146,15 +148,15 @@ When HomeOS boots successfully, you should see:
 
 ```bash
 cd ~/Code/home-os
-./scripts/build.sh rpi5
+./scripts/build.sh rpi5 --profile=serial
 ```
 
 This will:
 1. Compile the Home kernel source to ARM64
 2. Assemble the ARM64 boot code
 3. Link with the Raspberry Pi 5 linker script
-4. Create `home-kernel.img` binary
-5. Prepare boot configuration files
+4. Create `kernel_2712.img` binary
+5. Prepare boot configuration and verified Pi 5 DTB files
 
 ### Build Output
 
@@ -162,12 +164,11 @@ After building, you'll find these files in `build/rpi5/boot/`:
 
 ```
 build/rpi5/boot/
-├── home-kernel.img      # HomeOS kernel
-├── config.txt           # Bootloader configuration
-├── cmdline.txt          # Kernel command line
-├── start4.elf          # Raspberry Pi GPU firmware
-├── fixup4.dat          # GPU memory config
-└── bcm2712-rpi-5-b.dtb # Device tree for Pi 5
+├── kernel_2712.img         # HomeOS Pi 5 kernel
+├── config.txt              # Bootloader configuration
+├── bcm2712-rpi-5-b.dtb     # Device tree for Pi 5 (Rev B)
+├── bcm2712-d-rpi-5-b.dtb   # Device tree for Pi 5 (D0)
+└── bcm2712d0-rpi-5-b.dtb   # Device tree for Pi 5 (D0 stepping)
 ```
 
 ### Preparing the SD Card

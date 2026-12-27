@@ -223,13 +223,13 @@ The primary testing environment is QEMU:
 ./scripts/run-qemu.sh --debug
 ```
 
-**ARM64 (Raspberry Pi 5):**
+**ARM64 (QEMU virt & Raspberry Pi 5):**
 ```bash
-# Build for Raspberry Pi 5
-./scripts/build.sh rpi5
+# Build for Raspberry Pi 5 (serial profile)
+./scripts/build.sh rpi5 --profile=serial
 
-# Run in QEMU (limited hardware support)
-./scripts/run-qemu-arm64.sh
+# Run the ARM64 QEMU virt boot gate
+./scripts/boot-gate-aarch64.sh
 ```
 
 ### Unit Testing
@@ -272,13 +272,13 @@ pub fn run_all_tests() {
 For full system tests:
 
 ```bash
-# Run integration tests
-./scripts/run-tests.sh
+# Run static checks / test runner
+./static-checks/run-tests.sh
 
 # Run specific test suite
-./scripts/run-tests.sh --suite=memory
-./scripts/run-tests.sh --suite=network
-./scripts/run-tests.sh --suite=fs
+./static-checks/run-tests.sh --suite unit
+./static-checks/run-tests.sh --suite integration
+./static-checks/run-tests.sh --suite system
 ```
 
 ### Real Hardware Testing
@@ -375,14 +375,14 @@ cd ~/Code/home-os
 ### 3. Test
 
 ```bash
-# Quick build and test
-./scripts/build.sh && ./scripts/run-qemu.sh
+# Quick build and boot check
+./scripts/build.sh && ./scripts/boot-test.sh
 
-# Run unit tests
-./scripts/run-tests.sh
+# Run static checks
+./static-checks/run-tests.sh
 
-# Check for issues
-./scripts/lint.sh
+# Run repo audit & stub checks
+bun tools/audit-homeos.ts && ./scripts/stub-check.sh
 ```
 
 ### 4. Submit

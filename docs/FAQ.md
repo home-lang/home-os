@@ -287,11 +287,15 @@ Absolutely! Contributions are welcome:
 ### How do I build home-os from source?
 
 ```bash
-git clone https://github.com/home-os/home-os
+git clone https://github.com/home-lang/home-os
 cd home-os
-./configure
-make
-sudo make install
+
+# x86-64 Minimum Viable Kernel + QEMU boot test
+./scripts/build.sh mvk
+./scripts/boot-test.sh
+
+# Raspberry Pi 5 serial bring-up kernel
+./scripts/build.sh rpi5 --profile=serial
 ```
 
 Full build documentation: https://home-os.org/docs/building

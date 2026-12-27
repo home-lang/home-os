@@ -1,12 +1,12 @@
 # HomeOS
 
-> A **feature-complete, production-grade operating system** with 210+ kernel modules built from scratch using the [Home Programming Language](/home/)
+> A **feature-complete, production-grade operating system** with 438 kernel modules built from scratch using the [Home Programming Language](/home/)
 
 HomeOS is a modern operating system designed for both x86-64 and ARM64 architectures, with first-class support for the Raspberry Pi 5. Written entirely in the Home programming language, it provides a secure, efficient, and user-friendly computing environment.
 
 ## Key Features
 
-- **210+ Kernel Modules** - Comprehensive OS functionality written in pure Home
+- **438 Kernel Modules** - Comprehensive OS functionality written in pure Home
 - **Multi-Architecture** - Supports x86-64 (QEMU/PC) and ARM64 (Raspberry Pi 5)
 - **Full Network Stack** - TCP/IP, HTTP, TLS 1.3, WebSocket, MQTT, and more
 - **10 File Systems** - FAT32, ext2, NTFS, Btrfs, exFAT, ISO9660, procfs, sysfs, tmpfs, devfs
@@ -34,8 +34,8 @@ HomeOS is a modern operating system designed for both x86-64 and ARM64 architect
 ### Run on Raspberry Pi 5 (Recommended)
 
 ```bash
-# 1. Build HomeOS
-./scripts/build.sh rpi5
+# 1. Build HomeOS for Pi 5 (serial bring-up profile)
+./scripts/build.sh rpi5 --profile=serial
 
 # 2. Copy to SD card (FAT32 formatted)
 cp -r build/rpi5/boot/* /path/to/sd-card/
@@ -48,8 +48,8 @@ See the [Getting Started Guide](/os/guide/getting-started) for detailed instruct
 ### Run on x86-64 (QEMU)
 
 ```bash
-cd kernel
-zig build qemu
+./scripts/build.sh mvk
+./scripts/boot-test.sh
 ```
 
 ## What's Included

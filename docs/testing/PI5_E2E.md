@@ -249,16 +249,12 @@ export HOME_REPO=~/Code/Home/lang
 ./scripts/mvk-compiles.sh --arch=aarch64 --list
 ./scripts/boot-gate-aarch64.sh --keep
 
-# Then hardware
+# Then hardware: build serial bring-up files and capture UART output
 ./scripts/build.sh rpi5 --profile=serial
-scripts/pi/pi-cycle-and-capture.sh \
-    --boot-dir=build/rpi5/boot \
+scripts/pi/pi-serial.sh \
     --timeout=60 \
-    --expect='home-os> ' \
-    --out-dir=artifacts/pi/stage2
-
-# Or, once the gate script exists:
-./scripts/boot-pi5-serial.sh
+    --check-pi5-boot \
+    --out=artifacts/pi/stage2-serial.log
 ```
 
 **Expected serial output:**
@@ -452,25 +448,15 @@ set up with a remote, updated over the air, and recoverable when that
 fails.
 
 ```bash
-# Build and flash a real image (no TFTP this time)
-./scripts/build.sh pi-image --target=rpi5 --profile=tv
+# Build and flash the serial bring-up disk image (TV profile is planned under #108)
+./scripts/build.sh pi-image --target=rpi5 --profile=serial
 diskutil list                                  # identify the card
 sudo diskutil unmountDisk /dev/diskN
-sudo dd if=build/rpi5/home-os-rpi5-tv.img of=/dev/rdiskN bs=4m status=progress
+sudo dd if=build/rpi5/home-os-rpi5-serial.img of=/dev/rdiskN bs=4m status=progress
 sync
 
-# Boot from the card and drive it with the TV's own remote
-scripts/pi/pi-power.sh cycle
-scripts/pi/pi-serial.sh --timeout=60 --expect='shell: home screen'
-scripts/pi/pi-capture.sh --frame=artifacts/pi/stage6/home.png --no-audio
-
-# OTA round-trip
-home-os> ota check
-home-os> ota install
-home-os> ota status
-
-# Recovery
-home-os> recovery enter
+# Capture UART output on boot
+scripts/pi/pi-serial.sh --timeout=60 --check-pi5-boot
 ```
 
 **Expected serial output:**

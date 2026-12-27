@@ -50,15 +50,15 @@ The **Multiboot2 bootloader integration** for Home OS has been successfully impl
    - Safe mode
    - Memory test option
 
-6. **Build System** (`build.zig`)
-   - Kernel compilation for freestanding x86-64
-   - ISO image creation
-   - QEMU integration
-   - Test suite
+6. **Build Dispatcher** (`scripts/build.sh`)
+   - Kernel compilation for freestanding x86-64 via the Home compiler + Zig linker
+   - ISO image creation (`grub-mkrescue`)
+   - QEMU integration (`scripts/run-qemu.sh`, `scripts/boot-test.sh`)
+   - Verification gates (`scripts/boot-gate.sh`, `static-checks/run-tests.sh`)
    - Multiple optimization modes
 
-7. **Build Script** (`scripts/build-and-run.sh`)
-   - One-command build and run
+7. **Boot & QEMU Scripts** (`scripts/build.sh` & `scripts/run-qemu.sh`)
+   - Build and run workflow
    - Support for release/debug modes
    - KVM acceleration option
    - GDB debugging support
@@ -144,61 +144,57 @@ sudo pacman -S qemu grub xorriso
 ### Quick Start
 
 ```bash
-# Navigate to kernel directory
-cd packages/kernel
+# From the repository root:
+# Build the Minimum Viable Kernel and verify serial boot in QEMU
+./scripts/build.sh mvk
+./scripts/boot-test.sh
 
-# Build and run (one command)
-./scripts/build-and-run.sh
-
-# Or use zig build
-zig build iso
-zig build qemu
+# Or build a bootable ISO and launch QEMU
+./scripts/build.sh home-zig
+./scripts/run-qemu.sh
 ```
 
 ### Build Commands
 
 ```bash
-# Build kernel
-zig build                              # Debug mode
-zig build -Doptimize=ReleaseFast       # Release mode
-zig build -Doptimize=ReleaseSafe       # Release-safe mode
+# Build Minimum Viable Kernel (default)
+./scripts/build.sh mvk
 
-# Create bootable ISO
-zig build iso
+# Build standalone kernel + ISO
+./scripts/build.sh standalone
+./scripts/build.sh unified x86-64 --release --iso
 
 # Run in QEMU
-zig build qemu                         # Standard mode
-zig build qemu-debug                   # With GDB support
-zig build qemu-kvm                     # With KVM acceleration
+./scripts/run-qemu.sh                  # Standard mode
+./scripts/run-qemu.sh --debug          # With GDB support
+./scripts/run-qemu.sh --kvm            # With KVM acceleration
 
-# Run tests
-zig build test
-zig test src/multiboot2.zig
-
-# Display kernel info
-zig build info
+# Run boot and static check gates
+./scripts/boot-test.sh
+./scripts/boot-gate.sh
+./static-checks/run-tests.sh
 
 # Clean
-zig build clean
+./scripts/build.sh unified clean
 ```
 
-### Using the Build Script
+### Using the Build & Run Scripts
 
 ```bash
 # Standard build and run
-./scripts/build-and-run.sh
+./scripts/build.sh standalone && ./scripts/run-qemu.sh
 
 # Release mode
-./scripts/build-and-run.sh --release
+./scripts/build.sh unified x86-64 --release --iso
 
 # With KVM
-./scripts/build-and-run.sh --kvm
+./scripts/run-qemu.sh --kvm
 
 # Debug mode (with GDB)
-./scripts/build-and-run.sh --debug
+./scripts/run-qemu.sh --debug
 
 # Clean and rebuild
-./scripts/build-and-run.sh --clean
+./scripts/build.sh unified clean && ./scripts/build.sh standalone
 ```
 
 ---
@@ -233,38 +229,27 @@ All 3 tests passed.
 ## File Structure
 
 ```
-packages/kernel/
-├── build.zig                          # Build configuration
-├── linker.ld                          # Linker script
+kernel/
+├── build.home                         # Kernel build descriptor
+├── linker.ld                          # x86-64 linker script
 ├── home.toml                          # Package config
-├── BOOTLOADER.md                      # Comprehensive documentation
-├── BOOTLOADER_IMPLEMENTATION_COMPLETE.md  # This file
 │
 ├── src/
-│   ├── multiboot2.zig                 # Multiboot2 implementation ✓
 │   ├── boot.s                         # Boot assembly ✓
-│   ├── boot.zig                       # Kernel entry point ✓
-│   ├── kernel.zig                     # Kernel module exports
-│   ├── serial.zig                     # Serial port driver
-│   ├── vga.zig                        # VGA text mode driver
-│   ├── gdt.zig                        # GDT management
-│   ├── interrupts.zig                 # Interrupt handling
-│   ├── paging.zig                     # Page table management
-│   ├── memory.zig                     # Memory management
-│   └── asm.zig                        # Assembly operations
+│   ├── main.home                      # Full kernel entry point ✓
+│   ├── mvk_poc.home                   # Minimum Viable Kernel entry ✓
+│   └── ...
 │
-├── tests/
-│   ├── test_boot.zig                  # Bootloader tests ✓
-│   ├── test_memory.zig                # Memory tests
-│   └── test_integration.zig           # Integration tests
-│
-├── iso/
-│   └── boot/
-│       └── grub/
-│           └── grub.cfg               # GRUB configuration ✓
-│
-└── scripts/
-    └── build-and-run.sh               # Build and run script ✓
+└── iso/
+    └── boot/
+        └── grub/
+            └── grub.cfg               # GRUB configuration ✓
+
+scripts/
+├── build.sh                           # Canonical build dispatcher ✓
+├── run-qemu.sh                        # QEMU runner ✓
+├── boot-test.sh                       # MVK QEMU boot gate ✓
+└── boot-gate.sh                       # Full kernel QEMU boot gate ✓
 ```
 
 ---

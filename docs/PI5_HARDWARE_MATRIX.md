@@ -322,21 +322,20 @@ Pin  │ Function     │ Status
 ### Quick Hardware Test
 
 ```bash
-# Run full hardware verification
-./tests/hardware/test_pi5_matrix.sh
-
-# Individual component tests
-./tests/hardware/test_usb.sh
-./tests/hardware/test_pcie.sh
-./tests/hardware/test_gpio.sh
-./tests/hardware/test_network.sh
+# Run Pi 5 hardware checks
+./static-checks/hardware/pi_boot_test.sh --model=pi5
+./static-checks/hardware/pi_gpio_test.sh --model=pi5
+./static-checks/hardware/pi_display_test.sh --model=pi5
+./static-checks/hardware/pi_network_test.sh --model=pi5
+./static-checks/hardware/pi_storage_test.sh --model=pi5
 ```
 
 ### Performance Benchmarks
 
 ```bash
-# Run Pi 5 benchmarks
-./scripts/build.sh --target=rpi5 --test
+# Build Pi 5 serial kernel and run Pi 5 benchmarks
+./scripts/build.sh rpi5 --profile=serial
+./static-checks/integration/test_pi_benchmark.sh --model=pi5
 
 # Expected results:
 # Boot time: < 2.0s to shell

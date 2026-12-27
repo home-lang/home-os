@@ -2,7 +2,7 @@ import type { BunPressConfig } from 'bunpress'
 
 export default {
   title: 'HomeOS',
-  description: 'A feature-complete, production-grade operating system with 210+ kernel modules built from scratch using the Home Programming Language',
+  description: 'A feature-complete, production-grade operating system with 438 kernel modules built from scratch using the Home Programming Language',
   lang: 'en-US',
   base: '/os/',
 
@@ -24,7 +24,7 @@ export default {
 
     nav: [
       { text: 'Guide', link: '/guide/getting-started' },
-      { text: 'API', link: '/api/syscalls' },
+      { text: 'API', link: '/api/SYSCALLS' },
       {
         text: 'Related',
         items: [
@@ -98,8 +98,8 @@ export default {
         {
           text: 'API Reference',
           items: [
-            { text: 'System Calls', link: '/api/syscalls' },
-            { text: 'Driver API', link: '/api/drivers' },
+            { text: 'System Calls', link: '/api/SYSCALLS' },
+            { text: 'Driver API', link: '/api/DRIVERS' },
           ],
         },
       ],

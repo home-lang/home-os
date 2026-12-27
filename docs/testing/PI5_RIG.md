@@ -340,7 +340,9 @@ diagnostics to stderr, and communicates outcome through its exit code.
 ### 6.0 Common conventions
 
 - **Configuration is environment-first**, then
-  `~/.config/homeos/pi.env` (sourced if present), then built-in defaults.
+  `~/.config/homeos/pi.env` (parsed by a whitelisted `KEY=VALUE` reader — never
+  sourced/executed — and required to be a regular, user-owned file without
+  group/world write permissions, e.g. `chmod 0600`), then built-in defaults.
   Nothing is read from the repo, so a rig's addresses never get committed.
 
   | Variable | Default | Meaning |
@@ -415,10 +417,11 @@ For the [Pi 5 serial profile](../RASPBERRY_PI_5.md#capture-the-first-physical-bo
 `--check-pi5-boot` requires 115200 baud and a new log. It rejects
 `--append` and `--expect`. It waits for the whole timeout so a second
 startup cannot pass as a single clean boot. Firmware preamble may precede
-the first HomeOS marker. The kernel must then emit exactly four consecutive
-complete lines reporting entry, a nonzero device tree address, a decimal
+the first HomeOS marker. The kernel must then emit exactly five consecutive
+complete lines reporting entry, a nonzero device tree address, debug RX
+availability (`debug RX enabled` or `debug RX unavailable`), a decimal
 frequency of 1000 to 4294967295 Hz and counter progress. Unexpected output
-after the fourth line also fails. The host cannot authenticate these bytes
+after the fifth line also fails. The host cannot authenticate these bytes
 or calibrate the clock from them.
 
 | Aspect | Contract |

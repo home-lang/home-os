@@ -288,20 +288,17 @@ To build HomeOS kernel for Raspberry Pi 5:
 
 ```bash
 # Clone repository
-git clone https://github.com/home-os/home-os.git
+git clone https://github.com/home-lang/home-os.git
 cd home-os
 
-# Install dependencies
-./scripts/install-deps.sh
+# Build Raspberry Pi 5 serial kernel and boot files
+./scripts/build.sh rpi5 --profile=serial
 
-# Build for Raspberry Pi 5
-make ARCH=arm64 BOARD=rpi5
-
-# Create bootable image
-./scripts/create-image.sh rpi5
+# Or create the Raspberry Pi 5 serial disk image
+./scripts/build.sh pi-image --target=rpi5 --profile=serial
 
 # Flash to SD card
-sudo dd if=build/home-os-rpi5.img of=/dev/sdX bs=4M status=progress
+sudo dd if=build/rpi5/home-os-rpi5-serial.img of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
 ## Additional Resources
