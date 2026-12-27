@@ -241,10 +241,54 @@ var hub_count: u32 = 0
 var hub_initialized: bool = false
 var device_callback: HubDeviceCallback = @ptrFromInt(0)
 var next_device_address: u8 = 1
+// 128-bit bitmap of live USB device addresses (bit 0 reserved for default address 0)
+var usb_addr_bitmap: [u64; 2] = [1, 0]
 
 // Root hub tracking
 var root_hubs: [u32; 4] = undefined       // Hub IDs for root hubs
 var root_hub_count: u32 = 0
+
+fn usb_alloc_device_address(): u8 {
+    var tried: u32 = 0
+    while tried < 127 {
+        let cand: u8 = next_device_address
+        next_device_address = if cand >= 127 { 1 } else { cand + 1 }
+        if cand >= 1 and cand <= 127 {
+            let word_idx: u32 = @as(u32, cand) >> 6
+            let bit_mask: u64 = @as(u64, 1) << @truncate(cand & 63, u6)
+            if (usb_addr_bitmap[word_idx] & bit_mask) == 0 {
+                usb_addr_bitmap[word_idx] = usb_addr_bitmap[word_idx] | bit_mask
+                return cand
+            }
+        }
+        tried = tried + 1
+    }
+    return 0  // All 127 USB addresses in use
+}
+
+fn usb_free_device_address(addr: u8): void {
+    if addr < 1 or addr > 127 { return }
+    let word_idx: u32 = @as(u32, addr) >> 6
+    let bit_mask: u64 = @as(u64, 1) << @truncate(addr & 63, u6)
+    usb_addr_bitmap[word_idx] = usb_addr_bitmap[word_idx] & ~bit_mask
+}
+
+fn usb_alloc_hub_slot(): u32 {
+    // Reuse deactivated hub slots before growing hub_count
+    var i: u32 = 0
+    while i < hub_count and i < hubs.len {
+        if !hubs[i].is_active {
+            return i
+        }
+        i = i + 1
+    }
+    if hub_count < hubs.len {
+        let slot: u32 = hub_count
+        hub_count = slot + 1
+        return slot
+    }
+    return 0xFFFFFFFF
+}
 
 fn rd_u8(base: u64, off: u64): u8 {
     return unsafe { @as(*u8, @ptrFromInt(base + off)).* }
@@ -300,6 +344,8 @@ export fn usb_hub_init(): i32 {
     hub_count = 0
     root_hub_count = 0
     next_device_address = 1
+    usb_addr_bitmap[0] = 1
+    usb_addr_bitmap[1] = 0
     device_callback = null
     hub_initialized = true
 
@@ -382,91 +428,98 @@ export fn usb_hub_register_root_hub(num_ports: u8): i32 {
 
 // Register an external hub device
 export fn usb_hub_register(device_address: u8, parent_hub_id: i32, parent_port: u8): i32 {
-    let hub_id: u32 = hub_count
-    if hub_id >= hubs.len {
+    // Check depth limit and parent_port bounds BEFORE allocating a hub slot
+    var depth: u8 = 0
+    if parent_hub_id >= 0 {
+        let pid: u32 = parent_hub_id as u32
+        if pid >= hub_count or pid >= hubs.len or !hubs[pid].is_active {
+            return -1
+        }
+        if parent_port >= USB_HUB_MAX_PORTS as u8 or parent_port >= hubs[pid].num_ports {
+            return -1
+        }
+        depth = hubs[pid].depth + 1
+        if depth > USB_HUB_MAX_DEPTH as u8 {
+            foundation.serial_write_string("[USB Hub] Error: Maximum hub depth exceeded\n")
+            return -1
+        }
+    } else if parent_port >= USB_HUB_MAX_PORTS as u8 {
+        return -1
+    }
+
+    let hub_id: u32 = usb_alloc_hub_slot()
+    if hub_id == 0xFFFFFFFF or hub_id >= hubs.len {
         foundation.serial_write_string("[USB Hub] Error: Maximum hubs reached\n")
         return -1
     }
 
-    // Check depth limit and parent_port bounds
-    var depth: u8 = 0
+    var hub = &hubs[hub_id]
+    // Reset port table cleanly in case this slot was recycled from a deactivated hub
+    var pi: u32 = 0
+    while pi < USB_HUB_MAX_PORTS {
+        hub.ports[pi].state = PortState.Disconnected
+        hub.ports[pi].speed = 0
+        hub.ports[pi].device_address = 0
+        hub.ports[pi].child_hub_id = -1
+        hub.ports[pi].reset_count = 0
+        hub.ports[pi].error_count = 0
+        pi = pi + 1
+    }
+    hub.is_active = true
+    hub.device_address = device_address
+    hub.parent_hub_id = parent_hub_id
+    hub.parent_port = parent_port
+    hub.depth = depth
+
+    // Get hub descriptor
+    let result = usb_hub_get_descriptor(hub)
+    if result < 0 {
+        hub.is_active = false
+        hub.device_address = 0
+        hub.parent_hub_id = -1
+        return -1
+    }
+
+    // Calculate power good delay
+    hub.power_good_delay = hub.descriptor.power_on_to_power_good as u16 * 2
+
+    // Determine TT support for high-speed hubs
+    hub.has_tt = (hub.characteristics & USB_HUB_CHAR_TTTT) != 0
+    hub.multi_tt = (hub.characteristics & 0x0003) == 0x0002
+
+    if hub.has_tt {
+        hub.tt.hub_address = device_address
+        hub.tt.think_time = ((hub.characteristics >> 5) & 0x03) as u8
+        hub.tt.multi_tt = hub.multi_tt
+    }
+
+    // Power on all ports
+    var p: u8 = 0
+    while p < hub.num_ports {
+        usb_hub_port_power(hub_id, p, true)
+        p = p + 1
+    }
+
+    // Wait for power good
+    usb_hub_delay(hub.power_good_delay as u32)
+
+    // Update parent's child hub reference (parent_port already verified < USB_HUB_MAX_PORTS == 16)
     if parent_hub_id >= 0 {
         let pid: u32 = parent_hub_id as u32
-        if pid >= hub_count or pid >= hubs.len {
-            return -1
-        }
-        if pid < hubs.len {
-            if parent_port >= USB_HUB_MAX_PORTS as u8 or parent_port >= hubs[pid].num_ports {
-                return -1
-            }
-            depth = hubs[pid].depth + 1
-            if depth > USB_HUB_MAX_DEPTH as u8 {
-                foundation.serial_write_string("[USB Hub] Error: Maximum hub depth exceeded\n")
-                return -1
-            }
+        if pid < hubs.len and parent_port < USB_HUB_MAX_PORTS as u8 {
+            hubs[pid].ports[parent_port].child_hub_id = hub_id as i32
         }
     }
 
-    if hub_id < hubs.len {
-        hub_count = hub_id + 1
+    foundation.serial_write_string("[USB Hub] Registered external hub at address ")
+    foundation.serial_write_int(device_address as u32)
+    foundation.serial_write_string(" with ")
+    foundation.serial_write_int(hub.num_ports as u32)
+    foundation.serial_write_string(" ports (depth ")
+    foundation.serial_write_int(depth as u32)
+    foundation.serial_write_string(")\n")
 
-        var hub = &hubs[hub_id]
-        hub.is_active = true
-        hub.device_address = device_address
-        hub.parent_hub_id = parent_hub_id
-        hub.parent_port = parent_port
-        hub.depth = depth
-
-        // Get hub descriptor
-        let result = usb_hub_get_descriptor(hub)
-        if result < 0 {
-            hub.is_active = false
-            hub_count = hub_count - 1
-            return -1
-        }
-
-        // Calculate power good delay
-        hub.power_good_delay = hub.descriptor.power_on_to_power_good as u16 * 2
-
-        // Determine TT support for high-speed hubs
-        hub.has_tt = (hub.characteristics & USB_HUB_CHAR_TTTT) != 0
-        hub.multi_tt = (hub.characteristics & 0x0003) == 0x0002
-
-        if hub.has_tt {
-            hub.tt.hub_address = device_address
-            hub.tt.think_time = ((hub.characteristics >> 5) & 0x03) as u8
-            hub.tt.multi_tt = hub.multi_tt
-        }
-
-        // Power on all ports
-        var p: u8 = 0
-        while p < hub.num_ports {
-            usb_hub_port_power(hub_id, p, true)
-            p = p + 1
-        }
-
-        // Wait for power good
-        usb_hub_delay(hub.power_good_delay as u32)
-
-        // Update parent's child hub reference
-        if parent_hub_id >= 0 {
-            let pid: u32 = parent_hub_id as u32
-            if pid < hubs.len {
-                hubs[pid].ports[parent_port].child_hub_id = hub_id as i32
-            }
-        }
-
-        foundation.serial_write_string("[USB Hub] Registered external hub at address ")
-        foundation.serial_write_int(device_address as u32)
-        foundation.serial_write_string(" with ")
-        foundation.serial_write_int(hub.num_ports as u32)
-        foundation.serial_write_string(" ports (depth ")
-        foundation.serial_write_int(depth as u32)
-        foundation.serial_write_string(")\n")
-
-        return hub_id as i32
-    }
-    return -1
+    return hub_id as i32
 }
 
 // ============================================
@@ -495,8 +548,8 @@ fn usb_hub_get_descriptor(hub: *UsbHub): i32 {
         length
     )
 
-    if result < 0 {
-        // Try SuperSpeed hub descriptor
+    if result < 7 {
+        // Try SuperSpeed hub descriptor (minimum 12 bytes)
         let ss_value: u16 = (USB_DT_SS_HUB as u16) << 8
         let ss_result = usb_control_transfer(
             hub.device_address,
@@ -508,13 +561,18 @@ fn usb_hub_get_descriptor(hub: *UsbHub): i32 {
             length
         )
 
-        if ss_result < 0 {
+        if ss_result < 12 {
+            return -1
+        }
+        let ss_len: u8 = rd_u8(db_ptr, 0)
+        let ss_type: u8 = rd_u8(db_ptr, 1)
+        if ss_len < 12 or @as(i32, ss_len) > ss_result or ss_type != USB_DT_SS_HUB {
             return -1
         }
 
         hub.is_superspeed = true
-        hub.ss_descriptor.length = rd_u8(db_ptr, 0)
-        hub.ss_descriptor.descriptor_type = rd_u8(db_ptr, 1)
+        hub.ss_descriptor.length = ss_len
+        hub.ss_descriptor.descriptor_type = ss_type
         hub.ss_descriptor.num_ports = rd_u8(db_ptr, 2)
         hub.ss_descriptor.characteristics = (rd_u8(db_ptr, 4) as u16) << 8 | rd_u8(db_ptr, 3) as u16
         hub.ss_descriptor.power_on_to_power_good = rd_u8(db_ptr, 5)
@@ -525,16 +583,24 @@ fn usb_hub_get_descriptor(hub: *UsbHub): i32 {
         hub.num_ports = hub.ss_descriptor.num_ports
         hub.characteristics = hub.ss_descriptor.characteristics
     } else {
+        let usb2_len: u8 = rd_u8(db_ptr, 0)
+        let usb2_type: u8 = rd_u8(db_ptr, 1)
+        if usb2_len < 7 or @as(i32, usb2_len) > result or usb2_type != USB_DT_HUB {
+            return -1
+        }
+
         hub.is_superspeed = false
-        hub.descriptor.length = rd_u8(db_ptr, 0)
-        hub.descriptor.descriptor_type = rd_u8(db_ptr, 1)
+        hub.descriptor.length = usb2_len
+        hub.descriptor.descriptor_type = usb2_type
         hub.descriptor.num_ports = rd_u8(db_ptr, 2)
         hub.descriptor.characteristics = (rd_u8(db_ptr, 4) as u16) << 8 | rd_u8(db_ptr, 3) as u16
         hub.descriptor.power_on_to_power_good = rd_u8(db_ptr, 5)
         hub.descriptor.hub_controller_current = rd_u8(db_ptr, 6)
 
-        // Device removable bitmap
-        let desc_len: u32 = rd_u8(db_ptr, 0) as u32
+        // Device removable bitmap bounded by both actual transfer length and 16-byte buffer
+        var desc_len: u32 = usb2_len as u32
+        if desc_len > (result as u32) { desc_len = result as u32 }
+        if desc_len > 16 { desc_len = 16 }
         var i: u32 = 0
         while i < 4 and (7 + i) < desc_len {
             hub.descriptor.device_removable[i] = rd_u8(db_ptr, @as(u64, 7 + i))
@@ -926,16 +992,17 @@ fn usb_hub_enumerate_device(hub_id: u32, port: u8): i32 {
         return -1
     }
 
-    // Assign address
-    let address = next_device_address
-    next_device_address = next_device_address + 1
-    if next_device_address > 127 {
-        next_device_address = 1
+    // Allocate unique USB device address from 128-bit bitmap (never collides with live devices)
+    let address: u8 = usb_alloc_device_address()
+    if address == 0 {
+        foundation.serial_write_string("[USB Hub] No free USB device addresses\n")
+        return -1
     }
 
     // Set address via USB control transfer
     let addr_result = usb_set_address(address)
     if addr_result < 0 {
+        usb_free_device_address(address)
         foundation.serial_write_string("[USB Hub] Failed to set device address\n")
         return -1
     }
@@ -988,6 +1055,11 @@ fn usb_hub_handle_disconnect(hub_id: u32, port: u8): void {
         usb_hub_deactivate(hub.ports[port].child_hub_id as u32)
     }
 
+    // Release device address back to 128-bit address bitmap
+    if hub.ports[port].device_address != 0 {
+        usb_free_device_address(hub.ports[port].device_address)
+    }
+
     // Reset port state
     hub.ports[port].state = PortState.Disconnected
     hub.ports[port].device_address = 0
@@ -1002,16 +1074,39 @@ fn usb_hub_deactivate(hub_id: u32): void {
 
     if hub_id < hubs.len {
         var hub = &hubs[hub_id]
+        if !hub.is_active { return }
 
-        // Recursively deactivate child hubs
+        // Recursively deactivate child hubs and release downstream device addresses
         var port: u8 = 0
-        while port < hub.num_ports {
+        while port < hub.num_ports and port < USB_HUB_MAX_PORTS as u8 {
             if hub.ports[port].child_hub_id >= 0 {
                 usb_hub_deactivate(hub.ports[port].child_hub_id as u32)
             }
+            if hub.ports[port].device_address != 0 {
+                usb_free_device_address(hub.ports[port].device_address)
+                hub.ports[port].device_address = 0
+            }
+            hub.ports[port].child_hub_id = -1
+            hub.ports[port].state = PortState.Disconnected
             port = port + 1
         }
 
+        // Unlink from parent hub port
+        if hub.parent_hub_id >= 0 {
+            let pid: u32 = hub.parent_hub_id as u32
+            if pid < hubs.len and hub.parent_port < USB_HUB_MAX_PORTS as u8 {
+                if hubs[pid].ports[hub.parent_port].child_hub_id == (hub_id as i32) {
+                    hubs[pid].ports[hub.parent_port].child_hub_id = -1
+                }
+            }
+        }
+
+        if hub.device_address != 0 {
+            usb_free_device_address(hub.device_address)
+            hub.device_address = 0
+        }
+        hub.parent_hub_id = -1
+        hub.num_ports = 0
         hub.is_active = false
 
         foundation.serial_write_string("[USB Hub] Hub ")

@@ -164,8 +164,11 @@ var emmc2: EMMC2Controller = undefined
 var initialized: u32 = 0
 var emmc2_lock_flag: u32 = 0
 
+// Non-IRQ-disabling lock so IRQs remain enabled across hardware polling loops
 fn emmc2_lock() {
-  while foundation.atomic_cas_u32(@intFromPtr(&emmc2_lock_flag), 0, 1) == 0 {}
+  while foundation.atomic_cas_u32(@intFromPtr(&emmc2_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
 }
 
 fn emmc2_unlock() {
@@ -180,19 +183,36 @@ var total_errors: u64 = 0
 var cmd_timeouts: u64 = 0
 var data_errors: u64 = 0
 
-// Read register
+// Volatile MMIO read with memory barrier (dsb/dmb on ARM64)
 fn emmc2_read(offset: u32): u32 {
-  return memory.read_u32(emmc2.base + offset as u64)
+  foundation.memory_barrier()
+  let val: u32 = unsafe { @as(*volatile u32, @ptrFromInt(emmc2.base + @as(u64, offset))).* }
+  foundation.memory_barrier()
+  return val
 }
 
-// Write register
+// Volatile MMIO write with memory barrier (dsb/dmb on ARM64)
 fn emmc2_write(offset: u32, value: u32) {
-  memory.write_u32(emmc2.base + offset as u64, value)
+  foundation.memory_barrier()
+  unsafe { @as(*volatile u32, @ptrFromInt(emmc2.base + @as(u64, offset))).* = value }
+  foundation.memory_barrier()
+}
+
+// Read monotonic milliseconds directly from hardware CNTPCT_EL0 counter so
+// polling timeouts never depend on timer interrupts and cannot deadlock.
+fn emmc2_hw_now_ms(): u64 {
+  let cnt: u64 = timer.timer_get_counter()
+  var freq: u64 = timer.timer_get_frequency()
+  if freq == 0 { freq = 54000000 }
+  let secs: u64 = cnt / freq
+  let rem: u64 = cnt % freq
+  return (secs * 1000) + ((rem * 1000) / freq)
 }
 
 // Wait for status bits to be set
 fn emmc2_wait_status(mask: u32, timeout_ms: u64): u32 {
-  let start: u64 = timer.timer_get_ms()
+  let start: u64 = emmc2_hw_now_ms()
+  var spins: u32 = 0
 
   loop {
     let status: u32 = emmc2_read(EMMC2_STATUS)
@@ -200,16 +220,21 @@ fn emmc2_wait_status(mask: u32, timeout_ms: u64): u32 {
       return 0
     }
 
-    let now: u64 = timer.timer_get_ms()
-    if now - start > timeout_ms {
+    let now: u64 = emmc2_hw_now_ms()
+    if now >= start and (now - start) > timeout_ms {
       return 1  // Timeout
+    }
+    spins = spins + 1
+    if spins > 50000000 {
+      return 1
     }
   }
 }
 
 // Wait for status bits to clear (e.g. SR_CMD_INHIBIT / SR_DAT_INHIBIT)
 fn emmc2_wait_status_clear(mask: u32, timeout_ms: u64): u32 {
-  let start: u64 = timer.timer_get_ms()
+  let start: u64 = emmc2_hw_now_ms()
+  var spins: u32 = 0
 
   loop {
     let status: u32 = emmc2_read(EMMC2_STATUS)
@@ -217,16 +242,21 @@ fn emmc2_wait_status_clear(mask: u32, timeout_ms: u64): u32 {
       return 0
     }
 
-    let now: u64 = timer.timer_get_ms()
-    if now - start > timeout_ms {
+    let now: u64 = emmc2_hw_now_ms()
+    if now >= start and (now - start) > timeout_ms {
       return 1  // Timeout
+    }
+    spins = spins + 1
+    if spins > 50000000 {
+      return 1
     }
   }
 }
 
 // Wait for interrupt
 fn emmc2_wait_interrupt(mask: u32, timeout_ms: u64): u32 {
-  let start: u64 = timer.timer_get_ms()
+  let start: u64 = emmc2_hw_now_ms()
+  var spins: u32 = 0
 
   loop {
     let irpt: u32 = emmc2_read(EMMC2_INTERRUPT)
@@ -254,10 +284,15 @@ fn emmc2_wait_interrupt(mask: u32, timeout_ms: u64): u32 {
       return 0
     }
 
-    let now: u64 = timer.timer_get_ms()
-    if now - start > timeout_ms {
+    let now: u64 = emmc2_hw_now_ms()
+    if now >= start and (now - start) > timeout_ms {
       cmd_timeouts = cmd_timeouts + 1
       return 1  // Timeout
+    }
+    spins = spins + 1
+    if spins > 50000000 {
+      cmd_timeouts = cmd_timeouts + 1
+      return 1
     }
   }
 }
@@ -346,8 +381,9 @@ export fn emmc2_init(model: u32): u32 {
   // Set clock frequency to 400kHz for initialization
   emmc2_set_clock(400000)
 
-  // Enable interrupts
-  emmc2_write(EMMC2_IRPT_EN, INT_ALL_MASK)
+  // Polling mode: keep GIC interrupt signaling disabled (IRPT_EN = 0) and latch
+  // status flags via IRPT_MASK only, preventing unhandled GIC IRQ storms on Pi 4/5.
+  emmc2_write(EMMC2_IRPT_EN, 0)
   emmc2_write(EMMC2_IRPT_MASK, INT_ALL_MASK)
 
   // Clear any pending interrupts
@@ -550,7 +586,6 @@ export fn emmc2_read_block(block_num: u64, buffer: *u8): u32 {
     addr = @truncate(block_num * 512, u32)
   }
 
-  let irq_flags: u64 = foundation.irq_save()
   emmc2_lock()
 
   // Set block size and count
@@ -561,14 +596,12 @@ export fn emmc2_read_block(block_num: u64, buffer: *u8): u32 {
 
   if emmc2_send_command(cmd, addr, EMMC2_TIMEOUT_MS) != 0 {
     emmc2_unlock()
-    foundation.irq_restore(irq_flags)
     return 1
   }
 
   // Wait for data ready
   if emmc2_wait_interrupt(INT_READ_RDY, EMMC2_TIMEOUT_MS) != 0 {
     emmc2_unlock()
-    foundation.irq_restore(irq_flags)
     return 1
   }
 
@@ -592,13 +625,11 @@ export fn emmc2_read_block(block_num: u64, buffer: *u8): u32 {
   // Wait for transfer complete
   if emmc2_wait_interrupt(INT_DATA_DONE, EMMC2_TIMEOUT_MS) != 0 {
     emmc2_unlock()
-    foundation.irq_restore(irq_flags)
     return 1
   }
 
   total_reads = total_reads + 1
   emmc2_unlock()
-  foundation.irq_restore(irq_flags)
   return 0
 }
 
@@ -621,7 +652,6 @@ export fn emmc2_write_block(block_num: u64, buffer: *u8): u32 {
     addr = @truncate(block_num * 512, u32)
   }
 
-  let irq_flags: u64 = foundation.irq_save()
   emmc2_lock()
 
   // Set block size and count
@@ -632,14 +662,12 @@ export fn emmc2_write_block(block_num: u64, buffer: *u8): u32 {
 
   if emmc2_send_command(cmd, addr, EMMC2_TIMEOUT_MS) != 0 {
     emmc2_unlock()
-    foundation.irq_restore(irq_flags)
     return 1
   }
 
   // Wait for write ready
   if emmc2_wait_interrupt(INT_WRITE_RDY, EMMC2_TIMEOUT_MS) != 0 {
     emmc2_unlock()
-    foundation.irq_restore(irq_flags)
     return 1
   }
 
@@ -666,13 +694,11 @@ export fn emmc2_write_block(block_num: u64, buffer: *u8): u32 {
   // Wait for transfer complete
   if emmc2_wait_interrupt(INT_DATA_DONE, EMMC2_TIMEOUT_MS) != 0 {
     emmc2_unlock()
-    foundation.irq_restore(irq_flags)
     return 1
   }
 
   total_writes = total_writes + 1
   emmc2_unlock()
-  foundation.irq_restore(irq_flags)
   return 0
 }
 
