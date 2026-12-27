@@ -262,6 +262,21 @@ export fn qos_init() {
 // Queue Management
 // ============================================
 
+const QOS_MAX_KBPS: u64 = 100_000_000  // 100 Gbps ceiling: prevents u64/u32 rate and burst overflow
+const QOS_MAX_BURST: u32 = 0x7FFFFFFF  // Fits safely in i64 and u32
+
+fn qos_clamp_kbps(bandwidth_kbps: u64): u64 {
+    if bandwidth_kbps > QOS_MAX_KBPS { return QOS_MAX_KBPS }
+    return bandwidth_kbps
+}
+
+fn qos_calc_burst(rate_bps: u64): u32 {
+    let raw: u64 = rate_bps / 80  // 100ms burst in bytes
+    if raw < 1500 { return 1500 }
+    if raw > @as(u64, QOS_MAX_BURST) { return QOS_MAX_BURST }
+    return raw as u32
+}
+
 export fn qos_create_queue(class: u32, priority: u32, bandwidth_kbps: u64): u32 {
     let id: u32 = qos_queue_count
     if id >= 16 or id >= qos_queues.len {
@@ -271,15 +286,9 @@ export fn qos_create_queue(class: u32, priority: u32, bandwidth_kbps: u64): u32 
     qos_queues[id].id = id
     qos_queues[id].class = class
     qos_queues[id].priority = priority
-    // Cap bandwidth_kbps so `* 1000` doesn't wrap u64. 1 Pbps is
-    // absurd — use it as the ceiling.
-    var bw: u64 = bandwidth_kbps
-    if bw > 1000000000000 { bw = 1000000000000 }
+    let bw: u64 = qos_clamp_kbps(bandwidth_kbps)
     qos_queues[id].bandwidth_limit = bw * 1000  // Convert to bps
-    qos_queues[id].burst_size = (bw * 1000 / 8 / 10) as u32  // 100ms burst
-    if qos_queues[id].burst_size < 1500 {
-        qos_queues[id].burst_size = 1500  // Minimum one MTU
-    }
+    qos_queues[id].burst_size = qos_calc_burst(qos_queues[id].bandwidth_limit)
     qos_queues[id].packets_queued = 0
     qos_queues[id].bytes_queued = 0
     qos_queues[id].tokens = qos_queues[id].burst_size as i64
@@ -316,11 +325,9 @@ export fn qos_set_bandwidth(queue_id: u32, bandwidth_kbps: u64): bool {
         return false
     }
 
-    qos_queues[queue_id].bandwidth_limit = bandwidth_kbps * 1000
-    qos_queues[queue_id].burst_size = (bandwidth_kbps * 1000 / 8 / 10) as u32
-    if qos_queues[queue_id].burst_size < 1500 {
-        qos_queues[queue_id].burst_size = 1500
-    }
+    let bw: u64 = qos_clamp_kbps(bandwidth_kbps)
+    qos_queues[queue_id].bandwidth_limit = bw * 1000
+    qos_queues[queue_id].burst_size = qos_calc_burst(qos_queues[queue_id].bandwidth_limit)
 
     return true
 }
@@ -339,14 +346,18 @@ export fn qos_set_priority(queue_id: u32, priority: u32): bool {
 // ============================================
 
 export fn qos_enqueue_packet(queue_id: u32, packet: *u8, length: u32): bool {
+    if packet == null or length == 0 {
+        return false
+    }
     if queue_id >= qos_queue_count or queue_id >= qos_queues.len {
         return false
     }
 
     var queue = &qos_queues[queue_id]
 
-    // Check queue limits
-    if queue.packets_queued >= 1000 or queue.bytes_queued + length > 256 * 1024 {
+    // Overflow-safe queue limit check (256 KiB cap)
+    let max_bytes: u32 = 256 * 1024
+    if queue.packets_queued >= 1000 or length > max_bytes or queue.bytes_queued > max_bytes - length {
         queue.dropped_packets = queue.dropped_packets + 1
         queue.dropped_bytes = queue.dropped_bytes + length as u64
         return false
@@ -427,17 +438,44 @@ export fn qos_get_next_packet(): u32 {
 }
 
 fn update_tokens(queue: *QosQueue) {
-    var now = get_timestamp_ns()
-    var elapsed = now - queue.last_update
+    if queue == null { return }
+    var now: u64 = get_timestamp_ns()
+    if now <= queue.last_update {
+        return
+    }
+    var elapsed: u64 = now - queue.last_update
 
-    if elapsed > 0 and queue.bandwidth_limit > 0 {
-        // Replenish tokens based on rate
-        var new_tokens = (queue.bandwidth_limit * elapsed / 8_000_000_000) as i64
-        queue.tokens = queue.tokens + new_tokens
+    if queue.bandwidth_limit > 0 {
+        let rate_bytes_per_sec: u64 = queue.bandwidth_limit / 8
+        let burst: i64 = queue.burst_size as i64
+        let whole_sec: u64 = elapsed / 1_000_000_000
+        let rem_ns: u64 = elapsed % 1_000_000_000
 
-        // Cap at burst size
-        if queue.tokens > queue.burst_size as i64 {
-            queue.tokens = queue.burst_size as i64
+        // Overflow-safe token calculation capped at burst_size
+        var add_tokens: u64 = 0
+        if whole_sec > 0 and rate_bytes_per_sec > 0 {
+            if whole_sec >= @as(u64, queue.burst_size) / rate_bytes_per_sec + 1 {
+                add_tokens = @as(u64, queue.burst_size)
+            } else {
+                add_tokens = whole_sec * rate_bytes_per_sec
+            }
+        }
+        if add_tokens < @as(u64, queue.burst_size) {
+            // rate_bytes_per_sec <= 1.25e10 and rem_ns < 1e9 -> product <= 1.25e19 (fits in u64)
+            let frac: u64 = (rate_bytes_per_sec / 1000) * (rem_ns / 1_000_000)
+            let frac_rem: u64 = (rate_bytes_per_sec % 1000) * (rem_ns / 1_000_000) / 1000
+            add_tokens = add_tokens + frac + frac_rem
+            if add_tokens > @as(u64, queue.burst_size) {
+                add_tokens = @as(u64, queue.burst_size)
+            }
+        }
+
+        if queue.tokens >= burst {
+            queue.tokens = burst
+        } else if (burst - queue.tokens) <= (add_tokens as i64) {
+            queue.tokens = burst
+        } else {
+            queue.tokens = queue.tokens + (add_tokens as i64)
         }
 
         queue.last_update = now
@@ -449,7 +487,7 @@ fn update_tokens(queue: *QosQueue) {
 // ============================================
 
 export fn qos_classify_packet(packet: *u8, length: u32): u32 {
-    if length < 34 {  // Minimum Ethernet + IP header
+    if packet == null or length < 34 {  // Minimum Ethernet + IP header
         return QOS_CLASS_BEST_EFFORT
     }
 
@@ -510,13 +548,28 @@ fn parse_packet(packet: *u8, length: u32): PacketInfo {
     info.length = length
     info.mark = 0
 
-    if length < 34 {
+    if packet == null or length < 34 {
         return info
     }
 
-    // Skip Ethernet header (14 bytes)
+    // Verify Ethernet EtherType == IPv4 (0x0800) and IPv4 version/IHL
     let pkt_addr: u64 = @intFromPtr(packet)
+    if rd_u8(pkt_addr, 12) != 0x08 or rd_u8(pkt_addr, 13) != 0x00 {
+        return info
+    }
     let ip_addr: u64 = pkt_addr + 14
+    let ver_ihl: u8 = rd_u8(ip_addr, 0)
+    if (ver_ihl >> 4) != 4 {
+        return info
+    }
+    let ihl_words: u8 = ver_ihl & 0x0F
+    if ihl_words < 5 {
+        return info
+    }
+    var ihl: u32 = @as(u32, ihl_words) * 4
+    if 14 + ihl > length {
+        return info
+    }
 
     // Parse IP header
     info.tos = rd_u8(ip_addr, 1)
@@ -525,8 +578,7 @@ fn parse_packet(packet: *u8, length: u32): PacketInfo {
     @memcpy(&info.dst_ip, @ptrFromInt(ip_addr + 16), 4)
 
     // Parse TCP/UDP ports with header length validation to prevent OOB read
-    var ihl: u32 = @as(u32, rd_u8(ip_addr, 0) & 0x0F) * 4
-    if (info.protocol == 6 or info.protocol == 17) and ihl >= 20 and (14 + ihl + 4) <= length {
+    if (info.protocol == 6 or info.protocol == 17) and (14 + ihl + 4) <= length {
         let t_addr: u64 = ip_addr + @as(u64, ihl)
         info.src_port = (@as(u16, rd_u8(t_addr, 0)) << 8) | @as(u16, rd_u8(t_addr, 1))
         info.dst_port = (@as(u16, rd_u8(t_addr, 2)) << 8) | @as(u16, rd_u8(t_addr, 3))
@@ -544,9 +596,22 @@ export fn qos_mark_dscp(packet: *u8, length: u32, dscp: u8): bool {
         return false
     }
 
-    // Modify TOS byte in IPv4 header and incrementally update RFC 1624 header checksum
-    let ip_addr: u64 = @intFromPtr(packet) + 14
+    // Verify EtherType == IPv4 (0x0800) and valid IPv4 header (version == 4, ihl >= 5)
+    let pkt_addr: u64 = @intFromPtr(packet)
+    if rd_u8(pkt_addr, 12) != 0x08 or rd_u8(pkt_addr, 13) != 0x00 {
+        return false
+    }
+    let ip_addr: u64 = pkt_addr + 14
     let b0: u8 = rd_u8(ip_addr, 0)
+    if (b0 >> 4) != 4 {
+        return false
+    }
+    let ihl_words: u8 = b0 & 0x0F
+    if ihl_words < 5 or (14 + @as(u32, ihl_words) * 4) > length {
+        return false
+    }
+
+    // Modify TOS byte in IPv4 header and incrementally update RFC 1624 header checksum
     let old_tos: u8 = rd_u8(ip_addr, 1)
     let old_word: u32 = (@as(u32, b0) << 8) | @as(u32, old_tos)
     let new_tos: u8 = (dscp & 0xFC) | (old_tos & 0x03)
@@ -566,11 +631,18 @@ export fn qos_mark_dscp(packet: *u8, length: u32, dscp: u8): bool {
 }
 
 export fn qos_get_dscp(packet: *u8, length: u32): u8 {
-    if length < 16 {
+    if packet == null or length < 34 {
         return 0
     }
-
-    let ip_addr: u64 = @intFromPtr(packet) + 14
+    let pkt_addr: u64 = @intFromPtr(packet)
+    if rd_u8(pkt_addr, 12) != 0x08 or rd_u8(pkt_addr, 13) != 0x00 {
+        return 0
+    }
+    let ip_addr: u64 = pkt_addr + 14
+    let b0: u8 = rd_u8(ip_addr, 0)
+    if (b0 >> 4) != 4 or (b0 & 0x0F) < 5 {
+        return 0
+    }
     return rd_u8(ip_addr, 1) & 0xFC
 }
 
@@ -609,10 +681,12 @@ export fn qos_attach_interface(interface: *u8, interface_len: u32): *QosManager 
 }
 
 export fn qos_detach_interface(mgr: *QosManager) {
+    if mgr == null { return }
     mgr.enabled = false
 }
 
 export fn qos_add_class(mgr: *QosManager, rate_kbps: u64, ceil_kbps: u64, priority: u8): u32 {
+    if mgr == null { return 0xFFFFFFFF }
     let id: u32 = mgr.class_count
     if id >= 64 or id >= mgr.classes.len {
         return 0xFFFFFFFF
@@ -620,11 +694,12 @@ export fn qos_add_class(mgr: *QosManager, rate_kbps: u64, ceil_kbps: u64, priori
 
     var class = &mgr.classes[id]
 
+    let clamped_rate: u64 = qos_clamp_kbps(rate_kbps)
+    let clamped_ceil: u64 = qos_clamp_kbps(ceil_kbps)
     class.id = id
-    class.rate = rate_kbps * 1000
-    class.ceil = if ceil_kbps > 0 { ceil_kbps * 1000 } else { class.rate }
-    class.burst = (class.rate / 8 / 10) as u32
-    if class.burst < 1500 { class.burst = 1500 }
+    class.rate = clamped_rate * 1000
+    class.ceil = if clamped_ceil > 0 { clamped_ceil * 1000 } else { class.rate }
+    class.burst = qos_calc_burst(class.rate)
     class.priority = priority
     class.dscp_enabled = false
     class.dscp_mark = 0
@@ -641,6 +716,7 @@ export fn qos_add_class(mgr: *QosManager, rate_kbps: u64, ceil_kbps: u64, priori
 
 export fn qos_add_filter(mgr: *QosManager, class_id: u32, filter_type: FilterType,
                          dst_port: u16, protocol: u8): u32 {
+    if mgr == null { return 0xFFFFFFFF }
     let id: u32 = mgr.filter_count
     if id >= 256 or id >= mgr.filters.len {
         return 0xFFFFFFFF
@@ -668,6 +744,7 @@ export fn qos_add_filter(mgr: *QosManager, class_id: u32, filter_type: FilterTyp
 // ============================================
 
 export fn qos_get_queue_stats(queue_id: u32, stats: *QosQueue): bool {
+    if stats == null { return false }
     if queue_id >= qos_queue_count or queue_id >= qos_queues.len {
         return false
     }
@@ -693,9 +770,9 @@ export fn qos_get_total_stats(total_packets: *u64, total_bytes: *u64, total_drop
     }
 
     unsafe {
-        *total_packets = packets
-        *total_bytes = bytes
-        *total_drops = drops
+        if total_packets != null { *total_packets = packets }
+        if total_bytes != null { *total_bytes = bytes }
+        if total_drops != null { *total_drops = drops }
     }
 }
 
@@ -779,7 +856,8 @@ export fn qos_setup_gaming(mgr: *QosManager) {
 export fn qos_setup_bandwidth_limit(mgr: *QosManager, download_kbps: u64, upload_kbps: u64) {
     if mgr == null { return }
     // Set global rate limits (prefer download, fall back to upload if download is 0)
-    let effective_kbps: u64 = if download_kbps > 0 { download_kbps } else { upload_kbps }
+    let raw_kbps: u64 = if download_kbps > 0 { download_kbps } else { upload_kbps }
+    let effective_kbps: u64 = qos_clamp_kbps(raw_kbps)
     mgr.global_rate = effective_kbps * 1000
 
     // Create default class with limit

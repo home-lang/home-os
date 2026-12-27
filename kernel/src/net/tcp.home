@@ -484,7 +484,7 @@ fn tcp_hash_insert(local_port: u16, remote_ip: u32, remote_port: u16, idx: u32) 
   }
 }
 
-fn tcp_hash_remove(local_port: u16, remote_ip: u32, remote_port: u16) {
+fn tcp_hash_remove(local_port: u16, remote_ip: u32, remote_port: u16, conn_idx: u32) {
   var h: u32 = tcp_hash_key(local_port, remote_ip, remote_port)
   var probes: u32 = 0
   while probes < TCP_HASH_SIZE {
@@ -492,11 +492,9 @@ fn tcp_hash_remove(local_port: u16, remote_ip: u32, remote_port: u16) {
     if hi < tcp_conn_hash.len {
       var cur: u32 = tcp_conn_hash[hi]
       if cur == 0xFFFFFFFF { return }
-      if cur != 0xFFFFFFFE {
-        if tcp_conn_matches(cur, local_port, remote_ip, remote_port) == 1 {
-          tcp_conn_hash[hi] = 0xFFFFFFFE
-          return
-        }
+      if cur == conn_idx {
+        tcp_conn_hash[hi] = 0xFFFFFFFE
+        return
       }
     }
     h = (h + 1) & TCP_HASH_MASK
@@ -548,6 +546,14 @@ fn init_connection(conn_idx: u32): u32 {
   tcp_connections[conn_idx].keepalive_enabled = 0
   tcp_connections[conn_idx].snd_scale = 0
   tcp_connections[conn_idx].rcv_scale = 0
+  tcp_connections[conn_idx].snd_wl1 = 0
+  tcp_connections[conn_idx].snd_wl2 = 0
+  tcp_connections[conn_idx].retransmit_timer = 0
+  tcp_connections[conn_idx].time_wait_timer = 0
+  tcp_connections[conn_idx].keepalive_timer = 0
+  tcp_connections[conn_idx].persist_timer = 0
+  tcp_connections[conn_idx].delayed_ack_timer = 0
+  tcp_connections[conn_idx].delayed_ack_segs = 0
 
   // Allocate buffers
   tcp_connections[conn_idx].recv_buffer = memory.kmalloc(65536)
@@ -575,11 +581,13 @@ fn init_connection(conn_idx: u32): u32 {
 
 fn free_connection(conn_idx: u32) {
   if conn_idx >= MAX_TCP_CONNECTIONS or conn_idx >= tcp_connections.len { return }
-  // Unhook from the 5-tuple hash before we clear the tuple fields.
+  let prev_state: u32 = tcp_connections[conn_idx].state
+  // Unhook from the 5-tuple hash by exact index before clearing state/tuple fields.
   tcp_hash_remove(
     tcp_connections[conn_idx].local_port,
     tcp_connections[conn_idx].remote_ip,
-    tcp_connections[conn_idx].remote_port
+    tcp_connections[conn_idx].remote_port,
+    conn_idx
   )
 
   // Free retransmission queue (next pointer lives at offset +40, matching
@@ -610,8 +618,25 @@ fn free_connection(conn_idx: u32) {
   }
 
   tcp_connections[conn_idx].state = TCP_STATE_CLOSED
+  tcp_connections[conn_idx].local_port = 0
+  tcp_connections[conn_idx].remote_ip = 0
+  tcp_connections[conn_idx].remote_port = 0
+  tcp_connections[conn_idx].retransmit_timer = 0
+  tcp_connections[conn_idx].time_wait_timer = 0
+  tcp_connections[conn_idx].keepalive_timer = 0
+  tcp_connections[conn_idx].delayed_ack_timer = 0
+  tcp_connections[conn_idx].delayed_ack_segs = 0
   tcp_connections[conn_idx].retx_queue_head = 0
   tcp_connections[conn_idx].retx_queue_tail = 0
+
+  if prev_state != TCP_STATE_CLOSED {
+    if tcp_connection_count > 0 {
+      tcp_connection_count = tcp_connection_count - 1
+    }
+    if prev_state >= TCP_STATE_ESTABLISHED and tcp_stats.active_connections > 0 {
+      tcp_stats.active_connections = tcp_stats.active_connections - 1
+    }
+  }
 }
 
 // ============================================================================
@@ -898,9 +923,12 @@ fn process_ack(conn_idx: u32, ack_num: u32) {
     var seg_flags: u8 = unsafe { @as(*u8, @ptrFromInt(seg + 20)).* }
     var next: u64 = unsafe { @as(*u64, @ptrFromInt(seg + 40)).* }
 
-    // Calculate end sequence
+    // Calculate end sequence (SYN and FIN each consume 1 sequence number separately)
     var seg_end: u32 = seg_seq + seg_len
-    if (seg_flags & TCP_SYN) != 0 or (seg_flags & TCP_FIN) != 0 {
+    if (seg_flags & TCP_SYN) != 0 {
+      seg_end = seg_end + 1
+    }
+    if (seg_flags & TCP_FIN) != 0 {
       seg_end = seg_end + 1
     }
 
@@ -1096,7 +1124,6 @@ fn process_timers(conn_idx: u32) {
       if retries >= TCP_MAX_RETRIES {
         // Connection failed
         foundation.serial_write_string("[TCP] Max retries exceeded, closing connection\n")
-        tcp_connections[conn_idx].state = TCP_STATE_CLOSED
         free_connection(conn_idx)
         return
       }
@@ -1122,7 +1149,6 @@ fn process_timers(conn_idx: u32) {
   if tcp_connections[conn_idx].state == TCP_STATE_TIME_WAIT and
      tcp_connections[conn_idx].time_wait_timer != 0 and
      now >= tcp_connections[conn_idx].time_wait_timer {
-    tcp_connections[conn_idx].state = TCP_STATE_CLOSED
     free_connection(conn_idx)
   }
 
@@ -1269,9 +1295,12 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
         var syn_scale: u8 = tcp_connections[new_idx].snd_scale
         if syn_scale > 14 { syn_scale = 14 }
         tcp_connections[new_idx].snd_wnd = @as(u32, window) << @as(u32, syn_scale)
+        tcp_connections[new_idx].snd_wl1 = seq_num
+        tcp_connections[new_idx].snd_wl2 = tcp_connections[new_idx].iss
 
         // Publish the fresh 5-tuple so subsequent segments hit O(1).
         tcp_hash_insert(dst_port, src_ip, src_port, new_idx)
+        tcp_connection_count = tcp_connection_count + 1
         tcp_stats.passive_opens = tcp_stats.passive_opens + 1
 
         send_tcp_segment(new_idx, TCP_SYN | TCP_ACK, 0, 0)
@@ -1301,13 +1330,11 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       if (flags & TCP_ACK) == 0 or ack_num != tcp_connections[ci].snd_nxt {
         return
       }
-      tcp_connections[ci].state = TCP_STATE_CLOSED
       free_connection(ci)
       tcp_stats.resets_received = tcp_stats.resets_received + 1
       return
     }
     if seq_num == tcp_connections[ci].rcv_nxt {
-      tcp_connections[ci].state = TCP_STATE_CLOSED
       free_connection(ci)
       tcp_stats.resets_received = tcp_stats.resets_received + 1
       return
@@ -1340,6 +1367,8 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       var scale: u8 = tcp_connections[ci].snd_scale
       if scale > 14 { scale = 14 }
       tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
+      tcp_connections[ci].snd_wl1 = seq_num
+      tcp_connections[ci].snd_wl2 = ack_num
 
       tcp_connections[ci].irs = seq_num
       tcp_connections[ci].rcv_nxt = seq_num + 1
@@ -1352,14 +1381,21 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
 
       foundation.serial_write_string("[TCP] Connection established\n")
     } else if (flags & TCP_SYN) != 0 and (flags & TCP_ACK) == 0 {
-      // Simultaneous open
+      // Simultaneous open: send SYN-ACK with seq = iss and preserve snd_nxt = iss + 1
       if data_offset > 20 {
         parse_tcp_options(ci, tcp_data + 20, data_offset - 20)
       }
+      var scale: u8 = tcp_connections[ci].snd_scale
+      if scale > 14 { scale = 14 }
+      tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
+      tcp_connections[ci].snd_wl1 = seq_num
+      tcp_connections[ci].snd_wl2 = tcp_connections[ci].iss
       tcp_connections[ci].irs = seq_num
       tcp_connections[ci].rcv_nxt = seq_num + 1
 
+      tcp_connections[ci].snd_nxt = tcp_connections[ci].iss
       send_tcp_segment(ci, TCP_SYN | TCP_ACK, 0, 0)
+      tcp_connections[ci].snd_nxt = tcp_connections[ci].iss + 1
       tcp_connections[ci].state = TCP_STATE_SYN_RECEIVED
     }
   } else if state == TCP_STATE_SYN_RECEIVED {
@@ -1369,19 +1405,26 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
       var scale: u8 = tcp_connections[ci].snd_scale
       if scale > 14 { scale = 14 }
       tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
+      tcp_connections[ci].snd_wl1 = seq_num
+      tcp_connections[ci].snd_wl2 = ack_num
       process_ack(ci, ack_num)
       tcp_connections[ci].state = TCP_STATE_ESTABLISHED
       tcp_stats.active_connections = tcp_stats.active_connections + 1
       foundation.serial_write_string("[TCP] Connection established (server)\n")
     }
   } else if state == TCP_STATE_ESTABLISHED {
-    // Process ACK and update send window ONLY after ACK validation
+    // Process ACK and update send window ONLY after ACK + RFC 793 snd_wl1/snd_wl2 validation
     if (flags & TCP_ACK) != 0 {
       if seq_before_eq(tcp_connections[ci].snd_una, ack_num) != 0 and
          seq_before_eq(ack_num, tcp_connections[ci].snd_nxt) != 0 {
-        var scale: u8 = tcp_connections[ci].snd_scale
-        if scale > 14 { scale = 14 }
-        tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
+        if seq_before(tcp_connections[ci].snd_wl1, seq_num) != 0 or
+           (tcp_connections[ci].snd_wl1 == seq_num and seq_before_eq(tcp_connections[ci].snd_wl2, ack_num) != 0) {
+          var scale: u8 = tcp_connections[ci].snd_scale
+          if scale > 14 { scale = 14 }
+          tcp_connections[ci].snd_wnd = @as(u32, window) << @as(u32, scale)
+          tcp_connections[ci].snd_wl1 = seq_num
+          tcp_connections[ci].snd_wl2 = ack_num
+        }
         if seq_before(tcp_connections[ci].snd_una, ack_num) != 0 {
           var bytes_acked: u32 = ack_num - tcp_connections[ci].snd_una
           update_cwnd(ci, bytes_acked)
@@ -1459,11 +1502,7 @@ fn handle_tcp_packet(src_ip: u32, tcp_data: u64, tcp_len: u32) {
     }
   } else if state == TCP_STATE_LAST_ACK {
     if (flags & TCP_ACK) != 0 and ack_num == tcp_connections[ci].snd_nxt {
-      tcp_connections[ci].state = TCP_STATE_CLOSED
       free_connection(ci)
-      if tcp_stats.active_connections > 0 {
-        tcp_stats.active_connections = tcp_stats.active_connections - 1
-      }
     }
   }
 }
@@ -1661,6 +1700,9 @@ export fn tcp_accept_id(listen_id: u32): u32 {
 // Returns 0xFFFFFFFF when there is nothing to accept, which is distinct from
 // connection 0.
 export fn tcp_accept(listen_id: u32, out: *TCPConnectionInfo): u32 {
+  if @intFromPtr(out) == 0 {
+    return 0xFFFFFFFF
+  }
   if listen_id >= MAX_TCP_CONNECTIONS or listen_id >= tcp_connections.len {
     return 0xFFFFFFFF
   }
@@ -1958,9 +2000,6 @@ export fn tcp_close(conn_id: u32): u32 {
     tcp_connections[conn_id].state = TCP_STATE_LAST_ACK
   } else if state == TCP_STATE_LISTEN or state == TCP_STATE_SYN_SENT {
     free_connection(conn_id)
-    if tcp_connection_count > 0 {
-      tcp_connection_count = tcp_connection_count - 1
-    }
   }
 
   return 0

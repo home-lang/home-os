@@ -4,6 +4,9 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
+import "../sync/spinlock.home" as spinlock
 import "../perf/lockfree.home" as lockfree
 
 // =============================================================================
@@ -163,6 +166,14 @@ const MAX_XDP_INTERFACES: u32 = 256
 const MAX_XDP_PROGRAMS: u32 = 256
 const MAX_XDP_SOCKETS: u32 = 1024
 const MAX_REDIRECT_MAPS: u32 = 64
+const MAX_XDP_RINGS: u32 = 4096
+
+// Kernel-private ring geometry (never read untrusted entries/mask from shared memory)
+struct xdp_ring_priv {
+  ring_ptr: u64,
+  entries: u32,
+  mask: u32
+}
 
 // Per-interface XDP state
 struct xdp_interface {
@@ -179,12 +190,36 @@ var xdp_interfaces: [xdp_interface; 256] = undefined
 var xdp_programs: [u64; 256] = undefined      // BPF program pointers
 var xdp_sockets: [u64; 1024] = undefined      // AF_XDP socket pointers
 var redirect_maps: [u64; 64] = undefined      // Redirect map pointers
+var xdp_ring_meta: [xdp_ring_priv; 4096] = undefined
 
 var xdp_initialized: u32 = 0
 var interface_count: u32 = 0
 var program_count: u32 = 0
 var socket_count: u32 = 0
 var map_count: u32 = 0
+
+fn xdp_caller_has_net_admin(): u32 {
+  let pid: u32 = process.process_get_current()
+  if pid == 0 { return 1 }
+  if capabilities.cap_has_capability(pid, capabilities.CAP_NET_ADMIN) != 0 {
+    return 1
+  }
+  return 0
+}
+
+fn xsk_ring_lookup_priv(ring: u64): u32 {
+  if ring == 0 { return 0xFFFFFFFF }
+  var limit: u32 = socket_count * 4
+  if limit > MAX_XDP_RINGS { limit = MAX_XDP_RINGS }
+  var i: u32 = 0
+  while i < limit and i < xdp_ring_meta.len {
+    if xdp_ring_meta[i].ring_ptr == ring {
+      return i
+    }
+    i = i + 1
+  }
+  return 0xFFFFFFFF
+}
 
 // =============================================================================
 // Initialization
@@ -251,6 +286,14 @@ export fn xdp_init() {
     i = i + 1
   }
 
+  i = 0
+  while i < MAX_XDP_RINGS and i < xdp_ring_meta.len {
+    xdp_ring_meta[i].ring_ptr = 0
+    xdp_ring_meta[i].entries = 0
+    xdp_ring_meta[i].mask = 0
+    i = i + 1
+  }
+
   xdp_initialized = 1
   foundation.serial_write_string("[XDP] Subsystem initialized\n")
 }
@@ -260,6 +303,9 @@ export fn xdp_init() {
 // =============================================================================
 
 export fn xdp_attach_prog(ifindex: u32, prog_id: u32, flags: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1  // EPERM
+  }
   if xdp_initialized == 0 {
     xdp_init()
   }
@@ -322,6 +368,9 @@ export fn xdp_attach_prog(ifindex: u32, prog_id: u32, flags: u32): i32 {
 }
 
 export fn xdp_detach_prog(ifindex: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1  // EPERM
+  }
   if ifindex >= MAX_XDP_INTERFACES or ifindex >= xdp_interfaces.len {
     return -22
   }
@@ -561,7 +610,50 @@ export fn xdp_adjust_meta(xdp: u64, delta: i32): i32 {
 const MAX_XDP_UMEMS: u32 = 64
 var xdp_umems: [MAX_XDP_UMEMS]u64 = [0; 64]
 
+fn xsk_umem_get(umem: u64) {
+  if umem == 0 { return }
+  let _ = spinlock.atomic_fetch_add_u32(@ptrFromInt(umem + 36), 1)
+}
+
+fn xsk_umem_put(umem: u64) {
+  if umem == 0 { return }
+  let prev: u32 = spinlock.atomic_fetch_sub_u32(@ptrFromInt(umem + 36), 1)
+  if prev == 1 {
+    var u: u32 = 0
+    while u < MAX_XDP_UMEMS and u < xdp_umems.len {
+      if xdp_umems[u] == umem {
+        xdp_umems[u] = 0
+        break
+      }
+      u = u + 1
+    }
+    memory.kfree(umem)
+  }
+}
+
+export fn xsk_umem_destroy(umem_id: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
+  if umem_id >= MAX_XDP_UMEMS or umem_id >= xdp_umems.len {
+    return -22
+  }
+  let umem: u64 = xdp_umems[umem_id]
+  if umem == 0 {
+    return -2
+  }
+  xdp_umems[umem_id] = 0
+  xsk_umem_put(umem)
+  return 0
+}
+
 export fn xsk_create(ifindex: u32, queue_id: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
+  if xdp_initialized == 0 {
+    xdp_init()
+  }
   // Reuse destroyed slots before bumping socket_count
   var sock_id: u32 = MAX_XDP_SOCKETS
   var s: u32 = 0
@@ -620,6 +712,9 @@ export fn xsk_create(ifindex: u32, queue_id: u32): i32 {
 }
 
 export fn xsk_bind(sock_id: u32, ifindex: u32, queue_id: u32, flags: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
   if sock_id >= socket_count or sock_id >= xdp_sockets.len {
     return -9  // EBADF
   }
@@ -637,6 +732,9 @@ export fn xsk_bind(sock_id: u32, ifindex: u32, queue_id: u32, flags: u32): i32 {
 }
 
 export fn xsk_umem_create(addr: u64, size: u64, chunk_size: u32, headroom: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
   // Validate parameters
   if addr == 0 or chunk_size == 0 || (chunk_size & (chunk_size - 1)) != 0 {
     return -22  // Must be power of 2
@@ -693,6 +791,9 @@ export fn xsk_umem_create(addr: u64, size: u64, chunk_size: u32, headroom: u32):
 }
 
 export fn xsk_set_umem(sock_id: u32, umem_id: u64): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
   if sock_id >= socket_count or sock_id >= xdp_sockets.len {
     return -9
   }
@@ -713,7 +814,15 @@ export fn xsk_set_umem(sock_id: u32, umem_id: u64): i32 {
     return -9
   }
 
+  let old_umem: u64 = unsafe { @as(*u64, @ptrFromInt(sock + 8)).* }
+  if old_umem == umem {
+    return 0
+  }
+  xsk_umem_get(umem)
   @as(*u64, @ptrFromInt(sock + 8)).* = umem
+  if old_umem != 0 {
+    xsk_umem_put(old_umem)
+  }
   return 0
 }
 
@@ -734,8 +843,14 @@ export fn xsk_setup_comp_ring(sock_id: u32, size: u32): i32 {
 }
 
 fn xsk_setup_ring(sock_id: u32, offset: u32, size: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
   if sock_id >= socket_count or sock_id >= xdp_sockets.len {
     return -9
+  }
+  if offset < 16 or offset > 40 or ((offset - 16) & 7) != 0 {
+    return -22
   }
 
   var sock: u64 = xdp_sockets[sock_id]
@@ -748,9 +863,17 @@ fn xsk_setup_ring(sock_id: u32, offset: u32, size: u32): i32 {
     return -22
   }
 
+  let ring_slot: u32 = sock_id * 4 + ((offset - 16) / 8)
+  if ring_slot >= MAX_XDP_RINGS or ring_slot >= xdp_ring_meta.len {
+    return -22
+  }
+
   // Free any previously installed ring at this offset to prevent leaks on re-setup
   let old_ring: u64 = unsafe { @as(*u64, @ptrFromInt(sock + @zext(offset, u64))).* }
   if old_ring != 0 {
+    xdp_ring_meta[ring_slot].ring_ptr = 0
+    xdp_ring_meta[ring_slot].entries = 0
+    xdp_ring_meta[ring_slot].mask = 0
     memory.kfree(old_ring)
     @as(*u64, @ptrFromInt(sock + @zext(offset, u64))).* = 0
   }
@@ -769,10 +892,11 @@ fn xsk_setup_ring(sock_id: u32, offset: u32, size: u32): i32 {
   @as(*volatile u32, @ptrFromInt(ring + 20)).* = size - 1  // mask
   @as(*volatile u32, @ptrFromInt(ring + 24)).* = size   // entries
 
-  // The ring's address, written into the socket at the field this call was
-  // given the offset of. The parentheses here were mangled — the dereference
-  // sat inside the @as and the width argument outside it — which parsed as
-  // something with no addressable left-hand side at all.
+  // Store authoritative geometry in kernel-private state
+  xdp_ring_meta[ring_slot].ring_ptr = ring
+  xdp_ring_meta[ring_slot].entries = size
+  xdp_ring_meta[ring_slot].mask = size - 1
+
   @as(*u64, @ptrFromInt(sock + @zext(offset, u64))).* = ring
 
   return 0
@@ -784,10 +908,13 @@ fn xsk_setup_ring(sock_id: u32, offset: u32, size: u32): i32 {
 
 export fn xsk_ring_prod_reserve(ring: u64, nb: u32, idx: u64): u32 {
   if ring == 0 or idx == 0 { return 0 }
+  let meta_idx: u32 = xsk_ring_lookup_priv(ring)
+  if meta_idx == 0xFFFFFFFF or meta_idx >= xdp_ring_meta.len { return 0 }
   var prod: u64 = foundation.atomic_load_u64(ring)
   var cons: u64 = foundation.atomic_load_u64(ring + 8)
-  var entries: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ring + 24)).* }
+  let entries: u32 = xdp_ring_meta[meta_idx].entries
 
+  if prod < cons { return 0 }
   let used: u64 = prod - cons
   if used > @zext(entries, u64) {
     return 0
@@ -809,11 +936,15 @@ export fn xsk_ring_prod_submit(ring: u64, nb: u32) {
 
 export fn xsk_ring_cons_peek(ring: u64, nb: u32, idx: u64): u32 {
   if ring == 0 or idx == 0 { return 0 }
+  let meta_idx: u32 = xsk_ring_lookup_priv(ring)
+  if meta_idx == 0xFFFFFFFF or meta_idx >= xdp_ring_meta.len { return 0 }
   var prod: u64 = foundation.atomic_load_u64(ring)
   var cons: u64 = foundation.atomic_load_u64(ring + 8)
+  let entries: u32 = xdp_ring_meta[meta_idx].entries
 
+  if prod < cons { return 0 }
   var avail: u64 = prod - cons
-  if avail == 0 {
+  if avail == 0 or avail > @zext(entries, u64) {
     return 0
   }
 
@@ -831,8 +962,12 @@ export fn xsk_ring_cons_release(ring: u64, nb: u32) {
 
 export fn xsk_get_desc(ring: u64, idx: u32): u64 {
   if ring == 0 { return 0 }
-  var mask: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ring + 20)).* }
+  let meta_idx: u32 = xsk_ring_lookup_priv(ring)
+  if meta_idx == 0xFFFFFFFF or meta_idx >= xdp_ring_meta.len { return 0 }
+  let mask: u32 = xdp_ring_meta[meta_idx].mask
+  let entries: u32 = xdp_ring_meta[meta_idx].entries
   var ring_idx: u32 = idx & mask
+  if ring_idx >= entries { return 0 }
   return ring + @sizeOf(xdp_ring) + (@zext(ring_idx, u64) * @sizeOf(xdp_desc))
 }
 
@@ -853,11 +988,34 @@ export fn xdp_create_xskmap(max_entries: u32): i32 {
 }
 
 fn xdp_create_map(map_type: u32, max_entries: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
+  if xdp_initialized == 0 {
+    xdp_init()
+  }
   if max_entries == 0 or max_entries > 65536 {
     return -22
   }
-  let map_id: u32 = map_count
-  if map_id >= MAX_REDIRECT_MAPS or map_id >= redirect_maps.len {
+
+  // Reuse destroyed map slots before bumping map_count
+  var map_id: u32 = MAX_REDIRECT_MAPS
+  var m: u32 = 0
+  while m < map_count and m < MAX_REDIRECT_MAPS and m < redirect_maps.len {
+    if redirect_maps[m] == 0 {
+      map_id = m
+      break
+    }
+    m = m + 1
+  }
+  if map_id == MAX_REDIRECT_MAPS {
+    if map_count >= MAX_REDIRECT_MAPS or map_count >= redirect_maps.len {
+      return -12
+    }
+    map_id = map_count
+  }
+  let slot: u32 = map_id
+  if slot >= redirect_maps.len {
     return -12
   }
 
@@ -884,8 +1042,10 @@ fn xdp_create_map(map_type: u32, max_entries: u32): i32 {
   // Clear entries
   memory.memset(entries, 0xFF, entries_size)
 
-  redirect_maps[map_id] = map
-  map_count = map_id + 1
+  redirect_maps[slot] = map
+  if slot == map_count {
+    map_count = slot + 1
+  }
 
   foundation.serial_write_string("[XDP] Created redirect map type=")
   foundation.serial_write_hex(@zext(map_type, u64))
@@ -893,10 +1053,13 @@ fn xdp_create_map(map_type: u32, max_entries: u32): i32 {
   foundation.serial_write_hex(@zext(max_entries, u64))
   foundation.serial_write_string("\n")
 
-  return @bitCast(map_id, i32)
+  return @bitCast(slot, i32)
 }
 
 export fn xdp_map_update(map_id: u32, key: u32, value: u64): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
   if map_id >= map_count or map_id >= redirect_maps.len {
     return -9
   }
@@ -949,6 +1112,9 @@ export fn xdp_map_lookup(map_id: u32, key: u32): u64 {
 }
 
 export fn xdp_map_delete(map_id: u32, key: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
   if map_id >= map_count or map_id >= redirect_maps.len {
     return -9
   }
@@ -1029,6 +1195,9 @@ export fn xdp_get_stats(ifindex: u32, stats: u64): i32 {
 }
 
 export fn xdp_reset_stats(ifindex: u32): i32 {
+  if xdp_caller_has_net_admin() == 0 {
+    return -1
+  }
   if ifindex >= MAX_XDP_INTERFACES or ifindex >= xdp_interfaces.len {
     return -22
   }
@@ -1042,6 +1211,9 @@ export fn xdp_reset_stats(ifindex: u32): i32 {
 // =============================================================================
 
 export fn xsk_destroy(sock_id: u32) {
+  if xdp_caller_has_net_admin() == 0 {
+    return
+  }
   if sock_id >= socket_count or sock_id >= xdp_sockets.len {
     return
   }
@@ -1051,23 +1223,24 @@ export fn xsk_destroy(sock_id: u32) {
     return
   }
 
-  // Free attached UMEM if owned and all rings
+  // Release UMEM reference atomically (free only when refcount reaches 0)
   var umem: u64 = unsafe { @as(*u64, @ptrFromInt(sock + 8)).* }
   if umem != 0 {
-    var u: u32 = 0
-    while u < MAX_XDP_UMEMS {
-      let uidx: u32 = u
-      if uidx < xdp_umems.len {
-        if xdp_umems[uidx] == umem {
-          xdp_umems[uidx] = 0
-          break
-        }
-      } else {
-        break
-      }
-      u = u + 1
+    @as(*u64, @ptrFromInt(sock + 8)).* = 0
+    xsk_umem_put(umem)
+  }
+
+  // Clear kernel-private ring metadata for all 4 rings of this socket
+  let meta_base: u32 = sock_id * 4
+  var r: u32 = 0
+  while r < 4 {
+    let mslot: u32 = meta_base + r
+    if mslot < xdp_ring_meta.len {
+      xdp_ring_meta[mslot].ring_ptr = 0
+      xdp_ring_meta[mslot].entries = 0
+      xdp_ring_meta[mslot].mask = 0
     }
-    memory.kfree(umem)
+    r = r + 1
   }
 
   var rx_ring: u64 = unsafe { @as(*u64, @ptrFromInt(sock + 16)).* }
@@ -1089,6 +1262,9 @@ export fn xsk_destroy(sock_id: u32) {
 }
 
 export fn xdp_map_destroy(map_id: u32) {
+  if xdp_caller_has_net_admin() == 0 {
+    return
+  }
   if map_id >= map_count or map_id >= redirect_maps.len {
     return
   }

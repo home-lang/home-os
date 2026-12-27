@@ -90,21 +90,27 @@ fn rtsp_token_eq(buffer: u64, at: u32, len: u32, literal: u64): u32 {
   return 1
 }
 
-// Parse unsigned integer with overflow saturation at RTSP_MAX_REQUEST + 1
-fn rtsp_parse_uint(buffer: u64, at: u32, len: u32): u32 {
+// Parse strictly numeric unsigned integer; returns 1 on success, 0 on empty/non-digit/overflow.
+fn rtsp_parse_uint_strict(buffer: u64, at: u32, len: u32, out_val: *u32): u32 {
+  var end: u32 = len
+  while end > 0 and rtsp_is_space(unsafe { @as(*u8, @ptrFromInt(buffer + at + end - 1)).* }) == 1 {
+    end = end - 1
+  }
+  if end == 0 { return 0 }
   var value: u32 = 0
   var i: u32 = 0
-  while i < len {
+  while i < end {
     let c: u8 = unsafe { @as(*u8, @ptrFromInt(buffer + at + i)).* }
-    if c < '0' or c > '9' { break }
+    if c < '0' or c > '9' { return 0 }
     let digit: u32 = @as(u32, c - '0')
     if value > (0xFFFFFFFF - digit) / 10 {
-      return 0xFFFFFFFF
+      return 0
     }
     value = value * 10 + digit
     i = i + 1
   }
-  return value
+  out_val.* = value
+  return 1
 }
 
 fn rtsp_method_of(buffer: u64, at: u32, len: u32): u32 {
@@ -188,6 +194,7 @@ fn rtsp_parse(buffer: u64, len: u32, out: *RtspRequest): u32 {
   out.uri[uri_len] = 0
 
   // Headers, one per line until the blank line.
+  var saw_content_length: u32 = 0
   var line: u32 = 0
   while line < header_end {
     // Advance to the start of the next line.
@@ -220,7 +227,18 @@ fn rtsp_parse(buffer: u64, len: u32, out: *RtspRequest): u32 {
     }
 
     if rtsp_token_eq(buffer, line, name_len, "Content-Length") == 1 {
-      out.content_length = rtsp_parse_uint(buffer, value_at, value_len)
+      if saw_content_length != 0 {
+        return 2  // Reject duplicate Content-Length (request smuggling)
+      }
+      saw_content_length = 1
+      var parsed_cl: u32 = 0
+      if rtsp_parse_uint_strict(buffer, value_at, value_len, &parsed_cl) == 0 {
+        return 2  // Reject non-numeric/empty/overflow Content-Length
+      }
+      if parsed_cl > RTSP_MAX_REQUEST {
+        return 2
+      }
+      out.content_length = parsed_cl
     }
     if rtsp_token_eq(buffer, line, name_len, "CSeq") == 1 {
       var k: u32 = 0
@@ -288,28 +306,31 @@ fn rtsp_append_uint(buffer: u64, offset: u32, value: u32): u32 {
   return out
 }
 
-// Send a response, echoing CSeq. Bounded strictly to RTSP_RESP_MAX (2048 bytes).
+// Send a response, echoing CSeq. Computes exact remaining room BEFORE emitting
+// Content-Length so header length and body length always match on the wire.
 fn rtsp_respond(status: u64, request: *RtspRequest, body: u64, body_len: u32) {
   var out: [u8; 2048]
   let base: u64 = @intFromPtr(&out)
-
-  var actual_body_len: u32 = body_len
-  // Reserve headroom for status + headers
-  if actual_body_len > RTSP_RESP_MAX - 256 {
-    actual_body_len = RTSP_RESP_MAX - 256
-  }
 
   var n: u32 = rtsp_append(base, 0, "RTSP/1.0 ")
   n = rtsp_append(base, n, status)
   n = rtsp_append(base, n, "\r\nCSeq: ")
   n = rtsp_append(base, n, @intFromPtr(&request.cseq))
   n = rtsp_append(base, n, "\r\nServer: HomeOS/1.0\r\nContent-Length: ")
+
+  // Reserve up to 10 digits + "\r\n\r\n" (14 bytes) so Content-Length never exceeds sent body bytes.
+  var actual_body_len: u32 = if body == 0 { 0 } else { body_len }
+  if n + 14 >= RTSP_RESP_MAX {
+    actual_body_len = 0
+  } else {
+    let max_room: u32 = RTSP_RESP_MAX - (n + 14)
+    if actual_body_len > max_room { actual_body_len = max_room }
+  }
+
   n = rtsp_append_uint(base, n, actual_body_len)
   n = rtsp_append(base, n, "\r\n\r\n")
 
-  if n < RTSP_RESP_MAX {
-    let room: u32 = RTSP_RESP_MAX - n
-    if actual_body_len > room { actual_body_len = room }
+  if actual_body_len > 0 and n + actual_body_len <= RTSP_RESP_MAX {
     var i: u32 = 0
     while i < actual_body_len {
       unsafe { @as(*u8, @ptrFromInt(base + n + i)).* = @as(*u8, @ptrFromInt(body + i)).* }
@@ -341,14 +362,14 @@ fn rtsp_handle(request: *RtspRequest) {
     if rtsp_uri_is(request, "/pair-setup") == 1 {
       let n: u32 = pairing.pair_setup_handle(
         @intFromPtr(&rtsp_state.buffer) + request.body_at,
-        request.body_len, @intFromPtr(&reply))
+        request.body_len, @intFromPtr(&reply), reply.len)
       rtsp_respond("200 OK", request, @intFromPtr(&reply), n)
       return
     }
     if rtsp_uri_is(request, "/pair-verify") == 1 {
       let n: u32 = pairing.pair_verify_handle(
         @intFromPtr(&rtsp_state.buffer) + request.body_at,
-        request.body_len, @intFromPtr(&reply))
+        request.body_len, @intFromPtr(&reply), reply.len)
       rtsp_respond("200 OK", request, @intFromPtr(&reply), n)
       return
     }
@@ -443,7 +464,16 @@ export fn rtsp_poll(): u32 {
 
   var handled: u32 = 0
   var request: RtspRequest
-  while rtsp_parse(@intFromPtr(&rtsp_state.buffer), rtsp_state.buffered, &request) == 1 {
+  while true {
+    let parse_rc: u32 = rtsp_parse(@intFromPtr(&rtsp_state.buffer), rtsp_state.buffered, &request)
+    if parse_rc == 2 {
+      rtsp_respond_status("400 Bad Request", &request)
+      tcp.tcp_close(rtsp_state.conn_id)
+      rtsp_state.conn_id = RTSP_NO_CONN
+      rtsp_state.buffered = 0
+      return handled
+    }
+    if parse_rc != 1 { break }
     rtsp_handle(&request)
     handled = handled + 1
 

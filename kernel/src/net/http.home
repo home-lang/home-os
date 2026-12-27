@@ -258,9 +258,47 @@ fn http_ci_eq(a: u64, b: u64, max_len: u32): u32 {
   return 1
 }
 
+fn http_uri_has_invalid_chars(s: u64, max_len: u32): u32 {
+  if s == 0 { return 1 }
+  var i: u32 = 0
+  while i < max_len {
+    let ch: u8 = rd_u8(s, i)
+    if ch == 0 { return 0 }
+    if ch <= 32 or ch >= 127 { return 1 }  // Reject CR, LF, SP, CTL, DEL
+    i = i + 1
+  }
+  return 0
+}
+
+fn http_parse_u32_strict(s: u64, out_val: *u32): u32 {
+  if s == 0 { return 0 }
+  var i: u32 = 0
+  var val: u32 = 0
+  var digits: u32 = 0
+  while i < 32 {
+    let ch: u8 = rd_u8(s, i)
+    if ch == 0 { break }
+    if ch == 32 or ch == 9 {
+      // Allow trailing whitespace only after digits
+      while i < 32 and (rd_u8(s, i) == 32 or rd_u8(s, i) == 9) { i = i + 1 }
+      if rd_u8(s, i) != 0 { return 0 }
+      break
+    }
+    if ch < 48 or ch > 57 { return 0 }
+    let digit: u32 = @as(u32, ch - 48)
+    if val > (0xFFFFFFFF - digit) / 10 { return 0 }
+    val = val * 10 + digit
+    digits = digits + 1
+    i = i + 1
+  }
+  if digits == 0 { return 0 }
+  out_val.* = val
+  return 1
+}
+
 fn http_parse_url(url: u64, parsed: *ParsedUrl): u32 {
   if url == 0 { return 1 }
-  if http_contains_crlf(url, 4096) != 0 { return 1 }
+  if http_uri_has_invalid_chars(url, 4096) != 0 { return 1 }
   var idx: u32 = 0
   const URL_MAX: u32 = 4096
   let sb: u64 = @intFromPtr(&parsed.scheme)
@@ -276,9 +314,19 @@ fn http_parse_url(url: u64, parsed: *ParsedUrl): u32 {
   }
   wr_u8(sb, scheme_idx, 0)
 
-  // Skip "://"
-  if idx + 2 < URL_MAX and rd_u8(url, idx) == 58 and rd_u8(url, idx + 1) == 47 and rd_u8(url, idx + 2) == 47 {
-    idx = idx + 3
+  // Require "://" separator
+  if idx + 2 >= URL_MAX or rd_u8(url, idx) != 58 or rd_u8(url, idx + 1) != 47 or rd_u8(url, idx + 2) != 47 {
+    return 1
+  }
+  idx = idx + 3
+
+  // Case-insensitive scheme validation: refuse HTTPS plaintext downgrade and non-HTTP schemes.
+  if http_ci_eq(sb, @intFromPtr("https"), 16) == 1 {
+    foundation.serial_write_string("[HTTP] Refusing plaintext downgrade for https:// URL (use TLS)\n")
+    return 1
+  }
+  if http_ci_eq(sb, @intFromPtr("http"), 16) != 1 {
+    return 1
   }
 
   // Parse host
@@ -290,15 +338,6 @@ fn http_parse_url(url: u64, parsed: *ParsedUrl): u32 {
   }
   wr_u8(hb, host_idx, 0)
 
-  // Reject HTTPS URLs cleanly instead of silently downgrading to plaintext TCP.
-  var is_https: u32 = if scheme_idx == 5 and
-    rd_u8(sb, 0) == 104 and rd_u8(sb, 1) == 116 and
-    rd_u8(sb, 2) == 116 and rd_u8(sb, 3) == 112 and
-    rd_u8(sb, 4) == 115 then 1 else 0
-  if is_https == 1 {
-    foundation.serial_write_string("[HTTP] Refusing plaintext downgrade for https:// URL (use TLS)\n")
-    return 1
-  }
   parsed.port = 80
   if idx < URL_MAX and rd_u8(url, idx) == 58 {  // ':'
     idx = idx + 1
@@ -472,6 +511,7 @@ fn http_build_request(conn_idx: u32, buffer: u64, buffer_size: u32): u32 {
   var offset: u32 = 0
 
   var req: *HttpRequest = &http_connections[conn_idx].request
+  if http_uri_has_invalid_chars(@intFromPtr(&req.uri), MAX_URI_LENGTH) != 0 { return 0 }
 
   // Request line: METHOD /path HTTP/1.1\r\n
   let method_str: u64 = http_method_to_string(req.method)
@@ -573,11 +613,62 @@ fn http_build_request(conn_idx: u32, buffer: u64, buffer_size: u32): u32 {
 // RESPONSE PARSING
 // ============================================================================
 
+// Decode RFC 7230 §4.1 chunked body in-place. Returns 1 on success (decoded_len written), 0 on malformed/truncated input.
+fn http_decode_chunked_inplace(body_base: u64, raw_len: u32, out_len: *u32): u32 {
+  var rpos: u32 = 0
+  var wpos: u32 = 0
+  while rpos < raw_len {
+    var chunk_size: u32 = 0
+    var hex_digits: u32 = 0
+    while rpos < raw_len {
+      let c: u8 = rd_u8(body_base, rpos)
+      var d: u32 = 0xFF
+      if c >= '0' and c <= '9' { d = @as(u32, c - '0') }
+      else if c >= 'a' and c <= 'f' { d = @as(u32, c - 'a') + 10 }
+      else if c >= 'A' and c <= 'F' { d = @as(u32, c - 'A') + 10 }
+      else { break }
+      if chunk_size > (0xFFFFFFFF - d) / 16 { return 0 }
+      chunk_size = (chunk_size << 4) | d
+      hex_digits = hex_digits + 1
+      rpos = rpos + 1
+    }
+    if hex_digits == 0 { return 0 }
+    // Skip optional chunk extensions up to CRLF
+    while rpos < raw_len and rd_u8(body_base, rpos) != 13 {
+      if rd_u8(body_base, rpos) == 10 { return 0 }
+      rpos = rpos + 1
+    }
+    if rpos + 1 >= raw_len or rd_u8(body_base, rpos) != 13 or rd_u8(body_base, rpos + 1) != 10 {
+      return 0
+    }
+    rpos = rpos + 2
+    if chunk_size == 0 {
+      out_len.* = wpos
+      return 1
+    }
+    if chunk_size > raw_len - rpos { return 0 }
+    var i: u32 = 0
+    while i < chunk_size {
+      wr_u8(body_base, wpos, rd_u8(body_base, rpos + i))
+      wpos = wpos + 1
+      i = i + 1
+    }
+    rpos = rpos + chunk_size
+    if rpos + 1 >= raw_len or rd_u8(body_base, rpos) != 13 or rd_u8(body_base, rpos + 1) != 10 {
+      return 0
+    }
+    rpos = rpos + 2
+  }
+  return 0
+}
+
 fn http_parse_response(conn_idx: u32, data: u64, data_len: u32): u32 {
   if conn_idx >= MAX_CONNECTIONS or conn_idx >= http_connections.len or data == 0 or data_len == 0 { return 1 }
   var offset: u32 = 0
 
   var resp: *HttpResponse = &http_connections[conn_idx].response
+  resp.chunked = 0
+  resp.content_length = 0
 
   // Parse status line: HTTP/1.1 200 OK\r\n
   while offset < data_len and rd_u8(data, offset) != 32 {
@@ -609,6 +700,7 @@ fn http_parse_response(conn_idx: u32, data: u64, data_len: u32): u32 {
   var headers_done: u32 = 0
   var has_content_len: u32 = 0
   var declared_content_len: u32 = 0
+  var has_transfer_encoding: u32 = 0
   var is_chunked: u32 = 0
 
   while offset + 1 < data_len and resp.header_count < MAX_HEADERS and resp.header_count < resp.headers.len {
@@ -654,11 +746,20 @@ fn http_parse_response(conn_idx: u32, data: u64, data_len: u32): u32 {
       offset = offset + 2
 
       if http_ci_eq(hn_base, @intFromPtr("content-length"), 64) == 1 {
+        // Reject duplicate Content-Length headers (RFC 7230 §3.3.2 request/response smuggling)
+        if has_content_len != 0 { return 1 }
+        var parsed_cl: u32 = 0
+        if http_parse_u32_strict(hv_base, &parsed_cl) == 0 { return 1 }
         has_content_len = 1
-        declared_content_len = str_to_u32(hv_base)
+        declared_content_len = parsed_cl
       } else if http_ci_eq(hn_base, @intFromPtr("transfer-encoding"), 64) == 1 {
+        // Reject duplicate or compound/unsupported Transfer-Encoding headers
+        if has_transfer_encoding != 0 { return 1 }
+        has_transfer_encoding = 1
         if http_ci_eq(hv_base, @intFromPtr("chunked"), 256) == 1 {
           is_chunked = 1
+        } else {
+          return 1
         }
       }
 
@@ -669,16 +770,26 @@ fn http_parse_response(conn_idx: u32, data: u64, data_len: u32): u32 {
   }
 
   if headers_done == 0 or offset > data_len { return 1 }
-  // Reject conflicting Content-Length + Transfer-Encoding: chunked (RFC 7230 §3.3.3 smuggling guard)
-  if has_content_len == 1 and is_chunked == 1 { return 1 }
+  // Reject conflicting Content-Length + Transfer-Encoding (RFC 7230 §3.3.3 smuggling guard)
+  if has_content_len == 1 and has_transfer_encoding == 1 { return 1 }
   let avail_body: u32 = data_len - offset
-  if has_content_len == 1 {
+  if is_chunked == 1 {
+    var decoded_len: u32 = 0
+    if http_decode_chunked_inplace(data + @as(u64, offset), avail_body, &decoded_len) == 0 {
+      return 1
+    }
+    resp.chunked = 1
+    resp.body_len = decoded_len
+    resp.body = if decoded_len > 0 { data + @as(u64, offset) } else { 0 }
+  } else if has_content_len == 1 {
     if declared_content_len > avail_body { return 1 }
+    resp.content_length = declared_content_len
     resp.body_len = declared_content_len
+    resp.body = if resp.body_len > 0 { data + @as(u64, offset) } else { 0 }
   } else {
     resp.body_len = avail_body
+    resp.body = if resp.body_len > 0 { data + @as(u64, offset) } else { 0 }
   }
-  resp.body = if resp.body_len > 0 { data + @as(u64, offset) } else { 0 }
 
   return 0
 }
@@ -688,6 +799,7 @@ fn http_parse_response(conn_idx: u32, data: u64, data_len: u32): u32 {
 // ============================================================================
 
 export fn http_add_header(request: *HttpRequest, name: u64, value: u64): u32 {
+  if @intFromPtr(request) == 0 { return 1 }
   if name == 0 or value == 0 { return 1 }
   // Reject CRLF/control characters in header names and values (prevents HTTP request smuggling)
   if http_header_name_invalid(name, 64) != 0 { return 1 }
