@@ -47,7 +47,10 @@ import "../../kernel/src/crypto/ed25519.home" as ed25519
 
 var cwd_buf: [u8; 256] = undefined
 var path_buf: [u8; 256] = undefined
-var dir_entries: [u8; 8960] = undefined    // 32 * sys.DIRENT_SIZE (280)
+const MAX_DIR_ENTRIES: u64 = 256
+var dir_entries: [u8; 71680] = undefined   // 256 * sys.DIRENT_SIZE (280)
+var rm_entries: [u8; 17920] = undefined    // 64 * sys.DIRENT_SIZE for recursive remove_path
+var hash_entries: [u8; 71680] = undefined  // 256 * sys.DIRENT_SIZE for directory hashing
 var pkg_hdr: [u8; 4096] = undefined
 var pkg_full: [u8; 66560] = undefined      // 16 + 65536 + 4 + 64 + margin
 var pubkey_buf: [u8; 33] = undefined
@@ -1627,10 +1630,54 @@ fn is_safe_pkg_name(name: u64): u32 {
   return 1
 }
 
-fn remove_path(p: u64): u32 {
+fn remove_path_depth(p: u64, depth: u32): u32 {
   if sys.sys_unlink(p) == 0 { return 1 }
   if sys.sys_rmdir(p) == 0 { return 1 }
+  if depth >= 8 { return 0 }
+
+  // Non-empty directory: delete children in bounded batches, then rmdir.
+  var st_rm: [u8; 88] = undefined
+  if sys.sys_lstat(p, @intFromPtr(&st_rm)) != 0 { return 0 }
+  let kind: u64 = unsafe { @as(*u64, @ptrFromInt(@intFromPtr(&st_rm) + sys.ST_KIND)).* }
+  if kind != sys.KIND_DIRECTORY { return 0 }
+
+  var plen: u32 = libc.strlen(p)
+  if plen == 0 or plen >= 480 { return 0 }
+
+  var rounds: u32 = 0
+  while rounds < 64 {
+    let cnt: u64 = sys.sys_getdents_path(p, @intFromPtr(&rm_entries), 64)
+    if cnt == 0 or cnt > 64 { break }
+    var removed_any: u32 = 0
+    var i: u64 = 0
+    while i < cnt {
+      let name_ptr: u64 = @intFromPtr(&rm_entries) + i * sys.DIRENT_SIZE + sys.DE_NAME
+      if is_dot_entry(name_ptr) == 0 {
+        let nlen: u32 = libc.strlen(name_ptr)
+        if plen + 1 + nlen + 1 <= 512 {
+          var child: [u8; 512] = undefined
+          let cbase: u64 = @intFromPtr(&child)
+          libc.memcpy(cbase, p, plen)
+          unsafe { @as(*u8, @ptrFromInt(cbase + @as(u64, plen))).* = 47 }
+          libc.memcpy(cbase + @as(u64, plen + 1), name_ptr, nlen)
+          unsafe { @as(*u8, @ptrFromInt(cbase + @as(u64, plen + 1 + nlen))).* = 0 }
+          if remove_path_depth(cbase, depth + 1) == 1 {
+            removed_any = 1
+          }
+        }
+      }
+      i = i + 1
+    }
+    if removed_any == 0 { break }
+    rounds = rounds + 1
+  }
+
+  if sys.sys_rmdir(p) == 0 { return 1 }
   return 0
+}
+
+fn remove_path(p: u64): u32 {
+  return remove_path_depth(p, 0)
 }
 
 fn cmd_gc(dry_run: u32, json_mode: u32): u64 {
@@ -1645,8 +1692,8 @@ fn cmd_gc(dry_run: u32, json_mode: u32): u64 {
   var store_removed: u64 = 0
   var failed: u64 = 0
 
-  var raw_cache: u64 = sys.sys_getdents_path(cache_dir, @intFromPtr(&dir_entries), 32)
-  if raw_cache > 32 { raw_cache = 0 }
+  var raw_cache: u64 = sys.sys_getdents_path(cache_dir, @intFromPtr(&dir_entries), MAX_DIR_ENTRIES)
+  if raw_cache > MAX_DIR_ENTRIES { raw_cache = 0 }
   var i: u64 = 0
   while i < raw_cache {
     let name_ptr: u64 = @intFromPtr(&dir_entries) + i * sys.DIRENT_SIZE + sys.DE_NAME
@@ -1663,8 +1710,8 @@ fn cmd_gc(dry_run: u32, json_mode: u32): u64 {
     i = i + 1
   }
 
-  var raw_store: u64 = sys.sys_getdents_path(store_dir, @intFromPtr(&dir_entries), 32)
-  if raw_store > 32 { raw_store = 0 }
+  var raw_store: u64 = sys.sys_getdents_path(store_dir, @intFromPtr(&dir_entries), MAX_DIR_ENTRIES)
+  if raw_store > MAX_DIR_ENTRIES { raw_store = 0 }
   i = 0
   while i < raw_store {
     let name_ptr: u64 = @intFromPtr(&dir_entries) + i * sys.DIRENT_SIZE + sys.DE_NAME
@@ -4389,6 +4436,88 @@ fn fnv1a_file(path: u64, ok_out: *u32): u64 {
   return h
 }
 
+// Deterministically hash either a regular file or a directory package (sorted entry names + contents).
+fn fnv1a_path(path: u64, ok_out: *u32): u64 {
+  ok_out.* = 0
+  var st_h: [u8; 88] = undefined
+  if sys.sys_stat(path, @intFromPtr(&st_h)) != 0 { return 0 }
+  let kind: u64 = unsafe { @as(*u64, @ptrFromInt(@intFromPtr(&st_h) + sys.ST_KIND)).* }
+  if kind != sys.KIND_DIRECTORY {
+    return fnv1a_file(path, ok_out)
+  }
+
+  let cnt: u64 = sys.sys_getdents_path(path, @intFromPtr(&hash_entries), MAX_DIR_ENTRIES)
+  if cnt > MAX_DIR_ENTRIES or cnt == MAX_DIR_ENTRIES { return 0 }
+
+  // Build sorted index list of non-dot entries for deterministic directory hashing.
+  var order: [u32; 256] = [0; 256]
+  var n_entries: u32 = 0
+  var i: u64 = 0
+  while i < cnt and n_entries < 256 {
+    let name_ptr: u64 = @intFromPtr(&hash_entries) + i * sys.DIRENT_SIZE + sys.DE_NAME
+    if is_dot_entry(name_ptr) == 0 {
+      order[n_entries] = @as(u32, i)
+      n_entries = n_entries + 1
+    }
+    i = i + 1
+  }
+
+  var a: u32 = 0
+  while a < n_entries {
+    var b: u32 = a + 1
+    while b < n_entries {
+      let na: u64 = @intFromPtr(&hash_entries) + @as(u64, order[a]) * sys.DIRENT_SIZE + sys.DE_NAME
+      let nb: u64 = @intFromPtr(&hash_entries) + @as(u64, order[b]) * sys.DIRENT_SIZE + sys.DE_NAME
+      if libc.strcmp(na, nb) > 0 {
+        let tmp: u32 = order[a]
+        order[a] = order[b]
+        order[b] = tmp
+      }
+      b = b + 1
+    }
+    a = a + 1
+  }
+
+  let plen: u32 = libc.strlen(path)
+  var h: u64 = 0xCBF29CE484222325
+  var k: u32 = 0
+  while k < n_entries {
+    let name_ptr: u64 = @intFromPtr(&hash_entries) + @as(u64, order[k]) * sys.DIRENT_SIZE + sys.DE_NAME
+    let nlen: u32 = libc.strlen(name_ptr)
+    var j: u32 = 0
+    while j < nlen {
+      let ch: u8 = unsafe { @as(*u8, @ptrFromInt(name_ptr + @as(u64, j))).* }
+      h = (h ^ @as(u64, ch)) * 0x100000001B3
+      j = j + 1
+    }
+    h = (h ^ 0xFF) * 0x100000001B3
+    if plen + 1 + nlen + 1 <= 512 {
+      var child: [u8; 512] = undefined
+      let cbase: u64 = @intFromPtr(&child)
+      libc.memcpy(cbase, path, plen)
+      unsafe { @as(*u8, @ptrFromInt(cbase + @as(u64, plen))).* = 47 }
+      libc.memcpy(cbase + @as(u64, plen + 1), name_ptr, nlen)
+      unsafe { @as(*u8, @ptrFromInt(cbase + @as(u64, plen + 1 + nlen))).* = 0 }
+      var cst: [u8; 88] = undefined
+      if sys.sys_stat(cbase, @intFromPtr(&cst)) == 0 {
+        let ckind: u64 = unsafe { @as(*u64, @ptrFromInt(@intFromPtr(&cst) + sys.ST_KIND)).* }
+        if ckind == sys.KIND_REGULAR {
+          var sub_ok: u32 = 0
+          let sub_h: u64 = fnv1a_file(cbase, &sub_ok)
+          if sub_ok == 0 { return 0 }
+          h = (h ^ sub_h) * 0x100000001B3
+        } else {
+          h = (h ^ ckind) * 0x100000001B3
+        }
+      }
+    }
+    k = k + 1
+  }
+
+  ok_out.* = 1
+  return h
+}
+
 fn lock_append_byte(pos: u32, ch: u8): u32 {
   let idx: u32 = pos
   if idx < pkg_full.len {
@@ -4517,12 +4646,22 @@ fn cmd_lock_gen(dir: u64, dry_run: u32, json_mode: u32): u64 {
   out_len = lock_append_u64(out_len, deps_n)
   out_len = lock_append_str(out_len, @intFromPtr(",\n  \"packages\": {"))
 
-  // Scan installed components under /usr/local/pantry
+  // Scan installed components under /usr/local/pantry (fail closed on truncation)
   let pkg_dir: u64 = @intFromPtr("/usr/local/pantry")
   var pcount: u64 = 0
   if path_exists(pkg_dir) == 1 {
-    let raw_p: u64 = sys.sys_getdents_path(pkg_dir, @intFromPtr(&dir_entries), 32)
-    if raw_p <= 32 { pcount = raw_p }
+    let raw_p: u64 = sys.sys_getdents_path(pkg_dir, @intFromPtr(&dir_entries), MAX_DIR_ENTRIES)
+    if raw_p > MAX_DIR_ENTRIES or raw_p == MAX_DIR_ENTRIES {
+      if json_mode == 1 {
+        libc.puts("{\"dir\":\"")
+        puts_json_escaped(dir)
+        libc.puts("\",\"ok\":false,\"error\":\"pkg_dir_truncated\"}\n")
+      } else {
+        libc.error_line("pantry lock-gen: installed package directory truncated (>255 entries)")
+      }
+      return 1
+    }
+    pcount = raw_p
   }
 
   var locked_pkgs: u64 = 0
@@ -4541,7 +4680,7 @@ fn cmd_lock_gen(dir: u64, dry_run: u32, json_mode: u32): u64 {
         return 1
       }
       var hash_ok: u32 = 0
-      let phash: u64 = fnv1a_file(@intFromPtr(&path_buf), &hash_ok)
+      let phash: u64 = fnv1a_path(@intFromPtr(&path_buf), &hash_ok)
       if hash_ok == 0 {
         if json_mode == 1 {
           libc.puts("{\"dir\":\"")
@@ -4683,14 +4822,34 @@ fn cmd_verify_all(dir: u64, json_mode: u32): u64 {
     lock_entries = count_lock_entries(dir)
   }
 
-  // Validate every Ed25519 trust key in /etc/pantry/keys (must be exactly 32 bytes)
+  // Validate every Ed25519 trust key in /etc/pantry/keys (must be exactly 32 bytes; fail closed on truncation)
   var valid_keys: u64 = 0
   var invalid_keys: u64 = 0
   var default_key_ok: u32 = 0
+  var keys_truncated: u32 = 0
   let keys_dir: u64 = @intFromPtr("/etc/pantry/keys")
   if path_exists(keys_dir) == 1 {
-    let raw_k: u64 = sys.sys_getdents_path(keys_dir, @intFromPtr(&dir_entries), 32)
-    let kcount: u64 = if raw_k > 32 { 0 } else { raw_k }
+    // Check default.pub directly so it never depends on directory iteration order
+    let def_fd: u64 = sys.sys_open(@intFromPtr("/etc/pantry/keys/default.pub"), sys.O_RDONLY, 0)
+    if def_fd > 0 and def_fd <= 4096 {
+      var dgot: u64 = 0
+      var derr: u32 = 0
+      while dgot < 33 {
+        let drem: u64 = 33 - dgot
+        let dr: u64 = sys.sys_read(def_fd, @intFromPtr(&pubkey_buf) + dgot, drem)
+        if dr == 0 { break }
+        if dr > drem { derr = 1; break }
+        dgot = dgot + dr
+      }
+      sys.sys_close(def_fd)
+      if derr == 0 and dgot == 32 {
+        default_key_ok = 1
+      }
+    }
+
+    let raw_k: u64 = sys.sys_getdents_path(keys_dir, @intFromPtr(&dir_entries), MAX_DIR_ENTRIES)
+    if raw_k == MAX_DIR_ENTRIES { keys_truncated = 1 }
+    let kcount: u64 = if raw_k > MAX_DIR_ENTRIES { 0 } else { raw_k }
     var ki: u64 = 0
     while ki < kcount {
       let kn: u64 = @intFromPtr(&dir_entries) + ki * sys.DIRENT_SIZE + sys.DE_NAME
@@ -4713,9 +4872,6 @@ fn cmd_verify_all(dir: u64, json_mode: u32): u64 {
             sys.sys_close(kfd)
             if read_err == 0 and got == 32 {
               valid_keys = valid_keys + 1
-              if libc.strcmp(kn, @intFromPtr("default.pub")) == 0 {
-                default_key_ok = 1
-              }
             } else {
               invalid_keys = invalid_keys + 1
             }
@@ -4734,8 +4890,8 @@ fn cmd_verify_all(dir: u64, json_mode: u32): u64 {
   var installed_pkgs: u64 = 0
   let pkg_dir: u64 = @intFromPtr("/usr/local/pantry")
   if path_exists(pkg_dir) == 1 {
-    let raw_p: u64 = sys.sys_getdents_path(pkg_dir, @intFromPtr(&dir_entries), 32)
-    let pcount: u64 = if raw_p > 32 { 0 } else { raw_p }
+    let raw_p: u64 = sys.sys_getdents_path(pkg_dir, @intFromPtr(&dir_entries), MAX_DIR_ENTRIES)
+    let pcount: u64 = if raw_p > MAX_DIR_ENTRIES { 0 } else { raw_p }
     var pi: u64 = 0
     while pi < pcount {
       let pn: u64 = @intFromPtr(&dir_entries) + pi * sys.DIRENT_SIZE + sys.DE_NAME
@@ -4748,7 +4904,8 @@ fn cmd_verify_all(dir: u64, json_mode: u32): u64 {
   let store_entries: u64 = count_real_entries(@intFromPtr("/usr/local/pantry/store"))
   let cache_entries: u64 = count_real_entries(@intFromPtr("/var/cache/pantry"))
 
-  let ok: u32 = if has_manifest == 1 and manifest_ok == 1 and invalid_keys == 0 and valid_keys > 0 and default_key_ok == 1 { 1 } else { 0 }
+  // Accept any valid trust key set (not hardcoded to default.pub alone), failing closed on invalid keys or truncation.
+  let ok: u32 = if has_manifest == 1 and manifest_ok == 1 and invalid_keys == 0 and valid_keys > 0 and keys_truncated == 0 { 1 } else { 0 }
 
   if json_mode == 1 {
     libc.puts("{\"dir\":\"")
@@ -4824,8 +4981,8 @@ fn cmd_verify_all(dir: u64, json_mode: u32): u64 {
 
 fn sum_dir_bytes(dir: u64): u64 {
   if path_exists(dir) == 0 { return 0 }
-  let raw_n: u64 = sys.sys_getdents_path(dir, @intFromPtr(&dir_entries), 32)
-  let count: u64 = if raw_n > 32 { 0 } else { raw_n }
+  let raw_n: u64 = sys.sys_getdents_path(dir, @intFromPtr(&dir_entries), MAX_DIR_ENTRIES)
+  let count: u64 = if raw_n > MAX_DIR_ENTRIES { 0 } else { raw_n }
   var total: u64 = 0
   var i: u64 = 0
   while i < count {
