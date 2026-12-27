@@ -49,8 +49,10 @@ SYMBOLS_TABLE="$("$READELF" -sW "$KERNEL")" || {
 }
 
 # Section breakdown (portable awk without GNU-only strtonum, using readelf -SW for single-line rows)
+# Sum ALL ALLOC ('A' flag) sections so .multiboot, .vectors, .idt, .tdata, .tbss, .stack,
+# .page_tables, etc. are included in runtime/disk totals.
 echo "Section Details:"
-read -r TEXT_SIZE RODATA_SIZE DATA_SIZE BSS_SIZE < <(
+read -r TEXT_SIZE RODATA_SIZE DATA_SIZE BSS_SIZE OTHER_ALLOC_SIZE TOTAL_RUNTIME TOTAL_DISK < <(
   printf '%s\n' "$SECTION_HEADERS" | awk '
     function hex2dec(s,   i, c, v, d) {
       sub(/^0[xX]/, "", s)
@@ -63,32 +65,41 @@ read -r TEXT_SIZE RODATA_SIZE DATA_SIZE BSS_SIZE < <(
       }
       return v
     }
-    BEGIN { text=0; rodata=0; data=0; bss=0 }
+    BEGIN { text=0; rodata=0; data=0; bss=0; other=0; runtime=0; disk=0 }
     /^[[:space:]]*\[[[:space:]]*[0-9]+\]/ {
       sub(/^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]*/, "")
       name = $1
+      type = $2
       sz = hex2dec($5)
-      if (name ~ /^\.text(\.|$)/)   text += sz
-      else if (name ~ /^\.rodata(\.|$)/) rodata += sz
-      else if (name ~ /^\.data(\.|$)/)   data += sz
-      else if (name ~ /^\.bss(\.|$)/)    bss += sz
+      flg = $7
+      # Flag column contains letters (e.g. A, AX, WA); if empty, $7 is numeric Lk.
+      if (flg ~ /A/) {
+        runtime += sz
+        if (type != "NOBITS") disk += sz
+        if (name ~ /^\.text(\.|$)/)        text += sz
+        else if (name ~ /^\.rodata(\.|$)/) rodata += sz
+        else if (name ~ /^\.data(\.|$)/)   data += sz
+        else if (name ~ /^\.bss(\.|$)/)    bss += sz
+        else                               other += sz
+      }
     }
-    END { printf "%d %d %d %d\n", text, rodata, data, bss }
+    END { printf "%d %d %d %d %d %d %d\n", text, rodata, data, bss, other, runtime, disk }
   '
 )
 TEXT_SIZE=${TEXT_SIZE:-0}
 RODATA_SIZE=${RODATA_SIZE:-0}
 DATA_SIZE=${DATA_SIZE:-0}
 BSS_SIZE=${BSS_SIZE:-0}
+OTHER_ALLOC_SIZE=${OTHER_ALLOC_SIZE:-0}
+TOTAL_RUNTIME=${TOTAL_RUNTIME:-0}
+TOTAL_DISK=${TOTAL_DISK:-0}
 
-printf "  .text   (code):     %10d bytes\n" "$TEXT_SIZE"
+printf "  .text   (code):      %10d bytes\n" "$TEXT_SIZE"
 printf "  .rodata (read-only): %10d bytes\n" "$RODATA_SIZE"
 printf "  .data   (init data): %10d bytes\n" "$DATA_SIZE"
 printf "  .bss    (uninit):    %10d bytes\n" "$BSS_SIZE"
+printf "  other ALLOC sections:%10d bytes\n" "$OTHER_ALLOC_SIZE"
 echo ""
-
-TOTAL_RUNTIME=$((TEXT_SIZE + RODATA_SIZE + DATA_SIZE + BSS_SIZE))
-TOTAL_DISK=$((TEXT_SIZE + RODATA_SIZE + DATA_SIZE))
 
 RUNTIME_MB="$(awk -v b="$TOTAL_RUNTIME" 'BEGIN { printf "%.2f", b / 1048576 }')"
 DISK_MB="$(awk -v b="$TOTAL_DISK" 'BEGIN { printf "%.2f", b / 1048576 }')"
@@ -135,9 +146,9 @@ printf '%s\n' "$SYMBOLS_TABLE" | \
       }
       return s + 0
     }
-    $1 ~ /^[0-9]+:$/ && $3 != "" && $8 != "" {
+    $1 ~ /^[0-9]+:$/ && $3 != "" && NF >= 8 && $NF != "" {
       sz = parse_num($3)
-      if (sz > 0) printf "%10d  %s\n", sz, $8
+      if (sz > 0) printf "%10d  %s\n", sz, $NF
     }
   ' | \
   sort -rn | \

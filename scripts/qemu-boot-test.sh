@@ -64,13 +64,15 @@ if [ ! -f "$KERNEL" ]; then
   exit 1
 fi
 
-# Map machine names to QEMU machine types
+# Map machine names to QEMU machine types and required RAM sizes
 case $MACHINE in
   raspi3b)
     QEMU_MACHINE="raspi3b"
+    QEMU_MEM="1G"
     ;;
   raspi4b)
     QEMU_MACHINE="raspi4b"
+    QEMU_MEM="2G"
     ;;
   raspi5)
     echo "Error: QEMU has no raspi5 machine model (BCM2712/RP1 is incompatible with raspi4b)." >&2
@@ -112,7 +114,7 @@ log_file -noappend $serial_log
 
 spawn qemu-system-aarch64 \
   -M [lindex $argv 2] \
-  -m 1G \
+  -m [lindex $argv 4] \
   -kernel [lindex $argv 3] \
   -nographic \
   -serial mon:stdio
@@ -158,7 +160,7 @@ expect {
       }
     }
   }
-  "Kernel panic" {
+  -re -nocase {(kernel panic|panic:)} {
     send_user "\n✗ Kernel panic detected\n"
     catch { exec kill -9 [exp_pid] }
     catch { close }
@@ -185,7 +187,7 @@ chmod +x "$EXPECT_SCRIPT"
 # Run the boot test
 if command -v expect &> /dev/null; then
   # Use expect for interactive testing (run in background so cleanup() can reap expect + QEMU)
-  "$EXPECT_SCRIPT" "$TIMEOUT" "$SERIAL_LOG" "$QEMU_MACHINE" "$KERNEL" &
+  "$EXPECT_SCRIPT" "$TIMEOUT" "$SERIAL_LOG" "$QEMU_MACHINE" "$KERNEL" "$QEMU_MEM" &
   QEMU_PID=$!
   expect_rc=0
   wait "$QEMU_PID" || expect_rc=$?
@@ -209,7 +211,7 @@ else
 
   qemu-system-aarch64 \
     -M "$QEMU_MACHINE" \
-    -m 1G \
+    -m "$QEMU_MEM" \
     -kernel "$KERNEL" \
     -nographic \
     -serial file:"$SERIAL_LOG" >/dev/null 2>&1 &
@@ -221,7 +223,7 @@ else
   panicked=0
   while [ "$(date +%s)" -lt "$deadline" ]; do
     if [ -f "$SERIAL_LOG" ]; then
-      if grep -qa "Kernel panic" "$SERIAL_LOG" 2>/dev/null; then
+      if grep -qiaE "kernel panic|panic:" "$SERIAL_LOG" 2>/dev/null; then
         panicked=1
         break
       fi
@@ -245,7 +247,7 @@ else
   wait "$QEMU_PID" 2>/dev/null || true
   QEMU_PID=""
 
-  if [ "$panicked" -eq 1 ] || grep -qa "Kernel panic" "$SERIAL_LOG" 2>/dev/null; then
+  if [ "$panicked" -eq 1 ] || grep -qiaE "kernel panic|panic:" "$SERIAL_LOG" 2>/dev/null; then
     echo "✗ Kernel panic detected"
     exit 1
   fi

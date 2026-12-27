@@ -47,76 +47,126 @@ generate_defines() {
     fi
     echo "const BUILD_PROFILE: str = \"${profile}\""
 
-    # Target architecture
+    # Target architecture (must be explicitly specified)
     local arch
     arch=$(parse_config "TARGET_ARCH")
+    if [ -z "$arch" ]; then
+        echo "Error: TARGET_ARCH is required in $CONFIG_FILE" >&2
+        exit 1
+    fi
     case "$arch" in
-        x86-64)
+        x86-64|x86_64)
             echo "const BUILD_ARCH_X86_64: bool = true"
             echo "const BUILD_ARCH_ARM64: bool = false"
             ;;
-        rpi3|rpi4|rpi5|arm64)
+        rpi3|rpi4|rpi5|arm64|aarch64)
             echo "const BUILD_ARCH_X86_64: bool = false"
             echo "const BUILD_ARCH_ARM64: bool = true"
             ;;
         *)
-            echo "const BUILD_ARCH_X86_64: bool = true"
-            echo "const BUILD_ARCH_ARM64: bool = false"
+            echo "Error: unsupported TARGET_ARCH value: $arch" >&2
+            exit 1
             ;;
     esac
 
+    local emitted=" "
+    mark_emitted() { emitted="${emitted}$1 "; }
+    is_emitted() { case "$emitted" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+
+    emit_bool_define() {
+        local k="$1" v
+        is_emitted "$k" && return 0
+        mark_emitted "$k"
+        v=$(parse_config "$k")
+        if [ "$v" = "yes" ] || [ "$v" = "true" ] || [ "$v" = "1" ]; then
+            echo "const ${k}: bool = true"
+        else
+            echo "const ${k}: bool = false"
+        fi
+    }
+
+    emit_u32_define() {
+        local k="$1" default_val="${2:-}" v
+        is_emitted "$k" && return 0
+        mark_emitted "$k"
+        v=$(parse_config "$k")
+        v="${v:-$default_val}"
+        if [[ ! "$v" =~ ^[0-9]+$ ]]; then
+            echo "Error: ${k} must be an unsigned integer (got '${v}')" >&2
+            exit 1
+        fi
+        echo "const ${k}: u32 = ${v}"
+    }
+
     echo ""
     echo "// Memory Management"
-    [ "$(parse_config FEATURE_MM_ZRAM)" = "yes" ] && echo "const FEATURE_MM_ZRAM: bool = true" || echo "const FEATURE_MM_ZRAM: bool = false"
-    [ "$(parse_config FEATURE_MM_SLAB)" = "yes" ] && echo "const FEATURE_MM_SLAB: bool = true" || echo "const FEATURE_MM_SLAB: bool = false"
-    [ "$(parse_config FEATURE_MM_SWAP)" = "yes" ] && echo "const FEATURE_MM_SWAP: bool = true" || echo "const FEATURE_MM_SWAP: bool = false"
-    [ "$(parse_config FEATURE_MM_MEMCG)" = "yes" ] && echo "const FEATURE_MM_MEMCG: bool = true" || echo "const FEATURE_MM_MEMCG: bool = false"
-    [ "$(parse_config FEATURE_MM_HUGEPAGES)" = "yes" ] && echo "const FEATURE_MM_HUGEPAGES: bool = true" || echo "const FEATURE_MM_HUGEPAGES: bool = false"
+    emit_bool_define FEATURE_MM_ZRAM
+    emit_bool_define FEATURE_MM_SLAB
+    emit_bool_define FEATURE_MM_SWAP
+    emit_bool_define FEATURE_MM_MEMCG
+    emit_bool_define FEATURE_MM_HUGEPAGES
 
     echo ""
     echo "// Security"
-    [ "$(parse_config FEATURE_SEC_CAPABILITIES)" = "yes" ] && echo "const FEATURE_SEC_CAPABILITIES: bool = true" || echo "const FEATURE_SEC_CAPABILITIES: bool = false"
-    [ "$(parse_config FEATURE_SEC_SECCOMP)" = "yes" ] && echo "const FEATURE_SEC_SECCOMP: bool = true" || echo "const FEATURE_SEC_SECCOMP: bool = false"
-    [ "$(parse_config FEATURE_SEC_AUDIT)" = "yes" ] && echo "const FEATURE_SEC_AUDIT: bool = true" || echo "const FEATURE_SEC_AUDIT: bool = false"
-    [ "$(parse_config FEATURE_SEC_SMEP_SMAP)" = "yes" ] && echo "const FEATURE_SEC_SMEP_SMAP: bool = true" || echo "const FEATURE_SEC_SMEP_SMAP: bool = false"
-    [ "$(parse_config FEATURE_SEC_KASAN)" = "yes" ] && echo "const FEATURE_SEC_KASAN: bool = true" || echo "const FEATURE_SEC_KASAN: bool = false"
+    emit_bool_define FEATURE_SEC_CAPABILITIES
+    emit_bool_define FEATURE_SEC_SECCOMP
+    emit_bool_define FEATURE_SEC_AUDIT
+    emit_bool_define FEATURE_SEC_SMEP_SMAP
+    emit_bool_define FEATURE_SEC_KASAN
 
     echo ""
     echo "// Networking"
-    [ "$(parse_config FEATURE_NET_TCP)" = "yes" ] && echo "const FEATURE_NET_TCP: bool = true" || echo "const FEATURE_NET_TCP: bool = false"
-    [ "$(parse_config FEATURE_NET_UDP)" = "yes" ] && echo "const FEATURE_NET_UDP: bool = true" || echo "const FEATURE_NET_UDP: bool = false"
-    [ "$(parse_config FEATURE_NET_DNS)" = "yes" ] && echo "const FEATURE_NET_DNS: bool = true" || echo "const FEATURE_NET_DNS: bool = false"
-    [ "$(parse_config FEATURE_NET_HTTP)" = "yes" ] && echo "const FEATURE_NET_HTTP: bool = true" || echo "const FEATURE_NET_HTTP: bool = false"
-    [ "$(parse_config FEATURE_NET_TLS)" = "yes" ] && echo "const FEATURE_NET_TLS: bool = true" || echo "const FEATURE_NET_TLS: bool = false"
-    [ "$(parse_config FEATURE_NET_IPV6)" = "yes" ] && echo "const FEATURE_NET_IPV6: bool = true" || echo "const FEATURE_NET_IPV6: bool = false"
+    emit_bool_define FEATURE_NET_TCP
+    emit_bool_define FEATURE_NET_UDP
+    emit_bool_define FEATURE_NET_DNS
+    emit_bool_define FEATURE_NET_HTTP
+    emit_bool_define FEATURE_NET_TLS
+    emit_bool_define FEATURE_NET_IPV6
 
     echo ""
     echo "// File Systems"
-    [ "$(parse_config FEATURE_FS_FAT32)" = "yes" ] && echo "const FEATURE_FS_FAT32: bool = true" || echo "const FEATURE_FS_FAT32: bool = false"
-    [ "$(parse_config FEATURE_FS_EXT2)" = "yes" ] && echo "const FEATURE_FS_EXT2: bool = true" || echo "const FEATURE_FS_EXT2: bool = false"
-    [ "$(parse_config FEATURE_FS_BTRFS)" = "yes" ] && echo "const FEATURE_FS_BTRFS: bool = true" || echo "const FEATURE_FS_BTRFS: bool = false"
-    [ "$(parse_config FEATURE_FS_NTFS)" = "yes" ] && echo "const FEATURE_FS_NTFS: bool = true" || echo "const FEATURE_FS_NTFS: bool = false"
+    emit_bool_define FEATURE_FS_FAT32
+    emit_bool_define FEATURE_FS_EXT2
+    emit_bool_define FEATURE_FS_BTRFS
+    emit_bool_define FEATURE_FS_NTFS
 
     echo ""
     echo "// GUI"
-    [ "$(parse_config FEATURE_GUI_CRAFT)" = "yes" ] && echo "const FEATURE_GUI_CRAFT: bool = true" || echo "const FEATURE_GUI_CRAFT: bool = false"
-    [ "$(parse_config FEATURE_GUI_COMPOSITOR)" = "yes" ] && echo "const FEATURE_GUI_COMPOSITOR: bool = true" || echo "const FEATURE_GUI_COMPOSITOR: bool = false"
-    [ "$(parse_config FEATURE_GUI_VULKAN)" = "yes" ] && echo "const FEATURE_GUI_VULKAN: bool = true" || echo "const FEATURE_GUI_VULKAN: bool = false"
-    [ "$(parse_config FEATURE_GUI_OPENGL)" = "yes" ] && echo "const FEATURE_GUI_OPENGL: bool = true" || echo "const FEATURE_GUI_OPENGL: bool = false"
+    emit_bool_define FEATURE_GUI_CRAFT
+    emit_bool_define FEATURE_GUI_COMPOSITOR
+    emit_bool_define FEATURE_GUI_VULKAN
+    emit_bool_define FEATURE_GUI_OPENGL
 
     echo ""
     echo "// Build Settings"
-    local target_ram target_boot
-    target_ram=$(parse_config "TARGET_RAM_MB")
-    target_boot=$(parse_config "TARGET_BOOT_MS")
-    target_ram="${target_ram:-256}"
-    target_boot="${target_boot:-3000}"
-    if [[ ! "$target_ram" =~ ^[0-9]+$ ]] || [[ ! "$target_boot" =~ ^[0-9]+$ ]]; then
-        echo "Error: TARGET_RAM_MB and TARGET_BOOT_MS must be unsigned integers" >&2
-        exit 1
-    fi
-    echo "const TARGET_RAM_MB: u32 = ${target_ram}"
-    echo "const TARGET_BOOT_MS: u32 = ${target_boot}"
+    emit_u32_define TARGET_RAM_MB 256
+    emit_u32_define TARGET_BOOT_MS 3000
+
+    # Emit all remaining FEATURE_*, MAX_*, and TARGET_* keys defined in CONFIG_FILE
+    local extra_header_printed=0 line key
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in ''|\#*) continue ;; esac
+        if [[ "$line" =~ ^((FEATURE|MAX|TARGET)_[A-Za-z0-9_]+)[[:space:]]*= ]]; then
+            key="${BASH_REMATCH[1]}"
+            [ "$key" = "TARGET_ARCH" ] && continue
+            is_emitted "$key" && continue
+            if [ "$extra_header_printed" -eq 0 ]; then
+                echo ""
+                echo "// Additional Features, Limits, and Targets"
+                extra_header_printed=1
+            fi
+            case "$key" in
+                FEATURE_*)
+                    emit_bool_define "$key"
+                    ;;
+                MAX_*|TARGET_*)
+                    emit_u32_define "$key"
+                    ;;
+            esac
+        fi
+    done < "$CONFIG_FILE"
 }
 
 # Generate summary

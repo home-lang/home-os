@@ -11,11 +11,19 @@
 /* Entry point for the kernel */
 ENTRY(_start)
 
+/* Define program headers to enforce W^X separation */
+PHDRS
+{
+    text   PT_LOAD FLAGS(5); /* Read + Execute (.multiboot, .text) */
+    rodata PT_LOAD FLAGS(4); /* Read only (.rodata) */
+    data   PT_LOAD FLAGS(6); /* Read + Write (.data, .tdata, .tbss, .bss) */
+}
+
 /* Define memory regions */
 MEMORY
 {
-    /* Kernel loaded at 1 MB physical address */
-    RAM (rwx) : ORIGIN = 0x100000, LENGTH = 2M
+    /* Kernel loaded at 1 MB physical address (sized to accommodate debug builds) */
+    RAM (rwx) : ORIGIN = 0x100000, LENGTH = 64M
 }
 
 /* Define output sections */
@@ -34,7 +42,7 @@ SECTIONS
     .multiboot ALIGN(8) : AT(ADDR(.multiboot))
     {
         KEEP(*(.multiboot))
-    }
+    } > RAM :text
 
     /* Ensure multiboot header is within first 32KB */
     ASSERT(SIZEOF(.multiboot) < 32K, "Multiboot header must be within first 32KB")
@@ -49,7 +57,7 @@ SECTIONS
         *(.text.kernel_main)    /* Kernel main second */
         *(.text*)               /* All other code */
         __text_end = .;
-    }
+    } > RAM :text
 
     /* ========================================================================
      * Read-Only Data Section
@@ -59,7 +67,7 @@ SECTIONS
         __rodata_start = .;
         *(.rodata*)
         __rodata_end = .;
-    }
+    } > RAM :rodata
 
     /* ========================================================================
      * Data Section (Initialized Data)
@@ -69,35 +77,36 @@ SECTIONS
         __data_start = .;
         *(.data*)
         __data_end = .;
-    }
-
-    /* ========================================================================
-     * BSS Section (Uninitialized Data)
-     * ======================================================================== */
-    .bss ALIGN(4K) : AT(ADDR(.bss))
-    {
-        __bss_start = .;
-        *(COMMON)
-        *(.bss*)
-        __bss_end = .;
-    }
+    } > RAM :data
 
     /* ========================================================================
      * TLS (Thread-Local Storage) Section
+     * .tdata (PROGBITS) MUST precede all NOBITS sections (.tbss, .bss)
      * ======================================================================== */
     .tdata ALIGN(4K) : AT(ADDR(.tdata))
     {
         __tdata_start = .;
         *(.tdata*)
         __tdata_end = .;
-    }
+    } > RAM :data
 
-    .tbss ALIGN(4K) : AT(ADDR(.tbss))
+    .tbss (NOLOAD) : ALIGN(4K)
     {
         __tbss_start = .;
         *(.tbss*)
         __tbss_end = .;
-    }
+    } > RAM :data
+
+    /* ========================================================================
+     * BSS Section (Uninitialized Data)
+     * ======================================================================== */
+    .bss (NOLOAD) : ALIGN(4K)
+    {
+        __bss_start = .;
+        *(COMMON)
+        *(.bss*)
+        __bss_end = .;
+    } > RAM :data
 
     /* ========================================================================
      * Debugging Sections (not loaded into memory)
@@ -160,8 +169,8 @@ PROVIDE(__tls_size = __tls_end - __tls_start);
  * Assertions
  * ============================================================================ */
 
-/* Ensure kernel doesn't exceed 2MB */
-ASSERT(__kernel_size < 2M, "Kernel exceeds 2MB size limit")
+/* Ensure kernel doesn't exceed 64MB (sized for debug builds) */
+ASSERT(__kernel_size < 64M, "Kernel exceeds 64MB size limit")
 
 /* Ensure sections are page-aligned */
 ASSERT(__text_start % 4K == 0, ".text section not page-aligned")

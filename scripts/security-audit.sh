@@ -9,11 +9,94 @@ KERNEL_SRC="$REPO_ROOT/kernel/src"
 mkdir -p "$REPO_ROOT/build"
 REPORT_FILE="${REPORT_FILE:-$REPO_ROOT/build/security-report.md}"
 
-# Capture comment-stripped kernel lines once so grep -qE never triggers
+# Capture comment-stripped kernel lines once using a string-aware stripper that
+# preserves string/char literals (e.g. "https://...") while removing both // and
+# /* ... */ comments, so all checks scan real code and grep -qE never triggers
 # SIGPIPE (141) under `set -o pipefail`.
 CODE_LINES_TMP="$(mktemp)"
 trap 'rm -f "$CODE_LINES_TMP"' EXIT INT TERM
-find "$KERNEL_SRC" -name '*.home' -type f -exec sed 's|//.*||' {} + 2>/dev/null > "$CODE_LINES_TMP"
+python3 - "$KERNEL_SRC" "$CODE_LINES_TMP" << 'PYSTRIP'
+import os, sys
+
+src_root, out_path = sys.argv[1], sys.argv[2]
+
+def strip_comments(text: str) -> str:
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    in_char = False
+    in_line = False
+    in_block = False
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line:
+            if c == "\n":
+                in_line = False
+                out.append(c)
+            i += 1
+            continue
+        if in_block:
+            if c == "*" and nxt == "/":
+                in_block = False
+                i += 2
+            else:
+                if c == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if in_char:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if c == "'":
+                in_char = False
+            i += 1
+            continue
+        if c == "/" and nxt == "/":
+            in_line = True
+            i += 2
+            continue
+        if c == "/" and nxt == "*":
+            in_block = True
+            i += 2
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if c == "'":
+            in_char = True
+            out.append(c)
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+with open(out_path, "w", encoding="utf-8", errors="replace") as out_f:
+    for root, _, files in os.walk(src_root):
+        for name in sorted(files):
+            if name.endswith(".home"):
+                path = os.path.join(root, name)
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    out_f.write(strip_comments(f.read()))
+                    out_f.write("\n")
+PYSTRIP
 
 echo "=========================================="
 echo "home-os Security Audit"
@@ -65,7 +148,7 @@ add_finding() {
 echo "[1/10] Checking for unsafe code patterns..."
 add_section "Unsafe Code Analysis"
 
-UNSAFE_COUNT=$({ grep -r "unsafe" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+UNSAFE_COUNT=$(grep -c "unsafe" "$CODE_LINES_TMP" || true)
 
 if [ "$UNSAFE_COUNT" -gt 100 ]; then
   add_finding "HIGH" "Excessive Unsafe Code" \
@@ -83,8 +166,7 @@ echo "[2/10] Scanning for buffer overflow risks..."
 add_section "Buffer Overflow Analysis"
 
 # Check for unbounded string operations
-STRCPY_COUNT=$({ grep -rE "(str_copy|strcpy|memcpy)\(" "$KERNEL_SRC" --include="*.home" || true; } | \
-  { grep -v "// SAFETY:" || true; } | wc -l | tr -d ' ')
+STRCPY_COUNT=$(grep -cE "(str_copy|strcpy|memcpy)\(" "$CODE_LINES_TMP" || true)
 
 if [ "$STRCPY_COUNT" -gt 0 ]; then
   add_finding "MEDIUM" "Unbounded String Operations" \
@@ -92,7 +174,7 @@ if [ "$STRCPY_COUNT" -gt 0 ]; then
 fi
 
 # Check for fixed-size arrays
-ARRAY_COUNT=$({ grep -rE "\[[0-9]+\]u8" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+ARRAY_COUNT=$(grep -cE "\[[0-9]+\]u8" "$CODE_LINES_TMP" || true)
 add_finding "INFO" "Fixed-Size Buffers" \
   "Found $ARRAY_COUNT fixed-size buffer declarations. Verify all have proper bounds checking."
 
@@ -101,7 +183,7 @@ echo "[3/10] Checking for integer overflow vulnerabilities..."
 add_section "Integer Overflow Analysis"
 
 # Check for unchecked arithmetic
-UNCHECKED_ARITH=$({ grep -rE "(\+|\*|-) [0-9]+" "$KERNEL_SRC" --include="*.home" || true; } | \
+UNCHECKED_ARITH=$({ grep -E "(\+|\*|-) [0-9]+" "$CODE_LINES_TMP" || true; } | \
   { grep -v "overflow_check" || true; } | wc -l | tr -d ' ')
 
 if [ "$UNCHECKED_ARITH" -gt 500 ]; then
@@ -127,8 +209,8 @@ add_finding "INFO" "Null Pointer Checking" \
 echo "[5/10] Checking for potential race conditions..."
 add_section "Race Condition Analysis"
 
-SHARED_STATE=$({ grep -rE "(static|var) [a-zA-Z_]+:" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
-MUTEX_COUNT=$({ grep -rE "(mutex|spinlock|atomic)" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+SHARED_STATE=$(grep -cE "(static|var) [a-zA-Z_]+:" "$CODE_LINES_TMP" || true)
+MUTEX_COUNT=$(grep -cE "(mutex|spinlock|atomic)" "$CODE_LINES_TMP" || true)
 
 if [ "$SHARED_STATE" -gt "$MUTEX_COUNT" ]; then
   add_finding "MEDIUM" "Potentially Unprotected Shared State" \
@@ -143,8 +225,8 @@ echo "[6/10] Analyzing privilege escalation vectors..."
 add_section "Privilege Escalation Analysis"
 
 # Check for syscall validation
-SYSCALL_COUNT=$({ grep -r "syscall_" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
-VALIDATION_COUNT=$({ grep -rE "(validate|check|verify).*user" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+SYSCALL_COUNT=$(grep -c "syscall_" "$CODE_LINES_TMP" || true)
+VALIDATION_COUNT=$(grep -cE "(validate|check|verify).*user" "$CODE_LINES_TMP" || true)
 
 if [ "$SYSCALL_COUNT" -gt 0 ] && [ "$VALIDATION_COUNT" -eq 0 ]; then
   add_finding "HIGH" "Missing Syscall Validation" \
@@ -159,7 +241,7 @@ echo "[7/10] Checking for information disclosure risks..."
 add_section "Information Disclosure Analysis"
 
 # Check for kernel pointers being exposed
-PRINT_PTR=$({ grep -rE "(print|serial_write).*0x" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+PRINT_PTR=$(grep -cE "(print|serial_write).*0x" "$CODE_LINES_TMP" || true)
 
 if [ "$PRINT_PTR" -gt 20 ]; then
   add_finding "MEDIUM" "Potential Kernel Pointer Leaks" \
@@ -173,7 +255,7 @@ fi
 echo "[8/10] Verifying stack protection..."
 add_section "Stack Protection Analysis"
 
-STACK_CANARY=$({ grep -rE "stack_canary|stack_guard" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+STACK_CANARY=$(grep -cE "stack_canary|stack_guard" "$CODE_LINES_TMP" || true)
 
 if [ "$STACK_CANARY" -eq 0 ]; then
   add_finding "HIGH" "Missing Stack Canaries" \
@@ -187,7 +269,7 @@ fi
 echo "[9/10] Checking address space randomization..."
 add_section "Address Space Randomization"
 
-KASLR=$({ grep -rE "kaslr|randomize.*base" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+KASLR=$(grep -cE "kaslr|randomize.*base" "$CODE_LINES_TMP" || true)
 
 if [ "$KASLR" -eq 0 ]; then
   add_finding "MEDIUM" "KASLR Not Implemented" \

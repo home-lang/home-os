@@ -57,14 +57,16 @@ SECTIONS
        header in boot.s, so they must bracket .bss + .tbss exactly. */
     __load_end = .;
 
-    .bss ALIGN(4K) : {
+    . = ALIGN(4K);
+    __bss_start = .;
+    .bss (NOLOAD) : ALIGN(4K) {
         *(COMMON)
         *(.bss)
         *(.bss.*)
     } :data
 
     /* Zero-initialized TLS data must precede __bss_end so Multiboot zeroes it */
-    .tbss ALIGN(4K) : {
+    .tbss (NOLOAD) : ALIGN(4K) {
         *(.tbss)
         *(.tbss.*)
     } :data
@@ -74,4 +76,10 @@ SECTIONS
     /* Export kernel end */
     __kernel_end = .;
     __kernel_size = __kernel_end - __kernel_start;
+
+    /DISCARD/ : {
+        *(.eh_frame*)
+        *(.comment)
+        *(.note*)
+    }
 }

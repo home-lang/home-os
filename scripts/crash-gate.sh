@@ -56,12 +56,17 @@ fi
 command -v "$QEMU" >/dev/null 2>&1 || { echo "error: qemu-system-x86_64 not found" >&2; exit 2; }
 
 workdir="$(mktemp -d)"
-ACTIVE_QEMU_PID=""
+ACTIVE_QEMU_PGID=""
+kill_qemu_group() {
+    local pgid="$1"
+    [ -z "$pgid" ] && return 0
+    kill -9 -- "-$pgid" 2>/dev/null || kill -9 "$pgid" 2>/dev/null || true
+}
 cleanup() {
-    if [ -n "$ACTIVE_QEMU_PID" ]; then
-        kill -9 "$ACTIVE_QEMU_PID" 2>/dev/null || true
-        wait "$ACTIVE_QEMU_PID" 2>/dev/null || true
-        ACTIVE_QEMU_PID=""
+    if [ -n "$ACTIVE_QEMU_PGID" ]; then
+        kill_qemu_group "$ACTIVE_QEMU_PGID"
+        wait "$ACTIVE_QEMU_PGID" 2>/dev/null || true
+        ACTIVE_QEMU_PGID=""
     fi
     [ "$KEEP" = 1 ] || rm -rf "$workdir"
 }
@@ -102,21 +107,45 @@ dd if=/dev/zero of="$fsdisk" bs=1048576 count=16 >/dev/null 2>&1 || {
 # that measures QEMU's buffering, not the commit protocol.
 run_qemu() {
     local seconds="$1" log="$2"
-    "$QEMU" -kernel "$workdir/crash-gate.bin" \
-        -drive file="$fsdisk",format=raw,if=ide,index=1,cache=writethrough \
-        -serial stdio -display none -no-reboot -m 256M >"$log" 2>&1 &
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$QEMU" -kernel "$workdir/crash-gate.bin" \
+            -drive file="$fsdisk",format=raw,if=ide,index=1,cache=writethrough \
+            -serial stdio -display none -no-reboot -m 256M >"$log" 2>&1 &
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' \
+            "$QEMU" -kernel "$workdir/crash-gate.bin" \
+            -drive file="$fsdisk",format=raw,if=ide,index=1,cache=writethrough \
+            -serial stdio -display none -no-reboot -m 256M >"$log" 2>&1 &
+    else
+        "$QEMU" -kernel "$workdir/crash-gate.bin" \
+            -drive file="$fsdisk",format=raw,if=ide,index=1,cache=writethrough \
+            -serial stdio -display none -no-reboot -m 256M >"$log" 2>&1 &
+    fi
     local pid=$!
-    ACTIVE_QEMU_PID="$pid"
+    ACTIVE_QEMU_PGID="$pid"
     sleep "$seconds"
-    kill -9 "$pid" 2>/dev/null
+    kill_qemu_group "$pid"
     wait "$pid" 2>/dev/null
-    # Wait for the process to actually go before the next run opens the image.
+    # Wait for the process group to actually go before the next run opens the image.
     local settle=0
     while kill -0 "$pid" 2>/dev/null && [ "$settle" -lt 50 ]; do
         sleep 0.1
         settle=$((settle + 1))
     done
-    ACTIVE_QEMU_PID=""
+    ACTIVE_QEMU_PGID=""
+}
+
+extract_max_committed_key() {
+    local logfile="$1"
+    awk '
+        match($0, /\[homefs\] committed to key [0-9]+/) {
+            s = substr($0, RSTART, RLENGTH)
+            sub(/^.*key /, "", s)
+            k = s + 0
+            if (k > max) max = k
+        }
+        END { print max + 0 }
+    ' "$logfile" 2>/dev/null || echo 0
 }
 
 failures=0
@@ -146,13 +175,21 @@ while [ "$iteration" -le "$ITERATIONS" ]; do
         continue
     fi
 
+    # Check if the crashed run itself committed any keys before being killed.
+    # Doing this BEFORE inspecting verify_log catches silent reformats even on
+    # iteration 1.
+    pre_crash_key="$(extract_max_committed_key "$log")"
+    if [ "${pre_crash_key:-0}" -gt 0 ]; then
+        committed_any=1
+    fi
+
     # Once a run has committed keys, every later mount has to recover them.
     # Reformatting is the correct answer only for a volume that never held a
     # complete transaction — after that it is data loss wearing the same
     # message, and counting it as a pass is how a crash gate comes to certify
     # a filesystem that quietly starts over.
     if [ "$committed_any" = 1 ] && grep -qaF '[homefs] volume formatted' "$verify_log" 2>/dev/null; then
-        echo "FAIL iteration $iteration (killed at ${kill_after}s): the volume was reformatted, losing a committed transaction"
+        echo "FAIL iteration $iteration (killed at ${kill_after}s): the volume was reformatted, losing a committed transaction (pre-crash key=$pre_crash_key)"
         grep -aF '[homefs]' "$verify_log" | head -5
         failures=$((failures + 1))
         iteration=$((iteration + 1))
@@ -164,10 +201,18 @@ while [ "$iteration" -le "$ITERATIONS" ]; do
         grep -aF '[homefs]' "$verify_log" | head -5
         failures=$((failures + 1))
     elif grep -qaF '[homefs] volume consistent' "$verify_log" 2>/dev/null; then
-        printf 'ok   iteration %d (killed at %ss): %s\n' "$iteration" "$kill_after" \
-            "$(grep -aF '[homefs] volume consistent' "$verify_log" | head -1)"
-        if grep -qaE '\[homefs\] committed to key [1-9]' "$verify_log" 2>/dev/null; then
-            committed_any=1
+        verify_key="$(extract_max_committed_key "$verify_log")"
+        if [ "${pre_crash_key:-0}" -gt 0 ] && [ "${verify_key:-0}" -lt "$pre_crash_key" ] && \
+           ! grep -qaE "\[homefs\].*(recovered|read|verified|key[ =]+${pre_crash_key}\b)" "$verify_log" 2>/dev/null; then
+            echo "FAIL iteration $iteration (killed at ${kill_after}s): pre-crash committed key $pre_crash_key not recovered on reboot (verify key=${verify_key:-0})"
+            grep -aF '[homefs]' "$verify_log" | head -5
+            failures=$((failures + 1))
+        else
+            printf 'ok   iteration %d (killed at %ss): %s\n' "$iteration" "$kill_after" \
+                "$(grep -aF '[homefs] volume consistent' "$verify_log" | head -1)"
+            if [ "${verify_key:-0}" -gt 0 ]; then
+                committed_any=1
+            fi
         fi
     else
         echo "FAIL iteration $iteration (killed at ${kill_after}s): the volume did not mount"

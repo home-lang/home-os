@@ -197,40 +197,23 @@ home-os includes drivers for various hardware devices. Each driver follows a con
 
 HEADER
 
-    # Process each category of drivers
-    local categories=(
-        "Storage:sdmmc bcm_emmc nvme ahci"
-        "Network:wifi ethernet cyw43455"
-        "Display:framebuffer gpu vga_graphics hdmi"
-        "Input:keyboard mouse touchpad"
-        "USB:xhci uhci usb_xhci"
-        "Serial:serial uart"
-        "GPIO:gpio"
-        "Audio:audio"
-        "Other:timer watchdog dma pci"
-    )
+    # Dynamically discover all drivers in kernel/src/drivers
+    echo "### Discovered Drivers" >> "$OUTPUT_FILE"
+    echo "" >> "$OUTPUT_FILE"
+    echo "| Driver | File | Description |" >> "$OUTPUT_FILE"
+    echo "|--------|------|-------------|" >> "$OUTPUT_FILE"
 
-    for category_def in "${categories[@]}"; do
-        IFS=':' read -r category drivers <<< "$category_def"
+    while IFS= read -r driver_file; do
+        [ -f "$driver_file" ] || continue
+        local rel_path driver desc
+        rel_path="${driver_file#"$DRIVERS_DIR"/}"
+        driver="${rel_path%.home}"
+        desc="$(awk 'NR<=5 && /^\/\/ / { sub(/^\/\/ /, ""); print; exit }' "$driver_file")"
+        [ -z "$desc" ] && desc="$driver driver"
+        echo "| $driver | \`${rel_path}\` | $desc |" >> "$OUTPUT_FILE"
+    done < <(find "$DRIVERS_DIR" -name "*.home" -type f 2>/dev/null | sort)
 
-        echo "### $category Drivers" >> "$OUTPUT_FILE"
-        echo "" >> "$OUTPUT_FILE"
-        echo "| Driver | File | Description |" >> "$OUTPUT_FILE"
-        echo "|--------|------|-------------|" >> "$OUTPUT_FILE"
-
-        for driver in $drivers; do
-            local driver_file="$DRIVERS_DIR/${driver}.home"
-            if [ -f "$driver_file" ]; then
-                # Extract first comment line as description (safe under pipefail when absent)
-                local desc
-                desc="$(awk 'NR<=5 && /^\/\/ / { sub(/^\/\/ /, ""); print; exit }' "$driver_file")"
-                [ -z "$desc" ] && desc="$driver driver"
-                echo "| $driver | \`${driver}.home\` | $desc |" >> "$OUTPUT_FILE"
-            fi
-        done
-
-        echo "" >> "$OUTPUT_FILE"
-    done
+    echo "" >> "$OUTPUT_FILE"
 
     # Generate detailed documentation for each driver
     cat >> "$OUTPUT_FILE" << 'DETAILS'
@@ -238,17 +221,17 @@ HEADER
 
 DETAILS
 
-    for driver_file in "$DRIVERS_DIR"/*.home; do
+    while IFS= read -r driver_file; do
         [ -f "$driver_file" ] || continue
 
-        local basename
-        basename=$(basename "$driver_file" .home)
-        local title
-        title=$(echo "$basename" | sed 's/_/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1')
+        local rel_path basename title
+        rel_path="${driver_file#"$DRIVERS_DIR"/}"
+        basename="${rel_path%.home}"
+        title=$(echo "$basename" | sed 's/[_\/]/ /g' | awk '{for(i=1;i<=NF;i++) $i=toupper(substr($i,1,1)) tolower(substr($i,2))}1')
 
         echo "### $title" >> "$OUTPUT_FILE"
         echo "" >> "$OUTPUT_FILE"
-        echo "**File:** \`kernel/src/drivers/${basename}.home\`" >> "$OUTPUT_FILE"
+        echo "**File:** \`kernel/src/drivers/${rel_path}\`" >> "$OUTPUT_FILE"
         echo "" >> "$OUTPUT_FILE"
 
         # Extract description from file header (safe under pipefail when absent)
@@ -264,7 +247,7 @@ DETAILS
         echo "" >> "$OUTPUT_FILE"
         echo '```' >> "$OUTPUT_FILE"
         awk '
-            /^export fn [a-z0-9_]+\(/ {
+            /^export fn [A-Za-z0-9_]+\(/ {
                 sub(/^export fn /, "")
                 sub(/ \{$/, "")
                 print
@@ -298,10 +281,10 @@ DETAILS
 
         echo "---" >> "$OUTPUT_FILE"
         echo "" >> "$OUTPUT_FILE"
-    done
+    done < <(find "$DRIVERS_DIR" -name "*.home" -type f 2>/dev/null | sort)
 
     local count
-    count=$(find "$DRIVERS_DIR" -maxdepth 1 -name "*.home" -type f 2>/dev/null | wc -l | tr -d ' ')
+    count=$(find "$DRIVERS_DIR" -name "*.home" -type f 2>/dev/null | wc -l | tr -d ' ')
     echo -e "${GREEN}Generated driver docs: $OUTPUT_FILE ($count drivers)${NC}"
 }
 
@@ -423,7 +406,7 @@ HEADER
             echo "" >> "$OUTPUT_FILE"
             echo '```c' >> "$OUTPUT_FILE"
             awk '
-                /^export fn [a-z0-9_]+\(/ {
+                /^export fn [A-Za-z0-9_]+\(/ {
                     sub(/^export fn /, "")
                     sub(/ \{$/, ";")
                     print

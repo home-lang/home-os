@@ -61,9 +61,17 @@ SECTIONS
         __bss_end = .;
     } > RAM :data
 
+    /* Unmapped 4KB guard gap between .bss and .stack to trap stack overflow */
+    . = ALIGN(4096);
+    __stack_guard_start = .;
+    . = . + 4096;
+    __stack_guard_end = .;
+
     /* Stack (16KB per CPU core, 4 cores = 64KB total) */
     .stack (NOLOAD) : ALIGN(4096) {
+        __stack_bottom = .;
         . = . + 0x10000; /* 64KB stack space */
+        . = ALIGN(16);
         __stack_top = .;
     } > RAM :data
 
@@ -79,12 +87,11 @@ SECTIONS
     __kernel_end = .;
     __kernel_size = __kernel_end - __kernel_start;
 
-    /* Discard sections we don't need */
+    /* Discard sections we don't need (preserve .gnu.build-id and similar) */
     /DISCARD/ : {
-        *(.comment)
-        *(.gnu*)
-        *(.note*)
         *(.eh_frame*)
+        *(.comment)
+        *(.note.GNU-stack)
     }
 }
 

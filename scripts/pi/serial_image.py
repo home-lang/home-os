@@ -179,26 +179,37 @@ def publish(bundle):
     if bundle.is_symlink() or os.path.lexists(target):
         raise ValueError("Refusing to replace or redirect the serial image")
     prefix = build_prefix(read_stage(bundle / "boot"))
-    with tempfile.NamedTemporaryFile(dir=bundle) as image:
-        image.write(prefix)
-        image.truncate((START + SECTORS) * SECTOR)
-        image.flush()
-        os.fsync(image.fileno())
-        image.seek(0)
-        if image.read(len(prefix)) != prefix:
-            raise OSError("Disk image readback mismatch")
-        digest = hashlib.sha256(prefix)
-        remaining = (START + SECTORS) * SECTOR - len(prefix)
-        zeros = bytes(1024 * 1024)
-        while remaining:
-            size = min(remaining, len(zeros))
-            if image.read(size) != zeros[:size]:
-                raise OSError("Disk image padding mismatch")
-            digest.update(zeros[:size])
-            remaining -= size
-        if image.read(1):
-            raise OSError("Oversized disk image")
-        os.link(image.name, target)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(target), delete=False) as image:
+            tmp_path = image.name
+            image.write(prefix)
+            image.truncate((START + SECTORS) * SECTOR)
+            image.flush()
+            os.fsync(image.fileno())
+            image.seek(0)
+            if image.read(len(prefix)) != prefix:
+                raise OSError("Disk image readback mismatch")
+            digest = hashlib.sha256(prefix)
+            remaining = (START + SECTORS) * SECTOR - len(prefix)
+            zeros = bytes(1024 * 1024)
+            while remaining:
+                size = min(remaining, len(zeros))
+                if image.read(size) != zeros[:size]:
+                    raise OSError("Disk image padding mismatch")
+                digest.update(zeros[:size])
+                remaining -= size
+            if image.read(1):
+                raise OSError("Oversized disk image")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     print(f"{digest.hexdigest()}  {target}")
 
 

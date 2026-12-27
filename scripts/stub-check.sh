@@ -17,7 +17,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PLAN="$REPO_ROOT/docs/MASTER_PLAN.md"
-SEARCH_DIRS=(kernel userland apps libs installer tools)
+SEARCH_DIRS=(kernel userland apps libs installer tools packages)
 LIST=0
 for arg in "$@"; do
     case "$arg" in
