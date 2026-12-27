@@ -2,6 +2,7 @@
 // Memory resource control with swap integration and userspace notifications
 
 import "../drivers/serial.home" as serial
+import "../core/foundation.home" as foundation
 import "../sync/spinlock.home" as spinlock
 
 // ============================================================================
@@ -92,9 +93,24 @@ struct MemoryCgroup {
 var memcgroups: [MAX_MEMCG]MemoryCgroup = undefined
 var memcg_count: u32 = 0
 var memcg_initialized: u32 = 0
-var memcg_lock: spinlock.Spinlock = spinlock.Spinlock { locked: 0, cpu_id: 0xFFFFFFFF }
+var memcg_lock: spinlock.Spinlock = undefined
+var memcg_lock_state: u32 = 0
+
+fn ensure_memcg_lock() void {
+    if foundation.atomic_load_u32(@intFromPtr(&memcg_lock_state)) == 2 { return }
+    if foundation.atomic_cas_u32(@intFromPtr(&memcg_lock_state), 0, 1) == 1 {
+        spinlock.spinlock_init(&memcg_lock)
+        foundation.memory_barrier()
+        foundation.atomic_store_u32(@intFromPtr(&memcg_lock_state), 2)
+    } else {
+        while foundation.atomic_load_u32(@intFromPtr(&memcg_lock_state)) != 2 {
+            foundation.cpu_pause()
+        }
+    }
+}
 
 fn memcg_lock_acquire() void {
+    ensure_memcg_lock()
     spinlock.spinlock_acquire_irq(&memcg_lock)
 }
 
@@ -122,6 +138,8 @@ var default_swap_max: u64 = 0xFFFFFFFFFFFFFFFF
 // ============================================================================
 
 export fn memcg_init() void {
+    ensure_memcg_lock()
+    memcg_lock_acquire()
     memcg_count = 0
     total_memory_pressure_events = 0
     total_oom_events = 0
@@ -131,6 +149,7 @@ export fn memcg_init() void {
     create_root_cgroup()
 
     memcg_initialized = 1
+    memcg_lock_release()
     serial.write_string("[MEMCG] Memory cgroups initialized with pressure tracking\n")
 }
 
@@ -188,12 +207,15 @@ fn memcg_exceeds(current: u64, size: u64, limit: u64): bool {
 }
 
 export fn memcg_create(name: u64, parent_id: u32) u32 {
+    memcg_lock_acquire()
     // Validate parent (must exist and be in_use)
     if (parent_id != 0xFFFFFFFF) {
         if (parent_id >= memcg_count or parent_id >= memcgroups.len) {
+            memcg_lock_release()
             return 0xFFFFFFFF
         }
         if (memcgroups[parent_id].in_use == 0) {
+            memcg_lock_release()
             return 0xFFFFFFFF
         }
     }
@@ -211,6 +233,7 @@ export fn memcg_create(name: u64, parent_id: u32) u32 {
     }
     if (id == 0xFFFFFFFF) {
         if (memcg_count >= memcgroups.len) {
+            memcg_lock_release()
             serial.write_string("[MEMCG] Error: Max cgroups reached\n")
             return 0xFFFFFFFF
         }
@@ -219,7 +242,10 @@ export fn memcg_create(name: u64, parent_id: u32) u32 {
     }
 
     let slot: u32 = id
-    if slot >= memcgroups.len { return 0xFFFFFFFF }
+    if slot >= memcgroups.len {
+        memcg_lock_release()
+        return 0xFFFFFFFF
+    }
     var cg: *MemoryCgroup = &memcgroups[slot]
 
     // Copy name
@@ -246,7 +272,10 @@ export fn memcg_create(name: u64, parent_id: u32) u32 {
         cg.parent_id = 0  // Fall back to root
     }
     let resolved_parent: u32 = cg.parent_id
-    if resolved_parent >= memcgroups.len { return 0xFFFFFFFF }
+    if resolved_parent >= memcgroups.len {
+        memcg_lock_release()
+        return 0xFFFFFFFF
+    }
     var parent: *MemoryCgroup = &memcgroups[resolved_parent]
     cg.limits = parent.limits
 
@@ -273,6 +302,8 @@ export fn memcg_create(name: u64, parent_id: u32) u32 {
     cg.reclaim_enabled = 1
     cg.in_use = 1
 
+    memcg_lock_release()
+
     serial.write_string("[MEMCG] Created cgroup: ")
     serial.write_u32(slot)
     serial.write_string("\n")
@@ -286,12 +317,17 @@ export fn memcg_destroy(cgroup_id: u32) u32 {
         return 1
     }
 
-    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
+    memcg_lock_acquire()
+    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) {
+        memcg_lock_release()
+        return 1
+    }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
 
     // Cannot destroy if has processes
     if (cg.pid_count > 0) {
+        memcg_lock_release()
         serial.write_string("[MEMCG] Cannot destroy: has processes\n")
         return 1
     }
@@ -302,6 +338,7 @@ export fn memcg_destroy(cgroup_id: u32) u32 {
         let idx: u32 = i
         if idx < memcgroups.len {
             if (memcgroups[idx].parent_id == cgroup_id and memcgroups[idx].in_use == 1) {
+                memcg_lock_release()
                 serial.write_string("[MEMCG] Cannot destroy: has children\n")
                 return 1
             }
@@ -310,6 +347,7 @@ export fn memcg_destroy(cgroup_id: u32) u32 {
     }
 
     cg.in_use = 0
+    memcg_lock_release()
     return 0
 }
 
@@ -317,34 +355,7 @@ export fn memcg_destroy(cgroup_id: u32) u32 {
 // Process Membership
 // ============================================================================
 
-export fn memcg_attach_process(cgroup_id: u32, pid: u32) u32 {
-    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
-
-    var cg: *MemoryCgroup = &memcgroups[cgroup_id]
-    if (cg.in_use == 0) { return 1 }
-
-    if (cg.pid_count >= MAX_PROCESSES_PER_CG) {
-        return 1
-    }
-
-    // Check if already in this cgroup
-    var i: u32 = 0
-    while (i < cg.pid_count) {
-        if (cg.pids[i] == pid) { return 0 }  // Already attached
-        i += 1
-    }
-
-    // Detach from old cgroup first
-    memcg_detach_process(pid)
-
-    // Add to new cgroup
-    cg.pids[cg.pid_count] = pid
-    cg.pid_count = cg.pid_count + 1
-
-    return 0
-}
-
-export fn memcg_detach_process(pid: u32) void {
+fn memcg_detach_process_locked(pid: u32) void {
     var i: u32 = 0
     while (i < memcg_count) {
         let idx: u32 = i
@@ -353,7 +364,6 @@ export fn memcg_detach_process(pid: u32) void {
             var j: u32 = 0
             while (j < cg.pid_count) {
                 if (cg.pids[j] == pid) {
-                    // Remove by shifting
                     var k: u32 = j
                     while (k + 1 < cg.pid_count) {
                         cg.pids[k] = cg.pids[k + 1]
@@ -369,7 +379,53 @@ export fn memcg_detach_process(pid: u32) void {
     }
 }
 
+export fn memcg_attach_process(cgroup_id: u32, pid: u32) u32 {
+    memcg_lock_acquire()
+    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) {
+        memcg_lock_release()
+        return 1
+    }
+
+    var cg: *MemoryCgroup = &memcgroups[cgroup_id]
+    if (cg.in_use == 0) {
+        memcg_lock_release()
+        return 1
+    }
+
+    if (cg.pid_count >= MAX_PROCESSES_PER_CG) {
+        memcg_lock_release()
+        return 1
+    }
+
+    // Check if already in this cgroup
+    var i: u32 = 0
+    while (i < cg.pid_count) {
+        if (cg.pids[i] == pid) {
+            memcg_lock_release()
+            return 0
+        }
+        i += 1
+    }
+
+    // Detach from old cgroup first
+    memcg_detach_process_locked(pid)
+
+    // Add to new cgroup
+    cg.pids[cg.pid_count] = pid
+    cg.pid_count = cg.pid_count + 1
+    memcg_lock_release()
+
+    return 0
+}
+
+export fn memcg_detach_process(pid: u32) void {
+    memcg_lock_acquire()
+    memcg_detach_process_locked(pid)
+    memcg_lock_release()
+}
+
 export fn memcg_get_cgroup_for_pid(pid: u32) u32 {
+    memcg_lock_acquire()
     var i: u32 = 0
     while (i < memcg_count) {
         let idx: u32 = i
@@ -378,6 +434,7 @@ export fn memcg_get_cgroup_for_pid(pid: u32) u32 {
             var j: u32 = 0
             while (j < cg.pid_count) {
                 if (cg.pids[j] == pid) {
+                    memcg_lock_release()
                     return idx
                 }
                 j += 1
@@ -385,6 +442,7 @@ export fn memcg_get_cgroup_for_pid(pid: u32) u32 {
         }
         i += 1
     }
+    memcg_lock_release()
     return 0  // Default to root
 }
 
@@ -392,7 +450,7 @@ export fn memcg_get_cgroup_for_pid(pid: u32) u32 {
 // Memory Charging (Core Integration)
 // ============================================================================
 
-export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
+fn memcg_charge_locked(cgroup_id: u32, size: u64, allow_reclaim: u32) u32 {
     if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
@@ -402,6 +460,10 @@ export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
     if (memcg_exceeds(cg.usage.current, size, cg.limits.hard)) {
         cg.usage.failcnt = cg.usage.failcnt + 1
         cg.usage.events_max = cg.usage.events_max + 1
+
+        if (allow_reclaim == 0) {
+            return 1
+        }
 
         // Try swap if enabled
         if (cg.swap_enabled == 1) {
@@ -451,8 +513,7 @@ export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
         cg.usage.events_high = cg.usage.events_high + 1
         update_pressure(cgroup_id, PRESSURE_MEDIUM)
 
-        // Trigger reclaim
-        if (cg.reclaim_enabled == 1) {
+        if (allow_reclaim != 0 and cg.reclaim_enabled == 1) {
             proactive_reclaim(cgroup_id, size)
         }
     }
@@ -495,25 +556,19 @@ export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
     return 0
 }
 
-// Charge if it fits, and report failure rather than reclaiming.
+export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
+    memcg_lock_acquire()
+    let rc: u32 = memcg_charge_locked(cgroup_id, size, 1)
+    memcg_lock_release()
+    return rc
+}
+
+// Charge atomically under memcg_lock if it fits (no TOCTOU window between check & charge).
 export fn memcg_try_charge(cgroup_id: u32, size: u64) u32 {
     memcg_lock_acquire()
-    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) {
-        memcg_lock_release()
-        return 1
-    }
-    var cg: *MemoryCgroup = &memcgroups[cgroup_id]
-    if (cg.in_use == 0) {
-        memcg_lock_release()
-        return 1
-    }
-    if (memcg_exceeds(cg.usage.current, size, cg.limits.hard)) {
-        cg.usage.failcnt = cg.usage.failcnt + 1
-        memcg_lock_release()
-        return 1
-    }
+    let rc: u32 = memcg_charge_locked(cgroup_id, size, 0)
     memcg_lock_release()
-    return memcg_charge(cgroup_id, size)
+    return rc
 }
 
 // Charge past the hard limit (overflow-safe, propagates to ancestors).
@@ -557,19 +612,28 @@ export fn memcg_force_charge(cgroup_id: u32, size: u64) u32 {
 // condition; it does not kill anything. Choosing a victim belongs to the OOM
 // killer, and a predicate that also acted would be impossible to query safely.
 export fn memcg_should_oom(cgroup_id: u32) u32 {
-    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 0 }
-    var cg: *MemoryCgroup = &memcgroups[cgroup_id]
-    if (cg.oom_kill_enabled == 0) { return 0 }
-    if (cg.usage.current <= cg.limits.hard) { return 0 }
-    // Over the limit, and swap is either off or already exhausted.
-    if (cg.swap_enabled == 1 and cg.usage.swap < cg.limits.swap_max) {
+    memcg_lock_acquire()
+    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) {
+        memcg_lock_release()
         return 0
     }
-    return 1
+    var cg: *MemoryCgroup = &memcgroups[cgroup_id]
+    var res: u32 = 1
+    if (cg.oom_kill_enabled == 0 or cg.usage.current <= cg.limits.hard) {
+        res = 0
+    } else if (cg.swap_enabled == 1 and cg.usage.swap < cg.limits.swap_max) {
+        res = 0
+    }
+    memcg_lock_release()
+    return res
 }
 
 export fn memcg_uncharge(cgroup_id: u32, size: u64) void {
-    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return }
+    memcg_lock_acquire()
+    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) {
+        memcg_lock_release()
+        return
+    }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
 
@@ -600,30 +664,45 @@ export fn memcg_uncharge(cgroup_id: u32, size: u64) void {
             if (parent.usage.current < parent.limits.soft) {
                 update_pressure(pidx, PRESSURE_NONE)
             }
+            if (parent.parent_id == pidx) { break }
             parent_id = parent.parent_id
         } else {
             break
         }
         depth = depth + 1
     }
+    memcg_lock_release()
 }
 
 export fn memcg_charge_swap(cgroup_id: u32, size: u64) u32 {
-    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
+    memcg_lock_acquire()
+    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) {
+        memcg_lock_release()
+        return 1
+    }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
-    if (cg.in_use == 0 or cg.swap_enabled == 0) { return 1 }
+    if (cg.in_use == 0 or cg.swap_enabled == 0) {
+        memcg_lock_release()
+        return 1
+    }
 
     if (memcg_exceeds(cg.usage.swap, size, cg.limits.swap_max)) {
+        memcg_lock_release()
         return 1
     }
 
     cg.usage.swap = cg.usage.swap + size
+    memcg_lock_release()
     return 0
 }
 
 export fn memcg_uncharge_swap(cgroup_id: u32, size: u64) void {
-    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return }
+    memcg_lock_acquire()
+    if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) {
+        memcg_lock_release()
+        return
+    }
 
     var cg: *MemoryCgroup = &memcgroups[cgroup_id]
 
@@ -632,6 +711,7 @@ export fn memcg_uncharge_swap(cgroup_id: u32, size: u64) void {
     } else {
         cg.usage.swap = 0
     }
+    memcg_lock_release()
 }
 
 // ============================================================================

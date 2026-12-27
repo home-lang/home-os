@@ -412,11 +412,41 @@ export fn bread(dev: u32, block: u64): u64 {
 
   cache_misses = cache_misses + 1
 
-  // Allocate new buffer
+  // Allocate new buffer (note: alloc_buffer may drop cache_lock during dirty writeback)
   let idx: u32 = alloc_buffer()
   if idx == 0xFFFFFFFF or idx >= buffer_cache.len {
     spinlock.spinlock_release(&cache_lock)
     return 0  // Out of buffers
+  }
+
+  // Re-check hash after alloc_buffer() in case another CPU inserted (dev, block) while unlocked
+  let race_idx: u32 = find_buffer(dev, block)
+  if race_idx != 0xFFFFFFFF and race_idx < buffer_cache.len {
+    // Return unused buffer idx cleanly to LRU tail and wait on the existing entry
+    buffer_cache[idx].dev = 0
+    buffer_cache[idx].block = 0
+    buffer_cache[idx].state = 0
+    buffer_cache[idx].ref_count = 0
+    move_to_lru_tail(idx)
+
+    buffer_cache[race_idx].ref_count = buffer_cache[race_idx].ref_count + 1
+    while (buffer_cache[race_idx].state & BUF_LOCKED) != 0 {
+      spinlock.spinlock_release(&cache_lock)
+      foundation.cpu_pause()
+      spinlock.spinlock_acquire(&cache_lock)
+    }
+    if (buffer_cache[race_idx].state & BUF_UPTODATE) == 0 {
+      if buffer_cache[race_idx].ref_count > 0 {
+        buffer_cache[race_idx].ref_count = buffer_cache[race_idx].ref_count - 1
+      }
+      spinlock.spinlock_release(&cache_lock)
+      return 0
+    }
+    cache_hits = cache_hits + 1
+    move_to_lru_tail(race_idx)
+    let rdata: u64 = buffer_cache[race_idx].data
+    spinlock.spinlock_release(&cache_lock)
+    return rdata
   }
 
   // Set up buffer
@@ -460,21 +490,29 @@ export fn bwrite(dev: u32, block: u64, data: u64): u32 {
 
   var raw_idx: u32 = find_buffer(dev, block)
   if raw_idx == 0xFFFFFFFF {
-    // Allocate new buffer
+    // Allocate new buffer (may drop cache_lock during dirty writeback)
     raw_idx = alloc_buffer()
-    if raw_idx == 0xFFFFFFFF {
+    if raw_idx == 0xFFFFFFFF or raw_idx >= buffer_cache.len {
       spinlock.spinlock_release(&cache_lock)
       return 1  // Out of buffers
     }
 
-    let new_idx: u32 = raw_idx
-    if new_idx >= buffer_cache.len {
-      spinlock.spinlock_release(&cache_lock)
-      return 1
+    // Re-check hash after alloc_buffer() to prevent duplicate hash split-brain
+    let dup_idx: u32 = find_buffer(dev, block)
+    if dup_idx != 0xFFFFFFFF and dup_idx < buffer_cache.len {
+      buffer_cache[raw_idx].dev = 0
+      buffer_cache[raw_idx].block = 0
+      buffer_cache[raw_idx].state = 0
+      buffer_cache[raw_idx].ref_count = 0
+      move_to_lru_tail(raw_idx)
+      raw_idx = dup_idx
+    } else {
+      buffer_cache[raw_idx].dev = dev
+      buffer_cache[raw_idx].block = block
+      buffer_cache[raw_idx].state = 0
+      buffer_cache[raw_idx].ref_count = 0
+      add_to_hash(raw_idx)
     }
-    buffer_cache[new_idx].dev = dev
-    buffer_cache[new_idx].block = block
-    add_to_hash(new_idx)
   }
 
   let idx: u32 = raw_idx
@@ -483,10 +521,21 @@ export fn bwrite(dev: u32, block: u64, data: u64): u32 {
     return 1
   }
 
-  // Copy data
+  // Pin buffer and wait if in-flight I/O holds BUF_LOCKED so we never overwrite live I/O
+  buffer_cache[idx].ref_count = buffer_cache[idx].ref_count + 1
+  while (buffer_cache[idx].state & BUF_LOCKED) != 0 {
+    spinlock.spinlock_release(&cache_lock)
+    foundation.cpu_pause()
+    spinlock.spinlock_acquire(&cache_lock)
+  }
+
+  // Copy data safely once buffer is unlocked
   memory.memcpy(buffer_cache[idx].data, data, BLOCK_SIZE)
   buffer_cache[idx].state = buffer_cache[idx].state | BUF_DIRTY | BUF_UPTODATE
   move_to_lru_tail(idx)
+  if buffer_cache[idx].ref_count > 0 {
+    buffer_cache[idx].ref_count = buffer_cache[idx].ref_count - 1
+  }
 
   spinlock.spinlock_release(&cache_lock)
   return 0
@@ -535,10 +584,18 @@ fn read_block(dev: u32, block: u64, buffer: u64): u32 {
   }
 
   let sec_sz: u32 = devices[dev].sector_size
-  if sec_sz == 0 { return 1 }
+  if sec_sz == 0 or sec_sz > BLOCK_SIZE { return 1 }
 
   var count: u32 = BLOCK_SIZE / sec_sz
-  var sector: u64 = block * @as(u64, count)
+  if count == 0 { return 1 }
+  let count64: u64 = @as(u64, count)
+  if block > 0xFFFFFFFFFFFFFFFF / count64 { return 1 }
+  var sector: u64 = block * count64
+  if devices[dev].total_sectors > 0 {
+    if sector >= devices[dev].total_sectors or count64 > devices[dev].total_sectors - sector {
+      return 1
+    }
+  }
 
   if devices[dev].dev_type == DEV_TYPE_ATA {
     return ata.ata_read_sectors(devices[dev].handle, sector, count, buffer)
@@ -559,10 +616,18 @@ fn write_block(dev: u32, block: u64, buffer: u64): u32 {
   }
 
   let sec_sz: u32 = devices[dev].sector_size
-  if sec_sz == 0 { return 1 }
+  if sec_sz == 0 or sec_sz > BLOCK_SIZE { return 1 }
 
   var count: u32 = BLOCK_SIZE / sec_sz
-  var sector: u64 = block * @as(u64, count)
+  if count == 0 { return 1 }
+  let count64: u64 = @as(u64, count)
+  if block > 0xFFFFFFFFFFFFFFFF / count64 { return 1 }
+  var sector: u64 = block * count64
+  if devices[dev].total_sectors > 0 {
+    if sector >= devices[dev].total_sectors or count64 > devices[dev].total_sectors - sector {
+      return 1
+    }
+  }
 
   if devices[dev].dev_type == DEV_TYPE_ATA {
     return ata.ata_write_sectors(devices[dev].handle, sector, count, buffer)
@@ -677,9 +742,20 @@ fn submit_async_read(dev: u32, block: u64) {
     return  // Queue full
   }
 
-  // Allocate buffer
+  // Allocate buffer (may drop cache_lock during dirty writeback)
   let idx: u32 = alloc_buffer()
   if idx == 0xFFFFFFFF or idx >= buffer_cache.len {
+    spinlock.spinlock_release(&cache_lock)
+    return
+  }
+
+  // Re-check hash after alloc_buffer() to prevent duplicate hash entries
+  if find_buffer(dev, block) != 0xFFFFFFFF {
+    buffer_cache[idx].dev = 0
+    buffer_cache[idx].block = 0
+    buffer_cache[idx].state = 0
+    buffer_cache[idx].ref_count = 0
+    move_to_lru_tail(idx)
     spinlock.spinlock_release(&cache_lock)
     return
   }
@@ -688,6 +764,7 @@ fn submit_async_read(dev: u32, block: u64) {
   buffer_cache[idx].block = block
   buffer_cache[idx].state = BUF_LOCKED | BUF_ASYNC
   add_to_hash(idx)
+  move_to_lru_tail(idx)
 
   // Queue request
   io_requests[slot].in_use = 1

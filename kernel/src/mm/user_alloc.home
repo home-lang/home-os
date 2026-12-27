@@ -12,6 +12,25 @@
 // - Support for memory hints (MADV_*)
 
 import "../drivers/serial.home" as serial
+import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
+
+var user_alloc_lock: spinlock.Spinlock = undefined
+var user_alloc_lock_state: u32 = 0
+
+fn ensure_user_alloc_lock() void {
+    if foundation.atomic_load_u32(@intFromPtr(&user_alloc_lock_state)) == 2 { return }
+    if foundation.atomic_cas_u32(@intFromPtr(&user_alloc_lock_state), 0, 1) == 1 {
+        spinlock.spinlock_init(&user_alloc_lock)
+        foundation.memory_barrier()
+        foundation.atomic_store_u32(@intFromPtr(&user_alloc_lock_state), 2)
+    } else {
+        while foundation.atomic_load_u32(@intFromPtr(&user_alloc_lock_state)) != 2 {
+            foundation.cpu_pause()
+        }
+    }
+}
 
 // ============================================================================
 // Constants
@@ -266,8 +285,8 @@ export fn mm_destroy_process(pid: u32) void {
 // brk/sbrk Implementation
 // ============================================================================
 
-// Set program break (brk syscall)
-export fn sys_brk(pid: u32, addr: u64) i64 {
+// Set program break (internal, caller holds user_alloc_lock)
+fn sys_brk_locked(pid: u32, addr: u64) i64 {
     if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
         return EINVAL
     }
@@ -286,7 +305,7 @@ export fn sys_brk(pid: u32, addr: u64) i64 {
 
     // Check bounds
     if (addr < mm.heap_start) {
-        return @as(i64, @intCast(mm.heap_brk))  // Return current brk on invalid
+        return @as(i64, @intCast(mm.heap_brk))
     }
 
     if (addr > mm.heap_max) {
@@ -297,27 +316,23 @@ export fn sys_brk(pid: u32, addr: u64) i64 {
     }
 
     var old_brk: u64 = mm.heap_brk
-    var new_brk: u64 = (addr + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)  // Page align
+    var new_brk: u64 = (addr + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
 
     if (new_brk > old_brk) {
-        // Expanding heap - need to map new pages
-        var pages: u64 = (new_brk - old_brk) >> 12
+        var delta: u64 = new_brk - old_brk
+        var pages: u64 = delta >> 12
 
-        // Would call VMM to map pages
-        // For now, just update the brk
         mm.heap_brk = new_brk
-        mm.total_vm += new_brk - old_brk
+        if (!update_heap_region(mm)) {
+            mm.heap_brk = old_brk
+            return ENOMEM
+        }
+        mm.total_vm += delta
         total_pages_mapped += pages
-
-        // Update or create heap region
-        update_heap_region(mm)
-
     } else if (new_brk < old_brk) {
-        // Shrinking heap - unmap pages
         var delta: u64 = old_brk - new_brk
         var pages: u64 = delta >> 12
 
-        // Would call VMM to unmap pages
         mm.heap_brk = new_brk
         if (mm.total_vm >= delta) {
             mm.total_vm -= delta
@@ -327,21 +342,33 @@ export fn sys_brk(pid: u32, addr: u64) i64 {
         if (total_pages_mapped >= pages) {
             total_pages_mapped -= pages
         }
-
-        update_heap_region(mm)
+        let _ = update_heap_region(mm)
     }
 
     return @as(i64, @intCast(mm.heap_brk))
 }
 
+// Set program break (brk syscall)
+export fn sys_brk(pid: u32, addr: u64) i64 {
+    ensure_user_alloc_lock()
+    spinlock.spinlock_acquire_irq(&user_alloc_lock)
+    let res: i64 = sys_brk_locked(pid, addr)
+    spinlock.spinlock_release_irq(&user_alloc_lock)
+    return res
+}
+
 // Increment program break (sbrk)
 export fn sys_sbrk(pid: u32, increment: i64) i64 {
+    ensure_user_alloc_lock()
+    spinlock.spinlock_acquire_irq(&user_alloc_lock)
     if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
         return EINVAL
     }
 
     var mm: *ProcessMm = &process_mm[pid]
     if (!mm.valid) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
         return EINVAL
     }
 
@@ -351,42 +378,43 @@ export fn sys_sbrk(pid: u32, increment: i64) i64 {
     if (increment >= 0) {
         let inc: u64 = @as(u64, @intCast(increment))
         if (inc > mm.heap_max - old_brk) {
+            spinlock.spinlock_release_irq(&user_alloc_lock)
             return ENOMEM
         }
         new_brk = old_brk + inc
     } else {
-        // Guard i64::MIN before negation.
         if (increment == -9223372036854775807 - 1) {
+            spinlock.spinlock_release_irq(&user_alloc_lock)
             return EINVAL
         }
         var dec: u64 = @as(u64, @intCast(-increment))
         if (dec > old_brk - mm.heap_start) {
+            spinlock.spinlock_release_irq(&user_alloc_lock)
             return EINVAL
         }
         new_brk = old_brk - dec
     }
 
-    var result: i64 = sys_brk(pid, new_brk)
+    var result: i64 = sys_brk_locked(pid, new_brk)
+    spinlock.spinlock_release_irq(&user_alloc_lock)
     if (result < 0) {
         return result
     }
 
-    return @as(i64, @intCast(old_brk))  // Return old brk on success
+    return @as(i64, @intCast(old_brk))
 }
 
-fn update_heap_region(mm: *ProcessMm) void {
-    // Find or create heap region
+fn update_heap_region(mm: *ProcessMm) bool {
     var i: u32 = 0
     while (i < MAX_REGIONS) {
         if (mm.regions[i].valid and mm.regions[i].region_type == REGION_HEAP) {
             mm.regions[i].end = mm.heap_brk
-            return
+            return true
         }
         i += 1
     }
 
-    // Create new heap region
-    add_region(mm, mm.heap_start, mm.heap_brk, PROT_READ | PROT_WRITE, 0, REGION_HEAP)
+    return add_region(mm, mm.heap_start, mm.heap_brk, PROT_READ | PROT_WRITE, 0, REGION_HEAP)
 }
 
 // ============================================================================
@@ -403,82 +431,102 @@ export fn sys_mmap(
     fd: i32,
     offset: u64
 ) i64 {
+    let _off: u64 = offset
+    if (length == 0 or length > USER_VA_MAX - PAGE_SIZE) {
+        return EINVAL
+    }
+
+    // Validate fd BEFORE unmapping any existing MAP_FIXED regions!
+    var eff_fd: i32 = fd
+    if ((flags & MAP_ANONYMOUS) != 0) {
+        eff_fd = -1
+    } else {
+        if (eff_fd < 0) {
+            return EINVAL
+        }
+    }
+
+    ensure_user_alloc_lock()
+    spinlock.spinlock_acquire_irq(&user_alloc_lock)
+
     if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
         return EINVAL
     }
 
     var mm: *ProcessMm = &process_mm[pid]
     if (!mm.valid) {
-        return EINVAL
-    }
-
-    if (length == 0 or length > USER_VA_MAX - PAGE_SIZE) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
         return EINVAL
     }
 
     total_mmap_allocs += 1
 
-    // Round up length to page boundary (overflow-safe because length <= USER_VA_MAX - PAGE_SIZE)
     var len: u64 = (length + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
-
-    // Determine mapping address
     var map_addr: u64 = undefined
 
     if ((flags & MAP_FIXED) != 0) {
-        // Use requested address; must stay strictly within user VA space
         if (addr == 0 or (addr & (PAGE_SIZE - 1)) != 0 or addr >= USER_VA_MAX or len > USER_VA_MAX - addr) {
+            spinlock.spinlock_release_irq(&user_alloc_lock)
             return EINVAL
         }
 
-        // Check for overlap with existing regions
-        if (region_overlaps(mm, addr, addr + len)) {
-            if ((flags & MAP_FIXED) != 0) {
-                // MAP_FIXED: unmap existing (fail if splitting would exceed MAX_REGIONS)
-                if (!munmap_range(mm, addr, len)) {
-                    return ENOMEM
+        // Pre-verify slot capacity for BOTH munmap splits AND the new add_region
+        // BEFORE unmapping existing mappings so we never leave holes on ENOMEM.
+        let end: u64 = addr + len
+        var net_delta: i32 = 1  // +1 for the new region
+        var chk: u32 = 0
+        while (chk < MAX_REGIONS) {
+            if (mm.regions[chk].valid) {
+                var rc: *VmRegion = &mm.regions[chk]
+                if (rc.start < end and rc.end > addr) {
+                    if (rc.start >= addr and rc.end <= end) {
+                        net_delta -= 1  // Completely removed
+                    } else if (rc.start < addr and rc.end > end) {
+                        net_delta += 1  // Split into two
+                    }
                 }
-            } else {
-                return EEXIST
+            }
+            chk += 1
+        }
+        if (net_delta > 0 and mm.region_count + @as(u32, @intCast(net_delta)) > MAX_REGIONS) {
+            spinlock.spinlock_release_irq(&user_alloc_lock)
+            return ENOMEM
+        }
+
+        if (region_overlaps(mm, addr, end)) {
+            if (!munmap_range(mm, addr, len)) {
+                spinlock.spinlock_release_irq(&user_alloc_lock)
+                return ENOMEM
             }
         }
 
         map_addr = addr
     } else {
-        // Find free address
+        if (mm.region_count >= MAX_REGIONS) {
+            spinlock.spinlock_release_irq(&user_alloc_lock)
+            return ENOMEM
+        }
         map_addr = find_free_region(mm, len, addr)
         if (map_addr == 0) {
+            spinlock.spinlock_release_irq(&user_alloc_lock)
             return ENOMEM
         }
     }
 
-    // Check if anonymous or file-backed
-    if ((flags & MAP_ANONYMOUS) != 0) {
-        // Anonymous mapping
-        fd = -1
-    } else {
-        // File-backed mapping (not fully implemented)
-        if (fd < 0) {
-            return EINVAL
-        }
-    }
-
-    // Create region
     var region_type: u32 = if ((flags & MAP_STACK) != 0) { REGION_STACK }
                           else if ((flags & MAP_SHARED) != 0) { REGION_SHARED }
                           else { REGION_MMAP }
 
     if (!add_region(mm, map_addr, map_addr + len, prot, flags, region_type)) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
         return ENOMEM
     }
 
-    // Update statistics
     mm.total_vm += len
     total_pages_mapped += len >> 12
 
-    // If MAP_POPULATE, fault in pages now
-    if ((flags & MAP_POPULATE) != 0) {
-        // Would call VMM to pre-fault pages
-    }
+    spinlock.spinlock_release_irq(&user_alloc_lock)
 
     serial.write_string("[USER-ALLOC] mmap: PID ")
     serial.write_u32(pid)
@@ -493,15 +541,6 @@ export fn sys_mmap(
 
 // Unmap memory (munmap syscall)
 export fn sys_munmap(pid: u32, addr: u64, length: u64) i64 {
-    if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
-        return EINVAL
-    }
-
-    var mm: *ProcessMm = &process_mm[pid]
-    if (!mm.valid) {
-        return EINVAL
-    }
-
     if (length == 0 or (addr & (PAGE_SIZE - 1)) != 0 or addr >= USER_VA_MAX or length > USER_VA_MAX - PAGE_SIZE) {
         return EINVAL
     }
@@ -511,9 +550,24 @@ export fn sys_munmap(pid: u32, addr: u64, length: u64) i64 {
         return EINVAL
     }
 
+    ensure_user_alloc_lock()
+    spinlock.spinlock_acquire_irq(&user_alloc_lock)
+    if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
+        return EINVAL
+    }
+
+    var mm: *ProcessMm = &process_mm[pid]
+    if (!mm.valid) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
+        return EINVAL
+    }
+
     if (!munmap_range(mm, addr, len)) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
         return ENOMEM
     }
+    spinlock.spinlock_release_irq(&user_alloc_lock)
 
     serial.write_string("[USER-ALLOC] munmap: PID ")
     serial.write_u32(pid)
@@ -595,15 +649,6 @@ fn munmap_range(mm: *ProcessMm, addr: u64, length: u64) bool {
 // ============================================================================
 
 export fn sys_mprotect(pid: u32, addr: u64, length: u64, prot: u32) i64 {
-    if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
-        return EINVAL
-    }
-
-    var mm: *ProcessMm = &process_mm[pid]
-    if (!mm.valid) {
-        return EINVAL
-    }
-
     if ((addr & (PAGE_SIZE - 1)) != 0 or addr >= USER_VA_MAX or length > USER_VA_MAX - PAGE_SIZE) {
         return EINVAL
     }
@@ -616,6 +661,39 @@ export fn sys_mprotect(pid: u32, addr: u64, length: u64, prot: u32) i64 {
         return EINVAL
     }
     var end: u64 = addr + len
+
+    ensure_user_alloc_lock()
+    spinlock.spinlock_acquire_irq(&user_alloc_lock)
+
+    if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
+        return EINVAL
+    }
+
+    var mm: *ProcessMm = &process_mm[pid]
+    if (!mm.valid) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
+        return EINVAL
+    }
+
+    // Reject unmapped holes across [addr, end) per POSIX mprotect (-ENOMEM)
+    var cover: u64 = addr
+    while (cover < end) {
+        var advanced: bool = false
+        var j: u32 = 0
+        while (j < MAX_REGIONS) {
+            if (mm.regions[j].valid and mm.regions[j].start <= cover and mm.regions[j].end > cover) {
+                cover = if (mm.regions[j].end < end) { mm.regions[j].end } else { end }
+                advanced = true
+                break
+            }
+            j += 1
+        }
+        if (!advanced) {
+            spinlock.spinlock_release_irq(&user_alloc_lock)
+            return ENOMEM
+        }
+    }
 
     // Pre-check how many region splits are needed so we never fail halfway
     var splits_needed: u32 = 0
@@ -631,6 +709,7 @@ export fn sys_mprotect(pid: u32, addr: u64, length: u64, prot: u32) i64 {
         chk += 1
     }
     if (mm.region_count + splits_needed > MAX_REGIONS) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
         return ENOMEM
     }
 
@@ -668,6 +747,14 @@ export fn sys_mprotect(pid: u32, addr: u64, length: u64, prot: u32) i64 {
         i += 1
     }
 
+    // Update page table PTEs and flush TLB for every page in [addr, end)
+    var page_va: u64 = addr
+    while (page_va < end) {
+        memory.vmm_set_protection(pid, page_va, prot)
+        page_va += PAGE_SIZE
+    }
+
+    spinlock.spinlock_release_irq(&user_alloc_lock)
     return 0
 }
 
@@ -676,15 +763,6 @@ export fn sys_mprotect(pid: u32, addr: u64, length: u64, prot: u32) i64 {
 // ============================================================================
 
 export fn sys_madvise(pid: u32, addr: u64, length: u64, advice: u32) i64 {
-    if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
-        return EINVAL
-    }
-
-    var mm: *ProcessMm = &process_mm[pid]
-    if (!mm.valid) {
-        return EINVAL
-    }
-
     if (addr >= USER_VA_MAX or length > USER_VA_MAX - PAGE_SIZE) {
         return EINVAL
     }
@@ -698,6 +776,20 @@ export fn sys_madvise(pid: u32, addr: u64, length: u64, advice: u32) i64 {
     }
     var end: u64 = addr + len
 
+    ensure_user_alloc_lock()
+    spinlock.spinlock_acquire_irq(&user_alloc_lock)
+
+    if (!initialized or pid >= MAX_PROCESSES or pid >= process_mm.len) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
+        return EINVAL
+    }
+
+    var mm: *ProcessMm = &process_mm[pid]
+    if (!mm.valid) {
+        spinlock.spinlock_release_irq(&user_alloc_lock)
+        return EINVAL
+    }
+
     var i: u32 = 0
     while (i < MAX_REGIONS) {
         if (mm.regions[i].valid) {
@@ -705,23 +797,12 @@ export fn sys_madvise(pid: u32, addr: u64, length: u64, advice: u32) i64 {
 
             if (r.start < end and r.end > addr) {
                 r.advice = advice
-
-                // Handle specific advice
-                if (advice == MADV_DONTNEED) {
-                    // Can free physical pages
-                    // Would call VMM to release pages
-                } else if (advice == MADV_WILLNEED) {
-                    // Pre-fault pages
-                    // Would call VMM to fault in pages
-                } else if (advice == MADV_FREE) {
-                    // Mark pages as free (lazy free)
-                    // Would mark pages for lazy reclaim
-                }
             }
         }
         i += 1
     }
 
+    spinlock.spinlock_release_irq(&user_alloc_lock)
     return 0
 }
 

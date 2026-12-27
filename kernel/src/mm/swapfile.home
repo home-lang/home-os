@@ -13,6 +13,26 @@
 // - swapon/swapoff syscall support
 
 import "../drivers/serial.home" as serial
+import "../core/foundation.home" as foundation
+import "../sync/spinlock.home" as spinlock
+
+const MAX_SWAPFILE_PAGES: u64 = 65536  // Matches 8192-byte page_bitmap (8192 * 8)
+
+var swapfile_lock: spinlock.Spinlock = undefined
+var swapfile_lock_state: u32 = 0
+
+fn ensure_swapfile_lock() void {
+    if foundation.atomic_load_u32(@intFromPtr(&swapfile_lock_state)) == 2 { return }
+    if foundation.atomic_cas_u32(@intFromPtr(&swapfile_lock_state), 0, 1) == 1 {
+        spinlock.spinlock_init(&swapfile_lock)
+        foundation.memory_barrier()
+        foundation.atomic_store_u32(@intFromPtr(&swapfile_lock_state), 2)
+    } else {
+        while foundation.atomic_load_u32(@intFromPtr(&swapfile_lock_state)) != 2 {
+            foundation.cpu_pause()
+        }
+    }
+}
 
 // ============================================================================
 // Constants
@@ -180,12 +200,13 @@ export fn mkswap(path: [*]const u8, path_len: u32, size: u64) i32 {
     serial.write_u64(size / (1024 * 1024))
     serial.write_string(" MB)\n")
 
-    // Calculate pages (first page is header)
-    var pages: u32 = @as(u32, @truncate(size / PAGE_SIZE))
-    if (pages < 10) {
-        serial.write_string("[SWAPFILE] Error: swap file too small\n")
+    // Validate full u64 page count in [10, 65536] BEFORE truncating to u32
+    let pages64: u64 = size / PAGE_SIZE
+    if (pages64 < 10 or pages64 > MAX_SWAPFILE_PAGES) {
+        serial.write_string("[SWAPFILE] Error: invalid swap file size\n")
         return -22  // EINVAL
     }
+    var pages: u32 = @as(u32, @truncate(pages64))
 
     // Create and zero the file
     var result: i32 = create_swap_file(path, path_len, size)
@@ -232,15 +253,15 @@ export fn swapon(path: [*]const u8, path_len: u32, flags: u32) i32 {
         return -1
     }
 
-    serial.write_string("[SWAPFILE] Activating swap: ")
-    write_path(path, path_len)
-    serial.write_string("\n")
+    ensure_swapfile_lock()
+    spinlock.spinlock_acquire_irq(&swapfile_lock)
 
     // Check if already active
     let existing: u32 = find_swap_file(path, path_len)
     if (existing != 0xFFFFFFFF) {
         if (existing < swap_files.len) {
             if (swap_files[existing].state == SWAPFILE_ACTIVE) {
+                spinlock.spinlock_release_irq(&swapfile_lock)
                 serial.write_string("[SWAPFILE] Error: already active\n")
                 return -16  // EBUSY
             }
@@ -250,6 +271,7 @@ export fn swapon(path: [*]const u8, path_len: u32, flags: u32) i32 {
     // Find free slot
     let slot: u32 = find_free_slot()
     if (slot == 0xFFFFFFFF or slot >= swap_files.len) {
+        spinlock.spinlock_release_irq(&swapfile_lock)
         serial.write_string("[SWAPFILE] Error: no free slots\n")
         return -28  // ENOSPC
     }
@@ -264,6 +286,7 @@ export fn swapon(path: [*]const u8, path_len: u32, flags: u32) i32 {
     var result: i32 = read_swap_header(sf)
     if (result < 0) {
         sf.state = SWAPFILE_FREE
+        spinlock.spinlock_release_irq(&swapfile_lock)
         return result
     }
 
@@ -271,15 +294,21 @@ export fn swapon(path: [*]const u8, path_len: u32, flags: u32) i32 {
     result = build_extent_map(sf)
     if (result < 0) {
         sf.state = SWAPFILE_FREE
+        spinlock.spinlock_release_irq(&swapfile_lock)
         return result
+    }
+
+    // Cap pages to bitmap capacity
+    if (sf.pages > @as(u32, MAX_SWAPFILE_PAGES)) {
+        sf.pages = @as(u32, MAX_SWAPFILE_PAGES)
     }
 
     // Set priority
     var priority: i32 = @as(i32, @intCast(flags & SWAP_FLAG_PRIO_MASK))
     if ((flags & SWAP_FLAG_PREFER) != 0) {
-        priority = 32767  // Highest priority
+        priority = 32767
     } else if (priority == 0) {
-        priority = -1 - @as(i32, @intCast(nr_swap_files))  // Auto-decrement
+        priority = -1 - @as(i32, @intCast(nr_swap_files))
     }
     sf.priority = priority
     sf.flags = flags
@@ -287,11 +316,14 @@ export fn swapon(path: [*]const u8, path_len: u32, flags: u32) i32 {
     // Initialize bitmap (mark header page as used)
     sf.page_bitmap[0] |= 1
 
-    // Validate bad-page count and usable page count before subtracting
+    // Validate bad-page count and usable page count; reset slot on error!
     if (sf.nr_bad_pages > 64) {
         sf.nr_bad_pages = 64
     }
     if (sf.pages <= 1 + sf.nr_bad_pages) {
+        sf.state = SWAPFILE_FREE
+        sf.pages = 0
+        spinlock.spinlock_release_irq(&swapfile_lock)
         return -22  // EINVAL
     }
 
@@ -310,6 +342,7 @@ export fn swapon(path: [*]const u8, path_len: u32, flags: u32) i32 {
     nr_swap_files += 1
     let usable_pages: u32 = sf.pages - 1 - sf.nr_bad_pages
     total_swap_pages += usable_pages
+    spinlock.spinlock_release_irq(&swapfile_lock)
 
     serial.write_string("[SWAPFILE] Activated: ")
     serial.write_u32(usable_pages)
@@ -341,12 +374,12 @@ export fn swapoff(path: [*]const u8, path_len: u32) i32 {
         return -1
     }
 
-    serial.write_string("[SWAPFILE] Deactivating swap: ")
-    write_path(path, path_len)
-    serial.write_string("\n")
+    ensure_swapfile_lock()
+    spinlock.spinlock_acquire_irq(&swapfile_lock)
 
     let slot: u32 = find_swap_file(path, path_len)
     if (slot == 0xFFFFFFFF or slot >= swap_files.len) {
+        spinlock.spinlock_release_irq(&swapfile_lock)
         serial.write_string("[SWAPFILE] Error: not found\n")
         return -2  // ENOENT
     }
@@ -354,18 +387,15 @@ export fn swapoff(path: [*]const u8, path_len: u32) i32 {
     var sf: *SwapFile = &swap_files[slot]
 
     if (sf.state != SWAPFILE_ACTIVE) {
+        spinlock.spinlock_release_irq(&swapfile_lock)
         return -22  // EINVAL
     }
 
     // Check if pages are still in use
     if (sf.inuse_pages > 0) {
-        serial.write_string("[SWAPFILE] Warning: ")
-        serial.write_u32(sf.inuse_pages)
-        serial.write_string(" pages still in use, swapping back...\n")
-
-        // Need to swap in all pages before deactivation
         var result: i32 = swap_in_all_pages(sf)
         if (result < 0) {
+            spinlock.spinlock_release_irq(&swapfile_lock)
             serial.write_string("[SWAPFILE] Error: failed to swap in pages\n")
             return -16  // EBUSY
         }
@@ -373,16 +403,29 @@ export fn swapoff(path: [*]const u8, path_len: u32) i32 {
 
     sf.state = SWAPFILE_DEACTIVATING
 
-    // Update statistics
-    total_swap_pages -= sf.pages - 1 - sf.nr_bad_pages
-    total_inuse_pages -= sf.inuse_pages
+    // Guard subtractions against underflow
+    let usable: u64 = if (sf.pages > 1 + sf.nr_bad_pages) { @as(u64, sf.pages - 1 - sf.nr_bad_pages) } else { 0 }
+    if (total_swap_pages >= usable) {
+        total_swap_pages -= usable
+    } else {
+        total_swap_pages = 0
+    }
+    let inuse64: u64 = @as(u64, sf.inuse_pages)
+    if (total_inuse_pages >= inuse64) {
+        total_inuse_pages -= inuse64
+    } else {
+        total_inuse_pages = 0
+    }
 
     // Free slot
     sf.state = SWAPFILE_FREE
     sf.pages = 0
     sf.inuse_pages = 0
-    nr_swap_files -= 1
+    if (nr_swap_files > 0) {
+        nr_swap_files -= 1
+    }
 
+    spinlock.spinlock_release_irq(&swapfile_lock)
     serial.write_string("[SWAPFILE] Deactivated\n")
 
     return 0
@@ -415,19 +458,24 @@ export fn swapfile_alloc_page(slot: u32) u32 {
         return 0xFFFFFFFF
     }
 
+    ensure_swapfile_lock()
+    spinlock.spinlock_acquire_irq(&swapfile_lock)
+
     var sf: *SwapFile = &swap_files[slot]
 
     if (sf.state != SWAPFILE_ACTIVE) {
+        spinlock.spinlock_release_irq(&swapfile_lock)
         return 0xFFFFFFFF
     }
 
     // Try cluster allocation first (for sequential I/O)
-    if (sf.cluster_next < sf.pages and !is_page_used(sf, sf.cluster_next)) {
+    if (sf.cluster_next >= 1 and sf.cluster_next < sf.pages and !is_page_used(sf, sf.cluster_next)) {
         var page: u32 = sf.cluster_next
         mark_page_used(sf, page)
         sf.cluster_next += 1
         sf.inuse_pages += 1
         total_inuse_pages += 1
+        spinlock.spinlock_release_irq(&swapfile_lock)
         return page
     }
 
@@ -438,15 +486,14 @@ export fn swapfile_alloc_page(slot: u32) u32 {
             mark_page_used(sf, page)
             sf.inuse_pages += 1
             total_inuse_pages += 1
-
-            // Set new cluster start
             sf.cluster_next = page + 1
-
+            spinlock.spinlock_release_irq(&swapfile_lock)
             return page
         }
         page += 1
     }
 
+    spinlock.spinlock_release_irq(&swapfile_lock)
     return 0xFFFFFFFF  // Full
 }
 
@@ -456,13 +503,13 @@ export fn swapfile_free_page(slot: u32, page: u32) void {
         return
     }
 
+    ensure_swapfile_lock()
+    spinlock.spinlock_acquire_irq(&swapfile_lock)
+
     var sf: *SwapFile = &swap_files[slot]
 
-    if (sf.state != SWAPFILE_ACTIVE) {
-        return
-    }
-
-    if (page == 0 or page >= sf.pages) {
+    if (sf.state != SWAPFILE_ACTIVE or page == 0 or page >= sf.pages) {
+        spinlock.spinlock_release_irq(&swapfile_lock)
         return
     }
 
@@ -475,11 +522,11 @@ export fn swapfile_free_page(slot: u32, page: u32) void {
             total_inuse_pages -= 1
         }
 
-        // Discard hint if enabled
         if ((sf.flags & SWAP_FLAG_DISCARD) != 0) {
             discard_page(sf, page)
         }
     }
+    spinlock.spinlock_release_irq(&swapfile_lock)
 }
 
 fn is_page_used(sf: *SwapFile, page: u32) bool {
@@ -675,6 +722,9 @@ fn copy_path(sf: *SwapFile, path: [*]const u8, path_len: u32) void {
 
 // Get best swap file for allocation (highest priority with free space)
 export fn swapfile_get_best() u32 {
+    ensure_swapfile_lock()
+    spinlock.spinlock_acquire_irq(&swapfile_lock)
+
     var best: u32 = 0xFFFFFFFF
     var best_priority: i32 = -32768
 
@@ -682,7 +732,7 @@ export fn swapfile_get_best() u32 {
     while (i < MAX_SWAP_FILES) {
         let idx: u32 = i
         if (idx < swap_files.len) {
-            if (swap_files[idx].state == SWAPFILE_ACTIVE) {
+            if (swap_files[idx].state == SWAPFILE_ACTIVE and swap_files[idx].pages > 1) {
                 if (swap_files[idx].inuse_pages < swap_files[idx].pages - 1) {
                     if (swap_files[idx].priority > best_priority) {
                         best_priority = swap_files[idx].priority
@@ -694,22 +744,39 @@ export fn swapfile_get_best() u32 {
         i += 1
     }
 
+    spinlock.spinlock_release_irq(&swapfile_lock)
     return best
 }
 
 // Get total free swap space across all files
 export fn swapfile_get_free() u64 {
-    return (total_swap_pages - total_inuse_pages) * PAGE_SIZE
+    ensure_swapfile_lock()
+    spinlock.spinlock_acquire_irq(&swapfile_lock)
+    let free_pages: u64 = if (total_swap_pages > total_inuse_pages) {
+        total_swap_pages - total_inuse_pages
+    } else {
+        0
+    }
+    spinlock.spinlock_release_irq(&swapfile_lock)
+    return free_pages * PAGE_SIZE
 }
 
 // Get total swap space
 export fn swapfile_get_total() u64 {
-    return total_swap_pages * PAGE_SIZE
+    ensure_swapfile_lock()
+    spinlock.spinlock_acquire_irq(&swapfile_lock)
+    let tot: u64 = total_swap_pages * PAGE_SIZE
+    spinlock.spinlock_release_irq(&swapfile_lock)
+    return tot
 }
 
 // Get number of active swap files
 export fn swapfile_get_count() u32 {
-    return nr_swap_files
+    ensure_swapfile_lock()
+    spinlock.spinlock_acquire_irq(&swapfile_lock)
+    let c: u32 = nr_swap_files
+    spinlock.spinlock_release_irq(&swapfile_lock)
+    return c
 }
 
 // ============================================================================

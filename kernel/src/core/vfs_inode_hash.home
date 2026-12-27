@@ -39,6 +39,50 @@ var hash_entries: [InodeHashEntry; 1024] = undefined  // Collision chains
 var entry_count: u32 = 0
 var hash_stats: InodeHashStats = undefined
 var hash_initialized: u32 = 0
+var inode_hash_lock_flag: u32 = 0
+
+fn inode_hash_lock(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&inode_hash_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  return flags
+}
+
+fn inode_hash_unlock(flags: u64) {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&inode_hash_lock_flag), 0)
+  foundation.irq_restore(flags)
+}
+
+fn inode_hash_ensure_init_locked() {
+  if hash_initialized == 1 { return }
+  var i: u32 = 0
+  while i < HASH_TABLE_SIZE {
+    let idx: u32 = i
+    if idx < hash_table.len {
+      hash_table[idx] = 0xFFFFFFFF
+    }
+    i = i + 1
+  }
+  i = 0
+  while i < MAX_INODES {
+    let idx: u32 = i
+    if idx < hash_entries.len {
+      hash_entries[idx].ino = 0
+      hash_entries[idx].inode_idx = 0
+      hash_entries[idx].next = 0xFFFFFFFF
+    }
+    i = i + 1
+  }
+  entry_count = 0
+  hash_stats.lookups = 0
+  hash_stats.collisions = 0
+  hash_stats.max_chain_length = 0
+  hash_stats.avg_chain_length = 0
+  hash_stats.hash_table_load = 0
+  hash_initialized = 1
+}
 
 // ============================================================================
 // HASH FUNCTION
@@ -93,7 +137,38 @@ fn hash_ino_xor_shift(ino: u32): u32 {
 // ============================================================================
 
 export fn inode_hash_insert(ino: u32, inode_idx: u32): u32 {
+  // Reject ino == 0 (0 is the free-slot sentinel; inserting it would corrupt chains/cycles)
+  if ino == 0 {
+    return 1
+  }
+
+  let lflags: u64 = inode_hash_lock()
+  inode_hash_ensure_init_locked()
+
+  // Get hash bucket
+  let bucket: u32 = hash_ino(ino)
+  if bucket >= hash_table.len {
+    inode_hash_unlock(lflags)
+    return 1
+  }
+
+  // Deduplicate: if `ino` is already present in this bucket, update its index in place
+  var walk: u32 = hash_table[bucket]
+  var steps: u32 = 0
+  while walk != 0xFFFFFFFF and steps < MAX_INODES {
+    let widx: u32 = walk
+    if widx >= hash_entries.len { break }
+    if hash_entries[widx].ino == ino {
+      hash_entries[widx].inode_idx = inode_idx
+      inode_hash_unlock(lflags)
+      return 0
+    }
+    walk = hash_entries[widx].next
+    steps = steps + 1
+  }
+
   if entry_count >= MAX_INODES {
+    inode_hash_unlock(lflags)
     return 1  // Table full
   }
 
@@ -113,13 +188,8 @@ export fn inode_hash_insert(ino: u32, inode_idx: u32): u32 {
 
   let entry_idx: u32 = found_idx
   if entry_idx >= MAX_INODES or entry_idx >= hash_entries.len {
+    inode_hash_unlock(lflags)
     return 1  // No free entries
-  }
-
-  // Get hash bucket
-  let bucket: u32 = hash_ino(ino)
-  if bucket >= hash_table.len {
-    return 1
   }
 
   // Insert at head of chain
@@ -135,14 +205,19 @@ export fn inode_hash_insert(ino: u32, inode_idx: u32): u32 {
     hash_stats.collisions = hash_stats.collisions + 1
   }
 
+  inode_hash_unlock(lflags)
   return 0
 }
 
 export fn inode_hash_lookup(ino: u32): u32 {
+  if ino == 0 { return 0xFFFFFFFF }
+  let lflags: u64 = inode_hash_lock()
+  inode_hash_ensure_init_locked()
   hash_stats.lookups = hash_stats.lookups + 1
 
   let bucket: u32 = hash_ino(ino)
   if bucket >= hash_table.len {
+    inode_hash_unlock(lflags)
     return 0xFFFFFFFF
   }
   var entry_idx: u32 = hash_table[bucket]
@@ -158,7 +233,9 @@ export fn inode_hash_lookup(ino: u32): u32 {
         if chain_length > hash_stats.max_chain_length {
           hash_stats.max_chain_length = chain_length
         }
-        return hash_entries[eidx].inode_idx
+        let found: u32 = hash_entries[eidx].inode_idx
+        inode_hash_unlock(lflags)
+        return found
       }
 
       entry_idx = hash_entries[eidx].next
@@ -167,12 +244,17 @@ export fn inode_hash_lookup(ino: u32): u32 {
     }
   }
 
+  inode_hash_unlock(lflags)
   return 0xFFFFFFFF  // Not found
 }
 
 export fn inode_hash_remove(ino: u32): u32 {
+  if ino == 0 { return 1 }
+  let lflags: u64 = inode_hash_lock()
+  inode_hash_ensure_init_locked()
   let bucket: u32 = hash_ino(ino)
   if bucket >= hash_table.len {
+    inode_hash_unlock(lflags)
     return 1
   }
   var entry_idx: u32 = hash_table[bucket]
@@ -195,6 +277,7 @@ export fn inode_hash_remove(ino: u32): u32 {
         hash_entries[eidx].next = 0xFFFFFFFF
 
         if entry_count > 0 { entry_count = entry_count - 1 }
+        inode_hash_unlock(lflags)
         return 0
       }
       steps = steps + 1
@@ -206,6 +289,7 @@ export fn inode_hash_remove(ino: u32): u32 {
     }
   }
 
+  inode_hash_unlock(lflags)
   return 1  // Not found
 }
 
@@ -219,34 +303,13 @@ export fn inode_hash_rebuild() {
 
   foundation.serial_write_string("[Inode Hash] Rebuilding hash table...\n")
 
-  // Clear existing hash table
-  var i: u32 = 0
-  while i < HASH_TABLE_SIZE {
-    let idx: u32 = i
-    if idx < hash_table.len {
-      hash_table[idx] = 0xFFFFFFFF
-    }
-    i = i + 1
-  }
-
-  i = 0
-  while i < MAX_INODES {
-    let idx: u32 = i
-    if idx < hash_entries.len {
-      hash_entries[idx].ino = 0
-      hash_entries[idx].inode_idx = 0
-      hash_entries[idx].next = 0xFFFFFFFF
-    }
-    i = i + 1
-  }
-
-  entry_count = 0
+  inode_hash_clear()
 
   // Scan inode_table and rebuild using filesystem.home exports
   var max_inodes: u32 = filesystem.get_max_inodes()
   var inserted: u32 = 0
 
-  i = 0
+  var i: u32 = 0
   while i < max_inodes {
     var inode_ptr: u64 = filesystem.get_inode_at_index(i)
     if inode_ptr != 0 {
@@ -270,6 +333,7 @@ export fn inode_hash_rebuild() {
 }
 
 export fn inode_hash_clear() {
+  let lflags: u64 = inode_hash_lock()
   var i: u32 = 0
   while i < HASH_TABLE_SIZE {
     let idx: u32 = i
@@ -293,6 +357,8 @@ export fn inode_hash_clear() {
   entry_count = 0
   hash_stats.collisions = 0
   hash_stats.max_chain_length = 0
+  hash_initialized = 1
+  inode_hash_unlock(lflags)
 }
 
 // ============================================================================
@@ -300,6 +366,8 @@ export fn inode_hash_clear() {
 // ============================================================================
 
 export fn inode_hash_get_stats(): InodeHashStats {
+  let lflags: u64 = inode_hash_lock()
+  inode_hash_ensure_init_locked()
   // Calculate average chain length
   var total_chain_length: u32 = 0
   var used_buckets: u32 = 0
@@ -338,7 +406,9 @@ export fn inode_hash_get_stats(): InodeHashStats {
     hash_stats.hash_table_load = (used_buckets * 100) / hsz
   }
 
-  return hash_stats
+  let snap: InodeHashStats = hash_stats
+  inode_hash_unlock(lflags)
+  return snap
 }
 
 export fn inode_hash_print_stats() {
@@ -378,6 +448,8 @@ export fn inode_hash_analyze_distribution() {
   var buckets_with_6_to_10: u32 = 0
   var buckets_with_10_plus: u32 = 0
 
+  let lflags: u64 = inode_hash_lock()
+  inode_hash_ensure_init_locked()
   var i: u32 = 0
   while i < HASH_TABLE_SIZE {
     let bidx: u32 = i
@@ -408,6 +480,7 @@ export fn inode_hash_analyze_distribution() {
 
     i = i + 1
   }
+  inode_hash_unlock(lflags)
 
   foundation.serial_write_string("  Empty buckets: ")
   foundation.serial_write_u64(empty_buckets)
@@ -477,38 +550,13 @@ export fn inode_hash_benchmark_linear_vs_hash() {
 // ============================================================================
 
 export fn inode_hash_init() {
-  if hash_initialized == 1 { return }
-
-  // Initialize hash table
-  var i: u32 = 0
-  while i < HASH_TABLE_SIZE {
-    let idx: u32 = i
-    if idx < hash_table.len {
-      hash_table[idx] = 0xFFFFFFFF  // Empty bucket marker
-    }
-    i = i + 1
+  let lflags: u64 = inode_hash_lock()
+  if hash_initialized == 1 {
+    inode_hash_unlock(lflags)
+    return
   }
-
-  // Initialize entries
-  i = 0
-  while i < MAX_INODES {
-    let idx: u32 = i
-    if idx < hash_entries.len {
-      hash_entries[idx].ino = 0
-      hash_entries[idx].inode_idx = 0
-      hash_entries[idx].next = 0xFFFFFFFF
-    }
-    i = i + 1
-  }
-
-  entry_count = 0
-  hash_stats.lookups = 0
-  hash_stats.collisions = 0
-  hash_stats.max_chain_length = 0
-  hash_stats.avg_chain_length = 0
-  hash_stats.hash_table_load = 0
-
-  hash_initialized = 1
+  inode_hash_ensure_init_locked()
+  inode_hash_unlock(lflags)
 
   foundation.serial_write_string("[Inode Hash] Initialized (256 buckets, O(1) lookup)\n")
 }
@@ -608,26 +656,30 @@ export fn inode_hash_sync() {
     i = i + 1
   }
 
-  // Second pass: remove stale entries from hash table
+  // Second pass: remove stale entries from hash table (snapshot each slot under lock)
   i = 0
   while i < MAX_INODES {
     let eidx: u32 = i
-    if eidx < hash_entries.len {
-      if hash_entries[eidx].ino != 0 {
-        var ino: u32 = hash_entries[eidx].ino
-        var idx: u32 = hash_entries[eidx].inode_idx
+    var snap_ino: u32 = 0
+    var snap_idx: u32 = 0
+    let lflags: u64 = inode_hash_lock()
+    inode_hash_ensure_init_locked()
+    if eidx < hash_entries.len and hash_entries[eidx].ino != 0 {
+      snap_ino = hash_entries[eidx].ino
+      snap_idx = hash_entries[eidx].inode_idx
+    }
+    inode_hash_unlock(lflags)
 
-        // Verify inode still exists
-        var inode_ptr: u64 = filesystem.get_inode_at_index(idx)
-        if inode_ptr == 0 {
-          inode_hash_remove(ino)
+    if snap_ino != 0 {
+      var inode_ptr: u64 = filesystem.get_inode_at_index(snap_idx)
+      if inode_ptr == 0 {
+        inode_hash_remove(snap_ino)
+        removed = removed + 1
+      } else {
+        var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
+        if inode.ino != snap_ino {
+          inode_hash_remove(snap_ino)
           removed = removed + 1
-        } else {
-          var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
-          if inode.ino != ino {
-            inode_hash_remove(ino)
-            removed = removed + 1
-          }
         }
       }
     }

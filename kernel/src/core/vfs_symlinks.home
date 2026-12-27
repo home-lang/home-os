@@ -112,6 +112,9 @@ export fn vfs_readlink(linkpath: u64, buffer: u64, bufsize: u32): u32 {
 }
 
 export fn vfs_readlink_inode(inode: *filesystem.Inode, buffer: u64, bufsize: u32): u32 {
+  if @intFromPtr(inode) == 0 or buffer == 0 or bufsize == 0 {
+    return 0xFFFFFFFF
+  }
   // Verify it's a symlink
   if inode.file_type != FILE_TYPE_SYMLINK {
     return 0xFFFFFFFF
@@ -124,8 +127,8 @@ export fn vfs_readlink_inode(inode: *filesystem.Inode, buffer: u64, bufsize: u32
     return 0xFFFFFFFF
   }
 
-  if bufsize == 0 { return 0xFFFFFFFF }
-  var target_len: u32 = inode.size
+  // Clamp symlink size to single-block 4096-byte bound and caller bufsize - 1
+  var target_len: u32 = if inode.size > 4096 { 4096 } else { @truncate(inode.size, u32) }
   if target_len >= bufsize {
     target_len = bufsize - 1
   }
@@ -143,15 +146,37 @@ export fn vfs_readlink_inode(inode: *filesystem.Inode, buffer: u64, bufsize: u32
 // ============================================================================
 
 fn follow_symlink_internal(inode_in: *filesystem.Inode, current_dir: u64, resolved_path: u64, start_depth: u32): u32 {
-  // Iterative resolution with a single heap-allocated 4 KiB scratch buffer
-  // (avoids 40 * 4 KiB = 160 KiB recursive kernel stack overflow).
+  // Iterative resolution with heap-allocated scratch buffers so chained
+  // relative symlinks update current_dir accurately without overflowing the stack.
   let tb_base: u64 = memory.kmalloc(4096)
   if tb_base == 0 { return 1 }
+  let dir_base: u64 = memory.kmalloc(4096)
+  if dir_base == 0 {
+    memory.kfree(tb_base)
+    return 1
+  }
+
+  // Initialize mutable cur_dir from caller's current_dir
+  memory.memset(dir_base, 0, 4096)
+  var init_i: u32 = 0
+  if current_dir != 0 {
+    while init_i < 4095 and rd_u8(current_dir, init_i) != 0 {
+      wr_u8(dir_base, init_i, rd_u8(current_dir, init_i))
+      init_i = init_i + 1
+    }
+  }
+  if init_i == 0 {
+    wr_u8(dir_base, 0, '/')
+    wr_u8(dir_base, 1, 0)
+  } else {
+    wr_u8(dir_base, init_i, 0)
+  }
 
   var cur_inode: *filesystem.Inode = inode_in
   var depth: u32 = start_depth
   while depth <= MAX_SYMLINK_DEPTH {
-    if cur_inode.file_type != FILE_TYPE_SYMLINK {
+    if @intFromPtr(cur_inode) == 0 or cur_inode.file_type != FILE_TYPE_SYMLINK {
+      memory.kfree(dir_base)
       memory.kfree(tb_base)
       return 0
     }
@@ -159,6 +184,7 @@ fn follow_symlink_internal(inode_in: *filesystem.Inode, current_dir: u64, resolv
     memory.memset(tb_base, 0, 4096)
     var target_len: u32 = vfs_readlink_inode(cur_inode, tb_base, 4096)
     if target_len == 0xFFFFFFFF or target_len >= 4096 {
+      memory.kfree(dir_base)
       memory.kfree(tb_base)
       return 1
     }
@@ -168,8 +194,8 @@ fn follow_symlink_internal(inode_in: *filesystem.Inode, current_dir: u64, resolv
       wr_u8(resolved_path, target_len, 0)
     } else {
       var pos: u32 = 0
-      while pos < 4095 and rd_u8(current_dir, pos) != 0 {
-        wr_u8(resolved_path, pos, rd_u8(current_dir, pos))
+      while pos < 4095 and rd_u8(dir_base, pos) != 0 {
+        wr_u8(resolved_path, pos, rd_u8(dir_base, pos))
         pos = pos + 1
       }
       if pos > 0 and pos < 4094 and rd_u8(resolved_path, pos - 1) != '/' {
@@ -188,23 +214,44 @@ fn follow_symlink_internal(inode_in: *filesystem.Inode, current_dir: u64, resolv
     // Check if resolved path is also a symlink (must not follow final symlink!)
     var resolved_ino: u32 = filesystem.path_resolve_nofollow(resolved_path)
     if resolved_ino == 0 {
+      memory.kfree(dir_base)
       memory.kfree(tb_base)
       return 0
     }
     var resolved_inode_ptr: u64 = filesystem.inode_get(resolved_ino)
     if resolved_inode_ptr == 0 {
+      memory.kfree(dir_base)
       memory.kfree(tb_base)
       return 0
     }
     var next_inode: *filesystem.Inode = @ptrFromInt(resolved_inode_ptr)
     if next_inode.file_type != FILE_TYPE_SYMLINK {
+      memory.kfree(dir_base)
       memory.kfree(tb_base)
       return 0
     }
+
+    // Update dir_base to parent directory of resolved_path for the next chained symlink
+    var last_slash: u32 = 0
+    var d_i: u32 = 0
+    while d_i < 4095 and rd_u8(resolved_path, d_i) != 0 {
+      let ch: u8 = rd_u8(resolved_path, d_i)
+      if ch == '/' { last_slash = d_i }
+      wr_u8(dir_base, d_i, ch)
+      d_i = d_i + 1
+    }
+    if last_slash > 0 {
+      wr_u8(dir_base, last_slash, 0)
+    } else {
+      wr_u8(dir_base, 0, '/')
+      wr_u8(dir_base, 1, 0)
+    }
+
     cur_inode = next_inode
     depth = depth + 1
   }
 
+  memory.kfree(dir_base)
   memory.kfree(tb_base)
   foundation.serial_write_string("[VFS] Symlink loop detected\n")
   return 1  // Too many symlinks (ELOOP)
@@ -345,38 +392,42 @@ export fn vfs_stat(path: u64, stat_buf: u64): u32 {
 
 export fn vfs_realpath(path: u64, resolved: u64): u32 {
   if path == 0 or resolved == 0 { return 1 }
-  // Resolve all symlinks and return canonical absolute path
-  var cur_path: u64 = path
-  // Hoisted to function scope so repointing cur_path on symlink expansion
-  // never leaves a dangling stack reference across loop iterations.
-  var temp_path: [u8; 4096] = [0; 4096]
-  let temp_base: u64 = @intFromPtr(&temp_path)
+  // Heap-allocate all scratch buffers to avoid an 8.4+ KiB stack frame on an 8 KiB kernel stack
+  let temp_base: u64 = memory.kmalloc(4096)
+  if temp_base == 0 { return 1 }
+  let comp_base: u64 = memory.kmalloc(256)
+  if comp_base == 0 {
+    memory.kfree(temp_base)
+    return 1
+  }
+  let target_base: u64 = memory.kmalloc(4096)
+  if target_base == 0 {
+    memory.kfree(comp_base)
+    memory.kfree(temp_base)
+    return 1
+  }
+  memory.memset(temp_base, 0, 4096)
+  memory.memset(comp_base, 0, 256)
+  memory.memset(target_base, 0, 4096)
 
-  // Start with empty resolved path
+  var cur_path: u64 = path
   var resolved_len: u32 = 0
 
-  // Make path absolute
   if rd_u8(cur_path, 0) != '/' {
-    // TODO: prepend current working directory
     wr_u8(resolved, 0, '/')
     resolved_len = 1
   }
 
-  // Parse and resolve each component
   var pos: u32 = 0
   var depth: u32 = 0
 
   while depth < MAX_SYMLINK_DEPTH and rd_u8(cur_path, pos) != 0 {
-    // Skip leading slashes
     while rd_u8(cur_path, pos) == '/' {
       pos = pos + 1
     }
 
     if rd_u8(cur_path, pos) == 0 { break }
 
-    // Extract component
-    var component: [u8; 256] = [0; 256]
-    let comp_base: u64 = @intFromPtr(&component)
     var comp_len: u32 = 0
     while rd_u8(cur_path, pos) != 0 and rd_u8(cur_path, pos) != '/' and comp_len < 255 {
       wr_u8(comp_base, comp_len, rd_u8(cur_path, pos))
@@ -385,14 +436,11 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
     }
     wr_u8(comp_base, comp_len, 0)
 
-    // Handle . and ..
     if comp_len == 1 and rd_u8(comp_base, 0) == '.' {
-      // Current directory - skip
       continue
     }
 
     if comp_len == 2 and rd_u8(comp_base, 0) == '.' and rd_u8(comp_base, 1) == '.' {
-      // Parent directory - remove last component
       if resolved_len > 1 {
         resolved_len = resolved_len - 1
         while resolved_len > 0 and rd_u8(resolved, resolved_len - 1) != '/' {
@@ -405,7 +453,6 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
       continue
     }
 
-    // Add separator if needed
     if resolved_len > 1 or (resolved_len == 1 and rd_u8(resolved, 0) != '/') {
       if resolved_len < 4095 {
         wr_u8(resolved, resolved_len, '/')
@@ -416,7 +463,6 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
       resolved_len = 1
     }
 
-    // Append component
     var i: u32 = 0
     while i < comp_len and resolved_len < 4095 {
       wr_u8(resolved, resolved_len, rd_u8(comp_base, i))
@@ -425,7 +471,6 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
     }
     wr_u8(resolved, resolved_len, 0)
 
-    // Check if this path is a symlink without following the final component
     var ino: u32 = filesystem.path_resolve_nofollow(resolved)
     if ino != 0 {
       var inode_ptr: u64 = filesystem.inode_get(ino)
@@ -435,17 +480,17 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
         if inode.file_type == FILE_TYPE_SYMLINK {
           depth = depth + 1
 
-          // Read symlink target
-          var target: [u8; 4096] = [0; 4096]
-          let target_base: u64 = @intFromPtr(&target)
+          memory.memset(target_base, 0, 4096)
           var target_len: u32 = vfs_readlink_inode(inode, target_base, 4096)
 
           if target_len == 0xFFFFFFFF {
-            return 1  // Failed to read symlink
+            memory.kfree(target_base)
+            memory.kfree(comp_base)
+            memory.kfree(temp_base)
+            return 1
           }
 
           if rd_u8(target_base, 0) == '/' {
-            // Absolute symlink - replace resolved path
             var j: u32 = 0
             while j < target_len and j < 4095 {
               wr_u8(resolved, j, rd_u8(target_base, j))
@@ -453,8 +498,6 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
             }
             resolved_len = j
           } else {
-            // Relative symlink - remove current component and append target
-            // Go back to parent
             if resolved_len >= comp_len {
               resolved_len = resolved_len - comp_len
             } else {
@@ -464,7 +507,6 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
               resolved_len = resolved_len - 1
             }
 
-            // Append target
             if resolved_len > 0 and resolved_len < 4095 {
               wr_u8(resolved, resolved_len, '/')
               resolved_len = resolved_len + 1
@@ -479,8 +521,6 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
           }
           wr_u8(resolved, resolved_len, 0)
 
-          // Restart from beginning of the resolved path with remaining original path
-          // Append remaining path
           while resolved_len < 4095 and rd_u8(cur_path, pos) != 0 {
             wr_u8(resolved, resolved_len, rd_u8(cur_path, pos))
             resolved_len = resolved_len + 1
@@ -488,7 +528,6 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
           }
           wr_u8(resolved, resolved_len, 0)
 
-          // Copy resolved back to path for next iteration
           pos = 0
           var k: u32 = 0
           while k < resolved_len and k < 4095 {
@@ -497,7 +536,6 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
           }
           wr_u8(temp_base, k, 0)
 
-          // Reset and restart with new path
           cur_path = temp_base
           resolved_len = 0
           continue
@@ -506,12 +544,15 @@ export fn vfs_realpath(path: u64, resolved: u64): u32 {
     }
   }
 
+  memory.kfree(target_base)
+  memory.kfree(comp_base)
+  memory.kfree(temp_base)
+
   if depth >= MAX_SYMLINK_DEPTH {
     foundation.serial_write_string("[VFS] Too many symlinks in path\n")
     return 1  // ELOOP
   }
 
-  // Ensure null termination
   if resolved_len == 0 {
     wr_u8(resolved, 0, '/')
     resolved_len = 1

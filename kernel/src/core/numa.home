@@ -135,9 +135,20 @@ fn numa_parse_srat() {
     var entry_length: u8 = unsafe { @as(*u8, @ptrFromInt(srat_addr + @as(u64, offset + 1))).* }
     if entry_length < 2 or offset + @as(u32, entry_length) > srat_length { break }
 
-    if entry_type == 0 and entry_length >= 4 {
-      // Processor Local APIC/SAPIC Affinity Structure
-      var proximity_domain: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(srat_addr + @as(u64, offset + 2))).* })
+    if entry_type == 0 and entry_length >= 16 {
+      // Processor Local APIC/SAPIC Affinity Structure (ACPI 6.x §5.2.16.1):
+      // Check Flags bit 0 (Enabled) and assemble full 32-bit proximity domain
+      // from byte[2] (bits 7:0) and bytes[9..11] (bits 31:8).
+      var flags: u32 = unsafe { @as(*u32, @ptrFromInt(srat_addr + @as(u64, offset + 4))).* }
+      if (flags & 1) == 0 {
+        offset = offset + @as(u32, entry_length)
+        continue
+      }
+      let pd_lo: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(srat_addr + @as(u64, offset + 2))).* })
+      let pd_b1: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(srat_addr + @as(u64, offset + 9))).* })
+      let pd_b2: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(srat_addr + @as(u64, offset + 10))).* })
+      let pd_b3: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(srat_addr + @as(u64, offset + 11))).* })
+      var proximity_domain: u32 = pd_lo | (pd_b1 << 8) | (pd_b2 << 16) | (pd_b3 << 24)
       var apic_id: u8 = unsafe { @as(*u8, @ptrFromInt(srat_addr + @as(u64, offset + 3))).* }
 
       // Add CPU to NUMA node
@@ -396,18 +407,21 @@ fn numa_find_nearest_node(preferred_node: u32, size: u64): u32 {
   return best_node
 }
 
-// Allocate page-aligned memory backed by PMM outside IRQ-disabled numa_lock,
-// checking node capacity/ranges and tracking the allocation under lock.
+// Allocate page-aligned memory on a specific NUMA node: atomically reserve
+// node budget + tracking slot under numa_lock (preventing TOCTOU overcommit),
+// allocate from the node's own SRAT memory range when available (or PMM fallback),
+// and roll back cleanly on failure.
 export fn numa_alloc_on_node(size: u64, node_id: u32): u64 {
   if size == 0 or node_id >= numa_topology.num_nodes or node_id >= MAX_NUMA_NODES {
-    return 0  // Invalid size or node
+    return 0
   }
   if size > 0xFFFFFFFFFFFFFFFF - (NUMA_PAGE_SIZE - 1) or NUMA_PAGE_SIZE == 0 { return 0 }
   let aligned_size: u64 = (size + NUMA_PAGE_SIZE - 1) & ~(NUMA_PAGE_SIZE - 1)
   let pages: u64 = aligned_size / NUMA_PAGE_SIZE
   if pages == 0 { return 0 }
 
-  // Check node capacity before calling PMM
+  // Atomically check capacity, reserve tracking slot, and deduct node free_memory
+  // under numa_lock BEFORE allocating physical pages (eliminates TOCTOU).
   let flags0: u64 = foundation.irq_save()
   numa_lock()
   var node: *NumaNode = &numa_topology.nodes[node_id]
@@ -417,23 +431,6 @@ export fn numa_alloc_on_node(size: u64, node_id: u32): u64 {
     foundation.irq_restore(flags0)
     return 0
   }
-  numa_unlock()
-  foundation.irq_restore(flags0)
-
-  // Allocate physical pages OUTSIDE IRQ-disabled numa_lock
-  let addr: u64 = memory.pmm_alloc_pages(pages)
-  if addr == 0 {
-    let flags_e: u64 = foundation.irq_save()
-    numa_lock()
-    numa_topology.nodes[node_id].allocation_failures = numa_topology.nodes[node_id].allocation_failures + 1
-    numa_unlock()
-    foundation.irq_restore(flags_e)
-    return 0
-  }
-
-  let flags: u64 = foundation.irq_save()
-  numa_lock()
-  node = &numa_topology.nodes[node_id]
 
   var slot: u32 = MAX_NUMA_ALLOCS
   var s: u32 = 0
@@ -451,21 +448,68 @@ export fn numa_alloc_on_node(size: u64, node_id: u32): u64 {
   if sidx >= MAX_NUMA_ALLOCS or sidx >= numa_allocs.len {
     node.allocation_failures = node.allocation_failures + 1
     numa_unlock()
+    foundation.irq_restore(flags0)
+    return 0
+  }
+
+  // Reserve slot and node budget atomically
+  var deducted: u64 = 0
+  if node.free_memory >= aligned_size {
+    node.free_memory = node.free_memory - aligned_size
+    deducted = aligned_size
+  }
+  numa_allocs[sidx].addr = 0
+  numa_allocs[sidx].pages = pages
+  numa_allocs[sidx].node_id = node_id
+  numa_allocs[sidx].in_use = 2  // Pending reservation
+
+  // Try to allocate directly from this node's SRAT memory range if available
+  var node_addr: u64 = 0
+  var r: u32 = 0
+  while r < node.num_ranges and r < MAX_MEMORY_RANGES {
+    if node.memory_ranges[r].available != 0 and node.memory_ranges[r].size >= aligned_size {
+      node_addr = node.memory_ranges[r].base_addr
+      node.memory_ranges[r].base_addr = node.memory_ranges[r].base_addr + aligned_size
+      node.memory_ranges[r].size = node.memory_ranges[r].size - aligned_size
+      break
+    }
+    r = r + 1
+  }
+
+  if node_addr != 0 {
+    numa_allocs[sidx].addr = node_addr
+    numa_allocs[sidx].in_use = 1
+    node.local_allocations = node.local_allocations + 1
+    numa_topology.total_allocations = numa_topology.total_allocations + 1
+    numa_unlock()
+    foundation.irq_restore(flags0)
+    return node_addr
+  }
+
+  numa_unlock()
+  foundation.irq_restore(flags0)
+
+  // Fallback to PMM outside IRQ-disabled numa_lock (UMA / no SRAT ranges)
+  let addr: u64 = memory.pmm_alloc_pages(pages)
+  let flags: u64 = foundation.irq_save()
+  numa_lock()
+  node = &numa_topology.nodes[node_id]
+
+  if addr == 0 {
+    // Roll back reservation atomically
+    numa_allocs[sidx].in_use = 0
+    numa_allocs[sidx].pages = 0
+    if deducted > 0 {
+      node.free_memory = node.free_memory + deducted
+    }
+    node.allocation_failures = node.allocation_failures + 1
+    numa_unlock()
     foundation.irq_restore(flags)
-    memory.pmm_free_pages(addr, pages)
     return 0
   }
 
   numa_allocs[sidx].addr = addr
-  numa_allocs[sidx].pages = pages
-  numa_allocs[sidx].node_id = node_id
   numa_allocs[sidx].in_use = 1
-
-  if node.free_memory >= aligned_size {
-    node.free_memory = node.free_memory - aligned_size
-  } else {
-    node.free_memory = 0
-  }
   node.local_allocations = node.local_allocations + 1
   numa_topology.total_allocations = numa_topology.total_allocations + 1
 

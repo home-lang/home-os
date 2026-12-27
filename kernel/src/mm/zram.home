@@ -326,6 +326,12 @@ export fn zram_read_page(page_index: u32, data: *u8): u32 {
     return 0
   }
 
+  // Validate stored compressed_size <= ZRAM_PAGE_SIZE and non-null backing buffer
+  if entry.physical_addr == 0 or entry.compressed_size == 0 or entry.compressed_size > ZRAM_PAGE_SIZE {
+    spinlock.spinlock_release_irq(&zram_lock)
+    return 1
+  }
+
   // Decompress page
   if (entry.flags & ZRAM_FLAG_COMPRESSED) != 0 {
     var decompressed_size: u32 = 0
@@ -343,7 +349,7 @@ export fn zram_read_page(page_index: u32, data: *u8): u32 {
       return 1
     }
   } else {
-    // Uncompressed data
+    // Uncompressed data (bounded by ZRAM_PAGE_SIZE above)
     memory.memcpy(@intFromPtr(data), entry.physical_addr, @as(u64, entry.compressed_size))
   }
 
@@ -474,61 +480,92 @@ export fn zram_get_free(): u64 {
   return free_bytes
 }
 
-// Get compression ratio (percentage)
+// Get compression ratio (percentage), snapshotting counters atomically under zram_lock
 export fn zram_get_compression_ratio(): u32 {
-  if zram_stats_compressed_bytes == 0 { return 100 }
-  return (zram_stats_uncompressed_bytes * 100) / zram_stats_compressed_bytes
+  spinlock.spinlock_acquire_irq(&zram_lock)
+  let comp: u64 = zram_stats_compressed_bytes
+  let uncomp: u64 = zram_stats_uncompressed_bytes
+  spinlock.spinlock_release_irq(&zram_lock)
+  if comp == 0 { return 100 }
+  return @truncate((uncomp * 100) / comp, u32)
 }
 
-// Reset ZRAM (free every per-page backing buffer and clear all entries)
+// Reset ZRAM (detach page entries under lock and kfree backing buffers OUTSIDE IRQ-off lock)
 export fn zram_reset() {
   if zram_dev.initialized == 0 { return }
 
-  spinlock.spinlock_acquire_irq(&zram_lock)
-
+  var batch: [u64; 64] = [0; 64]
   var i: u32 = 0
   while i < ZRAM_MAX_PAGES {
-    let entry: *ZramPageEntry = @ptrFromInt(@intFromPtr(zram_dev.page_table) + (@as(u64, i) * @sizeOf(ZramPageEntry)))
-    if (entry.flags & ZRAM_FLAG_ALLOCATED) != 0 {
-      zram_free_page_internal(entry)
+    var free_count: u32 = 0
+    spinlock.spinlock_acquire_irq(&zram_lock)
+    if zram_dev.initialized == 0 or @intFromPtr(zram_dev.page_table) == 0 {
+      spinlock.spinlock_release_irq(&zram_lock)
+      break
     }
-    i = i + 1
+    while i < ZRAM_MAX_PAGES and free_count < 64 {
+      let entry: *ZramPageEntry = @ptrFromInt(@intFromPtr(zram_dev.page_table) + (@as(u64, i) * @sizeOf(ZramPageEntry)))
+      if (entry.flags & ZRAM_FLAG_ALLOCATED) != 0 {
+        let old_addr: u64 = zram_detach_page_locked(entry)
+        if old_addr != 0 {
+          batch[free_count] = old_addr
+          free_count = free_count + 1
+        }
+      }
+      i = i + 1
+    }
+    if i >= ZRAM_MAX_PAGES {
+      zram_dev.storage_used = 0
+      zram_dev.pages_stored = 0
+      zram_dev.pages_zero = 0
+    }
+    spinlock.spinlock_release_irq(&zram_lock)
+
+    // Free detached page buffers outside zram_lock with IRQs enabled
+    var k: u32 = 0
+    while k < free_count {
+      memory.kfree(batch[k])
+      k = k + 1
+    }
   }
 
-  zram_dev.storage_used = 0
-  zram_dev.pages_stored = 0
-  zram_dev.pages_zero = 0
-
-  spinlock.spinlock_release_irq(&zram_lock)
   foundation.serial_write_string("[ZRAM] Device reset\n")
 }
 
-// Shutdown ZRAM (free every per-page buffer before freeing page table)
+// Shutdown ZRAM (detach page_table & storage_pool under lock, free everything OUTSIDE lock)
 export fn zram_shutdown() {
   if zram_dev.initialized == 0 { return }
 
   zram_get_stats()
 
   spinlock.spinlock_acquire_irq(&zram_lock)
-  var i: u32 = 0
-  while i < ZRAM_MAX_PAGES {
-    let entry: *ZramPageEntry = @ptrFromInt(@intFromPtr(zram_dev.page_table) + (@as(u64, i) * @sizeOf(ZramPageEntry)))
-    if (entry.flags & ZRAM_FLAG_ALLOCATED) != 0 {
-      zram_free_page_internal(entry)
-    }
-    i = i + 1
-  }
-
-  if zram_dev.storage_pool != 0 {
-    memory.kfree(zram_dev.storage_pool)
-    zram_dev.storage_pool = 0
-  }
-  if @intFromPtr(zram_dev.page_table) != 0 {
-    memory.kfree(@intFromPtr(zram_dev.page_table))
-    zram_dev.page_table = @ptrFromInt(0)
-  }
-
+  let old_table: u64 = @intFromPtr(zram_dev.page_table)
+  let old_pool: u64 = zram_dev.storage_pool
+  zram_dev.page_table = @ptrFromInt(0)
+  zram_dev.storage_pool = 0
+  zram_dev.storage_used = 0
+  zram_dev.pages_stored = 0
+  zram_dev.pages_zero = 0
   zram_dev.initialized = 0
   spinlock.spinlock_release_irq(&zram_lock)
+
+  if old_table != 0 {
+    var i: u32 = 0
+    while i < ZRAM_MAX_PAGES {
+      let entry: *ZramPageEntry = @ptrFromInt(old_table + (@as(u64, i) * @sizeOf(ZramPageEntry)))
+      if (entry.flags & ZRAM_FLAG_ALLOCATED) != 0 and (entry.flags & ZRAM_FLAG_ZERO_PAGE) == 0 {
+        if entry.physical_addr != 0 {
+          memory.kfree(entry.physical_addr)
+        }
+      }
+      i = i + 1
+    }
+    memory.kfree(old_table)
+  }
+
+  if old_pool != 0 {
+    memory.kfree(old_pool)
+  }
+
   foundation.serial_write_string("[ZRAM] Shutdown complete\n")
 }

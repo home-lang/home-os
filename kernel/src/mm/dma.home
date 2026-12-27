@@ -2,6 +2,8 @@
 // Allocates physically contiguous page-aligned DMA buffers backed by the PMM/VMM.
 
 import "../core/memory.home" as memory
+import "../core/foundation.home" as foundation
+import "../sync/spinlock.home" as spinlock
 
 const DMA_PAGE_SIZE: u64 = 4096
 const DMA_PAGE_PRESENT: u64 = 1 << 0
@@ -9,6 +11,38 @@ const DMA_PAGE_WRITE: u64 = 1 << 1
 const DMA_PAGE_PWT: u64 = 1 << 3
 const DMA_PAGE_PCD: u64 = 1 << 4
 const DMA_PAGE_NX: u64 = 1 << 63
+
+// Track physical -> kernel VA for active map_single mappings so ARM64 unmap_single
+// always passes a valid kernel VA (not physical dma_addr) to `dc civac`.
+const MAX_DMA_MAPPINGS: u32 = 256
+struct DmaSingleEntry {
+  dma_addr: u64,
+  virt_addr: u64,
+  active: u32
+}
+var dma_single_table: [DmaSingleEntry; 256] = undefined
+var dma_map_lock: spinlock.Spinlock = undefined
+var dma_map_lock_state: u32 = 0
+
+fn ensure_dma_lock() {
+  if foundation.atomic_load_u32(@intFromPtr(&dma_map_lock_state)) == 2 { return }
+  if foundation.atomic_cas_u32(@intFromPtr(&dma_map_lock_state), 0, 1) == 1 {
+    spinlock.spinlock_init(&dma_map_lock)
+    var i: u32 = 0
+    while i < MAX_DMA_MAPPINGS {
+      dma_single_table[i].dma_addr = 0
+      dma_single_table[i].virt_addr = 0
+      dma_single_table[i].active = 0
+      i = i + 1
+    }
+    foundation.memory_barrier()
+    foundation.atomic_store_u32(@intFromPtr(&dma_map_lock_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&dma_map_lock_state)) != 2 {
+      foundation.cpu_pause()
+    }
+  }
+}
 
 export const DMA_BIDIRECTIONAL: u32 = 0
 export const DMA_TO_DEVICE: u32 = 1
@@ -52,6 +86,21 @@ export fn map_single(ptr: *void, size: u64, dir: u32): u64 {
     expected_phys = expected_phys + DMA_PAGE_SIZE
   }
 
+  // Record dma_addr -> kernel VA so unmap_single can issue dc civac on the VA
+  ensure_dma_lock()
+  spinlock.spinlock_acquire_irq(&dma_map_lock)
+  var i: u32 = 0
+  while i < MAX_DMA_MAPPINGS {
+    if dma_single_table[i].active == 0 {
+      dma_single_table[i].dma_addr = base_phys
+      dma_single_table[i].virt_addr = addr
+      dma_single_table[i].active = 1
+      break
+    }
+    i = i + 1
+  }
+  spinlock.spinlock_release_irq(&dma_map_lock)
+
   // Clean/invalidate data cache lines on non-coherent ARM64 DMA paths
   if dir == DMA_TO_DEVICE {
     dma_cache_sync_arm64(addr, size, 0)
@@ -64,8 +113,28 @@ export fn map_single(ptr: *void, size: u64, dir: u32): u64 {
 export fn unmap_single(dma_addr: u64, size: u64, dir: u32) {
   if dma_addr == 0 or size == 0 or dir > DMA_FROM_DEVICE { return }
   if dma_addr > 0xFFFFFFFFFFFFFFFF - size { return }
+
+  // Resolve original kernel VA from map_single tracking table (ARM64 dc civac requires VA)
+  var kernel_va: u64 = 0
+  ensure_dma_lock()
+  spinlock.spinlock_acquire_irq(&dma_map_lock)
+  var i: u32 = 0
+  while i < MAX_DMA_MAPPINGS {
+    if dma_single_table[i].active != 0 and dma_single_table[i].dma_addr == dma_addr {
+      kernel_va = dma_single_table[i].virt_addr
+      dma_single_table[i].active = 0
+      dma_single_table[i].dma_addr = 0
+      dma_single_table[i].virt_addr = 0
+      break
+    }
+    i = i + 1
+  }
+  spinlock.spinlock_release_irq(&dma_map_lock)
+
   if dir == DMA_FROM_DEVICE or dir == DMA_BIDIRECTIONAL {
-    dma_cache_sync_arm64(dma_addr, size, 1)
+    if kernel_va != 0 and kernel_va <= 0xFFFFFFFFFFFFFFFF - size {
+      dma_cache_sync_arm64(kernel_va, size, 1)
+    }
   }
 }
 
@@ -104,6 +173,19 @@ export fn alloc_coherent(size: u64, dma_addr_out: *u64): *void {
 
 export fn free_coherent(ptr: *void, size: u64) {
   if ptr == null or size == 0 or size > 0xFFFFFFFFFFFFF000 { return }
+  let addr: u64 = @intFromPtr(ptr)
   let pages: u64 = ((size - 1) >> 12) + 1
-  memory.pmm_free_pages(@intFromPtr(ptr), pages)
+  let phys_base: u64 = memory.vmm_get_kernel_physical(addr)
+  let dma_phys: u64 = if phys_base != 0 { phys_base & ~(DMA_PAGE_SIZE - 1) } else { addr }
+
+  // Restore standard Write-Back (WB) PTEs (clearing PCD | PWT) + invlpg BEFORE
+  // returning pages to PMM so recycled kernel RAM is never permanently uncacheable.
+  var pg: u64 = 0
+  while pg < pages {
+    let off: u64 = pg * DMA_PAGE_SIZE
+    let _ = memory.vmm_map_page(addr + off, dma_phys + off, DMA_PAGE_PRESENT | DMA_PAGE_WRITE | DMA_PAGE_NX)
+    foundation.invlpg(addr + off)
+    pg = pg + 1
+  }
+  memory.pmm_free_pages(addr, pages)
 }

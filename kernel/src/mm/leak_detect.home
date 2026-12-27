@@ -11,6 +11,57 @@
 
 import "../core/foundation.home" as foundation
 import "ownership.home" as ownership
+import "../sync/spinlock.home" as spinlock
+
+// Bounded quarantine ring for freed entries in LEAK_MODE_FULL
+const LEAK_QUARANTINE_CAP: u32 = 256
+var leak_quarantine: [LEAK_QUARANTINE_CAP]*LeakEntry = undefined
+var leak_quarantine_head: u32 = 0
+var leak_quarantine_count: u32 = 0
+
+var leak_lock: spinlock.Spinlock = undefined
+var leak_lock_state: u32 = 0
+
+fn ensure_leak_lock() {
+    if foundation.atomic_load_u32(@intFromPtr(&leak_lock_state)) == 2 { return }
+    if foundation.atomic_cas_u32(@intFromPtr(&leak_lock_state), 0, 1) == 1 {
+        spinlock.spinlock_init(&leak_lock)
+        foundation.memory_barrier()
+        foundation.atomic_store_u32(@intFromPtr(&leak_lock_state), 2)
+    } else {
+        while foundation.atomic_load_u32(@intFromPtr(&leak_lock_state)) != 2 {
+            foundation.cpu_pause()
+        }
+    }
+}
+
+fn leak_quarantine_push_locked(entry: *LeakEntry) {
+    if leak_quarantine_count >= LEAK_QUARANTINE_CAP {
+        let oldest: *LeakEntry = leak_quarantine[leak_quarantine_head]
+        if oldest != null {
+            free_leak_entry(oldest)
+        }
+        leak_quarantine[leak_quarantine_head] = entry
+        leak_quarantine_head = (leak_quarantine_head + 1) % LEAK_QUARANTINE_CAP
+    } else {
+        let tail: u32 = (leak_quarantine_head + leak_quarantine_count) % LEAK_QUARANTINE_CAP
+        leak_quarantine[tail] = entry
+        leak_quarantine_count = leak_quarantine_count + 1
+    }
+}
+
+fn leak_quarantine_evict_addr_locked(addr: u64) {
+    var i: u32 = 0
+    while i < leak_quarantine_count {
+        let idx: u32 = (leak_quarantine_head + i) % LEAK_QUARANTINE_CAP
+        let e: *LeakEntry = leak_quarantine[idx]
+        if e != null and e.addr == addr {
+            free_leak_entry(e)
+            leak_quarantine[idx] = @ptrFromInt(0)
+        }
+        i = i + 1
+    }
+}
 
 // Configuration
 const MAX_STACK_DEPTH: u32 = 16
@@ -278,8 +329,7 @@ fn add_to_list(entry: *LeakEntry) {
 // ============================================================================
 
 fn capture_stack_trace(entry: *LeakEntry) {
-    // Capture return addresses from stack
-    // This is architecture-specific (x86-64)
+    // Capture return addresses from stack with strict alignment and monotonicity checks
     var rbp: u64 = get_frame_pointer()
     var depth: u32 = 0
 
@@ -288,9 +338,8 @@ fn capture_stack_trace(entry: *LeakEntry) {
             break
         }
 
-        // Validate rbp before dereferencing (must be above page zero and
-        // within a reasonable kernel range to avoid faulting on garbage)
-        if rbp < 0x1000 or rbp > 0xFFFFFFFFFFFF0000 {
+        // Validate rbp is 8-byte aligned and in a plausible kernel range
+        if (rbp & 7) != 0 or rbp < 0x1000 or rbp > 0xFFFFFFFFFFFF0000 {
             break
         }
 
@@ -305,14 +354,13 @@ fn capture_stack_trace(entry: *LeakEntry) {
         entry.stack_trace[depth] = ret_addr
         depth = depth + 1
 
-        // Move to next frame (rbp points to saved rbp)
+        // Move to next frame (rbp points to saved rbp); enforce strict upward monotonicity
         var next_rbp_ptr: *u64 = @ptrFromInt(rbp)
-        rbp = unsafe { *next_rbp_ptr }
-
-        // Sanity check
-        if rbp <= @intFromPtr(&leak_pool[0]) {
+        let next_rbp: u64 = unsafe { *next_rbp_ptr }
+        if next_rbp <= rbp or (next_rbp - rbp) > 0x100000 {
             break
         }
+        rbp = next_rbp
     }
 
     entry.stack_depth = depth
@@ -406,15 +454,18 @@ export fn track_alloc(addr: u64, size: u64, file_hash: u32, line: u32): u64 {
         return addr
     }
 
+    ensure_leak_lock()
+    spinlock.spinlock_acquire_irq(&leak_lock)
+
+    // Evict any stale quarantined entry for a recycled address so it never triggers false double-free
+    leak_quarantine_evict_addr_locked(addr)
+
     var entry: *LeakEntry = alloc_leak_entry()
     if entry == null {
+        spinlock.spinlock_release_irq(&leak_lock)
         return addr
     }
 
-    // NOTE: track_alloc() observes an already-allocated chunk without
-    // allocator-provided guard padding. Writing out-of-band canaries at
-    // addr - 8 / addr + size would clobber allocator headers and adjacent
-    // objects; only write/check canaries via explicit padded allocations.
     entry.addr = addr
     entry.size = size
     entry.actual_size = size
@@ -428,15 +479,12 @@ export fn track_alloc(addr: u64, size: u64, file_hash: u32, line: u32): u64 {
     entry.corrupted = false
     entry.stack_depth = 0
 
-    // Capture stack trace if in full mode
     if detection_mode >= LEAK_MODE_FULL {
         capture_stack_trace(entry)
     }
 
-    // Add to tracking list
     add_to_list(entry)
 
-    // Update statistics
     stats.total_tracked = stats.total_tracked + 1
     stats.current_tracked = stats.current_tracked + 1
     if stats.current_tracked > stats.peak_tracked {
@@ -449,10 +497,10 @@ export fn track_alloc(addr: u64, size: u64, file_hash: u32, line: u32): u64 {
         stats.peak_bytes = stats.current_bytes
     }
 
-    // Update allocation site
     update_site_alloc(file_hash, line, size)
+    spinlock.spinlock_release_irq(&leak_lock)
 
-    // Also track in ownership system
+    // Track in ownership system outside leak_lock
     ownership.track_alloc_debug(addr, size, 0, file_hash, line)
 
     return addr
@@ -464,22 +512,31 @@ export fn track_free(addr: u64): bool {
         return true
     }
 
-    // Find entry
-    var entry: *LeakEntry = find_entry_by_addr(addr)
+    ensure_leak_lock()
+    spinlock.spinlock_acquire_irq(&leak_lock)
+
+    // Match ONLY active (!entry.freed) entries first so recycled addresses never hit stale records
+    var entry: *LeakEntry = find_active_entry_by_addr(addr)
     if entry == null {
+        // Check bounded quarantine to detect true double-free
+        var q: u32 = 0
+        while q < leak_quarantine_count {
+            let qidx: u32 = (leak_quarantine_head + q) % LEAK_QUARANTINE_CAP
+            let qe: *LeakEntry = leak_quarantine[qidx]
+            if qe != null and qe.addr == addr and qe.freed {
+                stats.double_frees_detected = stats.double_frees_detected + 1
+                spinlock.spinlock_release_irq(&leak_lock)
+                foundation.serial_write_string("[LEAK_DETECT] ERROR: Double-free at 0x")
+                foundation.serial_write_hex(addr)
+                foundation.serial_write_string("\n")
+                return false
+            }
+            q = q + 1
+        }
+        spinlock.spinlock_release_irq(&leak_lock)
         foundation.serial_write_string("[LEAK_DETECT] WARNING: Freeing untracked address 0x")
         foundation.serial_write_hex(addr)
         foundation.serial_write_string("\n")
-        return false
-    }
-
-    // Check for double-free
-    if entry.freed {
-        stats.double_frees_detected = stats.double_frees_detected + 1
-        foundation.serial_write_string("[LEAK_DETECT] ERROR: Double-free at 0x")
-        foundation.serial_write_hex(addr)
-        foundation.serial_write_string("\n")
-        print_entry(entry)
         return false
     }
 
@@ -488,49 +545,61 @@ export fn track_free(addr: u64): bool {
         if !check_guard_canaries(entry.addr, entry.size) {
             entry.corrupted = true
             stats.corruptions_detected = stats.corruptions_detected + 1
-            foundation.serial_write_string("[LEAK_DETECT] ERROR: Memory corruption detected at 0x")
-            foundation.serial_write_hex(addr)
-            foundation.serial_write_string("\n")
         }
     }
 
     // Mark as freed
     entry.freed = true
 
-    // Update statistics
     stats.total_freed = stats.total_freed + 1
-    stats.current_tracked = stats.current_tracked - 1
+    if stats.current_tracked > 0 { stats.current_tracked = stats.current_tracked - 1 }
     stats.total_bytes_freed = stats.total_bytes_freed + entry.size
-    stats.current_bytes = stats.current_bytes - entry.size
+    if stats.current_bytes >= entry.size {
+        stats.current_bytes = stats.current_bytes - entry.size
+    } else {
+        stats.current_bytes = 0
+    }
 
-    // Update allocation site
     update_site_free(entry.file_hash, entry.line_number, entry.size)
 
-    // Also track in ownership system
-    ownership.track_free(addr)
-
-    // Remove entry (or keep for debugging)
+    // Use bounded quarantine in LEAK_MODE_FULL (or free immediately in lower modes)
     if detection_mode < LEAK_MODE_FULL {
         free_leak_entry(entry)
+    } else {
+        // Detach from active list and place in bounded quarantine so pool never exhausts
+        if entry.prev != null { entry.prev.next = entry.next } else if leak_list_head == entry { leak_list_head = entry.next }
+        if entry.next != null { entry.next.prev = entry.prev } else if leak_list_tail == entry { leak_list_tail = entry.prev }
+        entry.next = @ptrFromInt(0)
+        entry.prev = @ptrFromInt(0)
+        leak_quarantine_push_locked(entry)
     }
+
+    spinlock.spinlock_release_irq(&leak_lock)
+
+    // Update ownership system outside leak_lock
+    ownership.track_free(addr)
 
     return true
 }
 
-fn find_entry_by_addr(addr: u64): *LeakEntry {
+fn find_active_entry_by_addr(addr: u64): *LeakEntry {
     var entry: *LeakEntry = leak_list_head
     loop {
         if entry == null {
             break
         }
 
-        if entry.addr == addr {
+        if !entry.freed and entry.addr == addr {
             return entry
         }
 
         entry = entry.next
     }
     return @ptrFromInt(0)
+}
+
+fn find_entry_by_addr(addr: u64): *LeakEntry {
+    return find_active_entry_by_addr(addr)
 }
 
 // ============================================================================

@@ -75,6 +75,14 @@ fn ebr_exit() {
   foundation.preempt_enable()
 }
 
+// Overflow retire list for when the 256-slot static EBR retire array fills
+struct EbrOverflowNode {
+  ptr: u64,
+  epoch: u64,
+  next: u64
+}
+var ebr_overflow_head: u64 = 0
+
 fn ebr_collect_reclaim_locked(out_ptrs: u64): u32 {
   let cur_epoch: u64 = atomic_load_64(@intFromPtr(&ebr_global_epoch))
   var min_active_epoch: u64 = cur_epoch
@@ -107,6 +115,32 @@ fn ebr_collect_reclaim_locked(out_ptrs: u64): u32 {
     }
     i = i + 1
   }
+
+  // Also reclaim any eligible entries from the dynamic overflow retire list
+  var prev_ov: u64 = 0
+  var cur_ov: u64 = ebr_overflow_head
+  while cur_ov != 0 and collected + 2 <= 32 {
+    let node: *EbrOverflowNode = @ptrFromInt(cur_ov)
+    let next_ov: u64 = node.next
+    if node.epoch < min_active_epoch {
+      if prev_ov == 0 {
+        ebr_overflow_head = next_ov
+      } else {
+        let pnode: *EbrOverflowNode = @ptrFromInt(prev_ov)
+        pnode.next = next_ov
+      }
+      if node.ptr != 0 {
+        unsafe { @as(*u64, @ptrFromInt(out_ptrs + @as(u64, collected) * 8)).* = node.ptr }
+        collected = collected + 1
+      }
+      unsafe { @as(*u64, @ptrFromInt(out_ptrs + @as(u64, collected) * 8)).* = cur_ov }
+      collected = collected + 1
+    } else {
+      prev_ov = cur_ov
+    }
+    cur_ov = next_ov
+  }
+
   return collected
 }
 
@@ -147,8 +181,8 @@ fn ebr_retire(ptr: u64) {
     i = i + 1
   }
   if stored == 0 {
-    // Try one more reclamation pass; NEVER forcibly free an entry whose
-    // epoch >= min_active_epoch (doing so would cause a kernel UAF).
+    // Try one more reclamation pass; if still full, attach to dynamic overflow
+    // retire list (allocated outside ebr_lock) so retired nodes NEVER leak.
     var extra_free: [u64; 32] = [0; 32]
     let ef_ptr: u64 = @intFromPtr(&extra_free)
     let extra_cnt: u32 = ebr_collect_reclaim_locked(ef_ptr)
@@ -168,6 +202,19 @@ fn ebr_retire(ptr: u64) {
     ebr_lock_release(flags)
     ebr_free_batch(tf_ptr, to_free_count)
     ebr_free_batch(ef_ptr, extra_cnt)
+
+    if stored == 0 {
+      let ov_addr: u64 = memory.kmalloc(@sizeOf(EbrOverflowNode))
+      if ov_addr != 0 {
+        let ov: *EbrOverflowNode = @ptrFromInt(ov_addr)
+        ov.ptr = ptr
+        let flags2: u64 = ebr_lock_acquire()
+        ov.epoch = atomic_load_64(@intFromPtr(&ebr_global_epoch))
+        ov.next = ebr_overflow_head
+        ebr_overflow_head = ov_addr
+        ebr_lock_release(flags2)
+      }
+    }
     return
   }
   ebr_lock_release(flags)
@@ -300,9 +347,10 @@ export fn lockfree_queue_enqueue(queue: u64, data: u64): u32 {
     // Check if tail is still consistent
     if tail_tagged == atomic_load_64(@intFromPtr(&q.tail)) {
       if get_ptr_from_tagged(next_tagged) == 0 {
-        // Tail is pointing to last node - try to link new node
-        var new_tagged: u64 = make_tagged_ptr(new_node_addr, tail_tag + 1)
-        if atomic_cas_64(@intFromPtr(&tail_node.next), 0, new_tagged) == 1 {
+        // Tail is pointing to last node - CAS against full next_tagged (preserving tag!)
+        var next_tag: u16 = get_tag_from_tagged(next_tagged)
+        var new_tagged: u64 = make_tagged_ptr(new_node_addr, next_tag + 1)
+        if atomic_cas_64(@intFromPtr(&tail_node.next), next_tagged, new_tagged) == 1 {
           // Successfully enqueued - try to swing tail
           var new_tail: u64 = make_tagged_ptr(new_node_addr, tail_tag + 1)
           atomic_cas_64(@intFromPtr(&q.tail), tail_tagged, new_tail)
@@ -610,19 +658,35 @@ export fn lockfree_hashtable_insert(table: u64, key: u64, value: u64): u32 {
     var head_ptr: u64 = get_ptr_from_tagged(head_tagged) & ~HASH_MARK_BIT
     var head_tag: u16 = get_tag_from_tagged(head_tagged)
 
-    // Check if key already exists (mask HASH_MARK_BIT and skip logically deleted nodes)
+    // Check if key already exists (skip logically deleted nodes and reject updates
+    // if a concurrent remove marks the node deleted during our update).
     var current_ptr: u64 = head_ptr
+    var retry_deleted: u32 = 0
     while current_ptr != 0 {
       var current_node: *HashNode = @ptrFromInt(current_ptr)
       var next_tagged: u64 = atomic_load_64(@intFromPtr(&current_node.next))
       if (next_tagged & HASH_MARK_BIT) == 0 and current_node.key == key {
-        // Key exists - update value atomically
+        // Re-verify node is not marked deleted before & after updating value
+        if (atomic_load_64(@intFromPtr(&current_node.next)) & HASH_MARK_BIT) != 0 {
+          retry_deleted = 1
+          break
+        }
         atomic_store_64(@intFromPtr(&current_node.value), value)
-        ebr_exit()
-        memory.kfree(new_node_addr)  // Free unused node
-        return 0
+        memory_fence_full()
+        if (atomic_load_64(@intFromPtr(&current_node.next)) & HASH_MARK_BIT) == 0 {
+          ebr_exit()
+          memory.kfree(new_node_addr)  // Free unused node
+          return 0
+        }
+        // Node was logically deleted concurrently; retry insert with fresh node
+        retry_deleted = 1
+        break
       }
       current_ptr = get_ptr_from_tagged(next_tagged) & ~HASH_MARK_BIT
+    }
+    if retry_deleted != 0 {
+      retries = retries + 1
+      continue
     }
 
     // Insert at head of chain (clear mark bit on next pointer)

@@ -265,20 +265,20 @@ export fn do_mmap(pid: u32, addr: u64, length: u64, prot: u32, flags: u32, fd: u
   process_vma_head[pid] = vma_idx
   vma_count = vma_count + 1
 
-  // For anonymous mappings or MAP_POPULATE, allocate pages now
+  mmap_int_unlock(lflags)
+
+  // Populate pages OUTSIDE IRQ-off mmap_int_lock so file-backed vfs_pread never runs with IRQs off
   if (flags & MAP_ANONYMOUS) != 0 or (flags & MAP_POPULATE) != 0 {
     var page_addr: u64 = map_addr
     while page_addr < map_addr + aligned_length {
-      if allocate_page_for_vma(vma_idx, page_addr) != 0 {
-        let _ = do_munmap_locked(pid, map_addr, aligned_length)
-        mmap_int_unlock(lflags)
+      if allocate_page_for_vma_unlocked(pid, page_addr, map_addr, offset, prot, flags, fd) != 0 {
+        let _ = do_munmap(pid, map_addr, aligned_length)
         return 0xFFFFFFFFFFFFFFFF
       }
       page_addr = page_addr + PAGE_SIZE
     }
   }
 
-  mmap_int_unlock(lflags)
   return map_addr
 }
 
@@ -305,6 +305,16 @@ fn do_munmap_locked(pid: u32, addr: u64, length: u64): u32 {
 
     // Check if VMA overlaps with unmap region
     if vma_table[cur].start < aligned_end and vma_table[cur].end > aligned_start {
+      // Pre-allocate split VMA BEFORE freeing pages if this is a middle unmap,
+      // so alloc_vma() failure never leaves the VMA unsplit with unmapped holes.
+      var split_idx: u32 = 0xFFFFFFFF
+      if vma_table[cur].start < aligned_start and vma_table[cur].end > aligned_end {
+        split_idx = alloc_vma()
+        if split_idx == 0xFFFFFFFF or split_idx >= vma_table.len {
+          return 1  // ENOMEM
+        }
+      }
+
       // Free pages in the unmapped region
       var page_addr: u64 = vma_table[cur].start
       if page_addr < aligned_start { page_addr = aligned_start }
@@ -319,17 +329,14 @@ fn do_munmap_locked(pid: u32, addr: u64, length: u64): u32 {
 
       // Handle partial unmaps by splitting VMA
       if vma_table[cur].start < aligned_start and vma_table[cur].end > aligned_end {
-        // Unmap in the middle - create new VMA for latter part
-        let new_idx: u32 = alloc_vma()
-        if new_idx != 0xFFFFFFFF and new_idx < vma_table.len {
-          vma_table[new_idx] = vma_table[cur]
-          vma_table[new_idx].start = aligned_end
-          vma_table[new_idx].offset = vma_table[cur].offset + (aligned_end - vma_table[cur].start)
-          vma_table[new_idx].next = next
-          vma_table[cur].end = aligned_start
-          vma_table[cur].next = new_idx
-          vma_count = vma_count + 1
-        }
+        let new_idx: u32 = split_idx
+        vma_table[new_idx] = vma_table[cur]
+        vma_table[new_idx].start = aligned_end
+        vma_table[new_idx].offset = vma_table[cur].offset + (aligned_end - vma_table[cur].start)
+        vma_table[new_idx].next = next
+        vma_table[cur].end = aligned_start
+        vma_table[cur].next = new_idx
+        vma_count = vma_count + 1
       } else if vma_table[cur].start < aligned_start {
         // Unmap end portion
         vma_table[cur].end = aligned_start
@@ -404,132 +411,202 @@ export fn handle_page_fault(pid: u32, fault_addr: u64, fault_type: u32): u32 {
     }
   }
 
-  // Allocate page and map it
-  var result: u32 = allocate_page_for_vma(vma_idx, fault_addr)
+  // Snapshot VMA attributes and release IRQ-off lock before potential blocking vfs_pread
+  let vma_start: u64 = vma_table[vma_idx].start
+  let vma_offset: u64 = vma_table[vma_idx].offset
+  let vma_prot: u32 = vma_table[vma_idx].prot
+  let vma_flags: u32 = vma_table[vma_idx].flags
+  let vma_fd: u32 = vma_table[vma_idx].fd
   mmap_int_unlock(lflags)
+
+  // Allocate/read page outside lock and map it under lock
+  var result: u32 = allocate_page_for_vma_unlocked(pid, fault_addr, vma_start, vma_offset, vma_prot, vma_flags, vma_fd)
   return if result == 0 { 0 } else { 1 }
 }
 
-fn allocate_page_for_vma(vma_idx: u32, fault_addr: u64): u32 {
-  if vma_idx >= vma_table.len { return 1 }
+fn allocate_page_for_vma_unlocked(pid: u32, fault_addr: u64, vma_start: u64, vma_offset: u64, prot: u32, flags: u32, fd: u32): u32 {
   var page_addr: u64 = fault_addr & ~(PAGE_SIZE - 1)
-  let prot: u32 = vma_table[vma_idx].prot
-  let is_private: u32 = if (vma_table[vma_idx].flags & MAP_PRIVATE) != 0 { 1 } else { 0 }
+  let is_private: u32 = if (flags & MAP_PRIVATE) != 0 { 1 } else { 0 }
 
-  if (vma_table[vma_idx].flags & MAP_ANONYMOUS) != 0 {
-    // Anonymous mapping - allocate zeroed page
+  if (flags & MAP_ANONYMOUS) != 0 {
+    // Anonymous mapping - allocate zeroed page outside lock
     var phys_page: u64 = memory.pmm_alloc_page()
     if phys_page == 0 {
       return 1  // Out of memory
     }
-
     memory.memset(phys_page, 0, PAGE_SIZE)
 
-    if memory.vmm_map_page_process(vma_table[vma_idx].pid, page_addr, phys_page, prot) != 0 {
+    let lflags: u64 = mmap_int_lock()
+    if find_vma(pid, page_addr) == 0xFFFFFFFF {
+      mmap_int_unlock(lflags)
       memory.pmm_free_page(phys_page)
       return 1
     }
-
+    if memory.vmm_map_page_process(pid, page_addr, phys_page, prot) != 0 {
+      mmap_int_unlock(lflags)
+      memory.pmm_free_page(phys_page)
+      return 1
+    }
+    mmap_int_unlock(lflags)
     return 0
+  }
 
-  } else {
-    // File-backed mapping - load from file
-    var file_offset: u64 = vma_table[vma_idx].offset + (page_addr - vma_table[vma_idx].start)
+  // File-backed mapping - check page cache under lock first
+  var file_offset: u64 = vma_offset + (page_addr - vma_start)
 
-    // Check page cache first
-    let cache_idx: u32 = find_in_page_cache(vma_table[vma_idx].fd, file_offset)
-    if cache_idx != 0xFFFFFFFF and cache_idx < page_cache.len {
-      if is_private != 0 and (prot & PROT_WRITE) != 0 {
-        // MAP_PRIVATE writable: copy from shared page cache into a private page
-        // so writes never pollute the shared page cache or other processes!
-        let priv_page: u64 = memory.pmm_alloc_page()
-        if priv_page == 0 { return 1 }
-        memory.memcpy(priv_page, page_cache[cache_idx].page_addr, PAGE_SIZE)
-        if memory.vmm_map_page_process(vma_table[vma_idx].pid, page_addr, priv_page, prot) != 0 {
-          memory.pmm_free_page(priv_page)
-          return 1
-        }
-        return 0
-      }
-
-      // Shared or read-only mapping can share the cached physical page
-      page_cache[cache_idx].ref_count = page_cache[cache_idx].ref_count + 1
-      memory.pmm_ref_inc(page_cache[cache_idx].page_addr)
-      if memory.vmm_map_page_process(vma_table[vma_idx].pid, page_addr, page_cache[cache_idx].page_addr, prot) != 0 {
-        if page_cache[cache_idx].ref_count > 0 { page_cache[cache_idx].ref_count = page_cache[cache_idx].ref_count - 1 }
-        memory.pmm_free_page(page_cache[cache_idx].page_addr)
+  let lflags1: u64 = mmap_int_lock()
+  let cache_idx: u32 = find_in_page_cache(fd, file_offset)
+  if cache_idx != 0xFFFFFFFF and cache_idx < page_cache.len {
+    let cached_phys: u64 = page_cache[cache_idx].page_addr
+    if is_private != 0 and (prot & PROT_WRITE) != 0 {
+      // MAP_PRIVATE writable: copy from shared page cache into a private page
+      let priv_page: u64 = memory.pmm_alloc_page()
+      if priv_page == 0 {
+        mmap_int_unlock(lflags1)
         return 1
       }
+      memory.memcpy(priv_page, cached_phys, PAGE_SIZE)
+      if memory.vmm_map_page_process(pid, page_addr, priv_page, prot) != 0 {
+        mmap_int_unlock(lflags1)
+        memory.pmm_free_page(priv_page)
+        return 1
+      }
+      mmap_int_unlock(lflags1)
       return 0
     }
 
-    // Allocate page and read from file
-    var phys_page: u64 = memory.pmm_alloc_page()
-    if phys_page == 0 {
+    // Shared or read-only mapping shares cached physical page:
+    // page cache holds 1 PMM ref, each mapped PTE holds 1 PMM ref.
+    page_cache[cache_idx].ref_count = page_cache[cache_idx].ref_count + 1
+    memory.pmm_ref_inc(cached_phys)
+    if memory.vmm_map_page_process(pid, page_addr, cached_phys, prot) != 0 {
+      if page_cache[cache_idx].ref_count > 0 {
+        page_cache[cache_idx].ref_count = page_cache[cache_idx].ref_count - 1
+      }
+      mmap_int_unlock(lflags1)
+      memory.pmm_free_page(cached_phys)
       return 1
     }
-
-    // Read page from file
-    var bytes_read: u64 = filesystem.vfs_pread(vma_table[vma_idx].fd, phys_page, PAGE_SIZE, file_offset)
-
-    // Zero remainder if short read
-    if bytes_read < PAGE_SIZE {
-      memory.memset(phys_page + bytes_read, 0, PAGE_SIZE - bytes_read)
-    }
-
-    // Never insert private writable pages into the shared page cache!
-    if is_private == 0 or (prot & PROT_WRITE) == 0 {
-      add_to_page_cache(vma_table[vma_idx].fd, file_offset, phys_page)
-      memory.pmm_ref_inc(phys_page)
-    }
-
-    if memory.vmm_map_page_process(vma_table[vma_idx].pid, page_addr, phys_page, prot) != 0 {
-      memory.pmm_free_page(phys_page)
-      return 1
-    }
-
+    mmap_int_unlock(lflags1)
     return 0
   }
+  mmap_int_unlock(lflags1)
+
+  // Cache miss: allocate page and perform blocking vfs_pread OUTSIDE IRQ-off lock
+  var phys_page: u64 = memory.pmm_alloc_page()
+  if phys_page == 0 {
+    return 1
+  }
+
+  var bytes_read: u64 = filesystem.vfs_pread(fd, phys_page, PAGE_SIZE, file_offset)
+  // Reject vfs_pread error sentinel 0xFFFFFFFFFFFFFFFF (never map uninitialized RAM!)
+  if bytes_read == 0xFFFFFFFFFFFFFFFF {
+    memory.pmm_free_page(phys_page)
+    return 1
+  }
+
+  // Zero remainder if short read
+  if bytes_read < PAGE_SIZE {
+    memory.memset(phys_page + bytes_read, 0, PAGE_SIZE - bytes_read)
+  }
+
+  // Re-acquire lock to verify VMA, handle cache insertion races, and map PTE
+  let lflags2: u64 = mmap_int_lock()
+  if find_vma(pid, page_addr) == 0xFFFFFFFF {
+    mmap_int_unlock(lflags2)
+    memory.pmm_free_page(phys_page)
+    return 1
+  }
+
+  // Check if another thread inserted this page into page cache while we read
+  if is_private == 0 or (prot & PROT_WRITE) == 0 {
+    let raced_idx: u32 = find_in_page_cache(fd, file_offset)
+    if raced_idx != 0xFFFFFFFF and raced_idx < page_cache.len {
+      let cached_phys: u64 = page_cache[raced_idx].page_addr
+      page_cache[raced_idx].ref_count = page_cache[raced_idx].ref_count + 1
+      memory.pmm_ref_inc(cached_phys)
+      if memory.vmm_map_page_process(pid, page_addr, cached_phys, prot) != 0 {
+        if page_cache[raced_idx].ref_count > 0 {
+          page_cache[raced_idx].ref_count = page_cache[raced_idx].ref_count - 1
+        }
+        mmap_int_unlock(lflags2)
+        memory.pmm_free_page(cached_phys)
+        memory.pmm_free_page(phys_page)
+        return 1
+      }
+      mmap_int_unlock(lflags2)
+      memory.pmm_free_page(phys_page)
+      return 0
+    }
+
+    // Insert into page cache: cache owns the initial 1 PMM ref, PTE owns a 2nd ref
+    // (free_page_for_vma releases the PTE ref on every unmap and releases the cache ref when ref_count hits 0).
+    let added_slot: u32 = add_to_page_cache(fd, file_offset, phys_page)
+    if added_slot != 0xFFFFFFFF and added_slot < page_cache.len {
+      memory.pmm_ref_inc(phys_page)
+      if memory.vmm_map_page_process(pid, page_addr, phys_page, prot) != 0 {
+        page_cache[added_slot].ref_count = 0
+        page_cache[added_slot].page_addr = 0
+        mmap_int_unlock(lflags2)
+        // Release both PTE ref and page-cache ref
+        memory.pmm_free_page(phys_page)
+        memory.pmm_free_page(phys_page)
+        return 1
+      }
+      mmap_int_unlock(lflags2)
+      return 0
+    }
+  }
+
+  // Private writable mapping or page cache completely full: PTE holds the sole PMM ref
+  if memory.vmm_map_page_process(pid, page_addr, phys_page, prot) != 0 {
+    mmap_int_unlock(lflags2)
+    memory.pmm_free_page(phys_page)
+    return 1
+  }
+
+  mmap_int_unlock(lflags2)
+  return 0
 }
 
 fn free_page_for_vma(pid: u32, addr: u64) {
   var page_addr: u64 = addr & ~(PAGE_SIZE - 1)
 
   // Get physical page
-  var phys_page: u64 = memory.vmm_get_physical(pid, page_addr)
+  var phys_page: u64 = memory.vmm_get_physical(pid, page_addr) & ~@as(u64, 0xFFF)
   if phys_page == 0 {
     return
   }
 
-  // Unmap
-  memory.vmm_unmap_page_process(pid, page_addr)
+  // Capture hardware PTE dirty bit before unmapping
+  let pte_dirty: u32 = memory.vmm_test_and_clear_dirty(pid, page_addr)
 
-  // Check if in page cache
+  // Unmap PTE and release the PTE's own 1 PMM reference
+  memory.vmm_unmap_page_process(pid, page_addr)
+  memory.pmm_free_page(phys_page)
+
+  // Check if in page cache; if last mapping unmapped, release page cache's 1 PMM reference too
   var i: u32 = 0
   while i < page_cache_count {
     let idx: u32 = i
     if idx < page_cache.len {
       if page_cache[idx].page_addr == phys_page {
+        if pte_dirty != 0 {
+          page_cache[idx].dirty = 1
+        }
         if page_cache[idx].ref_count > 0 {
           page_cache[idx].ref_count = page_cache[idx].ref_count - 1
         }
         if page_cache[idx].ref_count == 0 {
-          // Write back if dirty
-          if page_cache[idx].dirty != 0 {
-            // Would write back to file here
-          }
-          memory.pmm_free_page(phys_page)
-          // Remove from cache
           page_cache[idx].page_addr = 0
+          page_cache[idx].dirty = 0
+          memory.pmm_free_page(phys_page)
         }
         return
       }
     }
     i = i + 1
   }
-
-  // Not in cache, just free
-  memory.pmm_free_page(phys_page)
 }
 
 // ============================================================================
@@ -553,7 +630,7 @@ fn find_in_page_cache(fd: u32, offset: u64): u32 {
   return 0xFFFFFFFF
 }
 
-fn add_to_page_cache(fd: u32, offset: u64, page_addr: u64) {
+fn add_to_page_cache(fd: u32, offset: u64, page_addr: u64): u32 {
   // Get inode from fd
   var ino: u32 = filesystem.vfs_get_inode(fd)
 
@@ -572,16 +649,14 @@ fn add_to_page_cache(fd: u32, offset: u64, page_addr: u64) {
   }
 
   if slot == 0xFFFFFFFF {
-    // Cache full - evict LRU entry (simplified: evict first unreferenced)
+    // Cache full - evict first unreferenced entry
     i = 0
     while i < page_cache_count {
       let idx: u32 = i
       if idx < page_cache.len {
-        if page_cache[idx].ref_count == 0 {
-          if page_cache[idx].dirty != 0 {
-            // Write back
-          }
+        if page_cache[idx].ref_count == 0 and page_cache[idx].page_addr != 0 {
           memory.pmm_free_page(page_cache[idx].page_addr)
+          page_cache[idx].page_addr = 0
           slot = idx
           break
         }
@@ -592,7 +667,7 @@ fn add_to_page_cache(fd: u32, offset: u64, page_addr: u64) {
 
   let chosen: u32 = slot
   if chosen == 0xFFFFFFFF or chosen >= page_cache.len {
-    return  // Cache completely full
+    return 0xFFFFFFFF  // Cache completely full
   }
 
   page_cache[chosen].ino = ino
@@ -604,6 +679,7 @@ fn add_to_page_cache(fd: u32, offset: u64, page_addr: u64) {
   if chosen >= page_cache_count {
     page_cache_count = chosen + 1
   }
+  return chosen
 }
 
 // ============================================================================
@@ -722,58 +798,65 @@ export fn do_mprotect(pid: u32, addr: u64, length: u64, prot: u32): u32 {
 // ============================================================================
 
 export fn do_msync(pid: u32, addr: u64, length: u64, flags: u32): u32 {
-  if pid >= process_vma_head.len { return 1 }
+  let _flags: u32 = flags
+  if pid >= process_vma_head.len or length == 0 { return 1 }
+  if length > 0xFFFFFFFFFFFFFFFF - PAGE_SIZE + 1 { return 1 }
+  if addr > 0xFFFFFFFFFFFFFFFF - length { return 1 }
+
   var aligned_start: u64 = addr & ~(PAGE_SIZE - 1)
-  var aligned_end: u64 = (addr + length + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+  let raw_end: u64 = addr + length
+  if raw_end > 0xFFFFFFFFFFFFFFFF - PAGE_SIZE + 1 { return 1 }
+  var aligned_end: u64 = (raw_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+  if mmap_valid_user_range(aligned_start, aligned_end - aligned_start) == 0 { return 1 }
 
-  // Find VMAs in range and sync dirty pages
-  var idx: u32 = process_vma_head[pid]
-  while idx != 0xFFFFFFFF and idx < MAX_MAPPINGS {
-    let cur: u32 = idx
-    if cur >= vma_table.len { return 0 }
-    if vma_table[cur].start < aligned_end and vma_table[cur].end > aligned_start {
-      if (vma_table[cur].flags & MAP_SHARED) != 0 and (vma_table[cur].flags & MAP_ANONYMOUS) == 0 {
-        // Shared file mapping - sync to file
-        var page_addr: u64 = vma_table[cur].start
-        if page_addr < aligned_start { page_addr = aligned_start }
+  // Walk range page-by-page, checking PTE hardware dirty bit + page cache dirty flag
+  // under mmap_int_lock, and performing blocking vfs_pwrite outside IRQ-off lock.
+  var cur_page: u64 = aligned_start
+  while cur_page < aligned_end {
+    var write_fd: u32 = 0
+    var write_phys: u64 = 0
+    var write_off: u64 = 0
 
-        var end_addr: u64 = vma_table[cur].end
-        if end_addr > aligned_end { end_addr = aligned_end }
-
-        while page_addr < end_addr {
-          sync_page(vma_table[cur].fd, page_addr - vma_table[cur].start + vma_table[cur].offset, pid, page_addr)
-          page_addr = page_addr + PAGE_SIZE
+    let lflags: u64 = mmap_int_lock()
+    let vma_idx: u32 = find_vma(pid, cur_page)
+    if vma_idx != 0xFFFFFFFF and vma_idx < vma_table.len {
+      if (vma_table[vma_idx].flags & MAP_SHARED) != 0 and (vma_table[vma_idx].flags & MAP_ANONYMOUS) == 0 {
+        let fd: u32 = vma_table[vma_idx].fd
+        let file_offset: u64 = (cur_page - vma_table[vma_idx].start) + vma_table[vma_idx].offset
+        let phys_page: u64 = memory.vmm_get_physical(pid, cur_page) & ~@as(u64, 0xFFF)
+        if phys_page != 0 {
+          let pte_dirty: u32 = memory.vmm_test_and_clear_dirty(pid, cur_page)
+          let cache_idx: u32 = find_in_page_cache(fd, file_offset)
+          var is_dirty: u32 = pte_dirty
+          if cache_idx != 0xFFFFFFFF and cache_idx < page_cache.len {
+            if page_cache[cache_idx].dirty != 0 {
+              is_dirty = 1
+            }
+            if is_dirty != 0 {
+              page_cache[cache_idx].dirty = 0
+            }
+          }
+          if is_dirty != 0 {
+            // Pin physical page across unlocked vfs_pwrite
+            memory.pmm_ref_inc(phys_page)
+            write_fd = fd
+            write_phys = phys_page
+            write_off = file_offset
+          }
         }
       }
     }
-    idx = vma_table[cur].next
+    mmap_int_unlock(lflags)
+
+    if write_phys != 0 {
+      _ = filesystem.vfs_pwrite(write_fd, write_phys, PAGE_SIZE, write_off)
+      memory.pmm_free_page(write_phys)
+    }
+
+    cur_page = cur_page + PAGE_SIZE
   }
 
   return 0
-}
-
-fn sync_page(fd: u32, file_offset: u64, pid: u32, virt_addr: u64) {
-  var phys_page: u64 = memory.vmm_get_physical(pid, virt_addr)
-  if phys_page == 0 {
-    return
-  }
-
-  // Check if dirty in page cache
-  var ino: u32 = filesystem.vfs_get_inode(fd)
-  var i: u32 = 0
-  while i < page_cache_count {
-    let idx: u32 = i
-    if idx < page_cache.len {
-      if page_cache[idx].ino == ino and page_cache[idx].offset == file_offset {
-        if page_cache[idx].dirty != 0 {
-          filesystem.vfs_pwrite(fd, phys_page, PAGE_SIZE, file_offset)
-          page_cache[idx].dirty = 0
-        }
-        return
-      }
-    }
-    i = i + 1
-  }
 }
 
 // ============================================================================
@@ -808,6 +891,16 @@ export fn vfs_mmap_fork(parent_pid: u32, child_pid: u32) {
           if phys != 0 {
             memory.pmm_ref_inc(phys)
             if memory.vmm_map_page_process(child_pid, page_addr, phys, vma_table[pidx].prot) == 0 {
+              // If this physical page lives in page_cache, keep cache ref_count aligned with PTE count
+              var ci: u32 = 0
+              while ci < page_cache_count and ci < page_cache.len {
+                let cidx: u32 = ci
+                if page_cache[cidx].page_addr == phys {
+                  page_cache[cidx].ref_count = page_cache[cidx].ref_count + 1
+                  break
+                }
+                ci = ci + 1
+              }
               if is_private != 0 {
                 memory.vmm_set_cow(parent_pid, page_addr)
                 memory.vmm_set_cow(child_pid, page_addr)

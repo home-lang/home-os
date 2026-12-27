@@ -10,6 +10,7 @@
 //   - Reference counting for shared ownership
 
 import "../core/foundation.home" as foundation
+import "../sync/spinlock.home" as spinlock
 
 // Ownership states
 const OWNER_STATE_FREE: u8 = 0          // Memory is free
@@ -44,7 +45,7 @@ struct AllocEntry {
     size: u64               // Allocation size
     magic: u32              // Validation magic
     state: u8               // Ownership state
-    borrow_count: u8        // Number of active borrows
+    borrow_count: u32       // Number of active borrows (u32 prevents u8 255->0 wrap)
     mut_borrowed: bool      // Has mutable borrow
     flags: u32              // Allocation flags
 
@@ -106,8 +107,66 @@ var stats: OwnershipStats = undefined
 // Debug mode flag
 var debug_mode: bool = true
 
-// Current owner context (per-CPU in SMP)
-var current_owner_id: u64 = 0
+// Bounded quarantine ring for recently freed entries in debug mode (prevents pool exhaustion)
+const QUARANTINE_CAP: u32 = 256
+var quarantine_ring: [QUARANTINE_CAP]*AllocEntry = undefined
+var quarantine_head: u32 = 0
+var quarantine_count: u32 = 0
+
+// Per-CPU current owner context (SMP-safe)
+const MAX_OWNER_CPUS: u32 = 64
+var current_owner_ids: [MAX_OWNER_CPUS]u64 = [0; MAX_OWNER_CPUS]
+
+// Global IRQ-safe spinlock protecting alloc_table, alloc_pool, quarantine, and stats
+var ownership_lock: spinlock.Spinlock = undefined
+var ownership_lock_state: u32 = 0
+
+fn ensure_ownership_lock() {
+    if foundation.atomic_load_u32(@intFromPtr(&ownership_lock_state)) == 2 { return }
+    if foundation.atomic_cas_u32(@intFromPtr(&ownership_lock_state), 0, 1) == 1 {
+        spinlock.spinlock_init(&ownership_lock)
+        foundation.memory_barrier()
+        foundation.atomic_store_u32(@intFromPtr(&ownership_lock_state), 2)
+    } else {
+        while foundation.atomic_load_u32(@intFromPtr(&ownership_lock_state)) != 2 {
+            foundation.cpu_pause()
+        }
+    }
+}
+
+fn get_cpu_owner_slot(): u32 {
+    var cpu: u32 = foundation.get_cpu_id()
+    if cpu >= MAX_OWNER_CPUS { cpu = 0 }
+    return cpu
+}
+
+fn quarantine_push_locked(entry: *AllocEntry) {
+    if quarantine_count >= QUARANTINE_CAP {
+        let oldest: *AllocEntry = quarantine_ring[quarantine_head]
+        if oldest != null {
+            free_entry(oldest)
+        }
+        quarantine_ring[quarantine_head] = entry
+        quarantine_head = (quarantine_head + 1) % QUARANTINE_CAP
+    } else {
+        let tail: u32 = (quarantine_head + quarantine_count) % QUARANTINE_CAP
+        quarantine_ring[tail] = entry
+        quarantine_count = quarantine_count + 1
+    }
+}
+
+fn quarantine_evict_addr_locked(addr: u64) {
+    var i: u32 = 0
+    while i < quarantine_count {
+        let idx: u32 = (quarantine_head + i) % QUARANTINE_CAP
+        let e: *AllocEntry = quarantine_ring[idx]
+        if e != null and e.addr == addr {
+            free_entry(e)
+            quarantine_ring[idx] = @ptrFromInt(0)
+        }
+        i = i + 1
+    }
+}
 
 // ============================================================================
 // Initialization
@@ -159,6 +218,16 @@ export fn ownership_init() {
     stats.ref_decrements = 0
     stats.weak_refs = 0
 
+    // Clear quarantine ring
+    i = 0
+    while i < QUARANTINE_CAP {
+        quarantine_ring[i] = @ptrFromInt(0)
+        i = i + 1
+    }
+    quarantine_head = 0
+    quarantine_count = 0
+
+    ensure_ownership_lock()
     pool_initialized = true
 
     foundation.serial_write_string("[OWNERSHIP] Initialization complete\n")
@@ -284,18 +353,19 @@ fn remove_entry(addr: u64): *AllocEntry {
 // Ownership Tracking API
 // ============================================================================
 
-// Track a new allocation
-export fn track_alloc(addr: u64, size: u64, flags: u32): bool {
+fn track_alloc_locked(addr: u64, size: u64, flags: u32, file_hash: u32, line: u32): bool {
     if !pool_initialized {
         return false
     }
+
+    // Evict any stale quarantined record for a recycled address
+    quarantine_evict_addr_locked(addr)
 
     var entry: *AllocEntry = alloc_entry()
     if entry == null {
         return false
     }
 
-    // Initialize entry
     entry.addr = addr
     entry.size = size
     entry.magic = ALLOC_MAGIC_ACTIVE
@@ -304,9 +374,9 @@ export fn track_alloc(addr: u64, size: u64, flags: u32): bool {
     entry.mut_borrowed = false
     entry.flags = flags | ALLOC_FLAG_TRACKED
 
-    entry.owner_id = current_owner_id
-    entry.owner_line = 0
-    entry.owner_file = 0
+    entry.owner_id = current_owner_ids[get_cpu_owner_slot()]
+    entry.owner_line = line
+    entry.owner_file = file_hash
 
     entry.alloc_time = get_timestamp()
     entry.free_time = 0
@@ -314,7 +384,6 @@ export fn track_alloc(addr: u64, size: u64, flags: u32): bool {
     entry.ref_count = 1
     entry.weak_count = 0
 
-    // Clear borrow stack
     var i: u32 = 0
     loop {
         if i >= MAX_BORROW_DEPTH {
@@ -324,10 +393,8 @@ export fn track_alloc(addr: u64, size: u64, flags: u32): bool {
         i = i + 1
     }
 
-    // Insert into hash table
     insert_entry(entry)
 
-    // Update statistics
     stats.total_allocs = stats.total_allocs + 1
     stats.active_allocs = stats.active_allocs + 1
     if stats.active_allocs > stats.peak_allocs {
@@ -337,24 +404,50 @@ export fn track_alloc(addr: u64, size: u64, flags: u32): bool {
     return true
 }
 
+// Track a new allocation
+export fn track_alloc(addr: u64, size: u64, flags: u32): bool {
+    ensure_ownership_lock()
+    spinlock.spinlock_acquire_irq(&ownership_lock)
+    let ok: bool = track_alloc_locked(addr, size, flags, 0, 0)
+    spinlock.spinlock_release_irq(&ownership_lock)
+    return ok
+}
+
 // Track allocation with debug info
 export fn track_alloc_debug(addr: u64, size: u64, flags: u32, file_hash: u32, line: u32): bool {
-    var result: bool = track_alloc(addr, size, flags | ALLOC_FLAG_DEBUG)
-    if result {
-        var entry: *AllocEntry = find_entry(addr)
-        if entry != null {
-            entry.owner_file = file_hash
-            entry.owner_line = line
-        }
-    }
-    return result
+    ensure_ownership_lock()
+    spinlock.spinlock_acquire_irq(&ownership_lock)
+    let ok: bool = track_alloc_locked(addr, size, flags | ALLOC_FLAG_DEBUG, file_hash, line)
+    spinlock.spinlock_release_irq(&ownership_lock)
+    return ok
 }
 
 // Track deallocation
 export fn track_free(addr: u64): bool {
+    ensure_ownership_lock()
+    spinlock.spinlock_acquire_irq(&ownership_lock)
+
     var entry: *AllocEntry = find_entry(addr)
 
     if entry == null {
+        // Check bounded quarantine for double-free detection
+        var q: u32 = 0
+        while q < quarantine_count {
+            let qidx: u32 = (quarantine_head + q) % QUARANTINE_CAP
+            let qe: *AllocEntry = quarantine_ring[qidx]
+            if qe != null and qe.addr == addr and qe.magic == ALLOC_MAGIC_FREED {
+                stats.double_frees = stats.double_frees + 1
+                spinlock.spinlock_release_irq(&ownership_lock)
+                if debug_mode {
+                    foundation.serial_write_string("[OWNERSHIP] ERROR: Double-free detected at 0x")
+                    foundation.serial_write_hex(addr)
+                    foundation.serial_write_string("\n")
+                }
+                return false
+            }
+            q = q + 1
+        }
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] WARNING: Freeing untracked address 0x")
             foundation.serial_write_hex(addr)
@@ -366,11 +459,11 @@ export fn track_free(addr: u64): bool {
     // Check for double-free
     if entry.magic == ALLOC_MAGIC_FREED {
         stats.double_frees = stats.double_frees + 1
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] ERROR: Double-free detected at 0x")
             foundation.serial_write_hex(addr)
             foundation.serial_write_string("\n")
-            print_entry_info(entry)
         }
         return false
     }
@@ -378,6 +471,7 @@ export fn track_free(addr: u64): bool {
     // Check for active borrows
     if entry.borrow_count > 0 {
         stats.borrow_violations = stats.borrow_violations + 1
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] ERROR: Free with active borrows at 0x")
             foundation.serial_write_hex(addr)
@@ -388,6 +482,7 @@ export fn track_free(addr: u64): bool {
 
     // Check for moved ownership
     if entry.state == OWNER_STATE_MOVED {
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] ERROR: Free of moved ownership at 0x")
             foundation.serial_write_hex(addr)
@@ -401,64 +496,58 @@ export fn track_free(addr: u64): bool {
     entry.state = OWNER_STATE_FREE
     entry.free_time = get_timestamp()
 
-    // Remove from hash table but keep in pool for use-after-free detection
+    // Remove from hash table
     remove_entry(addr)
 
     // Update statistics
     stats.total_frees = stats.total_frees + 1
-    stats.active_allocs = stats.active_allocs - 1
+    if stats.active_allocs > 0 {
+        stats.active_allocs = stats.active_allocs - 1
+    }
 
-    // Actually free the entry after delay (or immediately in release mode)
-    if !debug_mode {
+    // Recycle slots via bounded quarantine in debug_mode (or free immediately in release mode)
+    if debug_mode {
+        quarantine_push_locked(entry)
+    } else {
         free_entry(entry)
     }
 
+    spinlock.spinlock_release_irq(&ownership_lock)
     return true
 }
 
 // Check if address is valid (not freed)
 export fn check_valid(addr: u64): bool {
+    ensure_ownership_lock()
+    spinlock.spinlock_acquire_irq(&ownership_lock)
+
     var entry: *AllocEntry = find_entry(addr)
 
     if entry == null {
-        // Check if it was recently freed (use-after-free detection)
-        var i: u32 = 0
-        loop {
-            if i >= MAX_TRACKED_ALLOCS {
-                break
-            }
-
-            let idx: u32 = i
-            let byte_idx: u32 = idx / 8
-            if byte_idx < alloc_bitmap.len and idx < alloc_pool.len {
-                if (alloc_bitmap[byte_idx] & (1 << (idx % 8))) != 0 {
-                    if alloc_pool[idx].addr == addr and alloc_pool[idx].magic == ALLOC_MAGIC_FREED {
-                        stats.use_after_free = stats.use_after_free + 1
-                        if debug_mode {
-                            foundation.serial_write_string("[OWNERSHIP] ERROR: Use-after-free at 0x")
-                            foundation.serial_write_hex(addr)
-                            foundation.serial_write_string("\n")
-                        }
-                        return false
-                    }
+        // Check bounded quarantine for use-after-free detection
+        var q: u32 = 0
+        while q < quarantine_count {
+            let qidx: u32 = (quarantine_head + q) % QUARANTINE_CAP
+            let qe: *AllocEntry = quarantine_ring[qidx]
+            if qe != null and qe.addr == addr and qe.magic == ALLOC_MAGIC_FREED {
+                stats.use_after_free = stats.use_after_free + 1
+                spinlock.spinlock_release_irq(&ownership_lock)
+                if debug_mode {
+                    foundation.serial_write_string("[OWNERSHIP] ERROR: Use-after-free at 0x")
+                    foundation.serial_write_hex(addr)
+                    foundation.serial_write_string("\n")
                 }
+                return false
             }
-
-            i = i + 1
+            q = q + 1
         }
-
-        return false  // Unknown address
-    }
-
-    if entry.magic != ALLOC_MAGIC_ACTIVE {
+        spinlock.spinlock_release_irq(&ownership_lock)
         return false
     }
 
-    if entry.state == OWNER_STATE_FREE or entry.state == OWNER_STATE_MOVED {
-        return false
-    }
-
-    return true
+    let ok: bool = (entry.magic == ALLOC_MAGIC_ACTIVE and entry.state != OWNER_STATE_FREE and entry.state != OWNER_STATE_MOVED)
+    spinlock.spinlock_release_irq(&ownership_lock)
+    return ok
 }
 
 // ============================================================================
@@ -467,8 +556,12 @@ export fn check_valid(addr: u64): bool {
 
 // Create immutable borrow
 export fn borrow(addr: u64): bool {
+    ensure_ownership_lock()
+    spinlock.spinlock_acquire_irq(&ownership_lock)
+
     var entry: *AllocEntry = find_entry(addr)
     if entry == null or entry.magic != ALLOC_MAGIC_ACTIVE {
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] ERROR: Borrow of invalid address\n")
         }
@@ -478,28 +571,41 @@ export fn borrow(addr: u64): bool {
     // Cannot borrow if mutably borrowed
     if entry.mut_borrowed {
         stats.borrow_violations = stats.borrow_violations + 1
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] ERROR: Cannot borrow - already mutably borrowed\n")
         }
         return false
     }
 
+    // Reject borrow_count overflow (never wrap back to 0)
+    if entry.borrow_count >= 0xFFFFFFFF {
+        stats.borrow_violations = stats.borrow_violations + 1
+        spinlock.spinlock_release_irq(&ownership_lock)
+        return false
+    }
+
     // Add to borrow stack
     if entry.borrow_count < MAX_BORROW_DEPTH {
-        entry.borrow_stack[entry.borrow_count] = current_owner_id
+        entry.borrow_stack[entry.borrow_count] = current_owner_ids[get_cpu_owner_slot()]
     }
 
     entry.borrow_count = entry.borrow_count + 1
     entry.state = OWNER_STATE_BORROWED
 
     stats.borrows_created = stats.borrows_created + 1
+    spinlock.spinlock_release_irq(&ownership_lock)
     return true
 }
 
 // Create mutable borrow
 export fn borrow_mut(addr: u64): bool {
+    ensure_ownership_lock()
+    spinlock.spinlock_acquire_irq(&ownership_lock)
+
     var entry: *AllocEntry = find_entry(addr)
     if entry == null or entry.magic != ALLOC_MAGIC_ACTIVE {
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] ERROR: Mutable borrow of invalid address\n")
         }
@@ -509,6 +615,7 @@ export fn borrow_mut(addr: u64): bool {
     // Cannot mutably borrow if any borrows exist
     if entry.borrow_count > 0 or entry.mut_borrowed {
         stats.borrow_violations = stats.borrow_violations + 1
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] ERROR: Cannot mutably borrow - already borrowed\n")
         }
@@ -518,20 +625,26 @@ export fn borrow_mut(addr: u64): bool {
     entry.mut_borrowed = true
     entry.borrow_count = 1
     entry.state = OWNER_STATE_BORROWED_MUT
-    entry.borrow_stack[0] = current_owner_id
+    entry.borrow_stack[0] = current_owner_ids[get_cpu_owner_slot()]
 
     stats.borrows_created = stats.borrows_created + 1
+    spinlock.spinlock_release_irq(&ownership_lock)
     return true
 }
 
 // Release borrow
 export fn release_borrow(addr: u64): bool {
+    ensure_ownership_lock()
+    spinlock.spinlock_acquire_irq(&ownership_lock)
+
     var entry: *AllocEntry = find_entry(addr)
     if entry == null {
+        spinlock.spinlock_release_irq(&ownership_lock)
         return false
     }
 
     if entry.borrow_count == 0 {
+        spinlock.spinlock_release_irq(&ownership_lock)
         if debug_mode {
             foundation.serial_write_string("[OWNERSHIP] WARNING: Release of non-existent borrow\n")
         }
@@ -549,6 +662,7 @@ export fn release_borrow(addr: u64): bool {
     }
 
     stats.borrows_released = stats.borrows_released + 1
+    spinlock.spinlock_release_irq(&ownership_lock)
     return true
 }
 
@@ -684,11 +798,13 @@ export fn weak_ref_dec(addr: u64): u32 {
 // ============================================================================
 
 export fn set_owner_context(owner_id: u64) {
-    current_owner_id = owner_id
+    let cpu: u32 = get_cpu_owner_slot()
+    foundation.atomic_store_u64(@intFromPtr(&current_owner_ids[cpu]), owner_id)
 }
 
 export fn get_owner_context(): u64 {
-    return current_owner_id
+    let cpu: u32 = get_cpu_owner_slot()
+    return foundation.atomic_load_u64(@intFromPtr(&current_owner_ids[cpu]))
 }
 
 // ============================================================================

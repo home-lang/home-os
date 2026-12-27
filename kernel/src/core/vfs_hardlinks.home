@@ -15,30 +15,57 @@ const MAX_TRACKED_INODES: u32 = 4096
 
 // Track open FD references per inode so unlinked files stay alive until last close (prevents UAF)
 var inode_open_counts: [u32; 4096] = [0; 4096]
+var hardlink_lock_flag: u32 = 0
+
+fn hardlink_lock(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&hardlink_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  return flags
+}
+
+fn hardlink_unlock(flags: u64) {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&hardlink_lock_flag), 0)
+  foundation.irq_restore(flags)
+}
+
+export fn vfs_hardlink_get_open_count(ino: u32): u32 {
+  if ino >= MAX_TRACKED_INODES or ino >= inode_open_counts.len { return 0 }
+  let lflags: u64 = hardlink_lock()
+  let cnt: u32 = inode_open_counts[ino]
+  hardlink_unlock(lflags)
+  return cnt
+}
 
 export fn vfs_hardlink_track_open(ino: u32) {
   if ino < MAX_TRACKED_INODES and ino < inode_open_counts.len {
-    _ = foundation.atomic_add_u32(@intFromPtr(&inode_open_counts[ino]), 1)
+    let lflags: u64 = hardlink_lock()
+    inode_open_counts[ino] = inode_open_counts[ino] + 1
+    hardlink_unlock(lflags)
   }
 }
 
 export fn vfs_hardlink_track_close(ino: u32) {
   if ino >= MAX_TRACKED_INODES or ino >= inode_open_counts.len { return }
-  var prev: u32 = foundation.atomic_load_u32(@intFromPtr(&inode_open_counts[ino]))
-  while prev > 0 {
-    if foundation.atomic_cas_u32(@intFromPtr(&inode_open_counts[ino]), prev, prev - 1) == 1 {
-      if prev == 1 {
-        let inode_ptr: u64 = filesystem.inode_get(ino)
-        if inode_ptr != 0 {
-          let inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
-          if inode.link_count == 0 {
-            filesystem.inode_free(ino)
-          }
+  var should_free: u32 = 0
+  let lflags: u64 = hardlink_lock()
+  if inode_open_counts[ino] > 0 {
+    inode_open_counts[ino] = inode_open_counts[ino] - 1
+    if inode_open_counts[ino] == 0 {
+      let inode_ptr: u64 = filesystem.inode_get(ino)
+      if inode_ptr != 0 {
+        let inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
+        if inode.link_count == 0 {
+          should_free = 1
         }
       }
-      return
     }
-    prev = foundation.atomic_load_u32(@intFromPtr(&inode_open_counts[ino]))
+  }
+  hardlink_unlock(lflags)
+  if should_free == 1 {
+    filesystem.inode_free(ino)
   }
 }
 
@@ -97,8 +124,11 @@ export fn vfs_link(oldpath: u64, newpath: u64, uid: u32, gid: u32): u32 {
     return 1  // EMLINK
   }
 
-  // Find parent directory and filename
-  var parent_path: [u8; 4096] = [0; 4096]
+  // Find parent directory and filename (heap-allocate 4KB parent_path to keep kernel stack small)
+  let parent_path_buf: u64 = memory.kmalloc(4096)
+  if parent_path_buf == 0 {
+    return 1  // ENOMEM
+  }
   var filename: [u8; 256] = [0; 256]
   var filename_len: u32 = 0
 
@@ -114,11 +144,10 @@ export fn vfs_link(oldpath: u64, newpath: u64, uid: u32, gid: u32): u32 {
       has_slash = 1
       last_slash = idx
     }
-    if idx < parent_path.len {
-      parent_path[idx] = ch
-    }
+    unsafe { @as(*u8, @ptrFromInt(parent_path_buf + @as(u64, idx))).* = ch }
     path_len = idx + 1
   }
+  unsafe { @as(*u8, @ptrFromInt(parent_path_buf + @as(u64, path_len))).* = 0 }
 
   // Extract filename (preserve first char if relative path had no '/')
   var i: u32 = if has_slash == 1 { last_slash + 1 } else { 0 }
@@ -135,29 +164,24 @@ export fn vfs_link(oldpath: u64, newpath: u64, uid: u32, gid: u32): u32 {
     filename[end_f] = 0
   }
   if filename_len == 0 {
+    memory.kfree(parent_path_buf)
     return 1
   }
 
   // Truncate parent path at last slash
   if has_slash == 1 and last_slash > 0 {
-    let ls: u32 = last_slash
-    if ls < parent_path.len {
-      parent_path[ls] = 0
-    }
+    unsafe { @as(*u8, @ptrFromInt(parent_path_buf + @as(u64, last_slash))).* = 0 }
   } else if has_slash == 1 {
-    if parent_path.len >= 2 {
-      parent_path[0] = '/'
-      parent_path[1] = 0
-    }
+    unsafe { @as(*u8, @ptrFromInt(parent_path_buf)).* = '/' }
+    unsafe { @as(*u8, @ptrFromInt(parent_path_buf + 1)).* = 0 }
   } else {
-    if parent_path.len >= 2 {
-      parent_path[0] = '.'
-      parent_path[1] = 0
-    }
+    unsafe { @as(*u8, @ptrFromInt(parent_path_buf)).* = '.' }
+    unsafe { @as(*u8, @ptrFromInt(parent_path_buf + 1)).* = 0 }
   }
 
   // Get parent directory inode
-  var parent_ino: u32 = filesystem.inode_lookup(@intFromPtr(&parent_path))
+  var parent_ino: u32 = filesystem.inode_lookup(parent_path_buf)
+  memory.kfree(parent_path_buf)
   if parent_ino == 0 {
     foundation.serial_write_string("[VFS] Parent directory not found\n")
     return 1  // ENOENT
@@ -181,18 +205,35 @@ export fn vfs_link(oldpath: u64, newpath: u64, uid: u32, gid: u32): u32 {
     return 1  // EACCES
   }
 
+  // Atomically check link_count limit, add directory entry, and bump link_count under hardlink_lock
+  let lflags: u64 = hardlink_lock()
+  let live_ptr: u64 = filesystem.inode_get(old_ino)
+  if live_ptr == 0 {
+    hardlink_unlock(lflags)
+    return 1
+  }
+  var live_inode: *filesystem.Inode = @ptrFromInt(live_ptr)
+  if live_inode.link_count == 0 or live_inode.link_count >= MAX_LINKS {
+    hardlink_unlock(lflags)
+    foundation.serial_write_string("[VFS] Too many links or unlinked source\n")
+    return 1  // EMLINK / ENOENT
+  }
+
   // Create directory entry pointing to the same inode
   var result: u32 = filesystem.dir_add_entry(parent_ino, &filename, filename_len, old_ino)
   if result != 0 {
+    hardlink_unlock(lflags)
     foundation.serial_write_string("[VFS] Failed to create directory entry\n")
     return 1
   }
 
   // Increment link count
-  inode.link_count = inode.link_count + 1
+  live_inode.link_count = live_inode.link_count + 1
+  let new_links: u32 = live_inode.link_count
+  hardlink_unlock(lflags)
 
   foundation.serial_write_string("[VFS] Created hard link (links: ")
-  foundation.serial_write_u64(inode.link_count)
+  foundation.serial_write_u64(new_links)
   foundation.serial_write_string(")\n")
 
   return 0
@@ -203,36 +244,45 @@ export fn vfs_link(oldpath: u64, newpath: u64, uid: u32, gid: u32): u32 {
 // ============================================================================
 
 export fn vfs_unlink_hardlink(ino: u32): u32 {
+  var should_free: u32 = 0
+  var remaining: u32 = 0
+
+  let lflags: u64 = hardlink_lock()
   var inode_ptr: u64 = filesystem.inode_get(ino)
   if inode_ptr == 0 {
+    hardlink_unlock(lflags)
     return 1
   }
 
   var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
 
-  // Decrement link count
+  // Decrement link count atomically under hardlink_lock
   if inode.link_count > 0 {
     inode.link_count = inode.link_count - 1
   }
-
-  foundation.serial_write_string("[VFS] Removed hard link (remaining: ")
-  foundation.serial_write_u64(inode.link_count)
-  foundation.serial_write_string(")\n")
+  remaining = inode.link_count
 
   // Only free the inode when BOTH link_count == 0 and open_count == 0 (prevents UAF on open FDs)
-  if inode.link_count == 0 {
+  if remaining == 0 {
     var open_refs: u32 = 0
     if ino < MAX_TRACKED_INODES and ino < inode_open_counts.len {
-      open_refs = foundation.atomic_load_u32(@intFromPtr(&inode_open_counts[ino]))
+      open_refs = inode_open_counts[ino]
     }
     if open_refs == 0 {
-      foundation.serial_write_string("[VFS] No more links or open handles, freeing inode\n")
-      filesystem.inode_free(ino)
+      should_free = 1
     }
-    return 0
+  }
+  hardlink_unlock(lflags)
+
+  foundation.serial_write_string("[VFS] Removed hard link (remaining: ")
+  foundation.serial_write_u64(remaining)
+  foundation.serial_write_string(")\n")
+
+  if should_free == 1 {
+    foundation.serial_write_string("[VFS] No more links or open handles, freeing inode\n")
+    filesystem.inode_free(ino)
   }
 
-  // Otherwise, just removed one link
   return 0
 }
 
@@ -241,34 +291,44 @@ export fn vfs_unlink_hardlink(ino: u32): u32 {
 // ============================================================================
 
 export fn get_link_count(ino: u32): u32 {
+  let lflags: u64 = hardlink_lock()
   var inode_ptr: u64 = filesystem.inode_get(ino)
   if inode_ptr == 0 {
+    hardlink_unlock(lflags)
     return 0
   }
 
   var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
-  return inode.link_count
+  let cnt: u32 = inode.link_count
+  hardlink_unlock(lflags)
+  return cnt
 }
 
 export fn increment_link_count(ino: u32): u32 {
+  let lflags: u64 = hardlink_lock()
   var inode_ptr: u64 = filesystem.inode_get(ino)
   if inode_ptr == 0 {
+    hardlink_unlock(lflags)
     return 1
   }
 
   var inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
 
   if inode.link_count >= MAX_LINKS {
+    hardlink_unlock(lflags)
     return 1  // Too many links
   }
 
   inode.link_count = inode.link_count + 1
+  hardlink_unlock(lflags)
   return 0
 }
 
 export fn decrement_link_count(ino: u32): u32 {
+  let lflags: u64 = hardlink_lock()
   var inode_ptr: u64 = filesystem.inode_get(ino)
   if inode_ptr == 0 {
+    hardlink_unlock(lflags)
     return 1
   }
 
@@ -279,7 +339,9 @@ export fn decrement_link_count(ino: u32): u32 {
   }
 
   // Return 1 if this was the last link
-  return if inode.link_count == 0 { 1 } else { 0 }
+  let is_last: u32 = if inode.link_count == 0 { 1 } else { 0 }
+  hardlink_unlock(lflags)
+  return is_last
 }
 
 // ============================================================================

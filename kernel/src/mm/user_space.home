@@ -13,6 +13,23 @@ import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../vmm.home" as vmm
 import "../pmm.home" as pmm
+import "../sync/spinlock.home" as spinlock
+
+var user_space_pool_lock: spinlock.Spinlock = undefined
+var user_space_pool_lock_state: u32 = 0
+
+fn ensure_user_space_lock() {
+    if foundation.atomic_load_u32(@intFromPtr(&user_space_pool_lock_state)) == 2 { return }
+    if foundation.atomic_cas_u32(@intFromPtr(&user_space_pool_lock_state), 0, 1) == 1 {
+        spinlock.spinlock_init(&user_space_pool_lock)
+        foundation.memory_barrier()
+        foundation.atomic_store_u32(@intFromPtr(&user_space_pool_lock_state), 2)
+    } else {
+        while foundation.atomic_load_u32(@intFromPtr(&user_space_pool_lock_state)) != 2 {
+            foundation.cpu_pause()
+        }
+    }
+}
 
 // User space address layout (canonical 48-bit addressing)
 // Lower half: 0x0000_0000_0000_0000 - 0x0000_7FFF_FFFF_FFFF
@@ -179,6 +196,8 @@ export fn user_space_init() {
 // ============================================================================
 
 fn alloc_vma(): *VMA {
+    ensure_user_space_lock()
+    spinlock.spinlock_acquire_irq(&user_space_pool_lock)
     var i: u32 = 0
     loop {
         let idx: u32 = i
@@ -205,6 +224,7 @@ fn alloc_vma(): *VMA {
                     vma.next = null
                     vma.prev = null
 
+                    spinlock.spinlock_release_irq(&user_space_pool_lock)
                     return vma
                 }
             }
@@ -215,12 +235,15 @@ fn alloc_vma(): *VMA {
         i = i + 1
     }
 
+    spinlock.spinlock_release_irq(&user_space_pool_lock)
     foundation.serial_write_string("[USER_SPACE] ERROR: VMA pool exhausted\n")
     return @ptrFromInt(0)
 }
 
 fn free_vma(vma: *VMA) {
     if vma == null { return }
+    ensure_user_space_lock()
+    spinlock.spinlock_acquire_irq(&user_space_pool_lock)
     var addr: u64 = @intFromPtr(vma)
     var pool_start: u64 = @intFromPtr(&vma_pool[0])
     var vma_size: u64 = @sizeOf(VMA)
@@ -239,6 +262,7 @@ fn free_vma(vma: *VMA) {
             stats.vmas_destroyed = stats.vmas_destroyed + 1
         }
     }
+    spinlock.spinlock_release_irq(&user_space_pool_lock)
 }
 
 // ============================================================================
@@ -246,6 +270,8 @@ fn free_vma(vma: *VMA) {
 // ============================================================================
 
 fn alloc_address_space(): *UserAddressSpace {
+    ensure_user_space_lock()
+    spinlock.spinlock_acquire_irq(&user_space_pool_lock)
     var i: u32 = 0
     loop {
         let idx: u32 = i
@@ -258,6 +284,7 @@ fn alloc_address_space(): *UserAddressSpace {
                 if (address_space_bitmap[byte_idx] & mask) == 0 {
                     address_space_bitmap[byte_idx] = address_space_bitmap[byte_idx] | mask
                     stats.address_spaces_created = stats.address_spaces_created + 1
+                    spinlock.spinlock_release_irq(&user_space_pool_lock)
                     return &address_space_pool[idx]
                 }
             }
@@ -268,12 +295,15 @@ fn alloc_address_space(): *UserAddressSpace {
         i = i + 1
     }
 
+    spinlock.spinlock_release_irq(&user_space_pool_lock)
     foundation.serial_write_string("[USER_SPACE] ERROR: Address space pool exhausted\n")
     return @ptrFromInt(0)
 }
 
 fn free_address_space_slot(as: *UserAddressSpace) {
     if as == null { return }
+    ensure_user_space_lock()
+    spinlock.spinlock_acquire_irq(&user_space_pool_lock)
     var addr: u64 = @intFromPtr(as)
     var pool_start: u64 = @intFromPtr(&address_space_pool[0])
     var as_size: u64 = @sizeOf(UserAddressSpace)
@@ -288,6 +318,7 @@ fn free_address_space_slot(as: *UserAddressSpace) {
             stats.address_spaces_destroyed = stats.address_spaces_destroyed + 1
         }
     }
+    spinlock.spinlock_release_irq(&user_space_pool_lock)
 }
 
 // Create a new user address space
@@ -333,18 +364,25 @@ export fn create_address_space(): *UserAddressSpace {
     return as
 }
 
-// Destroy a user address space
+// Destroy a user address space (atomic refcount prevents SMP double-free)
 export fn destroy_address_space(as: *UserAddressSpace) {
     if as == null {
         return
     }
 
-    if as.ref_count > 0 {
-        as.ref_count = as.ref_count - 1
+    loop {
+        let cur: u32 = foundation.atomic_load_u32(@intFromPtr(&as.ref_count))
+        if cur == 0 {
+            return
+        }
+        if spinlock.atomic_cmpxchg_u32(&as.ref_count, cur, cur - 1) == cur {
+            if cur > 1 {
+                return
+            }
+            break
+        }
     }
-    if as.ref_count > 0 {
-        return
-    }
+    foundation.memory_barrier()
 
     // Free all VMAs and their pages
     var vma: *VMA = as.vma_list
@@ -416,20 +454,25 @@ export fn clone_address_space(src: *UserAddressSpace): *UserAddressSpace {
         dst_vma.file_inode = src_vma.file_inode
 
         // Mark as copy-on-write if private and writable
+        var clone_ok: bool = false
         if (src_vma.flags & VMA_PRIVATE) != 0 and (src_vma.flags & VMA_WRITE) != 0 {
             src_vma.cow_count = src_vma.cow_count + 1
             dst_vma.cow_count = 1
 
             // Mark pages as read-only in both address spaces
             mark_vma_cow(src, src_vma)
-            clone_vma_mappings_cow(src, src_vma, dst, dst_vma)
+            clone_ok = clone_vma_mappings_cow(src, src_vma, dst, dst_vma)
         } else {
             // Just clone mappings
-            clone_vma_mappings(src, src_vma, dst, dst_vma)
+            clone_ok = clone_vma_mappings(src, src_vma, dst, dst_vma)
         }
 
-        // Add to destination VMA list
+        // Add to destination VMA list (so destroy_address_space unwinds mapped pages on error)
         add_vma_to_list(dst, dst_vma)
+        if !clone_ok {
+            destroy_address_space(dst)
+            return @ptrFromInt(0)
+        }
 
         src_vma = src_vma.next
     }
@@ -596,8 +639,23 @@ fn map_vma_pages(as: *UserAddressSpace, vma: *VMA): bool {
         // Zero the page
         foundation.mem_set(phys, 0, PAGE_SIZE)
 
-        // Map the page as user-accessible, honoring VMA_WRITE and VMA_EXEC
-        vmm.mapPageWithFlags(addr, phys, writable, true, no_exec)
+        // Map the page as user-accessible, honoring VMA_WRITE and VMA_EXEC; unwind on failure
+        if !vmm.mapPageWithFlags(addr, phys, writable, true, no_exec) {
+            memory.pmm_free_page(phys)
+            var rollback: u64 = vma.start
+            while rollback < addr {
+                var rphys: u64 = vmm.getPhysicalAddr(rollback)
+                if rphys != 0 {
+                    vmm.unmapPage(rollback)
+                    memory.pmm_free_page(rphys)
+                    if as.resident > 0 { as.resident = as.resident - 1 }
+                }
+                rollback = rollback + PAGE_SIZE
+            }
+            vmm.switchAddressSpace(old_pml4)
+            foundation.irq_restore(irq_flags)
+            return false
+        }
 
         stats.pages_mapped = stats.pages_mapped + 1
         as.resident = as.resident + 1
@@ -676,6 +734,7 @@ fn unmap_vma_pages(as: *UserAddressSpace, vma: *VMA) {
 fn mark_vma_cow(as: *UserAddressSpace, vma: *VMA) {
     var addr: u64 = vma.start
 
+    let irq_flags: u64 = foundation.irq_save()
     var old_pml4: u64 = vmm.getCurrentAddressSpace()
     vmm.switchAddressSpace(as.pml4)
 
@@ -691,9 +750,11 @@ fn mark_vma_cow(as: *UserAddressSpace, vma: *VMA) {
     }
 
     vmm.switchAddressSpace(old_pml4)
+    foundation.irq_restore(irq_flags)
 }
 
-fn clone_vma_mappings(src_as: *UserAddressSpace, src_vma: *VMA, dst_as: *UserAddressSpace, dst_vma: *VMA) {
+fn clone_vma_mappings(src_as: *UserAddressSpace, src_vma: *VMA, dst_as: *UserAddressSpace, dst_vma: *VMA): bool {
+    let irq_flags: u64 = foundation.irq_save()
     var old_pml4: u64 = vmm.getCurrentAddressSpace()
     var addr: u64 = src_vma.start
 
@@ -711,7 +772,12 @@ fn clone_vma_mappings(src_as: *UserAddressSpace, src_vma: *VMA, dst_as: *UserAdd
             memory.pmm_ref_inc(phys)
             // Map same physical page in destination as user-accessible, preserving VMA_EXEC
             vmm.switchAddressSpace(dst_as.pml4)
-            vmm.mapPageWithFlags(addr, phys, (dst_vma.flags & VMA_WRITE) != 0, true, (dst_vma.flags & VMA_EXEC) == 0)
+            if !vmm.mapPageWithFlags(addr, phys, (dst_vma.flags & VMA_WRITE) != 0, true, (dst_vma.flags & VMA_EXEC) == 0) {
+                memory.pmm_ref_dec(phys)
+                vmm.switchAddressSpace(old_pml4)
+                foundation.irq_restore(irq_flags)
+                return false
+            }
             dst_as.resident = dst_as.resident + 1
         }
 
@@ -719,9 +785,12 @@ fn clone_vma_mappings(src_as: *UserAddressSpace, src_vma: *VMA, dst_as: *UserAdd
     }
 
     vmm.switchAddressSpace(old_pml4)
+    foundation.irq_restore(irq_flags)
+    return true
 }
 
-fn clone_vma_mappings_cow(src_as: *UserAddressSpace, src_vma: *VMA, dst_as: *UserAddressSpace, dst_vma: *VMA) {
+fn clone_vma_mappings_cow(src_as: *UserAddressSpace, src_vma: *VMA, dst_as: *UserAddressSpace, dst_vma: *VMA): bool {
+    let irq_flags: u64 = foundation.irq_save()
     var old_pml4: u64 = vmm.getCurrentAddressSpace()
     var addr: u64 = src_vma.start
 
@@ -738,7 +807,12 @@ fn clone_vma_mappings_cow(src_as: *UserAddressSpace, src_vma: *VMA, dst_as: *Use
             memory.pmm_ref_inc(phys)
             // Map same physical page in destination (user read-only for COW), preserving VMA_EXEC
             vmm.switchAddressSpace(dst_as.pml4)
-            vmm.mapPageWithFlags(addr, phys, false, true, (dst_vma.flags & VMA_EXEC) == 0)
+            if !vmm.mapPageWithFlags(addr, phys, false, true, (dst_vma.flags & VMA_EXEC) == 0) {
+                memory.pmm_ref_dec(phys)
+                vmm.switchAddressSpace(old_pml4)
+                foundation.irq_restore(irq_flags)
+                return false
+            }
             dst_as.resident = dst_as.resident + 1
             dst_as.shared = dst_as.shared + 1
         }
@@ -747,6 +821,8 @@ fn clone_vma_mappings_cow(src_as: *UserAddressSpace, src_vma: *VMA, dst_as: *Use
     }
 
     vmm.switchAddressSpace(old_pml4)
+    foundation.irq_restore(irq_flags)
+    return true
 }
 
 // ============================================================================

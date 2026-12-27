@@ -205,7 +205,38 @@ fn find_pool_for_size(size: u32): i32 {
   return best_pool_idx
 }
 
-// Allocate from pool
+fn attach_pool_locked(config_idx: u32, base: u64): i32 {
+  if config_idx >= pool_configs.len or pool_count >= pools.len {
+    return -1
+  }
+  let config: *PoolConfig = &pool_configs[config_idx]
+  let pool_idx: u32 = pool_count
+  let pool: *MemoryPool = &pools[pool_idx]
+
+  pool.config_idx = config_idx
+  pool.base_addr = base
+  pool.free_list = 0
+  pool.free_count = 0
+  pool.total_count = config.objects_per_pool
+  pool.allocations = 0
+  pool.frees = 0
+
+  var obj_idx: u32 = 0
+  loop {
+    if obj_idx >= config.objects_per_pool { break }
+    let obj_addr: u64 = base + (@as(u64, obj_idx) * @as(u64, config.object_size))
+    let node: *FreeNode = @ptrFromInt(obj_addr)
+    node.next = pool.free_list
+    pool.free_list = node
+    pool.free_count = pool.free_count + 1
+    obj_idx = obj_idx + 1
+  }
+
+  pool_count = pool_count + 1
+  return @as(i32, pool_idx)
+}
+
+// Allocate from pool (never calls memory.kmalloc while holding IRQ-off pool_lock)
 export fn pool_alloc(size: u32): u64 {
   if initialized == 0 {
     foundation.serial_write_string("[Pool] Not initialized, using kmalloc\n")
@@ -213,16 +244,17 @@ export fn pool_alloc(size: u32): u64 {
     return memory.kmalloc(size)
   }
 
-  let irq_flags: u64 = foundation.irq_save()
+  var irq_flags: u64 = foundation.irq_save()
   pool_lock()
 
   // Find suitable pool
   var pool_idx: i32 = find_pool_for_size(size)
 
   if pool_idx == -1 {
-    // No suitable pool found, try to create one or use kmalloc
+    // Locate a matching config that still has headroom to grow
+    var target_cidx: u32 = 0xFFFFFFFF
+    var alloc_bytes: u64 = 0
     var config_idx: u32 = 0
-    var found_config: u32 = 0
 
     loop {
       let cidx: u32 = config_idx
@@ -232,7 +264,6 @@ export fn pool_alloc(size: u32): u64 {
 
         if config.object_size >= size {
           var existing_pools: u32 = 0
-
           var i: u32 = 0
           loop {
             let pi: u32 = i
@@ -245,29 +276,49 @@ export fn pool_alloc(size: u32): u64 {
             i = i + 1
           }
 
-          if existing_pools < config.max_pools {
-            var old_pool_count: u32 = pool_count
-            let new_pool_idx: u32 = create_pool_for_config(cidx)
-            if pool_count > old_pool_count {
-              pool_idx = @as(i32, new_pool_idx)
-              found_config = 1
-              break
+          if existing_pools < config.max_pools and pool_count < pools.len {
+            let opp: u64 = @as(u64, config.objects_per_pool)
+            if opp > 0 and @as(u64, config.object_size) <= 0xFFFFFFFFFFFFFFFF / opp {
+              target_cidx = cidx
+              alloc_bytes = @as(u64, config.object_size) * opp
             }
           }
-
           break
         }
       }
-
       config_idx = config_idx + 1
     }
 
-    if found_config == 0 {
+    if target_cidx == 0xFFFFFFFF or alloc_bytes == 0 {
       total_fallback_allocs = total_fallback_allocs + 1
       pool_unlock()
       foundation.irq_restore(irq_flags)
       return memory.kmalloc(size)
     }
+
+    // Release IRQ-off pool_lock BEFORE calling memory.kmalloc()
+    pool_unlock()
+    foundation.irq_restore(irq_flags)
+
+    let new_base: u64 = memory.kmalloc(alloc_bytes)
+    if new_base == 0 {
+      total_fallback_allocs = total_fallback_allocs + 1
+      return memory.kmalloc(size)
+    }
+
+    irq_flags = foundation.irq_save()
+    pool_lock()
+
+    let attached: i32 = attach_pool_locked(target_cidx, new_base)
+    if attached < 0 {
+      // Pools table filled up while unlocked: free outside lock and retry lookup or fallback
+      pool_unlock()
+      foundation.irq_restore(irq_flags)
+      memory.kfree(new_base)
+      total_fallback_allocs = total_fallback_allocs + 1
+      return memory.kmalloc(size)
+    }
+    pool_idx = attached
   }
 
   if pool_idx < 0 {

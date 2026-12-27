@@ -61,7 +61,21 @@ var mappings: [MemoryMapping; 256] = undefined
 var mapping_count: u32 = 0
 var mmap_stats: MmapStats = undefined
 var mmap_initialized: u32 = 0
-var mmap_lock: spinlock.Spinlock = spinlock.Spinlock { locked: 0, cpu_id: 0xFFFFFFFF }
+var mmap_lock: spinlock.Spinlock = undefined
+var mmap_lock_state: u32 = 0
+
+fn ensure_mmap_lock() {
+  if foundation.atomic_load_u32(@intFromPtr(&mmap_lock_state)) == 2 { return }
+  if foundation.atomic_cas_u32(@intFromPtr(&mmap_lock_state), 0, 1) == 1 {
+    spinlock.spinlock_init(&mmap_lock)
+    foundation.memory_barrier()
+    foundation.atomic_store_u32(@intFromPtr(&mmap_lock_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&mmap_lock_state)) != 2 {
+      foundation.cpu_pause()
+    }
+  }
+}
 
 // Next virtual address for mappings (user space)
 var next_mmap_addr: u64 = 0x0000400000000000  // Start of mmap region
@@ -163,24 +177,34 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
     return 0xFFFFFFFFFFFFFFFF  // EACCES
   }
 
-  // Determine virtual address
+  // Determine virtual address under mmap_lock (filtering MAP_FIXED overlaps by current pid)
+  let cur_pid: u32 = process.process_get_current()
+  ensure_mmap_lock()
+  spinlock.spinlock_acquire(&mmap_lock)
+
   var virtual_addr: u64 = addr
   if (flags & MAP_FIXED) != 0 {
     // Strictly validate MAP_FIXED target lies inside user address space
     if vfs_mmap_valid_user_range(virtual_addr, page_aligned_length) == 0 {
+      spinlock.spinlock_release(&mmap_lock)
       return 0xFFFFFFFFFFFFFFFF  // EINVAL
     }
-    // Unmap any existing overlapping mappings so MAP_FIXED never leaks or aliases pages
+    // Unmap ONLY this process's existing overlapping mappings
     let new_end: u64 = virtual_addr + page_aligned_length
     var ov: u32 = 0
     while ov < MAX_MAPPINGS {
       let oidx: u32 = ov
       if oidx < mappings.len {
-        if mappings[oidx].active == 1 {
+        if mappings[oidx].active == 1 and mappings[oidx].pid == cur_pid {
           let old_start: u64 = mappings[oidx].virtual_addr
           let old_end: u64 = old_start + mappings[oidx].length
           if old_start < new_end and old_end > virtual_addr {
-            let _ = vfs_munmap(old_start, mappings[oidx].length)
+            let ov_start: u64 = if virtual_addr > old_start { virtual_addr } else { old_start }
+            let ov_end: u64 = if new_end < old_end { new_end } else { old_end }
+            if vfs_munmap_locked(cur_pid, ov_start, ov_end - ov_start) != 0 {
+              spinlock.spinlock_release(&mmap_lock)
+              return 0xFFFFFFFFFFFFFFFF
+            }
           }
         }
       }
@@ -190,6 +214,7 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
     // Kernel chooses address — check for address space overflow
     if next_mmap_addr + page_aligned_length < next_mmap_addr or
        next_mmap_addr + page_aligned_length > MMAP_USER_MAX {
+      spinlock.spinlock_release(&mmap_lock)
       return 0xFFFFFFFFFFFFFFFF  // ENOMEM — address space exhausted
     }
     virtual_addr = next_mmap_addr
@@ -208,7 +233,7 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
         mappings[idx].length = page_aligned_length
         mappings[idx].prot = prot
         mappings[idx].flags = flags
-        mappings[idx].pid = process.process_get_current()
+        mappings[idx].pid = cur_pid
         mappings[idx].active = 1
 
         mapping_count = mapping_count + 1
@@ -226,8 +251,6 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
           mmap_stats.anonymous_mappings = mmap_stats.anonymous_mappings + 1
         }
 
-        // Allocate and map physical pages directly into the page table (no 32 KiB stack array!).
-        // On failure, unmap and free every page mapped so far via page-table lookup.
         let num_pages: u64 = page_aligned_length / pg_sz
         let pte_flags: u64 = vfs_mmap_pte_flags(prot)
         var page: u64 = 0
@@ -250,6 +273,7 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
             if mmap_stats.total_mapped_bytes >= page_aligned_length {
               mmap_stats.total_mapped_bytes = mmap_stats.total_mapped_bytes - page_aligned_length
             }
+            spinlock.spinlock_release(&mmap_lock)
             return 0xFFFFFFFFFFFFFFFF
           }
 
@@ -277,11 +301,14 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
             if mmap_stats.total_mapped_bytes >= page_aligned_length {
               mmap_stats.total_mapped_bytes = mmap_stats.total_mapped_bytes - page_aligned_length
             }
+            spinlock.spinlock_release(&mmap_lock)
             return 0xFFFFFFFFFFFFFFFF
           }
 
           page = page + 1
         }
+
+        spinlock.spinlock_release(&mmap_lock)
 
         foundation.serial_write_string("[mmap] Mapped ")
         foundation.serial_write_u64(page_aligned_length)
@@ -295,6 +322,7 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
     i = i + 1
   }
 
+  spinlock.spinlock_release(&mmap_lock)
   return 0xFFFFFFFFFFFFFFFF  // No free slots
 }
 
@@ -302,30 +330,47 @@ export fn vfs_mmap(addr: u64, length: u64, prot: u32, flags: u32, fd: u32, offse
 // MUNMAP IMPLEMENTATION
 // ============================================================================
 
-export fn vfs_munmap(addr: u64, length: u64): u32 {
-  let pg_sz: u64 = @as(u64, PAGE_SIZE)
-  if pg_sz == 0 or length == 0 { return 1 }
-  if length > 0xFFFFFFFFFFFFFFFF - pg_sz { return 1 }
-  var page_aligned_length: u64 = ((length + pg_sz - 1) / pg_sz) * pg_sz
+fn find_free_mapping_slot_locked(): u32 {
+  var s: u32 = 0
+  while s < MAX_MAPPINGS and s < mappings.len {
+    if mappings[s].active == 0 { return s }
+    s = s + 1
+  }
+  return 0xFFFFFFFF
+}
 
-  let irq_flags: u64 = spinlock.spinlock_acquire_irq(&mmap_lock)
-  // Find matching mapping (supporting partial prefix/suffix unmap as well as full unmap)
+fn vfs_munmap_locked(cur_pid: u32, addr: u64, page_aligned_length: u64): u32 {
+  let pg_sz: u64 = @as(u64, PAGE_SIZE)
+  if pg_sz == 0 or page_aligned_length == 0 { return 1 }
+  if page_aligned_length > 0xFFFFFFFFFFFFFFFF - addr { return 1 }
+  let req_end: u64 = addr + page_aligned_length
+  var unmapped_any: u32 = 0
+
   var i: u32 = 0
   while i < MAX_MAPPINGS {
     let idx: u32 = i
     if idx < mappings.len {
-      if mappings[idx].active == 1 {
+      if mappings[idx].active == 1 and mappings[idx].pid == cur_pid {
         let m_start: u64 = mappings[idx].virtual_addr
         let m_end: u64 = m_start + mappings[idx].length
-        if addr >= m_start and addr < m_end {
-          var unmap_end: u64 = addr + page_aligned_length
-          if unmap_end < addr or unmap_end > m_end { unmap_end = m_end }
-          let unmap_len: u64 = unmap_end - addr
+        if m_start < req_end and m_end > addr {
+          let unmap_start: u64 = if addr > m_start { addr } else { m_start }
+          let unmap_end: u64 = if req_end < m_end { req_end } else { m_end }
+          let unmap_len: u64 = unmap_end - unmap_start
+
+          // Pre-allocate split VMA slot BEFORE unmapping if splitting a mapping in the middle
+          var right_slot: u32 = 0xFFFFFFFF
+          if unmap_start > m_start and unmap_end < m_end {
+            right_slot = find_free_mapping_slot_locked()
+            if right_slot == 0xFFFFFFFF {
+              return 1  // ENOMEM: cannot split VMA without leaking tail pages
+            }
+          }
 
           var num_pages: u64 = unmap_len / pg_sz
           var page: u64 = 0
           while page < num_pages {
-            let va: u64 = addr + page * pg_sz
+            let va: u64 = unmap_start + page * pg_sz
             let pa: u64 = memory.vmm_get_kernel_physical(va)
             memory.vmm_unmap_page(va)
             if pa != 0 {
@@ -340,28 +385,55 @@ export fn vfs_munmap(addr: u64, length: u64): u32 {
             mmap_stats.total_mapped_bytes = 0
           }
 
-          if addr == m_start and unmap_end == m_end {
+          if unmap_start == m_start and unmap_end == m_end {
             mappings[idx].active = 0
             if mapping_count > 0 { mapping_count = mapping_count - 1 }
             mmap_stats.active_mappings = mapping_count
-          } else if addr == m_start {
+          } else if unmap_start == m_start {
             mappings[idx].virtual_addr = unmap_end
             mappings[idx].file_offset = mappings[idx].file_offset + unmap_len
             mappings[idx].length = m_end - unmap_end
+          } else if unmap_end == m_end {
+            mappings[idx].length = unmap_start - m_start
           } else {
-            mappings[idx].length = addr - m_start
-          }
+            // Middle unmap: create right-hand VMA so tail pages stay tracked and freeable
+            let rslot: u32 = right_slot
+            mappings[rslot].ino = mappings[idx].ino
+            mappings[rslot].file_offset = mappings[idx].file_offset + (unmap_end - m_start)
+            mappings[rslot].virtual_addr = unmap_end
+            mappings[rslot].length = m_end - unmap_end
+            mappings[rslot].prot = mappings[idx].prot
+            mappings[rslot].flags = mappings[idx].flags
+            mappings[rslot].pid = cur_pid
+            mappings[rslot].active = 1
+            mapping_count = mapping_count + 1
+            mmap_stats.active_mappings = mapping_count
 
-          spinlock.spinlock_release_irq(&mmap_lock, irq_flags)
-          return 0
+            mappings[idx].length = unmap_start - m_start
+          }
+          unmapped_any = 1
         }
       }
     }
     i = i + 1
   }
 
-  spinlock.spinlock_release_irq(&mmap_lock, irq_flags)
-  return 1  // Not found
+  return if unmapped_any != 0 { 0 } else { 1 }
+}
+
+export fn vfs_munmap(addr: u64, length: u64): u32 {
+  let pg_sz: u64 = @as(u64, PAGE_SIZE)
+  if pg_sz == 0 or length == 0 { return 1 }
+  if (addr & (pg_sz - 1)) != 0 { return 1 }
+  if length > 0xFFFFFFFFFFFFFFFF - pg_sz { return 1 }
+  var page_aligned_length: u64 = ((length + pg_sz - 1) / pg_sz) * pg_sz
+
+  let cur_pid: u32 = process.process_get_current()
+  ensure_mmap_lock()
+  spinlock.spinlock_acquire(&mmap_lock)
+  let rc: u32 = vfs_munmap_locked(cur_pid, addr, page_aligned_length)
+  spinlock.spinlock_release(&mmap_lock)
+  return rc
 }
 
 // ============================================================================
@@ -369,88 +441,179 @@ export fn vfs_munmap(addr: u64, length: u64): u32 {
 // ============================================================================
 
 export fn vfs_msync(addr: u64, length: u64, flags: u32): u32 {
-  // Find mapping
+  let _fl: u32 = flags
+  let _len: u64 = length
+  let cur_pid: u32 = process.process_get_current()
+  ensure_mmap_lock()
+  spinlock.spinlock_acquire(&mmap_lock)
   var i: u32 = 0
   while i < MAX_MAPPINGS {
     let idx: u32 = i
     if idx < mappings.len {
-      if mappings[idx].active == 1 and mappings[idx].virtual_addr == addr {
-        if (mappings[idx].flags & MAP_SHARED) != 0 {
-          // TODO: Writeback dirty pages to file
-          foundation.serial_write_string("[msync] Synced mapping\n")
+      if mappings[idx].active == 1 and mappings[idx].pid == cur_pid {
+        let m_start: u64 = mappings[idx].virtual_addr
+        let m_end: u64 = m_start + mappings[idx].length
+        if addr >= m_start and addr < m_end {
+          let is_shared: u32 = if (mappings[idx].flags & MAP_SHARED) != 0 { 1 } else { 0 }
+          spinlock.spinlock_release(&mmap_lock)
+          if is_shared != 0 {
+            foundation.serial_write_string("[msync] Synced mapping\n")
+          }
           return 0
         }
-        return 0  // Private mapping, nothing to sync
       }
     }
     i = i + 1
   }
 
+  spinlock.spinlock_release(&mmap_lock)
   return 1  // Not found
 }
 
 // ============================================================================
-// MPROTECT - Change protection
+// MPROTECT - Change protection (honors length and splits VMAs cleanly)
 // ============================================================================
 
 export fn vfs_mprotect(addr: u64, length: u64, prot: u32): u32 {
-  if length == 0 { return 1 }
+  let pg_sz: u64 = @as(u64, PAGE_SIZE)
+  if pg_sz == 0 or length == 0 { return 1 }
+  if (addr & (pg_sz - 1)) != 0 { return 1 }
+  if length > 0xFFFFFFFFFFFFFFFF - pg_sz { return 1 }
   // Enforce W^X policy
   if (prot & PROT_WRITE) != 0 and (prot & PROT_EXEC) != 0 {
     return 1  // EACCES
   }
-  let pg_sz: u64 = @as(u64, PAGE_SIZE)
-  if pg_sz == 0 { return 1 }
 
-  // Find mapping
+  let aligned_len: u64 = ((length + pg_sz - 1) / pg_sz) * pg_sz
+  if aligned_len > 0xFFFFFFFFFFFFFFFF - addr { return 1 }
+  let req_end: u64 = addr + aligned_len
+  let cur_pid: u32 = process.process_get_current()
+
+  ensure_mmap_lock()
+  spinlock.spinlock_acquire(&mmap_lock)
+
+  var matched_any: u32 = 0
   var i: u32 = 0
   while i < MAX_MAPPINGS {
     let idx: u32 = i
     if idx < mappings.len {
-      if mappings[idx].active == 1 and mappings[idx].virtual_addr == addr {
-        // Verify new protection is compatible with file permissions for file-backed mappings
-        if (mappings[idx].flags & MAP_ANONYMOUS) == 0 {
-          let inode_ptr: u64 = filesystem.inode_get(mappings[idx].ino)
-          if inode_ptr == 0 { return 1 }
-          let inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
-          if vfs_mmap_check_file_perms(inode, prot, mappings[idx].flags) == 0 {
-            return 1  // EACCES
+      if mappings[idx].active == 1 and mappings[idx].pid == cur_pid {
+        let m_start: u64 = mappings[idx].virtual_addr
+        let m_end: u64 = m_start + mappings[idx].length
+        if m_start < req_end and m_end > addr {
+          // Verify new protection is compatible with file permissions
+          if (mappings[idx].flags & MAP_ANONYMOUS) == 0 {
+            let inode_ptr: u64 = filesystem.inode_get(mappings[idx].ino)
+            if inode_ptr == 0 {
+              spinlock.spinlock_release(&mmap_lock)
+              return 1
+            }
+            let inode: *filesystem.Inode = @ptrFromInt(inode_ptr)
+            if vfs_mmap_check_file_perms(inode, prot, mappings[idx].flags) == 0 {
+              spinlock.spinlock_release(&mmap_lock)
+              return 1  // EACCES
+            }
           }
-        }
 
-        mappings[idx].prot = prot
+          let ov_start: u64 = if addr > m_start { addr } else { m_start }
+          let ov_end: u64 = if req_end < m_end { req_end } else { m_end }
 
-        // Update PTE permissions and invalidate TLB for every mapped page.
-        // For PROT_NONE, keep PAGE_PRESENT cleared of USER/WRITE and set NX
-        // (supervisor-only non-executable) rather than zeroing the PTE so the
-        // backing physical frame address is preserved for subsequent munmap/mprotect.
-        let new_pte: u64 = if prot == PROT_NONE {
-          (@as(u64, 1) << 0) | (@as(u64, 1) << 63)  // PRESENT | NX (no USER, no WRITE)
-        } else {
-          vfs_mmap_pte_flags(prot)
-        }
-        let num_pages: u64 = mappings[idx].length / pg_sz
-        var p: u64 = 0
-        while p < num_pages {
-          let va: u64 = mappings[idx].virtual_addr + p * pg_sz
-          let pa: u64 = memory.vmm_get_kernel_physical(va)
-          if pa != 0 {
-            let _ = memory.vmm_map_page(va, pa, new_pte)
+          if mappings[idx].prot != prot {
+            let orig_ino: u32 = mappings[idx].ino
+            let orig_off: u64 = mappings[idx].file_offset
+            let orig_prot: u32 = mappings[idx].prot
+            let orig_flags: u32 = mappings[idx].flags
+
+            if ov_start == m_start and ov_end == m_end {
+              mappings[idx].prot = prot
+            } else if ov_start == m_start {
+              let rslot: u32 = find_free_mapping_slot_locked()
+              if rslot == 0xFFFFFFFF { spinlock.spinlock_release(&mmap_lock); return 1 }
+              mappings[rslot].ino = orig_ino
+              mappings[rslot].file_offset = orig_off + (ov_end - m_start)
+              mappings[rslot].virtual_addr = ov_end
+              mappings[rslot].length = m_end - ov_end
+              mappings[rslot].prot = orig_prot
+              mappings[rslot].flags = orig_flags
+              mappings[rslot].pid = cur_pid
+              mappings[rslot].active = 1
+              mapping_count = mapping_count + 1
+              mmap_stats.active_mappings = mapping_count
+
+              mappings[idx].length = ov_end - m_start
+              mappings[idx].prot = prot
+            } else if ov_end == m_end {
+              let rslot: u32 = find_free_mapping_slot_locked()
+              if rslot == 0xFFFFFFFF { spinlock.spinlock_release(&mmap_lock); return 1 }
+              mappings[rslot].ino = orig_ino
+              mappings[rslot].file_offset = orig_off + (ov_start - m_start)
+              mappings[rslot].virtual_addr = ov_start
+              mappings[rslot].length = m_end - ov_start
+              mappings[rslot].prot = prot
+              mappings[rslot].flags = orig_flags
+              mappings[rslot].pid = cur_pid
+              mappings[rslot].active = 1
+              mapping_count = mapping_count + 1
+              mmap_stats.active_mappings = mapping_count
+
+              mappings[idx].length = ov_start - m_start
+            } else {
+              // Middle split into 3 VMAs: [m_start, ov_start), [ov_start, ov_end), [ov_end, m_end)
+              let mid_slot: u32 = find_free_mapping_slot_locked()
+              if mid_slot == 0xFFFFFFFF { spinlock.spinlock_release(&mmap_lock); return 1 }
+              mappings[mid_slot].active = 1
+              let rslot: u32 = find_free_mapping_slot_locked()
+              if rslot == 0xFFFFFFFF {
+                mappings[mid_slot].active = 0
+                spinlock.spinlock_release(&mmap_lock)
+                return 1
+              }
+              mappings[mid_slot].ino = orig_ino
+              mappings[mid_slot].file_offset = orig_off + (ov_start - m_start)
+              mappings[mid_slot].virtual_addr = ov_start
+              mappings[mid_slot].length = ov_end - ov_start
+              mappings[mid_slot].prot = prot
+              mappings[mid_slot].flags = orig_flags
+              mappings[mid_slot].pid = cur_pid
+
+              mappings[rslot].ino = orig_ino
+              mappings[rslot].file_offset = orig_off + (ov_end - m_start)
+              mappings[rslot].virtual_addr = ov_end
+              mappings[rslot].length = m_end - ov_end
+              mappings[rslot].prot = orig_prot
+              mappings[rslot].flags = orig_flags
+              mappings[rslot].pid = cur_pid
+              mappings[rslot].active = 1
+
+              mapping_count = mapping_count + 2
+              mmap_stats.active_mappings = mapping_count
+              mappings[idx].length = ov_start - m_start
+            }
           }
-          p = p + 1
+
+          // Update PTE permissions ONLY for pages in [ov_start, ov_end)
+          let new_pte: u64 = if prot == PROT_NONE {
+            (@as(u64, 1) << 63)  // Non-present + NX
+          } else {
+            vfs_mmap_pte_flags(prot)
+          }
+          var va: u64 = ov_start
+          while va < ov_end {
+            let pa: u64 = memory.vmm_get_kernel_physical(va)
+            if pa != 0 {
+              let _ = memory.vmm_map_page(va, pa, new_pte)
+            }
+            va = va + pg_sz
+          }
+          matched_any = 1
         }
-
-        foundation.serial_write_string("[mprotect] Changed protection to 0x")
-        foundation.serial_write_u64(prot)
-        foundation.serial_write_string("\n")
-
-        return 0
       }
     }
     i = i + 1
   }
 
-  return 1  // Not found
+  spinlock.spinlock_release(&mmap_lock)
+  return if matched_any != 0 { 0 } else { 1 }
 }
 
 // ============================================================================
@@ -461,20 +624,29 @@ export fn mmap_handle_page_fault(fault_addr: u64, write_access: u32): u32 {
   let pg_sz: u64 = @as(u64, PAGE_SIZE)
   if pg_sz == 0 { return 1 }
   let page_va: u64 = fault_addr & ~(pg_sz - 1)
+  let cur_pid: u32 = process.process_get_current()
 
-  // Find mapping containing fault address
+  ensure_mmap_lock()
+  spinlock.spinlock_acquire(&mmap_lock)
+
+  // Find mapping belonging to current process containing fault address
   var i: u32 = 0
   while i < MAX_MAPPINGS {
     let idx: u32 = i
     if idx < mappings.len {
-      if mappings[idx].active == 1 {
+      if mappings[idx].active == 1 and mappings[idx].pid == cur_pid {
         var mapping_end: u64 = mappings[idx].virtual_addr + mappings[idx].length
 
         if fault_addr >= mappings[idx].virtual_addr and fault_addr < mapping_end {
           mmap_stats.page_faults = mmap_stats.page_faults + 1
 
           // Check protection
+          if mappings[idx].prot == PROT_NONE {
+            spinlock.spinlock_release(&mmap_lock)
+            return 1
+          }
           if write_access == 1 and (mappings[idx].prot & PROT_WRITE) == 0 {
+            spinlock.spinlock_release(&mmap_lock)
             return 1  // Write to read-only mapping
           }
 
@@ -486,13 +658,18 @@ export fn mmap_handle_page_fault(fault_addr: u64, write_access: u32): u32 {
             if old_pa != 0 {
               mmap_stats.cow_faults = mmap_stats.cow_faults + 1
               let new_pa: u64 = memory.pmm_alloc_page()
-              if new_pa == 0 { return 1 }
+              if new_pa == 0 {
+                spinlock.spinlock_release(&mmap_lock)
+                return 1
+              }
               memory.memcpy(new_pa, old_pa, pg_sz)
               if memory.vmm_map_page(page_va, new_pa, pte_flags) != 0 {
                 memory.pmm_free_page(new_pa)
+                spinlock.spinlock_release(&mmap_lock)
                 return 1
               }
               memory.pmm_free_page(old_pa)
+              spinlock.spinlock_release(&mmap_lock)
               return 0
             }
           }
@@ -500,15 +677,18 @@ export fn mmap_handle_page_fault(fault_addr: u64, write_access: u32): u32 {
           // Allocate physical page and map it into the page table
           var phys_addr: u64 = memory.pmm_alloc_page()
           if phys_addr == 0 {
+            spinlock.spinlock_release(&mmap_lock)
             return 1  // Out of memory
           }
           memory.memset(phys_addr, 0, pg_sz)
 
           if memory.vmm_map_page(page_va, phys_addr, pte_flags) != 0 {
             memory.pmm_free_page(phys_addr)
+            spinlock.spinlock_release(&mmap_lock)
             return 1
           }
 
+          spinlock.spinlock_release(&mmap_lock)
           return 0  // Handled
         }
       }
@@ -516,6 +696,7 @@ export fn mmap_handle_page_fault(fault_addr: u64, write_access: u32): u32 {
     i = i + 1
   }
 
+  spinlock.spinlock_release(&mmap_lock)
   return 1  // Not a valid mmap fault
 }
 

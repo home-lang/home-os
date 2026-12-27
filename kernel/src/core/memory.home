@@ -55,9 +55,12 @@ fn pmm_lock_release(flags: u64) {
 export fn pmm_ref_inc(addr: u64) {
   if addr < PMM_RESERVED_BELOW { return }
   if (addr & (PAGE_SIZE - 1)) != 0 { return }
-  let page: u32 = @truncate(addr >> 12, u32)
-  if page >= pmm_total_pages or page >= pmm_page_ref.len { return }
+  // Bounds-check full u64 PFN BEFORE truncating to u32 (prevents >=16TB aliasing)
+  let pfn64: u64 = addr >> 12
+  if pfn64 >= @as(u64, pmm_total_pages) or pfn64 >= @as(u64, pmm_page_ref.len) { return }
+  let page: u32 = @truncate(pfn64, u32)
   let flags: u64 = pmm_lock_acquire()
+  // Fail-closed refcount handling: once pinned at 65535, never wrap or allow premature free
   if pmm_page_ref[page] < 65535 {
     pmm_page_ref[page] = pmm_page_ref[page] + 1
   }
@@ -66,8 +69,9 @@ export fn pmm_ref_inc(addr: u64) {
 
 export fn pmm_ref_get(addr: u64): u16 {
   if (addr & (PAGE_SIZE - 1)) != 0 { return 0 }
-  let page: u32 = @truncate(addr >> 12, u32)
-  if page >= pmm_total_pages or page >= pmm_page_ref.len { return 0 }
+  let pfn64: u64 = addr >> 12
+  if pfn64 >= @as(u64, pmm_total_pages) or pfn64 >= @as(u64, pmm_page_ref.len) { return 0 }
+  let page: u32 = @truncate(pfn64, u32)
   let flags: u64 = pmm_lock_acquire()
   let rc: u16 = pmm_page_ref[page]
   pmm_lock_release(flags)
@@ -226,12 +230,19 @@ export fn pmm_alloc_page(): u64 {
 export fn pmm_free_page(addr: u64) {
   if addr < PMM_RESERVED_BELOW { return }
   if (addr & (PAGE_SIZE - 1)) != 0 { return }
-  let page: u32 = @truncate(addr / PAGE_SIZE, u32)
-  if page >= pmm_total_pages { return }
+  // Bounds-check full u64 PFN BEFORE truncating to u32
+  let pfn64: u64 = addr >> 12
+  if pfn64 >= @as(u64, pmm_total_pages) { return }
+  let page: u32 = @truncate(pfn64, u32)
 
   let flags: u64 = pmm_lock_acquire()
   if pmm_test_bit(page) == 1 {
     if page < pmm_page_ref.len {
+      // Fail-closed: saturated refcount (65535) stays pinned forever rather than causing UAF
+      if pmm_page_ref[page] == 65535 {
+        pmm_lock_release(flags)
+        return
+      }
       if pmm_page_ref[page] > 1 {
         pmm_page_ref[page] = pmm_page_ref[page] - 1
         pmm_lock_release(flags)
@@ -310,10 +321,10 @@ export fn pmm_alloc_pages(count: u64): u64 {
 export fn pmm_free_pages(addr: u64, count: u64) {
   if addr < PMM_RESERVED_BELOW or count == 0 { return }
   if (addr & (PAGE_SIZE - 1)) != 0 { return }
-  if count > @as(u64, pmm_total_pages) { return }
-  var page: u32 = @as(u32, addr >> 12)
-  if page >= pmm_total_pages { return }
-  let n: u32 = @as(u32, count)
+  let pfn64: u64 = addr >> 12
+  if pfn64 >= @as(u64, pmm_total_pages) or count > @as(u64, pmm_total_pages) - pfn64 { return }
+  let page: u32 = @truncate(pfn64, u32)
+  let n: u32 = @truncate(count, u32)
   var i: u32 = 0
   while i < n {
     let idx: u32 = page + i
@@ -582,15 +593,19 @@ export fn vmm_kernel_space(): u64 {
   return vmm_pml4
 }
 
-// Free an address space and everything under its user entry.
-//
-// Only entry 1 is walked: every other PDPT entry is the kernel's own, shared
-// rather than copied, and freeing one would unmap the kernel out from under
-// every other address space including the one running this code.
+// Free an address space and everything under its user entries.
 export fn vmm_destroy_user_space(pml4: u64) {
   if pml4 == 0 { return }
   if pml4 == vmm_pml4 { return }
 
+  // Guard active CR3: switch back to kernel PML4 before freeing the active page table
+  let cur_cr3: u64 = foundation.read_cr3() & PTE_ADDR_MASK
+  if cur_cr3 == pml4 {
+    if vmm_pml4 == 0 { return }
+    foundation.write_cr3(vmm_pml4)
+  }
+
+  let lflags: u64 = vmm_lock_acquire()
   var pml4e: u64 = unsafe { @as(*u64, @ptrFromInt(pml4)).* }
   if (pml4e & PAGE_PRESENT) != 0 {
     var pdpt: u64 = pml4e & PTE_ADDR_MASK
@@ -605,7 +620,7 @@ export fn vmm_destroy_user_space(pml4: u64) {
           var t: u32 = 0
           while t < PML4_ENTRIES {
             var pte: u64 = unsafe { @as(*u64, @ptrFromInt(pt + (t * 8))).* }
-            if (pte & PAGE_PRESENT) != 0 {
+            if (pte & PTE_ADDR_MASK) != 0 and ((pte & PAGE_PRESENT) != 0 or (pte & PAGE_USER) != 0) {
               pmm_free_page(pte & PTE_ADDR_MASK)
             }
             t = t + 1
@@ -618,39 +633,87 @@ export fn vmm_destroy_user_space(pml4: u64) {
     }
     pmm_free_page(pdpt)
   }
+
+  // Also free any private user-half PML4 entries (1..255) that were allocated
+  // separately from kernel vmm_pml4 (e.g. high user stacks at 0x7FFF_FFFF_0000).
+  var p4i: u32 = 1
+  while p4i < 256 {
+    let entry: u64 = unsafe { @as(*u64, @ptrFromInt(pml4 + (@as(u64, p4i) * 8))).* }
+    let kern_entry: u64 = if vmm_pml4 != 0 { unsafe { @as(*u64, @ptrFromInt(vmm_pml4 + (@as(u64, p4i) * 8))).* } } else { 0 }
+    if (entry & PAGE_PRESENT) != 0 and entry != kern_entry {
+      let updpt: u64 = entry & PTE_ADDR_MASK
+      var pi: u32 = 0
+      while pi < PML4_ENTRIES {
+        let updpte: u64 = unsafe { @as(*u64, @ptrFromInt(updpt + (@as(u64, pi) * 8))).* }
+        if (updpte & PAGE_PRESENT) != 0 and (updpte & PAGE_HUGE) == 0 {
+          let upd: u64 = updpte & PTE_ADDR_MASK
+          var di: u32 = 0
+          while di < PML4_ENTRIES {
+            let upde: u64 = unsafe { @as(*u64, @ptrFromInt(upd + (@as(u64, di) * 8))).* }
+            if (upde & PAGE_PRESENT) != 0 and (upde & PAGE_HUGE) == 0 {
+              let upt: u64 = upde & PTE_ADDR_MASK
+              var ti: u32 = 0
+              while ti < PML4_ENTRIES {
+                let upte: u64 = unsafe { @as(*u64, @ptrFromInt(upt + (@as(u64, ti) * 8))).* }
+                if (upte & PTE_ADDR_MASK) != 0 and ((upte & PAGE_PRESENT) != 0 or (upte & PAGE_USER) != 0) {
+                  pmm_free_page(upte & PTE_ADDR_MASK)
+                }
+                ti = ti + 1
+              }
+              pmm_free_page(upt)
+            }
+            di = di + 1
+          }
+          pmm_free_page(upd)
+        }
+        pi = pi + 1
+      }
+      pmm_free_page(updpt)
+    }
+    p4i = p4i + 1
+  }
+
   pmm_free_page(pml4)
+  vmm_lock_release(lflags)
 }
 
 // The physical page backing `virt` in a given address space, or 0.
-//
-// The same walk as vmm_get_kernel_physical, over whichever space it is given.
-// fork needs it to find what the parent has mapped without switching to the
-// parent to look.
 export fn vmm_space_physical(pml4: u64, virt: u64): u64 {
   if pml4 == 0 { return 0 }
 
+  let lflags: u64 = vmm_lock_acquire()
   var pml4_index: u32 = (virt >> 39) & 0x1FF
   var pdpt_index: u32 = (virt >> 30) & 0x1FF
   var pd_index: u32 = (virt >> 21) & 0x1FF
   var pt_index: u32 = (virt >> 12) & 0x1FF
 
   var pml4e: u64 = unsafe { @as(*u64, @ptrFromInt(pml4 + (pml4_index * 8))).* }
-  if (pml4e & PAGE_PRESENT) == 0 { return 0 }
+  if (pml4e & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
   var pdpt: u64 = pml4e & PTE_ADDR_MASK
 
   var pdpte: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt + (pdpt_index * 8))).* }
-  if (pdpte & PAGE_PRESENT) == 0 { return 0 }
-  if (pdpte & PAGE_HUGE) != 0 { return (pdpte & ~0x3FFFFFFF) + (virt & 0x3FFFFFFF) }
+  if (pdpte & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  if (pdpte & PAGE_HUGE) != 0 {
+    let res1g: u64 = (pdpte & PTE_ADDR_MASK & ~@as(u64, 0x3FFFFFFF)) + (virt & 0x3FFFFFFF)
+    vmm_lock_release(lflags)
+    return res1g
+  }
   var pd: u64 = pdpte & PTE_ADDR_MASK
 
   var pde: u64 = unsafe { @as(*u64, @ptrFromInt(pd + (pd_index * 8))).* }
-  if (pde & PAGE_PRESENT) == 0 { return 0 }
-  if (pde & PAGE_HUGE) != 0 { return (pde & ~0x1FFFFF) + (virt & 0x1FFFFF) }
+  if (pde & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  if (pde & PAGE_HUGE) != 0 {
+    let res2m: u64 = (pde & PTE_ADDR_MASK & ~@as(u64, 0x1FFFFF)) + (virt & 0x1FFFFF)
+    vmm_lock_release(lflags)
+    return res2m
+  }
   var pt: u64 = pde & PTE_ADDR_MASK
 
   var pte: u64 = unsafe { @as(*u64, @ptrFromInt(pt + (pt_index * 8))).* }
-  if (pte & PAGE_PRESENT) == 0 { return 0 }
-  return (pte & PTE_ADDR_MASK) + (virt & 0xFFF)
+  if (pte & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  let res: u64 = (pte & PTE_ADDR_MASK) + (virt & 0xFFF)
+  vmm_lock_release(lflags)
+  return res
 }
 
 // Return the raw leaf PTE (physical address + permission bits including WRITE/USER/NX)
@@ -658,100 +721,117 @@ export fn vmm_space_physical(pml4: u64, virt: u64): u64 {
 export fn vmm_space_pte(pml4: u64, virt: u64): u64 {
   if pml4 == 0 { return 0 }
 
+  let lflags: u64 = vmm_lock_acquire()
   var pml4_index: u32 = (virt >> 39) & 0x1FF
   var pdpt_index: u32 = (virt >> 30) & 0x1FF
   var pd_index: u32 = (virt >> 21) & 0x1FF
   var pt_index: u32 = (virt >> 12) & 0x1FF
 
   var pml4e: u64 = unsafe { @as(*u64, @ptrFromInt(pml4 + (pml4_index * 8))).* }
-  if (pml4e & PAGE_PRESENT) == 0 { return 0 }
+  if (pml4e & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
   var pdpt: u64 = pml4e & PTE_ADDR_MASK
 
   var pdpte: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt + (pdpt_index * 8))).* }
-  if (pdpte & PAGE_PRESENT) == 0 { return 0 }
-  if (pdpte & PAGE_HUGE) != 0 { return pdpte }
+  if (pdpte & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  if (pdpte & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return pdpte }
   var pd: u64 = pdpte & PTE_ADDR_MASK
 
   var pde: u64 = unsafe { @as(*u64, @ptrFromInt(pd + (pd_index * 8))).* }
-  if (pde & PAGE_PRESENT) == 0 { return 0 }
-  if (pde & PAGE_HUGE) != 0 { return pde }
+  if (pde & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  if (pde & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return pde }
   var pt: u64 = pde & PTE_ADDR_MASK
 
   var pte: u64 = unsafe { @as(*u64, @ptrFromInt(pt + (pt_index * 8))).* }
-  if (pte & PAGE_PRESENT) == 0 { return 0 }
+  if (pte & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  vmm_lock_release(lflags)
   return pte
 }
 
 // Verify that `virt` is mapped as a user-accessible page in `pml4`, and when
-// `require_write != 0` also writable at every page-table level (matching x86
-// hardware permission checks). Returns 1 if permitted, 0 otherwise.
+// `require_write != 0` also writable at every page-table level.
 export fn vmm_space_check_page(pml4: u64, virt: u64, require_write: u32): u32 {
   if pml4 == 0 { return 0 }
   var req: u64 = PAGE_PRESENT | PAGE_USER
   if require_write != 0 { req = req | PAGE_WRITE }
 
+  let lflags: u64 = vmm_lock_acquire()
   var pml4_index: u32 = (virt >> 39) & 0x1FF
   var pdpt_index: u32 = (virt >> 30) & 0x1FF
   var pd_index: u32 = (virt >> 21) & 0x1FF
   var pt_index: u32 = (virt >> 12) & 0x1FF
 
   var pml4e: u64 = unsafe { @as(*u64, @ptrFromInt(pml4 + (pml4_index * 8))).* }
-  if (pml4e & req) != req { return 0 }
+  if (pml4e & req) != req { vmm_lock_release(lflags); return 0 }
   var pdpt: u64 = pml4e & PTE_ADDR_MASK
 
   var pdpte: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt + (pdpt_index * 8))).* }
-  if (pdpte & req) != req { return 0 }
-  if (pdpte & PAGE_HUGE) != 0 { return 1 }
+  if (pdpte & req) != req { vmm_lock_release(lflags); return 0 }
+  if (pdpte & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return 1 }
   var pd: u64 = pdpte & PTE_ADDR_MASK
 
   var pde: u64 = unsafe { @as(*u64, @ptrFromInt(pd + (pd_index * 8))).* }
-  if (pde & req) != req { return 0 }
-  if (pde & PAGE_HUGE) != 0 { return 1 }
+  if (pde & req) != req { vmm_lock_release(lflags); return 0 }
+  if (pde & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return 1 }
   var pt: u64 = pde & PTE_ADDR_MASK
 
   var pte: u64 = unsafe { @as(*u64, @ptrFromInt(pt + (pt_index * 8))).* }
-  if (pte & req) != req { return 0 }
-  return 1
+  let ok: u32 = if (pte & req) == req { 1 } else { 0 }
+  vmm_lock_release(lflags)
+  return ok
 }
 
 // Map one page inside a given address space, building the levels it needs.
-// The kernel's own vmm_map_page walks vmm_pml4; this walks whichever space it
-// is given, so a process's memory can be prepared without switching to it.
 export fn vmm_map_page_in(pml4: u64, virt: u64, phys: u64, flags: u64): u32 {
   if pml4 == 0 { return 1 }
 
+  let lflags: u64 = vmm_lock_acquire()
   var pml4_index: u32 = (virt >> 39) & 0x1FF
   var pdpt_index: u32 = (virt >> 30) & 0x1FF
   var pd_index: u32 = (virt >> 21) & 0x1FF
   var pt_index: u32 = (virt >> 12) & 0x1FF
+  let inter_flags: u64 = PAGE_PRESENT | PAGE_WRITE | (flags & PAGE_USER)
 
   var pml4e_addr: u64 = pml4 + (pml4_index * 8)
   var pml4e: u64 = unsafe { @as(*u64, @ptrFromInt(pml4e_addr)).* }
-  if (pml4e & PAGE_PRESENT) == 0 { return 1 }
-  var pdpt: u64 = pml4e & PTE_ADDR_MASK
+  var pdpt: u64 = 0
+  if (pml4e & PAGE_PRESENT) == 0 {
+    pdpt = pmm_alloc_page()
+    if pdpt == 0 { vmm_lock_release(lflags); return 1 }
+    memset(pdpt, 0, PAGE_SIZE)
+    @as(*u64, @ptrFromInt(pml4e_addr)).* = pdpt | inter_flags
+  } else {
+    pdpt = pml4e & PTE_ADDR_MASK
+  }
 
   var pdpte_addr: u64 = pdpt + (pdpt_index * 8)
   var pdpte: u64 = unsafe { @as(*u64, @ptrFromInt(pdpte_addr)).* }
-  if (pdpte & PAGE_PRESENT) == 0 { return 1 }
-  // A gigabyte mapped as one huge page has no page directory to descend into,
-  // and silently overwriting it would unmap whatever else it covers.
-  if (pdpte & PAGE_HUGE) != 0 { return 1 }
-  var pd: u64 = pdpte & PTE_ADDR_MASK
+  var pd: u64 = 0
+  if (pdpte & PAGE_PRESENT) == 0 {
+    pd = pmm_alloc_page()
+    if pd == 0 { vmm_lock_release(lflags); return 1 }
+    memset(pd, 0, PAGE_SIZE)
+    @as(*u64, @ptrFromInt(pdpte_addr)).* = pd | inter_flags
+  } else {
+    if (pdpte & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return 1 }
+    pd = pdpte & PTE_ADDR_MASK
+  }
 
   var pde_addr: u64 = pd + (pd_index * 8)
   var pde: u64 = unsafe { @as(*u64, @ptrFromInt(pde_addr)).* }
   var pt: u64 = 0
   if (pde & PAGE_PRESENT) == 0 {
     pt = pmm_alloc_page()
-    if pt == 0 { return 1 }
+    if pt == 0 { vmm_lock_release(lflags); return 1 }
     memset(pt, 0, PAGE_SIZE)
-    @as(*u64, @ptrFromInt(pde_addr)).* = pt | PAGE_PRESENT | PAGE_WRITE | PAGE_USER
+    @as(*u64, @ptrFromInt(pde_addr)).* = pt | inter_flags
   } else {
-    if (pde & PAGE_HUGE) != 0 { return 1 }
+    if (pde & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return 1 }
     pt = pde & PTE_ADDR_MASK
   }
 
   @as(*u64, @ptrFromInt(pt + (pt_index * 8))).* = (phys & PTE_ADDR_MASK) | flags
+  vmm_flush_if_active(0, pml4, virt)
+  vmm_lock_release(lflags)
   return 0
 }
 
@@ -806,40 +886,54 @@ export fn vmm_address_space_selftest(): u32 {
 
   vmm_switch_user_space(kernel_space)
 
+  // vmm_destroy_user_space already frees every mapped leaf page (page_a, page_b);
+  // calling pmm_free_page again would double-free them on every boot.
   vmm_destroy_user_space(space_a)
   vmm_destroy_user_space(space_b)
-  pmm_free_page(page_a)
-  pmm_free_page(page_b)
   return passed
 }
 
 export fn vmm_get_kernel_physical(virt: u64): u64 {
   if vmm_pml4 == 0 { return 0 }
 
+  let lflags: u64 = vmm_lock_acquire()
   var pml4_index: u32 = (virt >> 39) & 0x1FF
   var pdpt_index: u32 = (virt >> 30) & 0x1FF
   var pd_index: u32 = (virt >> 21) & 0x1FF
   var pt_index: u32 = (virt >> 12) & 0x1FF
 
   var pml4e: u64 = unsafe { @as(*u64, @ptrFromInt(vmm_pml4 + (pml4_index * 8))).* }
-  if (pml4e & PAGE_PRESENT) == 0 { return 0 }
+  if (pml4e & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
   var pdpt: u64 = pml4e & PTE_ADDR_MASK
 
   var pdpte: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt + (pdpt_index * 8))).* }
-  if (pdpte & PAGE_PRESENT) == 0 { return 0 }
+  if (pdpte & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  if (pdpte & PAGE_HUGE) != 0 {
+    let r1g: u64 = (pdpte & PTE_ADDR_MASK & ~@as(u64, 0x3FFFFFFF)) + (virt & 0x3FFFFFFF)
+    vmm_lock_release(lflags)
+    return r1g
+  }
   var pd: u64 = pdpte & PTE_ADDR_MASK
 
   var pde: u64 = unsafe { @as(*u64, @ptrFromInt(pd + (pd_index * 8))).* }
-  if (pde & PAGE_PRESENT) == 0 { return 0 }
+  if (pde & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  if (pde & PAGE_HUGE) != 0 {
+    let r2m: u64 = (pde & PTE_ADDR_MASK & ~@as(u64, 0x1FFFFF)) + (virt & 0x1FFFFF)
+    vmm_lock_release(lflags)
+    return r2m
+  }
   var pt: u64 = pde & PTE_ADDR_MASK
 
   var pte: u64 = unsafe { @as(*u64, @ptrFromInt(pt + (pt_index * 8))).* }
-  if (pte & PAGE_PRESENT) == 0 { return 0 }
+  if (pte & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
 
-  return pte & PTE_ADDR_MASK
+  let res: u64 = pte & PTE_ADDR_MASK
+  vmm_lock_release(lflags)
+  return res
 }
 
 export fn vmm_map_page(virt: u64, phys: u64, flags: u64): u32 {
+  let lflags: u64 = vmm_lock_acquire()
   var pml4_index: u32 = (virt >> 39) & 0x1FF
   var pdpt_index: u32 = (virt >> 30) & 0x1FF
   var pd_index: u32 = (virt >> 21) & 0x1FF
@@ -847,15 +941,15 @@ export fn vmm_map_page(virt: u64, phys: u64, flags: u64): u32 {
 
   // Only grant PAGE_USER on intermediate tables when mapping a user page.
   let inter_flags: u64 = PAGE_PRESENT | PAGE_WRITE | (flags & PAGE_USER)
-  
+
   // Get or create PDPT
   var pml4_entry_addr: u64 = vmm_pml4 + (pml4_index * 8)
   var pml4_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pml4_entry_addr)).* }
   var pdpt: u64 = pml4_raw & PTE_ADDR_MASK
-  
+
   if pdpt == 0 {
     pdpt = pmm_alloc_page()
-    if pdpt == 0 { return 1 }
+    if pdpt == 0 { vmm_lock_release(lflags); return 1 }
     memset(pdpt, 0, PAGE_SIZE)
     @as(*u64, @ptrFromInt(pml4_entry_addr)).* = pdpt | inter_flags
   } else if (flags & PAGE_USER) != 0 and (pml4_raw & PAGE_USER) == 0 {
@@ -865,11 +959,15 @@ export fn vmm_map_page(virt: u64, phys: u64, flags: u64): u32 {
   // Get or create PD
   var pdpt_entry_addr: u64 = pdpt + (pdpt_index * 8)
   var pdpt_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt_entry_addr)).* }
+  if (pdpt_raw & PAGE_PRESENT) != 0 and (pdpt_raw & PAGE_HUGE) != 0 {
+    vmm_lock_release(lflags)
+    return 1
+  }
   var pd: u64 = pdpt_raw & PTE_ADDR_MASK
 
   if pd == 0 {
     pd = pmm_alloc_page()
-    if pd == 0 { return 1 }
+    if pd == 0 { vmm_lock_release(lflags); return 1 }
     memset(pd, 0, PAGE_SIZE)
     @as(*u64, @ptrFromInt(pdpt_entry_addr)).* = pd | inter_flags
   } else if (flags & PAGE_USER) != 0 and (pdpt_raw & PAGE_USER) == 0 {
@@ -879,50 +977,60 @@ export fn vmm_map_page(virt: u64, phys: u64, flags: u64): u32 {
   // Get or create PT
   var pd_entry_addr: u64 = pd + (pd_index * 8)
   var pd_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pd_entry_addr)).* }
+  if (pd_raw & PAGE_PRESENT) != 0 and (pd_raw & PAGE_HUGE) != 0 {
+    vmm_lock_release(lflags)
+    return 1
+  }
   var pt: u64 = pd_raw & PTE_ADDR_MASK
 
   if pt == 0 {
     pt = pmm_alloc_page()
-    if pt == 0 { return 1 }
+    if pt == 0 { vmm_lock_release(lflags); return 1 }
     memset(pt, 0, PAGE_SIZE)
     @as(*u64, @ptrFromInt(pd_entry_addr)).* = pt | inter_flags
   } else if (flags & PAGE_USER) != 0 and (pd_raw & PAGE_USER) == 0 {
     @as(*u64, @ptrFromInt(pd_entry_addr)).* = pd_raw | PAGE_USER
   }
-  
+
   // Map page
   var pt_entry_addr: u64 = pt + (pt_index * 8)
-  @as(*u64, @ptrFromInt(pt_entry_addr)).* = (phys & ~@as(u64, 0xFFF)) | flags
-  
+  @as(*u64, @ptrFromInt(pt_entry_addr)).* = (phys & PTE_ADDR_MASK) | flags
+
   // Invalidate TLB
   arch_invalidate_tlb_page(virt)
-  
+  vmm_lock_release(lflags)
+
   return 0
 }
 
 export fn vmm_unmap_page(virt: u64) {
+  let lflags: u64 = vmm_lock_acquire()
   var pml4_index: u32 = (virt >> 39) & 0x1FF
   var pdpt_index: u32 = (virt >> 30) & 0x1FF
   var pd_index: u32 = (virt >> 21) & 0x1FF
   var pt_index: u32 = (virt >> 12) & 0x1FF
-  
+
   var pml4_entry_addr: u64 = vmm_pml4 + (pml4_index * 8)
-  var pdpt: u64 = unsafe { @as(*u64, @ptrFromInt(pml4_entry_addr)).* } & PTE_ADDR_MASK
-  if pdpt == 0 { return }
-  
+  var pml4_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pml4_entry_addr)).* }
+  if (pml4_raw & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return }
+  var pdpt: u64 = pml4_raw & PTE_ADDR_MASK
+
   var pdpt_entry_addr: u64 = pdpt + (pdpt_index * 8)
-  var pd: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt_entry_addr)).* } & PTE_ADDR_MASK
-  if pd == 0 { return }
-  
+  var pdpt_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt_entry_addr)).* }
+  if (pdpt_raw & PAGE_PRESENT) == 0 or (pdpt_raw & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return }
+  var pd: u64 = pdpt_raw & PTE_ADDR_MASK
+
   var pd_entry_addr: u64 = pd + (pd_index * 8)
-  var pt: u64 = unsafe { @as(*u64, @ptrFromInt(pd_entry_addr)).* } & PTE_ADDR_MASK
-  if pt == 0 { return }
-  
+  var pd_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pd_entry_addr)).* }
+  if (pd_raw & PAGE_PRESENT) == 0 or (pd_raw & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return }
+  var pt: u64 = pd_raw & PTE_ADDR_MASK
+
   var pt_entry_addr: u64 = pt + (pt_index * 8)
   @as(*u64, @ptrFromInt(pt_entry_addr)).* = 0
-  
+
   // Invalidate TLB
   arch_invalidate_tlb_page(virt)
+  vmm_lock_release(lflags)
 }
 
 fn vmm_map_range(virt_start: u64, phys_start: u64, size: u64, flags: u64) {
@@ -1526,8 +1634,11 @@ export fn vmm_map_page_process(pid: u32, virt: u64, phys: u64, prot: u32): u32 {
   var pml4: u64 = get_process_pml4(pid)
   if pml4 == 0 { return 1 }
 
-  // Convert protection flags (enforce PAGE_NX when PROT_EXEC is not set)
-  var flags: u64 = PAGE_PRESENT | PAGE_USER
+  // Convert protection flags: PROT_NONE (0) must NOT set PAGE_PRESENT
+  var flags: u64 = PAGE_USER
+  if prot != 0 {
+    flags = flags | PAGE_PRESENT
+  }
   if (prot & 2) != 0 {  // PROT_WRITE
     flags = flags | PAGE_WRITE
   }
@@ -1557,7 +1668,12 @@ export fn vmm_map_page_process(pid: u32, virt: u64, phys: u64, prot: u32): u32 {
 
   // Get or create PD
   var pdpt_entry_addr: u64 = pdpt + (pdpt_index * 8)
-  var pd: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt_entry_addr)).* } & PTE_ADDR_MASK
+  var pdpt_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt_entry_addr)).* }
+  if (pdpt_raw & PAGE_PRESENT) != 0 and (pdpt_raw & PAGE_HUGE) != 0 {
+    vmm_lock_release(lflags)
+    return 1
+  }
+  var pd: u64 = pdpt_raw & PTE_ADDR_MASK
 
   if pd == 0 {
     pd = pmm_alloc_page()
@@ -1571,7 +1687,12 @@ export fn vmm_map_page_process(pid: u32, virt: u64, phys: u64, prot: u32): u32 {
 
   // Get or create PT
   var pd_entry_addr: u64 = pd + (pd_index * 8)
-  var pt: u64 = unsafe { @as(*u64, @ptrFromInt(pd_entry_addr)).* } & PTE_ADDR_MASK
+  var pd_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pd_entry_addr)).* }
+  if (pd_raw & PAGE_PRESENT) != 0 and (pd_raw & PAGE_HUGE) != 0 {
+    vmm_lock_release(lflags)
+    return 1
+  }
+  var pt: u64 = pd_raw & PTE_ADDR_MASK
 
   if pt == 0 {
     pt = pmm_alloc_page()
@@ -1585,7 +1706,7 @@ export fn vmm_map_page_process(pid: u32, virt: u64, phys: u64, prot: u32): u32 {
 
   // Map page
   var pt_entry_addr: u64 = pt + (pt_index * 8)
-  @as(*u64, @ptrFromInt(pt_entry_addr)).* = (phys & ~@as(u64, 0xFFF)) | flags
+  @as(*u64, @ptrFromInt(pt_entry_addr)).* = (phys & PTE_ADDR_MASK) | flags
 
   // Flush TLB whenever this address space is currently loaded in CR3
   vmm_flush_if_active(pid, pml4, virt)
@@ -1606,16 +1727,19 @@ export fn vmm_unmap_page_process(pid: u32, virt: u64) {
   var pt_index: u32 = @truncate((virt >> 12) & 0x1FF, u32)
 
   var pml4_entry_addr: u64 = pml4 + (pml4_index * 8)
-  var pdpt: u64 = unsafe { @as(*u64, @ptrFromInt(pml4_entry_addr)).* } & PTE_ADDR_MASK
-  if pdpt == 0 { vmm_lock_release(lflags); return }
+  var pml4_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pml4_entry_addr)).* }
+  if (pml4_raw & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return }
+  var pdpt: u64 = pml4_raw & PTE_ADDR_MASK
 
   var pdpt_entry_addr: u64 = pdpt + (pdpt_index * 8)
-  var pd: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt_entry_addr)).* } & PTE_ADDR_MASK
-  if pd == 0 { vmm_lock_release(lflags); return }
+  var pdpt_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt_entry_addr)).* }
+  if (pdpt_raw & PAGE_PRESENT) == 0 or (pdpt_raw & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return }
+  var pd: u64 = pdpt_raw & PTE_ADDR_MASK
 
   var pd_entry_addr: u64 = pd + (pd_index * 8)
-  var pt: u64 = unsafe { @as(*u64, @ptrFromInt(pd_entry_addr)).* } & PTE_ADDR_MASK
-  if pt == 0 { vmm_lock_release(lflags); return }
+  var pd_raw: u64 = unsafe { @as(*u64, @ptrFromInt(pd_entry_addr)).* }
+  if (pd_raw & PAGE_PRESENT) == 0 or (pd_raw & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return }
+  var pt: u64 = pd_raw & PTE_ADDR_MASK
 
   var pt_entry_addr: u64 = pt + (pt_index * 8)
   @as(*u64, @ptrFromInt(pt_entry_addr)).* = 0
@@ -1629,6 +1753,7 @@ export fn vmm_get_physical(pid: u32, virt: u64): u64 {
   var pml4: u64 = get_process_pml4(pid)
   if pml4 == 0 { return 0 }
 
+  let lflags: u64 = vmm_lock_acquire()
   var pml4_index: u32 = @truncate((virt >> 39) & 0x1FF, u32)
   var pdpt_index: u32 = @truncate((virt >> 30) & 0x1FF, u32)
   var pd_index: u32 = @truncate((virt >> 21) & 0x1FF, u32)
@@ -1636,24 +1761,75 @@ export fn vmm_get_physical(pid: u32, virt: u64): u64 {
 
   var pml4_entry_addr: u64 = pml4 + (pml4_index * 8)
   var pml4_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pml4_entry_addr)).* }
-  if (pml4_entry & PAGE_PRESENT) == 0 { return 0 }
+  if (pml4_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
 
   var pdpt: u64 = pml4_entry & PTE_ADDR_MASK
   var pdpt_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt + pdpt_index * 8)).* }
-  if (pdpt_entry & PAGE_PRESENT) == 0 { return 0 }
+  if (pdpt_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  if (pdpt_entry & PAGE_HUGE) != 0 {
+    let r1g: u64 = (pdpt_entry & PTE_ADDR_MASK & ~@as(u64, 0x3FFFFFFF)) + (virt & 0x3FFFFFFF)
+    vmm_lock_release(lflags)
+    return r1g
+  }
 
   var pd: u64 = pdpt_entry & PTE_ADDR_MASK
   var pd_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pd + pd_index * 8)).* }
-  if (pd_entry & PAGE_PRESENT) == 0 { return 0 }
+  if (pd_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+  if (pd_entry & PAGE_HUGE) != 0 {
+    let r2m: u64 = (pd_entry & PTE_ADDR_MASK & ~@as(u64, 0x1FFFFF)) + (virt & 0x1FFFFF)
+    vmm_lock_release(lflags)
+    return r2m
+  }
 
   var pt: u64 = pd_entry & PTE_ADDR_MASK
   var pt_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pt + pt_index * 8)).* }
-  if (pt_entry & PAGE_PRESENT) == 0 { return 0 }
+  if (pt_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
 
-  return (pt_entry & ~@as(u64, 0x8000000000000FFF)) + (virt & 0xFFF)
+  let res: u64 = (pt_entry & PTE_ADDR_MASK) + (virt & 0xFFF)
+  vmm_lock_release(lflags)
+  return res
 }
 
-// Set page protection
+// Test and clear the hardware Dirty bit (bit 6 = 0x40) on a process's mapped page.
+// Returns 1 if the page was dirty (and clears the bit + flushes TLB), 0 otherwise.
+export fn vmm_test_and_clear_dirty(pid: u32, virt: u64): u32 {
+  var pml4: u64 = get_process_pml4(pid)
+  if pml4 == 0 { return 0 }
+
+  let lflags: u64 = vmm_lock_acquire()
+  var pml4_index: u32 = @truncate((virt >> 39) & 0x1FF, u32)
+  var pdpt_index: u32 = @truncate((virt >> 30) & 0x1FF, u32)
+  var pd_index: u32 = @truncate((virt >> 21) & 0x1FF, u32)
+  var pt_index: u32 = @truncate((virt >> 12) & 0x1FF, u32)
+
+  var pml4_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pml4 + pml4_index * 8)).* }
+  if (pml4_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+
+  var pdpt: u64 = pml4_entry & PTE_ADDR_MASK
+  var pdpt_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt + pdpt_index * 8)).* }
+  if (pdpt_entry & PAGE_PRESENT) == 0 or (pdpt_entry & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return 0 }
+
+  var pd: u64 = pdpt_entry & PTE_ADDR_MASK
+  var pd_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pd + pd_index * 8)).* }
+  if (pd_entry & PAGE_PRESENT) == 0 or (pd_entry & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return 0 }
+
+  var pt: u64 = pd_entry & PTE_ADDR_MASK
+  var pt_entry_addr: u64 = pt + pt_index * 8
+  var pt_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pt_entry_addr)).* }
+  if (pt_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return 0 }
+
+  if (pt_entry & 0x40) != 0 {
+    unsafe { @as(*u64, @ptrFromInt(pt_entry_addr)).* = pt_entry & ~@as(u64, 0x40) }
+    foundation.invlpg(virt)
+    vmm_lock_release(lflags)
+    return 1
+  }
+
+  vmm_lock_release(lflags)
+  return 0
+}
+
+// Set page protection (PROT_NONE clears PAGE_PRESENT so the page is unreadable)
 export fn vmm_set_protection(pid: u32, virt: u64, prot: u32) {
   var pml4: u64 = get_process_pml4(pid)
   if pml4 == 0 { return }
@@ -1669,22 +1845,23 @@ export fn vmm_set_protection(pid: u32, virt: u64, prot: u32) {
 
   var pdpt: u64 = pml4_entry & PTE_ADDR_MASK
   var pdpt_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pdpt + pdpt_index * 8)).* }
-  if (pdpt_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return }
+  if (pdpt_entry & PAGE_PRESENT) == 0 or (pdpt_entry & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return }
 
   var pd: u64 = pdpt_entry & PTE_ADDR_MASK
   var pd_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pd + pd_index * 8)).* }
-  if (pd_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return }
+  if (pd_entry & PAGE_PRESENT) == 0 or (pd_entry & PAGE_HUGE) != 0 { vmm_lock_release(lflags); return }
 
   var pt: u64 = pd_entry & PTE_ADDR_MASK
   var pt_entry_addr: u64 = pt + pt_index * 8
   var pt_entry: u64 = unsafe { @as(*u64, @ptrFromInt(pt_entry_addr)).* }
-  if (pt_entry & PAGE_PRESENT) == 0 { vmm_lock_release(lflags); return }
+  var phys: u64 = pt_entry & PTE_ADDR_MASK
+  if phys == 0 { vmm_lock_release(lflags); return }
 
-  // Get physical address (mask out both offset bits and NX bit 63)
-  var phys: u64 = pt_entry & ~@as(u64, 0x8000000000000FFF)
-
-  // Build new flags with PAGE_NX enforced when PROT_EXEC is clear
-  var flags: u64 = PAGE_PRESENT | PAGE_USER
+  // Build new flags: clear PAGE_PRESENT when prot == 0 (PROT_NONE)
+  var flags: u64 = PAGE_USER
+  if prot != 0 {
+    flags = flags | PAGE_PRESENT
+  }
   if (prot & 2) != 0 {  // PROT_WRITE
     flags = flags | PAGE_WRITE
   }

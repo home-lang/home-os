@@ -4,6 +4,9 @@
 import "foundation.home" as foundation
 import "memory.home" as memory
 import "vfs_permissions.home" as perms
+import "vfs_hardlinks.home" as hardlinks
+import "vfs_xattr.home" as xattr
+import "vfs_path.home" as vfs_path
 import "../fs/homefs.home" as homefs
 import "../fs/devfs.home" as devfs
 
@@ -95,6 +98,43 @@ var next_fd: u32 = 3  // 0,1,2 reserved for stdin/stdout/stderr
 var open_files_lock_flag: u32 = 0
 var inode_ext_free_hook: u64 = 0
 
+// Reentrant per-CPU IRQ-safe VFS spinlock guarding inode_table and directory blocks.
+var vfs_lock_flag: u32 = 0
+var vfs_lock_owner: u32 = 0xFFFFFFFF
+var vfs_lock_depth: u32 = 0
+var vfs_lock_irq_flags: u64 = 0
+
+fn vfs_lock() {
+  let flags: u64 = foundation.irq_save()
+  let cpu: u32 = foundation.get_cpu_id()
+  if foundation.atomic_load_u32(@intFromPtr(&vfs_lock_owner)) == cpu {
+    vfs_lock_depth = vfs_lock_depth + 1
+    return
+  }
+  while foundation.atomic_cas_u32(@intFromPtr(&vfs_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&vfs_lock_owner), cpu)
+  vfs_lock_depth = 1
+  vfs_lock_irq_flags = flags
+}
+
+fn vfs_unlock() {
+  let cpu: u32 = foundation.get_cpu_id()
+  if foundation.atomic_load_u32(@intFromPtr(&vfs_lock_owner)) != cpu { return }
+  if vfs_lock_depth > 1 {
+    vfs_lock_depth = vfs_lock_depth - 1
+    return
+  }
+  vfs_lock_depth = 0
+  let saved_flags: u64 = vfs_lock_irq_flags
+  foundation.atomic_store_u32(@intFromPtr(&vfs_lock_owner), 0xFFFFFFFF)
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&vfs_lock_flag), 0)
+  foundation.irq_restore(saved_flags)
+}
+
 fn open_files_lock(): u64 {
   let flags: u64 = foundation.irq_save()
   while foundation.atomic_cas_u32(@intFromPtr(&open_files_lock_flag), 0, 1) == 0 {
@@ -139,7 +179,11 @@ var current_gid: u32 = 0
 // ============================================================================
 
 export fn inode_alloc(file_type: u32, mode: u32): u32 {
-  if inode_count >= MAX_INODES { return 0 }
+  vfs_lock()
+  if inode_count >= MAX_INODES {
+    vfs_unlock()
+    return 0
+  }
 
   var i: u32 = 0
   while i < MAX_INODES {
@@ -173,30 +217,41 @@ export fn inode_alloc(file_type: u32, mode: u32): u32 {
         inode_count = inode_count + 1
         next_ino = next_ino + 1
 
-        return inode.ino
+        let alloc_ino: u32 = inode.ino
+        vfs_unlock()
+        return alloc_ino
       }
     }
     i = i + 1
   }
 
+  vfs_unlock()
   return 0
 }
 
 export fn inode_get(ino: u32): u64 {
+  if ino == 0 { return 0 }
+  vfs_lock()
   var i: u32 = 0
   while i < MAX_INODES {
     let idx: u32 = i
     if idx < inode_table.len {
       if inode_table[idx].ino == ino {
-        return @intFromPtr(&inode_table[idx])
+        let ptr: u64 = @intFromPtr(&inode_table[idx])
+        vfs_unlock()
+        return ptr
       }
     }
     i = i + 1
   }
+  vfs_unlock()
   return 0
 }
 
 export fn inode_free(ino: u32) {
+  if ino == 0 { return }
+  var freed: u32 = 0
+  vfs_lock()
   var i: u32 = 0
   while i < MAX_INODES {
     let idx: u32 = i
@@ -229,22 +284,30 @@ export fn inode_free(ino: u32) {
           inode_table[idx].indirect_block = 0
         }
 
-        // Release double/triple indirect extension blocks if large-files hook is registered
-        if inode_ext_free_hook != 0 {
-          let hook: fn(u32) void = @ptrFromInt(inode_ext_free_hook)
-          hook(ino)
-        }
-
         // Mark as free
         inode_table[idx].ino = 0
         inode_table[idx].size = 0
         inode_table[idx].blocks = 0
         inode_table[idx].link_count = 0
         if inode_count > 0 { inode_count = inode_count - 1 }
-        return
+        freed = 1
+        break
       }
     }
     i = i + 1
+  }
+  vfs_unlock()
+
+  if freed == 1 {
+    // Release double/triple indirect extension blocks if large-files hook is registered
+    if inode_ext_free_hook != 0 {
+      let hook: fn(u32) void = @ptrFromInt(inode_ext_free_hook)
+      hook(ino)
+    }
+    // Release any extended attributes belonging to this inode (prevents page leak & stale xattrs)
+    xattr.xattr_cleanup_inode(ino)
+    // Invalidate any cached dentries referencing this inode
+    vfs_path.dentry_cache_invalidate(ino)
   }
 }
 
@@ -279,12 +342,17 @@ export fn inode_lookup(path: u64): u32 {
 
 // Look up a name in a directory inode
 fn dir_lookup(dir_ino: u32, name: *[u8; 256], name_len: u32): u32 {
+  if name_len == 0 or name_len > 255 { return 0 }
+  vfs_lock()
   let dir_idx: u32 = inode_find(dir_ino)
-  if dir_idx >= MAX_INODES or dir_idx >= inode_table.len { return 0 }
-  if name_len > 255 { return 0 }
+  if dir_idx >= MAX_INODES or dir_idx >= inode_table.len {
+    vfs_unlock()
+    return 0
+  }
 
   // Check if it's a directory
   if inode_table[dir_idx].file_type != FILE_TYPE_DIRECTORY {
+    vfs_unlock()
     return 0
   }
 
@@ -341,6 +409,7 @@ fn dir_lookup(dir_ino: u32, name: *[u8; 256], name_len: u32): u32 {
           i = i + 1
         }
         if matches == 1 {
+          vfs_unlock()
           return entry_ino
         }
       }
@@ -351,17 +420,23 @@ fn dir_lookup(dir_ino: u32, name: *[u8; 256], name_len: u32): u32 {
     block_idx = block_idx + 1
   }
 
+  vfs_unlock()
   return 0  // Not found
 }
 
 // Add entry to directory
 export fn dir_add_entry(dir_ino: u32, name: *[u8; 256], name_len: u32, entry_ino: u32): u32 {
+  if name_len == 0 or name_len > 255 or entry_ino == 0 { return 1 }
+  vfs_lock()
   let dir_idx: u32 = inode_find(dir_ino)
-  if dir_idx >= MAX_INODES or dir_idx >= inode_table.len { return 1 }
-  if name_len > 255 { return 1 }
+  if dir_idx >= MAX_INODES or dir_idx >= inode_table.len {
+    vfs_unlock()
+    return 1
+  }
 
   // Check if it's a directory
   if inode_table[dir_idx].file_type != FILE_TYPE_DIRECTORY {
+    vfs_unlock()
     return 1
   }
 
@@ -376,7 +451,10 @@ export fn dir_add_entry(dir_ino: u32, name: *[u8; 256], name_len: u32, entry_ino
     // Allocate new block if needed
     if block_addr == 0 {
       block_addr = memory.pmm_alloc_page()
-      if block_addr == 0 { return 1 }
+      if block_addr == 0 {
+        vfs_unlock()
+        return 1
+      }
       inode_table[dir_idx].data_blocks[block_idx] = block_addr
       inode_table[dir_idx].blocks = inode_table[dir_idx].blocks + 1
 
@@ -395,30 +473,13 @@ export fn dir_add_entry(dir_ino: u32, name: *[u8; 256], name_len: u32, entry_ino
       var entry_ptr: *u8 = @ptrFromInt(entry_addr)
       var existing_ino: u32 = unsafe { @ptrCast(*u32, entry_ptr).* }
 
-      // A slot with no inode is either a hole a removal left or the unused
-      // tail of the block, and the two cannot be treated alike.
-      //
-      // A hole keeps the name length of the name that used to be there, and
-      // that length is the record's *stride* — every scan in this file steps
-      // by it. Writing a shorter name into a longer hole shrinks the stride
-      // and leaves the tail of the old record behind, so the next step lands
-      // in the middle of it and reads a name length out of stale bytes;
-      // writing a longer name into a shorter one overwrites the entry after
-      // it. Either way the rest of the directory stops being readable, which
-      // is what `rm` followed by `ls` was showing.
-      //
-      // So a hole is reused only when it is exactly the size wanted. One of
-      // the wrong size is stepped over and left for a name that fits it.
-      // Space is not reclaimed as eagerly as it could be; a directory that
-      // could be read is worth more than one that packs well.
       var reusable: u32 = 0
       if existing_ino == 0 {
         var hole_name_len: u32 = unsafe { @ptrCast(*u32, entry_ptr + 4).* }
         if hole_name_len == 0 {
-          // Never written: the block is zeroed when it is allocated, so this
-          // is fresh space and takes an entry of any size.
           reusable = 1
         } else {
+          if hole_name_len > 255 { break }
           var hole_size: u32 = (8 + hole_name_len + 3) & ~3
           if hole_size == entry_size { reusable = 1 }
         }
@@ -442,27 +503,38 @@ export fn dir_add_entry(dir_ino: u32, name: *[u8; 256], name_len: u32, entry_ino
           inode_table[dir_idx].size = new_end
         }
 
+        vfs_unlock()
         return 0  // Success
       }
 
-      // Skip to next entry
+      // Skip to next entry — validate existing_name_len to prevent corrupt stride / OOB / wrap
       var existing_name_len: u32 = unsafe { @ptrCast(*u32, entry_ptr + 4).* }
-      var skip_size: u32 = 8 + existing_name_len
-      skip_size = (skip_size + 3) & ~3
+      if existing_name_len == 0 or existing_name_len > 255 {
+        break
+      }
+      var skip_size: u32 = (8 + existing_name_len + 3) & ~@as(u32, 3)
+      if offset + skip_size > BLOCK_SIZE {
+        break
+      }
       offset = offset + skip_size
     }
 
     block_idx = block_idx + 1
   }
 
+  vfs_unlock()
   return 1  // No space
 }
 
 // Remove entry from directory
 export fn dir_remove_entry(dir_ino: u32, name: *[u8; 256], name_len: u32): u32 {
+  if name_len == 0 or name_len > 255 { return 1 }
+  vfs_lock()
   let dir_idx: u32 = inode_find(dir_ino)
-  if dir_idx >= MAX_INODES or dir_idx >= inode_table.len { return 1 }
-  if name_len > 255 { return 1 }
+  if dir_idx >= MAX_INODES or dir_idx >= inode_table.len {
+    vfs_unlock()
+    return 1
+  }
 
   // Search and remove
   var block_idx: u32 = 0
@@ -510,6 +582,7 @@ export fn dir_remove_entry(dir_ino: u32, name: *[u8; 256], name_len: u32): u32 {
         }
         if matches == 1 {
           @ptrCast(*u32, entry_ptr).* = 0
+          vfs_unlock()
           return 0
         }
       }
@@ -520,6 +593,7 @@ export fn dir_remove_entry(dir_ino: u32, name: *[u8; 256], name_len: u32): u32 {
     block_idx = block_idx + 1
   }
 
+  vfs_unlock()
   return 1  // Not found
 }
 
@@ -546,17 +620,11 @@ export fn get_max_inodes(): u32 {
 // FILE OPERATIONS
 // ============================================================================
 
-// Scratch for one path component. Resolution is not reentrant; nothing in
-// this kernel calls it from an interrupt.
-var component: [256]u8 = undefined
-
 const ROOT_INO: u32 = 1
 
-// Copy parent directory portion of `path` into a kernel scratch buffer (never
-// mutating caller memory) and resolve the parent directory inode, writing the
-// leaf component name into `name_out`/`name_len_out`.
-var parent_path_scratch: [u8; 256] = undefined
-
+// Copy parent directory portion of `path` into a per-call local buffer (never
+// mutating caller memory or sharing global SMP scratch) and resolve the parent
+// directory inode, writing the leaf component name into `name_out`/`name_len_out`.
 fn resolve_parent_dir(path: u64, name_out: *[u8; 256], name_len_out: *u32): u32 {
   if path == 0 { return 0 }
   var len: u64 = 0
@@ -666,13 +734,6 @@ export fn path_resolve_nofollow(path: u64): u32 {
 // loop with no natural end, so the walk gives up rather than running forever.
 const SYMLINK_MAX_DEPTH: u32 = 8
 
-// Following a link means walking a path built out of the link's target and
-// whatever was left of the original — which cannot be assembled in the buffer
-// currently being read. Two buffers, used alternately, so the source of one
-// hop is never the destination of the next.
-var resolve_path_a: [u8; 512] = undefined
-var resolve_path_b: [u8; 512] = undefined
-
 // Whether `ino` names a symbolic link.
 fn inode_is_symlink(ino: u32): u32 {
   let ptr: u64 = inode_get(ino)
@@ -682,23 +743,15 @@ fn inode_is_symlink(ino: u32): u32 {
   return 0
 }
 
-// Build `target + rest` into buffer `which` (1 = a, 0 = b) and return 0.
-//
-// Only an absolute target is followed. A relative one would have to be
-// resolved against the directory the link sits in, and this walk does not
-// carry that directory — a link with a relative target therefore fails to
-// resolve rather than resolving against the wrong place, which is the failure
-// a caller can see.
-fn build_link_path(link_ino: u32, rest: u64, which: u32): u32 {
+// Build `target + rest` into per-call buffer `out` (512 bytes) and return 0.
+fn build_link_path(link_ino: u32, rest: u64, out: u64): u32 {
+  if out == 0 { return 1 }
   let ptr: u64 = inode_get(link_ino)
   if ptr == 0 { return 1 }
   let node: *Inode = @ptrFromInt(ptr)
   if node.size == 0 or node.size > 255 { return 1 }
   if node.data_blocks[0] == 0 { return 1 }
   if unsafe { @as(*u8, @ptrFromInt(node.data_blocks[0])).* } != 47 { return 1 }
-
-  var out: u64 = @intFromPtr(&resolve_path_b)
-  if which == 1 { out = @intFromPtr(&resolve_path_a) }
 
   var n: u64 = 0
   while n < node.size {
@@ -731,10 +784,10 @@ fn build_link_path(link_ino: u32, rest: u64, which: u32): u32 {
 fn resolve_walk(path: u64, follow_leaf: u32): u32 {
   if path == 0 { return 0 }
 
-  // The path being walked. Following a link replaces it with the link's
-  // target joined to whatever had not been consumed, and the walk starts
-  // again from the root — which is one loop, not two, so that `continue`
-  // below means what it did before symlinks existed.
+  // Per-call local component buffer & lazy heap-backed symlink splice buffers (100% SMP-safe)
+  var local_comp: [u8; 256] = [0; 256]
+  var link_bufs: u64 = 0
+
   var work: u64 = path
   var depth: u32 = 0
   var next_buffer: u32 = 1
@@ -752,38 +805,50 @@ fn resolve_walk(path: u64, follow_leaf: u32): u32 {
 
   loop {
     var c: u8 = unsafe { @as(*u8, @ptrFromInt(work + i)).* }
-    if c == 0 { return cur }
+    if c == 0 {
+      if link_bufs != 0 { memory.kfree(link_bufs) }
+      return cur
+    }
 
-    // Copy one component.
+    // Copy one component into per-call stack buffer.
     var len: u32 = 0
     while c != 0 {
       if c == 47 { break }
       let li: u32 = len
-      if li >= 255 or li >= component.len { return 0 }
-      component[li] = c
+      if li >= 255 or li >= local_comp.len {
+        if link_bufs != 0 { memory.kfree(link_bufs) }
+        return 0
+      }
+      local_comp[li] = c
       len = li + 1
       i = i + 1
       c = unsafe { @as(*u8, @ptrFromInt(work + i)).* }
     }
     let len_end: u32 = len
-    if len_end >= component.len { return 0 }
-    component[len_end] = 0
+    if len_end >= local_comp.len {
+      if link_bufs != 0 { memory.kfree(link_bufs) }
+      return 0
+    }
+    local_comp[len_end] = 0
 
     // Skip the separator run before the next component.
     while unsafe { @as(*u8, @ptrFromInt(work + i)).* } == 47 {
       i = i + 1
     }
 
-    if len == 0 { return cur }
+    if len == 0 {
+      if link_bufs != 0 { memory.kfree(link_bufs) }
+      return cur
+    }
 
-    if len == 1 and 0 < component.len {
-      if component[0] == 46 {  // "."
+    if len == 1 and 0 < local_comp.len {
+      if local_comp[0] == 46 {  // "."
         continue
       }
     }
-    if len == 2 and 1 < component.len {
-      if component[0] == 46 {
-        if component[1] == 46 {  // ".."
+    if len == 2 and 1 < local_comp.len {
+      if local_comp[0] == 46 {
+        if local_comp[1] == 46 {  // ".."
           if sp > 0 {
             sp = sp - 1
             let pop_idx: u32 = sp
@@ -800,27 +865,36 @@ fn resolve_walk(path: u64, follow_leaf: u32): u32 {
       }
     }
 
-    var next: u32 = dir_lookup(cur, &component, len)
-    if next == 0 { return 0 }
+    var next: u32 = dir_lookup(cur, &local_comp, len)
+    if next == 0 {
+      if link_bufs != 0 { memory.kfree(link_bufs) }
+      return 0
+    }
 
     if inode_is_symlink(next) == 1 {
-      // The leaf is whatever has nothing after it. A trailing slash counts as
-      // nothing, so `/a/link/` follows — which is what POSIX asks for, since
-      // the slash asserts the name is a directory.
       var at_leaf: u32 = 0
       if unsafe { @as(*u8, @ptrFromInt(work + i)).* } == 0 { at_leaf = 1 }
-      if at_leaf == 1 and follow_leaf == 0 { return next }
-
-      if depth >= SYMLINK_MAX_DEPTH { return 0 }
-      depth = depth + 1
-      if build_link_path(next, work + i, next_buffer) != 0 { return 0 }
-      if next_buffer == 1 {
-        work = @intFromPtr(&resolve_path_a)
-        next_buffer = 0
-      } else {
-        work = @intFromPtr(&resolve_path_b)
-        next_buffer = 1
+      if at_leaf == 1 and follow_leaf == 0 {
+        if link_bufs != 0 { memory.kfree(link_bufs) }
+        return next
       }
+
+      if depth >= SYMLINK_MAX_DEPTH {
+        if link_bufs != 0 { memory.kfree(link_bufs) }
+        return 0
+      }
+      depth = depth + 1
+      if link_bufs == 0 {
+        link_bufs = memory.kmalloc(1024)
+        if link_bufs == 0 { return 0 }
+      }
+      let target_buf: u64 = if next_buffer == 1 { link_bufs } else { link_bufs + 512 }
+      if build_link_path(next, work + i, target_buf) != 0 {
+        memory.kfree(link_bufs)
+        return 0
+      }
+      work = target_buf
+      next_buffer = if next_buffer == 1 { 0 } else { 1 }
 
       cur = ROOT_INO
       sp = 0
@@ -1402,6 +1476,8 @@ export fn vfs_open(path: u64, flags: u32, mode: u32 = 0): u32 {
 
         open_file_count = open_file_count + 1
         open_files_unlock(lflags)
+        // Hook hardlink open-count tracking so unlinked files stay alive while open
+        hardlinks.vfs_hardlink_track_open(ino)
         return idx + 3
       }
     }
@@ -1455,7 +1531,11 @@ export fn vfs_close(fd: u32): u32 {
       if closed_pipe != 0 {
         pipe_release(closed_pipe, closed_end)
       }
+      if closed_ino != 0 {
+        hardlinks.vfs_hardlink_track_close(closed_ino)
+      }
       if free_unlinked == 1 {
+        // inode_free is idempotent if vfs_hardlink_track_close already freed closed_ino
         inode_free(closed_ino)
       }
       return 0
@@ -1917,9 +1997,14 @@ export fn vfs_unlink(path: u64): u32 {
     if perms.can_write(pnode, current_uid, current_gid) == 0 { return 1 }
   }
 
-  if dir_remove_entry(parent, &local_comp, name_len) != 0 { return 1 }
+  vfs_lock()
+  if dir_remove_entry(parent, &local_comp, name_len) != 0 {
+    vfs_unlock()
+    return 1
+  }
 
-  // Decrement link count; defer inode_free if any open FD still references this inode (prevents UAF)
+  // Decrement link count under vfs_lock; defer inode_free if any open FD still references this inode
+  var should_free: u32 = 0
   var live: *Inode = @ptrFromInt(inode_ptr)
   if live.link_count > 0 { live.link_count = live.link_count - 1 }
   if live.link_count == 0 {
@@ -1927,17 +2012,32 @@ export fn vfs_unlink(path: u64): u32 {
     let still_open: u32 = inode_has_open_fds_locked(ino)
     open_files_unlock(lflags)
     if still_open == 0 {
-      inode_free(ino)
+      should_free = 1
     }
+  }
+  vfs_unlock()
+
+  vfs_path.dentry_cache_invalidate(ino)
+  vfs_path.dentry_cache_invalidate(parent)
+
+  if should_free == 1 and hardlinks.vfs_hardlink_get_open_count(ino) == 0 {
+    inode_free(ino)
   }
   return 0
 }
 
-// Helper: check whether a directory inode contains any live entries
+// Helper: check whether a directory inode contains any live entries (ignoring "." and "..")
 fn dir_is_empty(dir_ino: u32): u32 {
+  vfs_lock()
   let dir_idx: u32 = inode_find(dir_ino)
-  if dir_idx >= MAX_INODES or dir_idx >= inode_table.len { return 0 }
-  if inode_table[dir_idx].file_type != FILE_TYPE_DIRECTORY { return 0 }
+  if dir_idx >= MAX_INODES or dir_idx >= inode_table.len {
+    vfs_unlock()
+    return 0
+  }
+  if inode_table[dir_idx].file_type != FILE_TYPE_DIRECTORY {
+    vfs_unlock()
+    return 0
+  }
 
   var block_idx: u32 = 0
   while block_idx < 12 {
@@ -1956,13 +2056,23 @@ fn dir_is_empty(dir_ino: u32): u32 {
         let entry_size: u32 = (8 + entry_name_len + 3) & ~@as(u32, 3)
         if offset + entry_size > BLOCK_SIZE { break }
         if entry_ino != 0 {
-          return 0  // Non-empty directory
+          var is_dot: u32 = 0
+          if entry_name_len == 1 and unsafe { @as(*u8, @ptrFromInt(entry_addr + 8)).* } == 46 {
+            is_dot = 1
+          } else if entry_name_len == 2 and unsafe { @as(*u8, @ptrFromInt(entry_addr + 8)).* } == 46 and unsafe { @as(*u8, @ptrFromInt(entry_addr + 9)).* } == 46 {
+            is_dot = 1
+          }
+          if is_dot == 0 {
+            vfs_unlock()
+            return 0  // Non-empty directory
+          }
         }
         offset = offset + entry_size
       }
     }
     block_idx = block_idx + 1
   }
+  vfs_unlock()
   return 1
 }
 
@@ -1995,6 +2105,13 @@ export fn vfs_mkdir(path: u64, mode: u32): u32 {
     inode.uid = current_uid
     inode.gid = current_gid
   }
+
+  // Store ".." parent entry so vfs_path.home and directory walks can traverse upward
+  var dotdot: [u8; 256] = [0; 256]
+  dotdot[0] = 46
+  dotdot[1] = 46
+  dotdot[2] = 0
+  _ = dir_add_entry(ino, &dotdot, 2, parent_ino)
 
   if dir_add_entry(parent_ino, &local_comp, name_len, ino) != 0 {
     inode_free(ino)
@@ -2033,6 +2150,8 @@ export fn vfs_rmdir(path: u64): u32 {
   }
 
   if dir_remove_entry(parent_ino, &local_comp, name_len) != 0 { return 1 }
+  vfs_path.dentry_cache_invalidate(ino)
+  vfs_path.dentry_cache_invalidate(parent_ino)
   inode_free(ino)
   return 0
 }
@@ -2042,34 +2161,41 @@ export fn vfs_rmdir(path: u64): u32 {
 // ============================================================================
 
 export fn vfs_chmod(path: u64, mode: u32): u32 {
+  vfs_lock()
   let ino: u32 = inode_lookup(path)
-  if ino == 0 { return 1 }
+  if ino == 0 { vfs_unlock(); return 1 }
   let idx: u32 = inode_find(ino)
-  if idx >= MAX_INODES or idx >= inode_table.len { return 1 }
+  if idx >= MAX_INODES or idx >= inode_table.len { vfs_unlock(); return 1 }
   // Only root or the inode's owner may change permissions.
-  if current_uid != 0 and inode_table[idx].uid != current_uid { return 1 }
+  if current_uid != 0 and inode_table[idx].uid != current_uid { vfs_unlock(); return 1 }
   inode_table[idx].mode = mode & 0x0FFF
+  vfs_unlock()
   return 0
 }
 
 export fn vfs_get_permissions(path: u64): u32 {
+  vfs_lock()
   let ino: u32 = inode_lookup(path)
-  if ino == 0 { return 0 }
+  if ino == 0 { vfs_unlock(); return 0 }
   let idx: u32 = inode_find(ino)
-  if idx >= MAX_INODES or idx >= inode_table.len { return 0 }
-  return inode_table[idx].mode & 0x0FFF
+  if idx >= MAX_INODES or idx >= inode_table.len { vfs_unlock(); return 0 }
+  let mode: u32 = inode_table[idx].mode & 0x0FFF
+  vfs_unlock()
+  return mode
 }
 
 export fn vfs_chown(path: u64, uid: u32, gid: u32): u32 {
   if current_uid != 0 {
     return 1  // Only root can change ownership
   }
+  vfs_lock()
   let ino: u32 = inode_lookup(path)
-  if ino == 0 { return 1 }
+  if ino == 0 { vfs_unlock(); return 1 }
   let idx: u32 = inode_find(ino)
-  if idx >= MAX_INODES or idx >= inode_table.len { return 1 }
+  if idx >= MAX_INODES or idx >= inode_table.len { vfs_unlock(); return 1 }
   inode_table[idx].uid = uid
   inode_table[idx].gid = gid
+  vfs_unlock()
   return 0
 }
 
@@ -2608,8 +2734,9 @@ export struct StatInfo {
 // One place where an inode becomes a StatInfo. stat, lstat and fstat all end
 // here, so the three cannot come to disagree about what a field means.
 fn stat_from_inode(ino: u32, out: *StatInfo): u32 {
+  vfs_lock()
   let idx: u32 = inode_find(ino)
-  if idx >= MAX_INODES or idx >= inode_table.len { return 1 }
+  if idx >= MAX_INODES or idx >= inode_table.len { vfs_unlock(); return 1 }
 
   out.*.ino = inode_table[idx].ino
   out.*.file_type = inode_table[idx].file_type
@@ -2622,6 +2749,7 @@ fn stat_from_inode(ino: u32, out: *StatInfo): u32 {
   out.*.atime = inode_table[idx].atime
   out.*.mtime = inode_table[idx].mtime
   out.*.ctime = inode_table[idx].ctime
+  vfs_unlock()
   return 0
 }
 
@@ -2732,10 +2860,12 @@ export fn vfs_link(oldpath: u64, newpath: u64): u32 {
 
   // Refuse a name that is already taken, rather than adding a second entry
   // under it and leaving a directory with two entries of the same name.
-  if path_resolve_nofollow(newpath) != 0 { return 1 }
+  vfs_lock()
+  if path_resolve_nofollow(newpath) != 0 { vfs_unlock(); return 1 }
 
-  if link_into_parent(newpath, ino) != 0 { return 1 }
+  if link_into_parent(newpath, ino) != 0 { vfs_unlock(); return 1 }
   live.link_count = live.link_count + 1
+  vfs_unlock()
   return 0
 }
 
@@ -2840,18 +2970,24 @@ export fn vfs_rename(oldpath: u64, newpath: u64): u32 {
   // to the root from anywhere. Refused until inodes carry a parent.
   if live.file_type == FILE_TYPE_DIRECTORY { return 1 }
 
-  if path_resolve_nofollow(newpath) != 0 { return 1 }
+  vfs_lock()
+  if path_resolve_nofollow(newpath) != 0 { vfs_unlock(); return 1 }
 
-  if link_into_parent(newpath, ino) != 0 { return 1 }
+  if link_into_parent(newpath, ino) != 0 { vfs_unlock(); return 1 }
   live.link_count = live.link_count + 1
+  vfs_unlock()
 
   // The old name goes. link_count is 2 here, so unlink drops it to 1 and the
   // file is not freed — which is the whole reason the link is added first.
   if vfs_unlink(oldpath) != 0 {
-    // The new name is already in place; leaving it and reporting failure
-    // would give the file two names and tell the caller nothing happened.
+    // Roll back newly added name on failure so file doesn't stay under both names
+    _ = unlink_from_parent(newpath)
+    vfs_lock()
+    if live.link_count > 1 { live.link_count = live.link_count - 1 }
+    vfs_unlock()
     return 1
   }
+  vfs_path.dentry_cache_invalidate(ino)
   return 0
 }
 
@@ -2920,32 +3056,22 @@ export fn vfs_readdir(path: u64, entries: *[DirEntryInfo; 256], max_entries: u32
   let ent_base: u64 = @intFromPtr(entries)
   if ent_base == 0 { return 0 }
 
+  vfs_lock()
   var ino: u32 = path_resolve(path)
-  if ino == 0 { return 0 }
+  if ino == 0 { vfs_unlock(); return 0 }
 
   let idx: u32 = inode_find(ino)
-  if idx >= MAX_INODES or idx >= inode_table.len { return 0 }
-  if inode_table[idx].file_type != FILE_TYPE_DIRECTORY { return 0 }
+  if idx >= MAX_INODES or idx >= inode_table.len { vfs_unlock(); return 0 }
+  if inode_table[idx].file_type != FILE_TYPE_DIRECTORY { vfs_unlock(); return 0 }
 
   var limit: u32 = max_entries
   if limit > 256 { limit = 256 }
 
-  // Walk the directory's own data blocks.
-  //
-  // This used to return *every* inode in the table under a fabricated name —
-  // "file_" plus the inode number modulo ten — so `ls /etc` and `ls /` gave
-  // the same made-up list, and two inodes ten apart shared a name. Directory
-  // entries have existed all along; dir_add_entry writes them.
-  //
-  // Entry layout, as dir_add_entry lays it down:
-  //   0  u32 inode number, 0 for a free slot
-  //   4  u32 name length
-  //   8  name bytes, the whole record padded to 4
   var count: u32 = 0
   var block_idx: u32 = 0
 
   while block_idx < 12 {
-    if count >= limit { return count }
+    if count >= limit { vfs_unlock(); return count }
 
     var block_addr: u64 = inode_table[idx].data_blocks[block_idx]
     if block_addr == 0 {
@@ -2956,19 +3082,14 @@ export fn vfs_readdir(path: u64, entries: *[DirEntryInfo; 256], max_entries: u32
     var offset: u32 = 0
     while offset + 8 <= BLOCK_SIZE {
       let ci: u32 = count
-      if ci >= limit or ci >= 256 { return count }
+      if ci >= limit or ci >= 256 { vfs_unlock(); return count }
 
       var entry_ino: u32 = unsafe { @as(*u32, @ptrFromInt(block_addr + offset)).* }
       var name_len: u32 = unsafe { @as(*u32, @ptrFromInt(block_addr + offset + 4)).* }
 
-      // A removed entry keeps its length so the walk can step over it, which
-      // is what dir_lookup and dir_remove_entry already do. This scan did
-      // not: it treated the hole as the end of the block, so removing a file
-      // hid every entry after it — `rm` in a directory made the rest of the
-      // directory disappear from `ls`, and reappear on the next boot.
-      // Only a slot with neither an inode nor a length is genuinely unused.
       if entry_ino == 0 {
         if name_len == 0 { break }
+        if name_len > 255 { break }
         offset = offset + ((8 + name_len + 3) & ~3)
         continue
       }
@@ -3009,6 +3130,7 @@ export fn vfs_readdir(path: u64, entries: *[DirEntryInfo; 256], max_entries: u32
     block_idx = block_idx + 1
   }
 
+  vfs_unlock()
   return count
 }
 
@@ -3401,8 +3523,15 @@ export fn filesystem_init() {
     i = i + 1
   }
 
-  // Create root directory (inode 1)
+  // Create root directory (inode 1) with ".." pointing to itself
   var root_ino: u32 = inode_alloc(FILE_TYPE_DIRECTORY, 0o755)
+  if root_ino != 0 {
+    var root_dotdot: [u8; 256] = [0; 256]
+    root_dotdot[0] = 46
+    root_dotdot[1] = 46
+    root_dotdot[2] = 0
+    _ = dir_add_entry(root_ino, &root_dotdot, 2, root_ino)
+  }
 
   // Initialize mount table
   init_mount_table()

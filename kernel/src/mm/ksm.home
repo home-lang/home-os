@@ -33,8 +33,8 @@ const PAGE_SHIFT: u32 = 12
 // Data Structures
 // =============================================================================
 
-// KSM page tracking
-struct ksm_rmap_item {
+// KSM page tracking (extern struct for guaranteed C layout)
+extern struct ksm_rmap_item {
   mm: u64,                    // +0: Process mm_struct pointer
   address: u64,               // +8: Virtual address in process
   oldchecksum: u32,           // +16: Previous checksum
@@ -48,7 +48,7 @@ struct ksm_rmap_item {
 }
 
 // Red-black tree node for stable/unstable trees
-struct ksm_tree_node {
+extern struct ksm_tree_node {
   parent: u64,
   left: u64,
   right: u64,
@@ -57,7 +57,7 @@ struct ksm_tree_node {
 }
 
 // Stable page (fully merged, read-only)
-struct stable_node {
+extern struct stable_node {
   kpfn: u64,                  // Kernel page frame number
   rmap_head: u64,             // Head of rmap_item list
   rmap_count: u32,            // Number of mappings
@@ -68,7 +68,7 @@ struct stable_node {
 }
 
 // Unstable page (candidate for merging)
-struct unstable_node {
+extern struct unstable_node {
   rmap_item: u64,             // Rmap item pointer
   tree_node: ksm_tree_node,   // Tree linkage
   checksum: u32,
@@ -76,7 +76,7 @@ struct unstable_node {
 }
 
 // Per-mm KSM tracking
-struct mm_slot {
+extern struct mm_slot {
   mm: u64,                    // Process mm_struct
   slot_list: u64,             // Next mm_slot in global scan list
   rmap_list: u64,             // List of rmap_items for this mm
@@ -84,6 +84,8 @@ struct mm_slot {
   _pad: u32,
   hash_next: u64              // Next mm_slot in hash bucket chain
 }
+
+const KSM_MAX_RANGE_PAGES: u64 = 16384  // 64 MiB cap per madvise call
 
 // KSM scan cursor
 struct ksm_scan {
@@ -198,21 +200,26 @@ export fn ksm_enable(run_mode: u32): i32 {
     return -22  // EINVAL
   }
 
-  spinlock.spinlock_acquire_irq(&ksm_lock)
+  spinlock.spinlock_acquire(&ksm_lock)
 
   var old_mode: u32 = ksm_run
   ksm_run = run_mode
+  var detached_stable: u64 = 0
 
   if run_mode == KSM_RUN_MERGE && old_mode != KSM_RUN_MERGE {
     foundation.serial_write_string("[KSM] Merging enabled\n")
   } else if run_mode == KSM_RUN_UNMERGE {
-    // Start unmerging all pages
-    ksm_unmerge_all()
+    // Unmerge all pages and detach stable tree root so kfree runs outside lock
+    detached_stable = ksm_unmerge_all_detach()
   } else if run_mode == KSM_RUN_STOP {
     foundation.serial_write_string("[KSM] Stopped\n")
   }
 
-  spinlock.spinlock_release_irq(&ksm_lock)
+  spinlock.spinlock_release(&ksm_lock)
+
+  if detached_stable != 0 {
+    clear_stable_subtree(detached_stable)
+  }
   return 0
 }
 
@@ -252,40 +259,66 @@ export fn ksm_madvise_merge(mm: u64, start: u64, end: u64): i32 {
     ksm_init()
   }
 
-  if start >= end || (start & (PAGE_SIZE - 1)) != 0 {
+  if start >= end || (start & (PAGE_SIZE - 1)) != 0 || (end & (PAGE_SIZE - 1)) != 0 {
     return -22
   }
+  let page_count: u64 = (end - start) / PAGE_SIZE
+  if page_count == 0 or page_count > KSM_MAX_RANGE_PAGES {
+    return -22  // Bound per-call range against DoS
+  }
 
-  spinlock.spinlock_acquire_irq(&ksm_lock)
-
-  // Find or create mm_slot
+  // Ensure mm_slot exists, allocating outside ksm_lock if needed
+  spinlock.spinlock_acquire(&ksm_lock)
   var slot: u64 = find_mm_slot(mm)
+  spinlock.spinlock_release(&ksm_lock)
+
   if slot == 0 {
-    slot = create_mm_slot(mm)
-    if slot == 0 {
-      spinlock.spinlock_release_irq(&ksm_lock)
+    var cand_slot: u64 = alloc_mm_slot(mm)
+    if cand_slot == 0 {
       return -12  // ENOMEM
+    }
+    spinlock.spinlock_acquire(&ksm_lock)
+    slot = find_mm_slot(mm)
+    if slot == 0 {
+      insert_mm_slot_locked(cand_slot, mm)
+      slot = cand_slot
+      cand_slot = 0
+    }
+    spinlock.spinlock_release(&ksm_lock)
+    if cand_slot != 0 {
+      memory.kfree(cand_slot)
     }
   }
 
-  // Create rmap_items for each page in the range
+  // Allocate each rmap_item OUTSIDE ksm_lock, then attach under ksm_lock
   var addr: u64 = start
   while addr < end {
-    if find_rmap_item(slot, addr) == 0 {
+    spinlock.spinlock_acquire(&ksm_lock)
+    let exists: u64 = find_rmap_item(slot, addr)
+    spinlock.spinlock_release(&ksm_lock)
+
+    if exists == 0 {
       var rmap: u64 = create_rmap_item(mm, addr)
       if rmap == 0 {
-        // Out of memory, partial success
         break
       }
-
-      // Add to mm_slot's rmap list
-      add_rmap_to_slot(slot, rmap)
+      var dup: u32 = 0
+      spinlock.spinlock_acquire(&ksm_lock)
+      var cur_slot: u64 = find_mm_slot(mm)
+      if cur_slot != 0 and find_rmap_item(cur_slot, addr) == 0 {
+        add_rmap_to_slot(cur_slot, rmap)
+      } else {
+        dup = 1
+      }
+      spinlock.spinlock_release(&ksm_lock)
+      if dup != 0 {
+        memory.kfree(rmap)
+      }
     }
 
     addr = addr + PAGE_SIZE
   }
 
-  spinlock.spinlock_release_irq(&ksm_lock)
   return 0
 }
 
@@ -294,39 +327,64 @@ export fn ksm_madvise_unmerge(mm: u64, start: u64, end: u64): i32 {
   if ksm_initialized == 0 {
     return 0
   }
+  if start >= end {
+    return -22
+  }
+  let page_count: u64 = (end - start + PAGE_SIZE - 1) / PAGE_SIZE
+  if page_count > KSM_MAX_RANGE_PAGES {
+    return -22
+  }
 
-  spinlock.spinlock_acquire_irq(&ksm_lock)
+  // Detach rmap items and unstable nodes under ksm_lock; free outside ksm_lock
+  var free_rmap_head: u64 = 0
+  var free_unstable_head: u64 = 0
+
+  spinlock.spinlock_acquire(&ksm_lock)
 
   var slot: u64 = find_mm_slot(mm)
   if slot == 0 {
-    spinlock.spinlock_release_irq(&ksm_lock)
+    spinlock.spinlock_release(&ksm_lock)
     return 0  // Not registered
   }
 
-  // Unmerge and remove rmap_items in range
   var addr: u64 = start
   while addr < end {
     var rmap: u64 = find_rmap_item(slot, addr)
     if rmap != 0 {
-      // Remove any unstable-tree reference before freeing rmap to avoid UAF
-      unstable_tree_remove_rmap(rmap)
+      // Detach any unstable-tree nodes referencing rmap into deferred free list
+      free_unstable_head = unstable_tree_detach_rmap(rmap, free_unstable_head)
 
+      let r: *ksm_rmap_item = @ptrFromInt(rmap)
       // Advance scan cursor if it points to the rmap being freed
       if ksm_scan_state.rmap_list == rmap {
-        ksm_scan_state.rmap_list = unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* }
+        ksm_scan_state.rmap_list = r.next
       }
 
-      // Unmerge if merged (flags live at rmap + 64, not +48 which is tree_node.color)
-      if (unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* } & PAGE_KSM_MERGED) != 0 {
+      if (r.flags & PAGE_KSM_MERGED) != 0 {
         unmerge_rmap_item(rmap)
       }
       remove_rmap_from_slot(slot, rmap)
-      free_rmap_item(rmap)
+      r.next = free_rmap_head
+      free_rmap_head = rmap
     }
     addr = addr + PAGE_SIZE
   }
 
-  spinlock.spinlock_release_irq(&ksm_lock)
+  spinlock.spinlock_release(&ksm_lock)
+
+  // Perform all kfree() calls outside ksm_lock
+  while free_unstable_head != 0 {
+    let u: *unstable_node = @ptrFromInt(free_unstable_head)
+    let next_u: u64 = u.tree_node.right
+    memory.kfree(free_unstable_head)
+    free_unstable_head = next_u
+  }
+  while free_rmap_head != 0 {
+    let r: *ksm_rmap_item = @ptrFromInt(free_rmap_head)
+    let next_r: u64 = r.next
+    memory.kfree(free_rmap_head)
+    free_rmap_head = next_r
+  }
   return 0
 }
 
@@ -348,81 +406,88 @@ fn find_mm_slot(mm: u64): u64 {
   var slot: u64 = mm_slots_hash[hash]
 
   while slot != 0 {
-    if unsafe { @as(*u64, @ptrFromInt(slot)).* } == mm {
+    let s: *mm_slot = @ptrFromInt(slot)
+    if s.mm == mm {
       return slot
     }
-    slot = unsafe { @as(*u64, @ptrFromInt(slot + 32)).* }
+    slot = s.hash_next
   }
 
   return 0
 }
 
-fn create_mm_slot(mm: u64): u64 {
+fn alloc_mm_slot(mm: u64): u64 {
   var slot: u64 = memory.kmalloc(@sizeOf(mm_slot))
   if slot == 0 {
     return 0
   }
+  let s: *mm_slot = @ptrFromInt(slot)
+  s.mm = mm
+  s.slot_list = 0
+  s.rmap_list = 0
+  s.flags = 0
+  s._pad = 0
+  s.hash_next = 0
+  return slot
+}
 
-  unsafe {
-    @as(*u64, @ptrFromInt(slot)).* = mm                  // mm
-    @as(*u64, @ptrFromInt(slot + 8)).* = 0               // slot_list (global list next)
-    @as(*u64, @ptrFromInt(slot + 16)).* = 0              // rmap_list
-    @as(*volatile u32, @ptrFromInt(slot + 24)).* = 0     // flags
-    @as(*u64, @ptrFromInt(slot + 32)).* = 0              // hash_next
-  }
-
-  // Add to hash table using dedicated hash_next (+32) so global list (+8) is not corrupted
+fn insert_mm_slot_locked(slot: u64, mm: u64) {
+  let s: *mm_slot = @ptrFromInt(slot)
   let hash: u32 = hash_mm(mm)
   if hash < mm_slots_hash.len {
-    unsafe { @as(*u64, @ptrFromInt(slot + 32)).* = mm_slots_hash[hash] }
+    s.hash_next = mm_slots_hash[hash]
     mm_slots_hash[hash] = slot
   }
-
-  // Add to global list using slot_list (+8)
-  unsafe { @as(*u64, @ptrFromInt(slot + 8)).* = mm_slot_list_head }
+  s.slot_list = mm_slot_list_head
   mm_slot_list_head = slot
+}
 
+fn create_mm_slot(mm: u64): u64 {
+  var slot: u64 = alloc_mm_slot(mm)
+  if slot == 0 { return 0 }
+  insert_mm_slot_locked(slot, mm)
   return slot
 }
 
 fn remove_mm_slot(slot: u64) {
-  var mm: u64 = unsafe { @as(*u64, @ptrFromInt(slot)).* }
+  let s: *mm_slot = @ptrFromInt(slot)
+  var mm: u64 = s.mm
   let hash: u32 = hash_mm(mm)
   if hash >= mm_slots_hash.len { return }
 
-  // Remove from hash table via hash_next (+32)
   var prev: u64 = 0
   var curr: u64 = mm_slots_hash[hash]
 
   while curr != 0 {
+    let c: *mm_slot = @ptrFromInt(curr)
     if curr == slot {
-      var next_hash: u64 = unsafe { @as(*u64, @ptrFromInt(curr + 32)).* }
       if prev == 0 {
-        mm_slots_hash[hash] = next_hash
+        mm_slots_hash[hash] = c.hash_next
       } else {
-        unsafe { @as(*u64, @ptrFromInt(prev + 32)).* = next_hash }
+        let p: *mm_slot = @ptrFromInt(prev)
+        p.hash_next = c.hash_next
       }
       break
     }
     prev = curr
-    curr = unsafe { @as(*u64, @ptrFromInt(curr + 32)).* }
+    curr = c.hash_next
   }
 
-  // Remove from global scan list via slot_list (+8)
   prev = 0
   curr = mm_slot_list_head
   while curr != 0 {
+    let c: *mm_slot = @ptrFromInt(curr)
     if curr == slot {
-      var next_list: u64 = unsafe { @as(*u64, @ptrFromInt(curr + 8)).* }
       if prev == 0 {
-        mm_slot_list_head = next_list
+        mm_slot_list_head = c.slot_list
       } else {
-        unsafe { @as(*u64, @ptrFromInt(prev + 8)).* = next_list }
+        let p: *mm_slot = @ptrFromInt(prev)
+        p.slot_list = c.slot_list
       }
       break
     }
     prev = curr
-    curr = unsafe { @as(*u64, @ptrFromInt(curr + 8)).* }
+    curr = c.slot_list
   }
 
   memory.kfree(slot)
@@ -438,19 +503,21 @@ fn create_rmap_item(mm: u64, address: u64): u64 {
     return 0
   }
 
-  unsafe { @as(*u64, @ptrFromInt(rmap)).* = mm }                    // mm
-  unsafe { @as(*u64, @ptrFromInt(rmap + 8)).* = address }           // address
-  unsafe { @as(*volatile u32, @ptrFromInt(rmap + 16)).* = 0 }                // oldchecksum
-  unsafe { @as(*volatile u32, @ptrFromInt(rmap + 20)).* = 0 }                // age
-  // Clear tree_node
-  unsafe { @as(*u64, @ptrFromInt(rmap + 24)).* = 0 }                // parent
-  unsafe { @as(*u64, @ptrFromInt(rmap + 32)).* = 0 }                // left
-  unsafe { @as(*u64, @ptrFromInt(rmap + 40)).* = 0 }                // right
-  unsafe { @as(*volatile u32, @ptrFromInt(rmap + 48)).* = 0 }                // color
-  unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* = 0 }                // next (mm_slot list)
-  unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* = PAGE_KSM_CANDIDATE }  // flags
-  unsafe { @as(*u64, @ptrFromInt(rmap + 72)).* = 0 }                // stable_next
-  unsafe { @as(*u64, @ptrFromInt(rmap + 80)).* = 0 }                // stable_node
+  let r: *ksm_rmap_item = @ptrFromInt(rmap)
+  r.mm = mm
+  r.address = address
+  r.oldchecksum = 0
+  r.age = 0
+  r.node.parent = 0
+  r.node.left = 0
+  r.node.right = 0
+  r.node.color = 0
+  r.node._pad = 0
+  r.next = 0
+  r.flags = PAGE_KSM_CANDIDATE
+  r._pad = 0
+  r.stable_next = 0
+  r.stable_node = 0
 
   return rmap
 }
@@ -460,37 +527,43 @@ fn free_rmap_item(rmap: u64) {
 }
 
 fn add_rmap_to_slot(slot: u64, rmap: u64) {
-  var head: u64 = unsafe { @as(*u64, @ptrFromInt(slot + 16)).* }
-  unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* = head }
-  unsafe { @as(*u64, @ptrFromInt(slot + 16)).* = rmap }
+  let s: *mm_slot = @ptrFromInt(slot)
+  let r: *ksm_rmap_item = @ptrFromInt(rmap)
+  r.next = s.rmap_list
+  s.rmap_list = rmap
 }
 
 fn remove_rmap_from_slot(slot: u64, rmap: u64) {
+  let s: *mm_slot = @ptrFromInt(slot)
   var prev: u64 = 0
-  var curr: u64 = unsafe { @as(*u64, @ptrFromInt(slot + 16)).* }
+  var curr: u64 = s.rmap_list
 
   while curr != 0 {
+    let c: *ksm_rmap_item = @ptrFromInt(curr)
     if curr == rmap {
       if prev == 0 {
-        unsafe { @as(*u64, @ptrFromInt(slot + 16)).* = @as(*u64, @ptrFromInt(curr + 56)).* }
+        s.rmap_list = c.next
       } else {
-        unsafe { @as(*u64, @ptrFromInt(prev + 56)).* = @as(*u64, @ptrFromInt(curr + 56)).* }
+        let p: *ksm_rmap_item = @ptrFromInt(prev)
+        p.next = c.next
       }
       return
     }
     prev = curr
-    curr = unsafe { @as(*u64, @ptrFromInt(curr + 56)).* }
+    curr = c.next
   }
 }
 
 fn find_rmap_item(slot: u64, address: u64): u64 {
-  var rmap: u64 = unsafe { @as(*u64, @ptrFromInt(slot + 16)).* }
+  let s: *mm_slot = @ptrFromInt(slot)
+  var rmap: u64 = s.rmap_list
 
   while rmap != 0 {
-    if unsafe { @as(*u64, @ptrFromInt(rmap + 8)).* } == address {
+    let r: *ksm_rmap_item = @ptrFromInt(rmap)
+    if r.address == address {
       return rmap
     }
-    rmap = unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* }
+    rmap = r.next
   }
 
   return 0
@@ -506,7 +579,8 @@ export fn ksm_scan() {
     return
   }
 
-  spinlock.spinlock_acquire_irq(&ksm_lock)
+  var detached_unstable: u64 = 0
+  spinlock.spinlock_acquire(&ksm_lock)
 
   var pages_scanned: u32 = 0
 
@@ -517,9 +591,9 @@ export fn ksm_scan() {
       ksm_scan_state.seqnr = ksm_scan_state.seqnr + 1
       ksm_stats_data.full_scans = ksm_stats_data.full_scans + 1
 
-      // Clear unstable tree for new cycle
-      clear_unstable_tree()
-
+      // Detach unstable tree root under lock; free nodes outside ksm_lock
+      detached_unstable = unstable_tree_root
+      unstable_tree_root = 0
       break
     }
 
@@ -529,7 +603,11 @@ export fn ksm_scan() {
     ksm_stats_data.pages_scanned = ksm_stats_data.pages_scanned + 1
   }
 
-  spinlock.spinlock_release_irq(&ksm_lock)
+  spinlock.spinlock_release(&ksm_lock)
+
+  if detached_unstable != 0 {
+    clear_unstable_subtree(detached_unstable)
+  }
 }
 
 fn get_next_rmap_item(): u64 {
@@ -541,27 +619,32 @@ fn get_next_rmap_item(): u64 {
     if slot == 0 {
       return 0  // No registered processes
     }
+    let s0: *mm_slot = @ptrFromInt(slot)
     ksm_scan_state.mm_slot = slot
-    ksm_scan_state.rmap_list = unsafe { @as(*u64, @ptrFromInt(slot + 16)).* }
+    ksm_scan_state.rmap_list = s0.rmap_list
   }
 
   // Get next rmap from current slot
   var rmap: u64 = ksm_scan_state.rmap_list
   if rmap != 0 {
-    ksm_scan_state.rmap_list = unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* }
+    let r: *ksm_rmap_item = @ptrFromInt(rmap)
+    ksm_scan_state.rmap_list = r.next
     return rmap
   }
 
   // Move to next slot
-  slot = unsafe { @as(*u64, @ptrFromInt(slot + 8)).* }
+  let cur_s: *mm_slot = @ptrFromInt(slot)
+  slot = cur_s.slot_list
   while slot != 0 {
+    let s: *mm_slot = @ptrFromInt(slot)
     ksm_scan_state.mm_slot = slot
-    rmap = unsafe { @as(*u64, @ptrFromInt(slot + 16)).* }
+    rmap = s.rmap_list
     if rmap != 0 {
-      ksm_scan_state.rmap_list = unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* }
+      let r: *ksm_rmap_item = @ptrFromInt(rmap)
+      ksm_scan_state.rmap_list = r.next
       return rmap
     }
-    slot = unsafe { @as(*u64, @ptrFromInt(slot + 8)).* }
+    slot = s.slot_list
   }
 
   // Wrapped around
@@ -571,9 +654,10 @@ fn get_next_rmap_item(): u64 {
 }
 
 fn scan_rmap_item(rmap: u64) {
-  var mm: u64 = unsafe { @as(*u64, @ptrFromInt(rmap)).* }
-  var address: u64 = unsafe { @as(*u64, @ptrFromInt(rmap + 8)).* }
-  var flags: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* }
+  let r: *ksm_rmap_item = @ptrFromInt(rmap)
+  var mm: u64 = r.mm
+  var address: u64 = r.address
+  var flags: u32 = r.flags
 
   // Get physical page for this virtual address
   var page: u64 = get_page_for_address(mm, address)
@@ -583,13 +667,11 @@ fn scan_rmap_item(rmap: u64) {
 
   // Calculate checksum
   var checksum: u32 = calc_page_checksum(page)
-  var old_checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rmap + 16)).* }
+  var old_checksum: u32 = r.oldchecksum
 
   // Check for page changes
   if (flags & PAGE_KSM_MERGED) != 0 {
-    // Already merged - check if still valid
     if checksum != old_checksum {
-      // Page was modified - COW occurred
       ksm_stats_data.cow_breaks = ksm_stats_data.cow_breaks + 1
       handle_cow_break(rmap)
     }
@@ -598,18 +680,14 @@ fn scan_rmap_item(rmap: u64) {
 
   // Check if page is stable (content unchanged)
   if checksum == old_checksum {
-    // Increment age
-    var age: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rmap + 20)).* }
-    unsafe { @as(*volatile u32, @ptrFromInt(rmap + 20)).* = age + 1 }
+    r.age = r.age + 1
 
-    if age >= 2 {
-      // Page is stable enough, try to merge
+    if r.age >= 2 {
       try_to_merge_page(rmap, page, checksum)
     }
   } else {
-    // Content changed, reset age
-    unsafe { @as(*volatile u32, @ptrFromInt(rmap + 16)).* = checksum }
-    unsafe { @as(*volatile u32, @ptrFromInt(rmap + 20)).* = 0 }
+    r.oldchecksum = checksum
+    r.age = 0
     ksm_stats_data.pages_volatile = ksm_stats_data.pages_volatile + 1
   }
 }
@@ -623,9 +701,7 @@ fn try_to_merge_page(rmap: u64, page: u64, checksum: u32) {
   var stable: u64 = stable_tree_search(checksum, page)
 
   if stable != 0 {
-    // Found identical page in stable tree
     if try_to_merge_with_stable(rmap, stable) == 0 {
-      // Success!
       ksm_stats_data.pages_sharing = ksm_stats_data.pages_sharing + 1
       return
     }
@@ -635,39 +711,44 @@ fn try_to_merge_page(rmap: u64, page: u64, checksum: u32) {
   var unstable: u64 = unstable_tree_search(checksum, page)
 
   if unstable != 0 {
-    // Found matching candidate
-    var other_rmap: u64 = unsafe { @as(*u64, @ptrFromInt(unstable)).* }
+    let unode: *unstable_node = @ptrFromInt(unstable)
+    var other_rmap: u64 = unode.rmap_item
     if other_rmap != rmap {
-      // Try to merge both pages (remaps both COW onto `page` and releases the duplicate)
-      if try_to_merge_two_pages(rmap, other_rmap) == 0 {
-        // Success - create stable node
-        var new_stable: u64 = create_stable_node(page, checksum)
-        if new_stable != 0 {
-          add_to_stable_node(new_stable, rmap)
-          add_to_stable_node(new_stable, other_rmap)
-          stable_tree_insert(new_stable)
-
-          // Remove from unstable tree
-          unstable_tree_remove(unstable)
-          memory.kfree(unstable)
-
-          ksm_stats_data.pages_shared = ksm_stats_data.pages_shared + 1
-          ksm_stats_data.pages_sharing = ksm_stats_data.pages_sharing + 2
-        }
+      // Pre-allocate stable_node BEFORE merging pages so OOM never leaves pages
+      // half-merged with stable_node == 0 and a dangling unstable_tree node.
+      var new_stable: u64 = create_stable_node(page, checksum)
+      if new_stable == 0 {
         return
       }
+      if try_to_merge_two_pages(rmap, other_rmap) == 0 {
+        add_to_stable_node(new_stable, rmap)
+        add_to_stable_node(new_stable, other_rmap)
+        stable_tree_insert(new_stable)
+
+        // Remove from unstable tree
+        unstable_tree_remove(unstable)
+        memory.kfree(unstable)
+
+        ksm_stats_data.pages_shared = ksm_stats_data.pages_shared + 1
+        ksm_stats_data.pages_sharing = ksm_stats_data.pages_sharing + 2
+        return
+      }
+      memory.kfree(new_stable)
     }
   }
 
   // No match found - add to unstable tree
   var node: u64 = memory.kmalloc(@sizeOf(unstable_node))
   if node != 0 {
-    unsafe { @as(*u64, @ptrFromInt(node)).* = rmap }
-    unsafe { @as(*u64, @ptrFromInt(node + 8)).* = 0 }    // parent
-    unsafe { @as(*u64, @ptrFromInt(node + 16)).* = 0 }   // left
-    unsafe { @as(*u64, @ptrFromInt(node + 24)).* = 0 }   // right
-    unsafe { @as(*volatile u32, @ptrFromInt(node + 32)).* = 0 }   // color (red)
-    unsafe { @as(*volatile u32, @ptrFromInt(node + 40)).* = checksum }
+    let un: *unstable_node = @ptrFromInt(node)
+    un.rmap_item = rmap
+    un.tree_node.parent = 0
+    un.tree_node.left = 0
+    un.tree_node.right = 0
+    un.tree_node.color = 0
+    un.tree_node._pad = 0
+    un.checksum = checksum
+    un._pad = 0
 
     unstable_tree_insert(node)
     ksm_stats_data.pages_unshared = ksm_stats_data.pages_unshared + 1
@@ -675,120 +756,103 @@ fn try_to_merge_page(rmap: u64, page: u64, checksum: u32) {
 }
 
 fn try_to_merge_with_stable(rmap: u64, stable: u64): i32 {
-  var rmap_count: u32 = unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* }
+  let s: *stable_node = @ptrFromInt(stable)
+  let r: *ksm_rmap_item = @ptrFromInt(rmap)
 
-  // Check if we've hit the sharing limit
-  if rmap_count >= ksm_max_page_sharing {
+  if s.rmap_count >= ksm_max_page_sharing {
     return -28  // ENOSPC
   }
 
-  var mm: u64 = unsafe { @as(*u64, @ptrFromInt(rmap)).* }
-  var address: u64 = unsafe { @as(*u64, @ptrFromInt(rmap + 8)).* }
+  var mm: u64 = r.mm
+  var address: u64 = r.address
   var old_page: u64 = get_page_for_address(mm, address)
-  var stable_page: u64 = unsafe { @as(*u64, @ptrFromInt(stable)).* } << PAGE_SHIFT
+  var stable_page: u64 = s.kpfn << PAGE_SHIFT
 
   if old_page == 0 || stable_page == 0 {
     return -1
   }
 
-  // Acquire reference on shared KSM page before exposing it in the PTE
   memory.pmm_ref_inc(stable_page)
 
-  // Remap virtual address to stable page (read-only COW)
   if remap_page_to_ksm(mm, address, stable_page) != 0 {
     memory.pmm_ref_dec(stable_page)
     return -1
   }
 
-  // Release the replaced private physical frame
   if old_page != stable_page {
     memory.pmm_ref_dec(old_page)
   }
 
-  // Add to stable node's rmap list (using dedicated stable_next at +72)
   add_to_stable_node(stable, rmap)
-
-  // Mark rmap as merged
-  unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* = @as(*volatile u32, @ptrFromInt(rmap + 64)).* | PAGE_KSM_MERGED }
+  r.flags = r.flags | PAGE_KSM_MERGED
 
   return 0
 }
 
 fn try_to_merge_two_pages(rmap1: u64, rmap2: u64): i32 {
-  var mm1: u64 = unsafe { @as(*u64, @ptrFromInt(rmap1)).* }
-  var addr1: u64 = unsafe { @as(*u64, @ptrFromInt(rmap1 + 8)).* }
-  var mm2: u64 = unsafe { @as(*u64, @ptrFromInt(rmap2)).* }
-  var addr2: u64 = unsafe { @as(*u64, @ptrFromInt(rmap2 + 8)).* }
+  let r1: *ksm_rmap_item = @ptrFromInt(rmap1)
+  let r2: *ksm_rmap_item = @ptrFromInt(rmap2)
 
-  var page1: u64 = get_page_for_address(mm1, addr1)
-  var page2: u64 = get_page_for_address(mm2, addr2)
+  var page1: u64 = get_page_for_address(r1.mm, r1.address)
+  var page2: u64 = get_page_for_address(r2.mm, r2.address)
 
   if page1 == 0 || page2 == 0 || page1 == page2 {
     return -1
   }
 
-  // Final verification that pages are identical
   if !pages_identical(page1, page2) {
     return -1
   }
 
-  // Make page1 read-only COW in mm1 first
-  if remap_page_to_ksm(mm1, addr1, page1) != 0 {
+  if remap_page_to_ksm(r1.mm, r1.address, page1) != 0 {
     return -1
   }
 
-  // Hold extra reference on page1 before mapping it into mm2
   memory.pmm_ref_inc(page1)
-  if remap_page_to_ksm(mm2, addr2, page1) != 0 {
+  if remap_page_to_ksm(r2.mm, r2.address, page1) != 0 {
     memory.pmm_ref_dec(page1)
     return -1
   }
 
-  // Release the deduplicated physical frame page2
   memory.pmm_ref_dec(page2)
 
-  // Mark both rmap items as merged
-  unsafe {
-    @as(*volatile u32, @ptrFromInt(rmap1 + 64)).* = @as(*volatile u32, @ptrFromInt(rmap1 + 64)).* | PAGE_KSM_MERGED
-    @as(*volatile u32, @ptrFromInt(rmap2 + 64)).* = @as(*volatile u32, @ptrFromInt(rmap2 + 64)).* | PAGE_KSM_MERGED
-  }
+  r1.flags = r1.flags | PAGE_KSM_MERGED
+  r2.flags = r2.flags | PAGE_KSM_MERGED
 
   return 0
 }
 
 fn add_to_stable_node(stable: u64, rmap: u64) {
-  // Link via dedicated stable_next (+72) so mm_slot.rmap_list (+56) is never clobbered
-  var head: u64 = unsafe { @as(*u64, @ptrFromInt(stable + 8)).* }
-  unsafe {
-    @as(*u64, @ptrFromInt(rmap + 72)).* = head
-    @as(*u64, @ptrFromInt(rmap + 80)).* = stable
-    @as(*u64, @ptrFromInt(stable + 8)).* = rmap
-  }
-
-  // Increment count
-  var count: u32 = unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* }
-  unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* = count + 1 }
+  let s: *stable_node = @ptrFromInt(stable)
+  let r: *ksm_rmap_item = @ptrFromInt(rmap)
+  r.stable_next = s.rmap_head
+  r.stable_node = stable
+  s.rmap_head = rmap
+  s.rmap_count = s.rmap_count + 1
 }
 
 fn remove_from_stable_node(rmap: u64) {
-  var stable: u64 = unsafe { @as(*u64, @ptrFromInt(rmap + 80)).* }
+  let r: *ksm_rmap_item = @ptrFromInt(rmap)
+  var stable: u64 = r.stable_node
   if stable == 0 {
     return
   }
 
+  let s: *stable_node = @ptrFromInt(stable)
   var prev: u64 = 0
-  var curr: u64 = unsafe { @as(*u64, @ptrFromInt(stable + 8)).* }
+  var curr: u64 = s.rmap_head
   while curr != 0 {
-    var next_s: u64 = unsafe { @as(*u64, @ptrFromInt(curr + 72)).* }
+    let c: *ksm_rmap_item = @ptrFromInt(curr)
+    var next_s: u64 = c.stable_next
     if curr == rmap {
       if prev == 0 {
-        unsafe { @as(*u64, @ptrFromInt(stable + 8)).* = next_s }
+        s.rmap_head = next_s
       } else {
-        unsafe { @as(*u64, @ptrFromInt(prev + 72)).* = next_s }
+        let p: *ksm_rmap_item = @ptrFromInt(prev)
+        p.stable_next = next_s
       }
-      var count: u32 = unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* }
-      if count > 0 {
-        unsafe { @as(*volatile u32, @ptrFromInt(stable + 16)).* = count - 1 }
+      if s.rmap_count > 0 {
+        s.rmap_count = s.rmap_count - 1
       }
       break
     }
@@ -796,10 +860,8 @@ fn remove_from_stable_node(rmap: u64) {
     curr = next_s
   }
 
-  unsafe {
-    @as(*u64, @ptrFromInt(rmap + 72)).* = 0
-    @as(*u64, @ptrFromInt(rmap + 80)).* = 0
-  }
+  r.stable_next = 0
+  r.stable_node = 0
 }
 
 fn create_stable_node(page: u64, checksum: u32): u64 {
@@ -808,17 +870,18 @@ fn create_stable_node(page: u64, checksum: u32): u64 {
     return 0
   }
 
-  unsafe { @as(*u64, @ptrFromInt(node)).* = page >> PAGE_SHIFT }    // kpfn
-  unsafe { @as(*u64, @ptrFromInt(node + 8)).* = 0 }                  // rmap_head
-  unsafe { @as(*volatile u32, @ptrFromInt(node + 16)).* = 0 }                 // rmap_count
-  unsafe { @as(*volatile u32, @ptrFromInt(node + 20)).* = 0 }                 // nid
-  // Clear tree_node
-  unsafe { @as(*u64, @ptrFromInt(node + 24)).* = 0 }                 // parent
-  unsafe { @as(*u64, @ptrFromInt(node + 32)).* = 0 }                 // left
-  unsafe { @as(*u64, @ptrFromInt(node + 40)).* = 0 }                 // right
-  unsafe { @as(*volatile u32, @ptrFromInt(node + 48)).* = 0 }                 // color
-  unsafe { @as(*volatile u32, @ptrFromInt(node + 56)).* = checksum }          // checksum
-  unsafe { @as(*volatile u32, @ptrFromInt(node + 60)).* = 0 }                 // flags
+  let s: *stable_node = @ptrFromInt(node)
+  s.kpfn = page >> PAGE_SHIFT
+  s.rmap_head = 0
+  s.rmap_count = 0
+  s.nid = 0
+  s.tree_node.parent = 0
+  s.tree_node.left = 0
+  s.tree_node.right = 0
+  s.tree_node.color = 0
+  s.tree_node._pad = 0
+  s.checksum = checksum
+  s.flags = 0
 
   return node
 }
@@ -831,23 +894,17 @@ fn stable_tree_search(checksum: u32, page: u64): u64 {
   var node: u64 = stable_tree_root
 
   while node != 0 {
-    var node_checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(node + 56)).* }
-
-    if checksum < node_checksum {
-      node = unsafe { @as(*u64, @ptrFromInt(node + 32)).* }  // left
-    } else if checksum > node_checksum {
-      node = unsafe { @as(*u64, @ptrFromInt(node + 40)).* }  // right
+    let s: *stable_node = @ptrFromInt(node)
+    if checksum < s.checksum {
+      node = s.tree_node.left
+    } else if checksum > s.checksum {
+      node = s.tree_node.right
     } else {
-      // Checksum matches - verify page content
-      var kpfn: u64 = unsafe { @as(*u64, @ptrFromInt(node)).* }
-      var stable_page: u64 = kpfn << PAGE_SHIFT
-
+      var stable_page: u64 = s.kpfn << PAGE_SHIFT
       if pages_identical(page, stable_page) {
         return node
       }
-
-      // Hash collision - search right subtree
-      node = unsafe { @as(*u64, @ptrFromInt(node + 40)).* }
+      node = s.tree_node.right
     }
   }
 
@@ -855,70 +912,65 @@ fn stable_tree_search(checksum: u32, page: u64): u64 {
 }
 
 fn stable_tree_insert(node: u64) {
-  var checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(node + 56)).* }
+  let n: *stable_node = @ptrFromInt(node)
+  var checksum: u32 = n.checksum
 
   if stable_tree_root == 0 {
     stable_tree_root = node
-    unsafe { @as(*volatile u32, @ptrFromInt(node + 48)).* = 1 }  // Black
+    n.tree_node.color = 1  // Black
     return
   }
 
-  // BST insert
   var parent: u64 = 0
   var curr: u64 = stable_tree_root
 
   while curr != 0 {
     parent = curr
-    var curr_checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(curr + 56)).* }
-
-    if checksum < curr_checksum {
-      curr = unsafe { @as(*u64, @ptrFromInt(curr + 32)).* }  // left
+    let c: *stable_node = @ptrFromInt(curr)
+    if checksum < c.checksum {
+      curr = c.tree_node.left
     } else {
-      curr = unsafe { @as(*u64, @ptrFromInt(curr + 40)).* }  // right
+      curr = c.tree_node.right
     }
   }
 
-  unsafe { @as(*u64, @ptrFromInt(node + 24)).* = parent }  // parent
-  unsafe { @as(*volatile u32, @ptrFromInt(node + 48)).* = 0 }       // Red
+  n.tree_node.parent = parent
+  n.tree_node.color = 0  // Red
 
-  var parent_checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(parent + 56)).* }
-  if checksum < parent_checksum {
-    unsafe { @as(*u64, @ptrFromInt(parent + 32)).* = node }
+  let p: *stable_node = @ptrFromInt(parent)
+  if checksum < p.checksum {
+    p.tree_node.left = node
   } else {
-    unsafe { @as(*u64, @ptrFromInt(parent + 40)).* = node }
+    p.tree_node.right = node
   }
 
-  // Fix RB tree violations
   rb_insert_fixup_stable(node)
 }
 
 fn rb_insert_fixup_stable(node: u64) {
-  // Simplified RB fixup - just ensure root is black
-  unsafe { @as(*volatile u32, @ptrFromInt(stable_tree_root + 48)).* = 1 }
+  let _n: u64 = node
+  if stable_tree_root != 0 {
+    let root: *stable_node = @ptrFromInt(stable_tree_root)
+    root.tree_node.color = 1
+  }
 }
 
 fn unstable_tree_search(checksum: u32, page: u64): u64 {
   var node: u64 = unstable_tree_root
 
   while node != 0 {
-    var node_checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(node + 40)).* }
-
-    if checksum < node_checksum {
-      node = unsafe { @as(*u64, @ptrFromInt(node + 16)).* }  // left
-    } else if checksum > node_checksum {
-      node = unsafe { @as(*u64, @ptrFromInt(node + 24)).* }  // right
+    let u: *unstable_node = @ptrFromInt(node)
+    if checksum < u.checksum {
+      node = u.tree_node.left
+    } else if checksum > u.checksum {
+      node = u.tree_node.right
     } else {
-      // Checksum matches - verify page content
-      var rmap: u64 = unsafe { @as(*u64, @ptrFromInt(node)).* }
-      var mm: u64 = unsafe { @as(*u64, @ptrFromInt(rmap)).* }
-      var address: u64 = unsafe { @as(*u64, @ptrFromInt(rmap + 8)).* }
-      var other_page: u64 = get_page_for_address(mm, address)
-
+      let r: *ksm_rmap_item = @ptrFromInt(u.rmap_item)
+      var other_page: u64 = get_page_for_address(r.mm, r.address)
       if other_page != 0 && pages_identical(page, other_page) {
         return node
       }
-
-      node = unsafe { @as(*u64, @ptrFromInt(node + 24)).* }  // right
+      node = u.tree_node.right
     }
   }
 
@@ -926,57 +978,59 @@ fn unstable_tree_search(checksum: u32, page: u64): u64 {
 }
 
 fn unstable_tree_insert(node: u64) {
-  var checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(node + 40)).* }
+  let n: *unstable_node = @ptrFromInt(node)
+  var checksum: u32 = n.checksum
 
   if unstable_tree_root == 0 {
     unstable_tree_root = node
-    unsafe { @as(*volatile u32, @ptrFromInt(node + 32)).* = 1 }  // Black
+    n.tree_node.color = 1
     return
   }
 
-  // BST insert
   var parent: u64 = 0
   var curr: u64 = unstable_tree_root
 
   while curr != 0 {
     parent = curr
-    var curr_checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(curr + 40)).* }
-
-    if checksum < curr_checksum {
-      curr = unsafe { @as(*u64, @ptrFromInt(curr + 16)).* }
+    let c: *unstable_node = @ptrFromInt(curr)
+    if checksum < c.checksum {
+      curr = c.tree_node.left
     } else {
-      curr = unsafe { @as(*u64, @ptrFromInt(curr + 24)).* }
+      curr = c.tree_node.right
     }
   }
 
-  unsafe { @as(*u64, @ptrFromInt(node + 8)).* = parent }
-  unsafe { @as(*volatile u32, @ptrFromInt(node + 32)).* = 0 }  // Red
+  n.tree_node.parent = parent
+  n.tree_node.color = 0
 
-  var parent_checksum: u32 = unsafe { @as(*volatile u32, @ptrFromInt(parent + 40)).* }
-  if checksum < parent_checksum {
-    unsafe { @as(*u64, @ptrFromInt(parent + 16)).* = node }
+  let p: *unstable_node = @ptrFromInt(parent)
+  if checksum < p.checksum {
+    p.tree_node.left = node
   } else {
-    unsafe { @as(*u64, @ptrFromInt(parent + 24)).* = node }
+    p.tree_node.right = node
   }
 }
 
 fn unstable_tree_remove(node: u64) {
-  // Simple removal - just unlink
-  var parent: u64 = unsafe { @as(*u64, @ptrFromInt(node + 8)).* }
-  var left: u64 = unsafe { @as(*u64, @ptrFromInt(node + 16)).* }
-  var right: u64 = unsafe { @as(*u64, @ptrFromInt(node + 24)).* }
+  let n: *unstable_node = @ptrFromInt(node)
+  var parent: u64 = n.tree_node.parent
+  var left: u64 = n.tree_node.left
+  var right: u64 = n.tree_node.right
 
   var replacement: u64 = 0
   if left != 0 {
     replacement = left
     if right != 0 {
-      // Find rightmost in left subtree
       var rm: u64 = left
-      while unsafe { @as(*u64, @ptrFromInt(rm + 24)).* } != 0 {
-        rm = unsafe { @as(*u64, @ptrFromInt(rm + 24)).* }
+      while true {
+        let rmp: *unstable_node = @ptrFromInt(rm)
+        if rmp.tree_node.right == 0 { break }
+        rm = rmp.tree_node.right
       }
-      unsafe { @as(*u64, @ptrFromInt(rm + 24)).* = right }
-      unsafe { @as(*u64, @ptrFromInt(right + 8)).* = rm }
+      let rmp_end: *unstable_node = @ptrFromInt(rm)
+      let rp: *unstable_node = @ptrFromInt(right)
+      rmp_end.tree_node.right = right
+      rp.tree_node.parent = rm
     }
   } else {
     replacement = right
@@ -984,36 +1038,44 @@ fn unstable_tree_remove(node: u64) {
 
   if parent == 0 {
     unstable_tree_root = replacement
-  } else if unsafe { @as(*u64, @ptrFromInt(parent + 16)).* } == node {
-    unsafe { @as(*u64, @ptrFromInt(parent + 16)).* = replacement }
   } else {
-    unsafe { @as(*u64, @ptrFromInt(parent + 24)).* = replacement }
+    let p: *unstable_node = @ptrFromInt(parent)
+    if p.tree_node.left == node {
+      p.tree_node.left = replacement
+    } else {
+      p.tree_node.right = replacement
+    }
   }
 
   if replacement != 0 {
-    unsafe { @as(*u64, @ptrFromInt(replacement + 8)).* = parent }
+    let rep: *unstable_node = @ptrFromInt(replacement)
+    rep.tree_node.parent = parent
   }
 }
 
 fn find_unstable_node_by_rmap(node: u64, rmap: u64): u64 {
   if node == 0 { return 0 }
-  if unsafe { @as(*u64, @ptrFromInt(node)).* } == rmap { return node }
-  var found: u64 = find_unstable_node_by_rmap(unsafe { @as(*u64, @ptrFromInt(node + 16)).* }, rmap)
+  let u: *unstable_node = @ptrFromInt(node)
+  if u.rmap_item == rmap { return node }
+  var found: u64 = find_unstable_node_by_rmap(u.tree_node.left, rmap)
   if found != 0 { return found }
-  return find_unstable_node_by_rmap(unsafe { @as(*u64, @ptrFromInt(node + 24)).* }, rmap)
+  return find_unstable_node_by_rmap(u.tree_node.right, rmap)
 }
 
-fn unstable_tree_remove_rmap(rmap: u64) {
+fn unstable_tree_detach_rmap(rmap: u64, free_head: u64): u64 {
+  var head: u64 = free_head
   var node: u64 = find_unstable_node_by_rmap(unstable_tree_root, rmap)
   while node != 0 {
     unstable_tree_remove(node)
-    memory.kfree(node)
+    let u: *unstable_node = @ptrFromInt(node)
+    u.tree_node.right = head
+    head = node
     node = find_unstable_node_by_rmap(unstable_tree_root, rmap)
   }
+  return head
 }
 
 fn clear_unstable_tree() {
-  // Free all nodes in unstable tree
   clear_unstable_subtree(unstable_tree_root)
   unstable_tree_root = 0
 }
@@ -1022,10 +1084,11 @@ fn clear_unstable_subtree(node: u64) {
   if node == 0 {
     return
   }
-
-  clear_unstable_subtree(unsafe { @as(*u64, @ptrFromInt(node + 16)).* })  // left
-  clear_unstable_subtree(unsafe { @as(*u64, @ptrFromInt(node + 24)).* })  // right
-
+  let u: *unstable_node = @ptrFromInt(node)
+  let left: u64 = u.tree_node.left
+  let right: u64 = u.tree_node.right
+  clear_unstable_subtree(left)
+  clear_unstable_subtree(right)
   memory.kfree(node)
 }
 
@@ -1082,37 +1145,31 @@ fn remap_page_to_ksm(mm: u64, address: u64, ksm_page: u64): i32 {
 // =============================================================================
 
 fn unmerge_rmap_item(rmap: u64) {
-  var mm: u64 = unsafe { @as(*u64, @ptrFromInt(rmap)).* }
-  var address: u64 = unsafe { @as(*u64, @ptrFromInt(rmap + 8)).* }
+  let r: *ksm_rmap_item = @ptrFromInt(rmap)
+  var mm: u64 = r.mm
+  var address: u64 = r.address
 
-  // Allocate new page
   var new_page: u64 = memory.pmm_alloc_page()
   if new_page == 0 {
     return
   }
 
-  // Copy content from KSM page
   var old_page: u64 = get_page_for_address(mm, address)
   if old_page != 0 {
     memory.memcpy(new_page, old_page, PAGE_SIZE)
   }
 
-  // Remap to new writable page (present=1, writable=2, user=4).
-  // vmm_map_page_in returns 0 on success and non-zero on failure.
   if memory.vmm_map_page_in(mm, address, new_page, 0x07) != 0 {
     memory.pmm_free_page(new_page)
     return
   }
 
-  // Release reference on the old shared KSM page and detach from stable_node
   if old_page != 0 {
     memory.pmm_ref_dec(old_page)
   }
   remove_from_stable_node(rmap)
 
-  // Clear merged flag
-  var cur_flags: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* }
-  unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* = cur_flags & ~PAGE_KSM_MERGED }
+  r.flags = r.flags & ~PAGE_KSM_MERGED
 
   if ksm_stats_data.pages_sharing > 0 {
     ksm_stats_data.pages_sharing = ksm_stats_data.pages_sharing - 1
@@ -1120,47 +1177,45 @@ fn unmerge_rmap_item(rmap: u64) {
 }
 
 fn handle_cow_break(rmap: u64) {
-  // A COW break occurred - the page was written to
-  // The kernel already created a copy, just update our tracking
   remove_from_stable_node(rmap)
 
-  var cur_flags: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* }
-  unsafe {
-    @as(*volatile u32, @ptrFromInt(rmap + 64)).* = cur_flags & ~PAGE_KSM_MERGED
-    @as(*volatile u32, @ptrFromInt(rmap + 20)).* = 0  // Reset age
-  }
+  let r: *ksm_rmap_item = @ptrFromInt(rmap)
+  r.flags = r.flags & ~PAGE_KSM_MERGED
+  r.age = 0
 
   if ksm_stats_data.pages_sharing > 0 {
     ksm_stats_data.pages_sharing = ksm_stats_data.pages_sharing - 1
   }
 }
 
-fn ksm_unmerge_all() {
+fn ksm_unmerge_all_detach(): u64 {
   foundation.serial_write_string("[KSM] Unmerging all pages...\n")
 
   var slot: u64 = mm_slot_list_head
 
   while slot != 0 {
-    var rmap: u64 = unsafe { @as(*u64, @ptrFromInt(slot + 16)).* }
+    let s: *mm_slot = @ptrFromInt(slot)
+    var rmap: u64 = s.rmap_list
 
     while rmap != 0 {
-      var flags: u32 = unsafe { @as(*volatile u32, @ptrFromInt(rmap + 64)).* }
-      if (flags & PAGE_KSM_MERGED) != 0 {
+      let r: *ksm_rmap_item = @ptrFromInt(rmap)
+      if (r.flags & PAGE_KSM_MERGED) != 0 {
         unmerge_rmap_item(rmap)
       }
-      rmap = unsafe { @as(*u64, @ptrFromInt(rmap + 56)).* }
+      rmap = r.next
     }
 
-    slot = unsafe { @as(*u64, @ptrFromInt(slot + 8)).* }
+    slot = s.slot_list
   }
 
-  // Clear stable tree
-  clear_stable_tree()
+  let root: u64 = stable_tree_root
+  stable_tree_root = 0
 
   ksm_stats_data.pages_shared = 0
   ksm_stats_data.pages_sharing = 0
 
   foundation.serial_write_string("[KSM] Unmerge complete\n")
+  return root
 }
 
 fn clear_stable_tree() {
@@ -1173,12 +1228,11 @@ fn clear_stable_subtree(node: u64) {
     return
   }
 
-  clear_stable_subtree(unsafe { @as(*u64, @ptrFromInt(node + 32)).* })  // left
-  clear_stable_subtree(unsafe { @as(*u64, @ptrFromInt(node + 40)).* })  // right
-
-  // Free the stable page if no longer needed
-  var kpfn: u64 = unsafe { @as(*u64, @ptrFromInt(node)).* }
-  // Note: Don't free page here as it may still be mapped
+  let s: *stable_node = @ptrFromInt(node)
+  let left: u64 = s.tree_node.left
+  let right: u64 = s.tree_node.right
+  clear_stable_subtree(left)
+  clear_stable_subtree(right)
 
   memory.kfree(node)
 }
