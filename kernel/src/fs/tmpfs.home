@@ -6,12 +6,13 @@ import "../core/memory.home" as memory
 import "../sync/spinlock.home" as spinlock
 
 const TMPFS_MAX_FILES: u32 = 256
+const TMPFS_MAX_FILE_SIZE: u32 = 16 * 1024 * 1024  // 16 MiB cap per RAM file
 
 struct TmpfsFile {
   name: [u8; 64],
   data: u64,
   size: u32,
-  in_use: u32
+  in_use: u32  // 0 = free, 1 = active, 2 = reserved during allocation
 }
 
 var tmpfs_files: [TmpfsFile; 256] = undefined
@@ -25,38 +26,61 @@ var tmpfs_lock: spinlock.Spinlock = undefined
 
 export fn tmpfs_init() {
   spinlock.spinlock_init(&tmpfs_lock)
+  var i: u32 = 0
+  while i < TMPFS_MAX_FILES and i < tmpfs_files.len {
+    tmpfs_files[i].data = 0
+    tmpfs_files[i].size = 0
+    tmpfs_files[i].in_use = 0
+    tmpfs_files[i].name[0] = 0
+    i = i + 1
+  }
   tmpfs_file_count = 0
   foundation.serial_write_string("[TmpFS] Initialized\n")
 }
 
 export fn tmpfs_create(name: u64, size: u32): u32 {
-  if name == 0 or size == 0 { return 0xFFFFFFFF }
+  if name == 0 or size == 0 or size > TMPFS_MAX_FILE_SIZE { return 0xFFFFFFFF }
 
-  // Allocate and zero outside the lock so we don't hold it across kmalloc
-  // and never expose stale heap contents in a newly created file.
-  var data: u64 = memory.kmalloc(size)
-  if data == 0 { return 0xFFFFFFFF }
-  var zi: u32 = 0
-  while zi < size {
-    unsafe { @as(*u8, @ptrFromInt(data + @as(u64, zi))).* = 0 }
-    zi = zi + 1
+  // Validate NUL-terminated filename fits within 63 chars + NUL
+  var name_len: u32 = 0
+  while name_len < 64 {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, name_len))).* }
+    if ch == 0 { break }
+    name_len = name_len + 1
   }
+  if name_len == 0 or name_len >= 64 { return 0xFFFFFFFF }
 
   spinlock.spinlock_acquire(&tmpfs_lock)
 
-  // Reuse a previously deleted slot before extending the watermark.
+  // Reject duplicate active or reserved filenames and locate a free slot under lock
   var id: u32 = 0xFFFFFFFF
   var scan: u32 = 0
   while scan < tmpfs_file_count {
     let sidx: u32 = scan
     if sidx < tmpfs_files.len {
-      if tmpfs_files[sidx].in_use == 0 {
+      if tmpfs_files[sidx].in_use != 0 {
+        var dup: u32 = 1
+        var j: u32 = 0
+        while j <= name_len and j < 64 {
+          let sc: u8 = tmpfs_files[sidx].name[j]
+          let nc: u8 = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, j))).* }
+          if sc != nc {
+            dup = 0
+            break
+          }
+          j = j + 1
+        }
+        if dup == 1 {
+          spinlock.spinlock_release(&tmpfs_lock)
+          return 0xFFFFFFFF
+        }
+      } else if id == 0xFFFFFFFF {
         id = sidx
-        break
       }
     }
     scan = scan + 1
   }
+
   var grew: u32 = 0
   if id == 0xFFFFFFFF {
     id = tmpfs_file_count
@@ -64,33 +88,46 @@ export fn tmpfs_create(name: u64, size: u32): u32 {
   }
   if id >= tmpfs_files.len {
     spinlock.spinlock_release(&tmpfs_lock)
-    memory.kfree(data)
     return 0xFFFFFFFF
   }
   let slot: u32 = id
-  if slot >= tmpfs_files.len {
-    spinlock.spinlock_release(&tmpfs_lock)
-    memory.kfree(data)
-    return 0xFFFFFFFF
-  }
 
+  // Reserve the slot before dropping the lock for kmalloc
   var i: u32 = 0
-  while i < 63 {
-    var ch: u8 = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, i))).* }
-    if ch == 0 { break }
-    tmpfs_files[slot].name[i] = ch
+  while i < name_len and i < 63 {
+    tmpfs_files[slot].name[i] = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, i))).* }
     i = i + 1
   }
   tmpfs_files[slot].name[i] = 0
-
-  tmpfs_files[slot].data = data
-  tmpfs_files[slot].size = size
-  tmpfs_files[slot].in_use = 1
-
+  tmpfs_files[slot].data = 0
+  tmpfs_files[slot].size = 0
+  tmpfs_files[slot].in_use = 2
   if grew == 1 {
     tmpfs_file_count = slot + 1
   }
 
+  spinlock.spinlock_release(&tmpfs_lock)
+
+  // Allocate and zero outside the lock so we don't hold it across kmalloc
+  // and never expose stale heap contents in a newly created file.
+  var data: u64 = memory.kmalloc(size)
+  if data == 0 {
+    spinlock.spinlock_acquire(&tmpfs_lock)
+    tmpfs_files[slot].in_use = 0
+    tmpfs_files[slot].name[0] = 0
+    spinlock.spinlock_release(&tmpfs_lock)
+    return 0xFFFFFFFF
+  }
+  var zi: u32 = 0
+  while zi < size {
+    unsafe { @as(*u8, @ptrFromInt(data + @as(u64, zi))).* = 0 }
+    zi = zi + 1
+  }
+
+  spinlock.spinlock_acquire(&tmpfs_lock)
+  tmpfs_files[slot].data = data
+  tmpfs_files[slot].size = size
+  tmpfs_files[slot].in_use = 1
   spinlock.spinlock_release(&tmpfs_lock)
   return slot
 }
@@ -156,7 +193,7 @@ export fn tmpfs_read(file_id: u32, offset: u32, buffer: u64, size: u32): u32 {
     spinlock.spinlock_release(&tmpfs_lock)
     return 0
   }
-  if tmpfs_files[file_id].in_use == 0 {
+  if tmpfs_files[file_id].in_use != 1 {
     spinlock.spinlock_release(&tmpfs_lock)
     return 0
   }
@@ -188,7 +225,7 @@ export fn tmpfs_write(file_id: u32, offset: u32, buffer: u64, size: u32): u32 {
     spinlock.spinlock_release(&tmpfs_lock)
     return 0
   }
-  if tmpfs_files[file_id].in_use == 0 {
+  if tmpfs_files[file_id].in_use != 1 {
     spinlock.spinlock_release(&tmpfs_lock)
     return 0
   }
@@ -218,7 +255,7 @@ export fn tmpfs_delete(file_id: u32) {
     spinlock.spinlock_release(&tmpfs_lock)
     return
   }
-  if tmpfs_files[file_id].in_use == 0 {
+  if tmpfs_files[file_id].in_use != 1 {
     spinlock.spinlock_release(&tmpfs_lock)
     return
   }

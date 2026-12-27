@@ -4,6 +4,8 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../drivers/ata.home" as ata
+import "../sync/spinlock.home" as spinlock
+import "../sync/mutex.home" as mutex
 
 // ============================================================================
 // CONSTANTS
@@ -464,7 +466,15 @@ fn fat32_compare_name(entry_name: u64, search_name: u64): u32 {
 }
 
 // Static 32 KiB scratch buffer (keeps 32 KiB cluster buffers off the kernel stack!)
+// Protected by fat32_lock so concurrent callers cannot corrupt shared scratch/cache state.
 var fat32_cluster_scratch: [u8; 32768] = undefined
+var fat32_lock: mutex.Mutex = undefined
+
+fn fat32_cluster_valid(cluster: u32): u32 {
+  let c: u32 = cluster & 0x0FFFFFFF
+  if c < 2 or c - 2 >= total_clusters { return 0 }
+  return 1
+}
 
 // ============================================================================
 // DIRECTORY OPERATIONS
@@ -475,16 +485,26 @@ export fn fat32_lookup_entry(dir_cluster: u32, name: u64): u32 {
     return 0
   }
 
-  var current_cluster: u32 = dir_cluster
+  var current_cluster: u32 = dir_cluster & 0x0FFFFFFF
+  if fat32_cluster_valid(current_cluster) == 0 {
+    return 0
+  }
+
+  mutex.mutex_lock(&fat32_lock)
 
   // Bound the chain walk so a corrupted / circular FAT (e.g. cluster
   // 10 -> 11 -> 10) can't hang the kernel when looking up a path.
   var chain_limit: u32 = 65536
   while fat32_is_eoc(current_cluster) == 0 and chain_limit > 0 {
     chain_limit = chain_limit - 1
+    if fat32_cluster_valid(current_cluster) == 0 {
+      mutex.mutex_unlock(&fat32_lock)
+      return 0
+    }
 
     // Read directory cluster
     if fat32_read_cluster(current_cluster, @intFromPtr(&fat32_cluster_scratch[0])) != 0 {
+      mutex.mutex_unlock(&fat32_lock)
       return 0
     }
 
@@ -496,6 +516,7 @@ export fn fat32_lookup_entry(dir_cluster: u32, name: u64): u32 {
 
       // Check for end of directory
       if entry.name[0] == 0 {
+        mutex.mutex_unlock(&fat32_lock)
         return 0
       }
 
@@ -505,8 +526,8 @@ export fn fat32_lookup_entry(dir_cluster: u32, name: u64): u32 {
         continue
       }
 
-      // Skip long name entries
-      if entry.attr == FAT32_ATTR_LONG_NAME {
+      // Skip long name entries and volume label entries (ATTR_VOLUME_ID = 0x08)
+      if entry.attr == FAT32_ATTR_LONG_NAME or (entry.attr & FAT32_ATTR_VOLUME_ID) != 0 {
         i = i + 1
         continue
       }
@@ -515,22 +536,26 @@ export fn fat32_lookup_entry(dir_cluster: u32, name: u64): u32 {
       if fat32_compare_name(@intFromPtr(&entry.name[0]), name) == 1 {
         var cluster_high: u32 = entry.first_cluster_high
         var cluster_low: u32 = entry.first_cluster_low
-        return (cluster_high << 16) | cluster_low
+        let found: u32 = ((cluster_high << 16) | cluster_low) & 0x0FFFFFFF
+        mutex.mutex_unlock(&fat32_lock)
+        return found
       }
 
       i = i + 1
     }
 
     // Move to next cluster in chain
-    var next: u32 = fat32_get_next_cluster(current_cluster)
+    var next: u32 = fat32_get_next_cluster(current_cluster) & 0x0FFFFFFF
     // Defensive: detect an immediate self-loop without walking a full
     // cycle set — cheap and catches the common corruption pattern.
     if next == current_cluster {
+      mutex.mutex_unlock(&fat32_lock)
       return 0
     }
     current_cluster = next
   }
 
+  mutex.mutex_unlock(&fat32_lock)
   return 0
 }
 
@@ -539,14 +564,24 @@ export fn fat32_list_directory(dir_cluster: u32): u32 {
     return 1
   }
 
+  var current_cluster: u32 = dir_cluster & 0x0FFFFFFF
+  if fat32_cluster_valid(current_cluster) == 0 {
+    return 1
+  }
+
+  mutex.mutex_lock(&fat32_lock)
   foundation.serial_write_string("[FAT32] Directory listing:\n")
 
-  var current_cluster: u32 = dir_cluster
   var chain_limit: u32 = 65536
 
   while fat32_is_eoc(current_cluster) == 0 and chain_limit > 0 {
     chain_limit = chain_limit - 1
+    if fat32_cluster_valid(current_cluster) == 0 {
+      mutex.mutex_unlock(&fat32_lock)
+      return 1
+    }
     if fat32_read_cluster(current_cluster, @intFromPtr(&fat32_cluster_scratch[0])) != 0 {
+      mutex.mutex_unlock(&fat32_lock)
       return 1
     }
 
@@ -556,10 +591,11 @@ export fn fat32_list_directory(dir_cluster: u32): u32 {
       var entry: *FAT32DirEntry = @ptrFromInt(@intFromPtr(&fat32_cluster_scratch[0]) + (i * 32))
 
       if entry.name[0] == 0 {
+        mutex.mutex_unlock(&fat32_lock)
         return 0  // End of directory
       }
 
-      if entry.name[0] != 0xE5 and entry.attr != FAT32_ATTR_LONG_NAME {
+      if entry.name[0] != 0xE5 and entry.attr != FAT32_ATTR_LONG_NAME and (entry.attr & FAT32_ATTR_VOLUME_ID) == 0 {
         foundation.serial_write_string("  ")
 
         // Print name
@@ -596,11 +632,15 @@ export fn fat32_list_directory(dir_cluster: u32): u32 {
       i = i + 1
     }
 
-    var next: u32 = fat32_get_next_cluster(current_cluster)
-    if next == current_cluster { return 1 }
+    var next: u32 = fat32_get_next_cluster(current_cluster) & 0x0FFFFFFF
+    if next == current_cluster {
+      mutex.mutex_unlock(&fat32_lock)
+      return 1
+    }
     current_cluster = next
   }
 
+  mutex.mutex_unlock(&fat32_lock)
   return 0
 }
 
@@ -613,26 +653,31 @@ export fn fat32_read_file(first_cluster: u32, offset: u64, buffer: u64, size: u6
     return 0
   }
 
-  if first_cluster < 2 or first_cluster - 2 >= total_clusters {
+  let start_cluster: u32 = first_cluster & 0x0FFFFFFF
+  if fat32_cluster_valid(start_cluster) == 0 {
     return 0
   }
 
+  mutex.mutex_lock(&fat32_lock)
+
   var bytes_read: u64 = 0
   var current_offset: u64 = 0
-  var current_cluster: u32 = first_cluster
+  var current_cluster: u32 = start_cluster
 
   // Skip to starting cluster (bounded against FAT cycles)
   var skip_limit: u32 = 65536
   while current_offset + @as(u64, cluster_size) <= offset and skip_limit > 0 {
     skip_limit = skip_limit - 1
-    var next_c: u32 = fat32_get_next_cluster(current_cluster)
-    if next_c == current_cluster or fat32_is_eoc(next_c) == 1 {
+    var next_c: u32 = fat32_get_next_cluster(current_cluster) & 0x0FFFFFFF
+    if next_c == current_cluster or fat32_is_eoc(next_c) == 1 or fat32_cluster_valid(next_c) == 0 {
+      mutex.mutex_unlock(&fat32_lock)
       return 0  // Offset beyond file or cyclic chain
     }
     current_cluster = next_c
     current_offset = current_offset + @as(u64, cluster_size)
   }
   if current_offset + @as(u64, cluster_size) <= offset {
+    mutex.mutex_unlock(&fat32_lock)
     return 0
   }
 
@@ -641,8 +686,12 @@ export fn fat32_read_file(first_cluster: u32, offset: u64, buffer: u64, size: u6
 
   while bytes_read < size and fat32_is_eoc(current_cluster) == 0 and read_limit > 0 {
     read_limit = read_limit - 1
+    if fat32_cluster_valid(current_cluster) == 0 {
+      break
+    }
     // Read cluster
     if fat32_read_cluster(current_cluster, @intFromPtr(&fat32_cluster_scratch[0])) != 0 {
+      mutex.mutex_unlock(&fat32_lock)
       return bytes_read
     }
 
@@ -669,12 +718,13 @@ export fn fat32_read_file(first_cluster: u32, offset: u64, buffer: u64, size: u6
 
     // Move to next cluster
     if bytes_read < size {
-      var next_r: u32 = fat32_get_next_cluster(current_cluster)
+      var next_r: u32 = fat32_get_next_cluster(current_cluster) & 0x0FFFFFFF
       if next_r == current_cluster { break }
       current_cluster = next_r
     }
   }
 
+  mutex.mutex_unlock(&fat32_lock)
   return bytes_read
 }
 
@@ -683,12 +733,22 @@ export fn fat32_get_file_size(dir_cluster: u32, name: u64): u32 {
     return 0
   }
 
-  var current_cluster: u32 = dir_cluster
+  var current_cluster: u32 = dir_cluster & 0x0FFFFFFF
+  if fat32_cluster_valid(current_cluster) == 0 {
+    return 0
+  }
+
+  mutex.mutex_lock(&fat32_lock)
   var chain_limit: u32 = 65536
 
   while fat32_is_eoc(current_cluster) == 0 and chain_limit > 0 {
     chain_limit = chain_limit - 1
+    if fat32_cluster_valid(current_cluster) == 0 {
+      mutex.mutex_unlock(&fat32_lock)
+      return 0
+    }
     if fat32_read_cluster(current_cluster, @intFromPtr(&fat32_cluster_scratch[0])) != 0 {
+      mutex.mutex_unlock(&fat32_lock)
       return 0
     }
 
@@ -698,23 +758,30 @@ export fn fat32_get_file_size(dir_cluster: u32, name: u64): u32 {
       var entry: *FAT32DirEntry = @ptrFromInt(@intFromPtr(&fat32_cluster_scratch[0]) + (i * 32))
 
       if entry.name[0] == 0 {
+        mutex.mutex_unlock(&fat32_lock)
         return 0
       }
 
-      if entry.name[0] != 0xE5 and entry.attr != FAT32_ATTR_LONG_NAME {
+      if entry.name[0] != 0xE5 and entry.attr != FAT32_ATTR_LONG_NAME and (entry.attr & FAT32_ATTR_VOLUME_ID) == 0 {
         if fat32_compare_name(@intFromPtr(&entry.name[0]), name) == 1 {
-          return entry.file_size
+          let fsize: u32 = entry.file_size
+          mutex.mutex_unlock(&fat32_lock)
+          return fsize
         }
       }
 
       i = i + 1
     }
 
-    var next: u32 = fat32_get_next_cluster(current_cluster)
-    if next == current_cluster { return 0 }
+    var next: u32 = fat32_get_next_cluster(current_cluster) & 0x0FFFFFFF
+    if next == current_cluster {
+      mutex.mutex_unlock(&fat32_lock)
+      return 0
+    }
     current_cluster = next
   }
 
+  mutex.mutex_unlock(&fat32_lock)
   return 0
 }
 
@@ -796,7 +863,7 @@ export fn fat32_init(): u32 {
   boot_sector.sectors_per_fat_32 = @as(u32, boot_buffer[36]) | (@as(u32, boot_buffer[37]) << 8) | (@as(u32, boot_buffer[38]) << 16) | (@as(u32, boot_buffer[39]) << 24)
   boot_sector.flags = @as(u16, boot_buffer[40]) | (@as(u16, boot_buffer[41]) << 8)
   boot_sector.version = @as(u16, boot_buffer[42]) | (@as(u16, boot_buffer[43]) << 8)
-  boot_sector.root_cluster = @as(u32, boot_buffer[44]) | (@as(u32, boot_buffer[45]) << 8) | (@as(u32, boot_buffer[46]) << 16) | (@as(u32, boot_buffer[47]) << 24)
+  boot_sector.root_cluster = (@as(u32, boot_buffer[44]) | (@as(u32, boot_buffer[45]) << 8) | (@as(u32, boot_buffer[46]) << 16) | (@as(u32, boot_buffer[47]) << 24)) & 0x0FFFFFFF
   boot_sector.fsinfo_sector = @as(u16, boot_buffer[48]) | (@as(u16, boot_buffer[49]) << 8)
   boot_sector.backup_boot_sector = @as(u16, boot_buffer[50]) | (@as(u16, boot_buffer[51]) << 8)
   boot_sector.drive_number = boot_buffer[64]
@@ -856,23 +923,30 @@ export fn fat32_init(): u32 {
   foundation.serial_write_u64(boot_sector.root_cluster)
   foundation.serial_write_string("\n")
 
-  // Read FSInfo if present
-  if boot_sector.fsinfo_sector != 0 {
+  // Read FSInfo if present, validating sector bounds and all 3 FAT32 FSInfo signatures
+  if boot_sector.fsinfo_sector != 0 and @as(u32, boot_sector.fsinfo_sector) < total_sectors {
     var fsinfo_buffer: [u8; 512] = [0; 512]
     if ata.ata_read_sector(0, boot_sector.fsinfo_sector, @intFromPtr(&fsinfo_buffer[0])) == 0 {
-      let fsi_src: u64 = @intFromPtr(&fsinfo_buffer)
-      let fsi_dst: u64 = @intFromPtr(&fsinfo)
-      var fi: u64 = 0
-      while fi < @sizeOf(FAT32FSInfo) {
-        unsafe { @as(*u8, @ptrFromInt(fsi_dst + fi)).* = @as(*u8, @ptrFromInt(fsi_src + fi)).* }
-        fi = fi + 1
-      }
+      let lead_sig: u32 = @as(u32, fsinfo_buffer[0]) | (@as(u32, fsinfo_buffer[1]) << 8) | (@as(u32, fsinfo_buffer[2]) << 16) | (@as(u32, fsinfo_buffer[3]) << 24)
+      let struct_sig: u32 = @as(u32, fsinfo_buffer[484]) | (@as(u32, fsinfo_buffer[485]) << 8) | (@as(u32, fsinfo_buffer[486]) << 16) | (@as(u32, fsinfo_buffer[487]) << 24)
+      let trail_sig: u32 = @as(u32, fsinfo_buffer[508]) | (@as(u32, fsinfo_buffer[509]) << 8) | (@as(u32, fsinfo_buffer[510]) << 16) | (@as(u32, fsinfo_buffer[511]) << 24)
+      if lead_sig == 0x41615252 and struct_sig == 0x61417272 and trail_sig == 0xAA550000 {
+        fsinfo.lead_signature = lead_sig
+        fsinfo.struct_signature = struct_sig
+        fsinfo.free_count = @as(u32, fsinfo_buffer[488]) | (@as(u32, fsinfo_buffer[489]) << 8) | (@as(u32, fsinfo_buffer[490]) << 16) | (@as(u32, fsinfo_buffer[491]) << 24)
+        fsinfo.next_free = @as(u32, fsinfo_buffer[492]) | (@as(u32, fsinfo_buffer[493]) << 8) | (@as(u32, fsinfo_buffer[494]) << 16) | (@as(u32, fsinfo_buffer[495]) << 24)
+        fsinfo.trail_signature = trail_sig
 
-      foundation.serial_write_string("[FAT32] Free clusters: ")
-      foundation.serial_write_u64(fsinfo.free_count)
-      foundation.serial_write_string("\n")
+        foundation.serial_write_string("[FAT32] Free clusters: ")
+        foundation.serial_write_u64(fsinfo.free_count)
+        foundation.serial_write_string("\n")
+      } else {
+        foundation.serial_write_string("[FAT32] Invalid FSInfo signatures, ignoring\n")
+      }
     }
   }
+
+  mutex.mutex_init(&fat32_lock)
 
   // Initialize cache
   fat_cache_valid = 0

@@ -38,6 +38,8 @@ const READAHEAD_ASYNC_TRIGGER: u32 = 8       // Trigger async when 8 pages left
 const WRITEBACK_DIRTY_THRESHOLD: u32 = 20    // % of cache before writeback
 const WRITEBACK_DIRTY_RATIO: u32 = 40        // Max % dirty before blocking
 const WRITEBACK_INTERVAL_MS: u64 = 5000      // 5 second writeback interval
+const TIMER_MS_PER_TICK: u64 = 10            // 100 Hz kernel timer tick
+const WRITEBACK_INTERVAL_TICKS: u64 = WRITEBACK_INTERVAL_MS / TIMER_MS_PER_TICK
 const WRITEBACK_BATCH_SIZE: u32 = 64         // Pages per writeback batch
 
 // ============================================
@@ -149,9 +151,10 @@ struct WriteBackManager {
 const MAX_READAHEAD_FILES: u32 = 256
 var readahead_files: [MAX_READAHEAD_FILES]FileReadAhead = undefined
 var num_readahead_files: u32 = 0
-var readahead_lock: u32 = 0
+var readahead_lock: spinlock.Spinlock = undefined
 
 var writeback_mgr: WriteBackManager = undefined
+var writeback_lock: spinlock.Spinlock = undefined
 var writeback_initialized: bool = false
 
 // ============================================
@@ -161,6 +164,7 @@ var writeback_initialized: bool = false
 export fn readahead_init(): void {
     foundation.serial_write_string("[READAHEAD] Initializing read-ahead subsystem\n")
 
+    spinlock.spinlock_init(&readahead_lock)
     var i: u32 = 0
     while i < MAX_READAHEAD_FILES {
         let idx: u32 = i
@@ -171,7 +175,6 @@ export fn readahead_init(): void {
         i = i + 1
     }
 
-    readahead_lock = 0
     num_readahead_files = 0
 
     foundation.serial_write_string("[READAHEAD] Read-ahead initialized\n")
@@ -180,6 +183,7 @@ export fn readahead_init(): void {
 export fn writeback_init(): void {
     foundation.serial_write_string("[WRITEBACK] Initializing write-behind subsystem\n")
 
+    spinlock.spinlock_init(&writeback_lock)
     writeback_mgr.dirty_head = null
     writeback_mgr.dirty_tail = null
     writeback_mgr.dirty_count = 0
@@ -209,7 +213,7 @@ export fn writeback_init(): void {
 
 export fn readahead_file_open(inode: u64): *FileReadAhead {
     if inode == 0 { return @ptrFromInt(0) }
-    spin_lock(&readahead_lock)
+    spinlock.spinlock_acquire_irq(&readahead_lock)
 
     // Check if already tracked AND find first free slot (never compact slots, so live pointers stay stable!)
     var free_slot: u32 = MAX_READAHEAD_FILES
@@ -218,7 +222,7 @@ export fn readahead_file_open(inode: u64): *FileReadAhead {
         let idx: u32 = i
         if idx < readahead_files.len {
             if readahead_files[idx].inode == inode and readahead_files[idx].enabled {
-                spin_unlock(&readahead_lock)
+                spinlock.spinlock_release_irq(&readahead_lock)
                 return &readahead_files[idx]
             }
             if free_slot == MAX_READAHEAD_FILES and readahead_files[idx].inode == 0 {
@@ -232,7 +236,7 @@ export fn readahead_file_open(inode: u64): *FileReadAhead {
 
     let slot: u32 = free_slot
     if slot >= MAX_READAHEAD_FILES or slot >= readahead_files.len {
-        spin_unlock(&readahead_lock)
+        spinlock.spinlock_release_irq(&readahead_lock)
         return @ptrFromInt(0)
     }
 
@@ -255,13 +259,13 @@ export fn readahead_file_open(inode: u64): *FileReadAhead {
 
     num_readahead_files = num_readahead_files + 1
 
-    spin_unlock(&readahead_lock)
+    spinlock.spinlock_release_irq(&readahead_lock)
     return ra
 }
 
 export fn readahead_file_close(inode: u64): void {
     if inode == 0 { return }
-    spin_lock(&readahead_lock)
+    spinlock.spinlock_acquire_irq(&readahead_lock)
 
     // Clear slot in-place without compacting/shifting so live *FileReadAhead pointers remain valid
     var i: u32 = 0
@@ -282,7 +286,7 @@ export fn readahead_file_close(inode: u64): void {
         i = i + 1
     }
 
-    spin_unlock(&readahead_lock)
+    spinlock.spinlock_release_irq(&readahead_lock)
 }
 
 // ============================================
@@ -294,18 +298,25 @@ export fn page_cache_readahead(
     offset: u64,
     req_size: u32
 ): void {
-    let ra = find_readahead(inode)
-    if ra == null or not ra.enabled {
-        return
-    }
-
-    let page_num = offset / 4096
     // Guard the rounding addition so `offset + req_size + 4095` can't
     // wrap u64 for enormous I/O.
     if offset > 0xFFFFFFFFFFFFFFFF - (req_size as u64) - 4095 {
         return
     }
-    let end_page = (offset + req_size as u64 + 4095) / 4096
+    let page_num = offset / 4096
+    let _ = (offset + req_size as u64 + 4095) / 4096
+
+    var issue_sync: bool = false
+    var issue_async: bool = false
+    var io_start: u64 = 0
+    var io_pages: u32 = 0
+
+    spinlock.spinlock_acquire_irq(&readahead_lock)
+    let ra = find_readahead(inode)
+    if ra == null or not ra.enabled {
+        spinlock.spinlock_release_irq(&readahead_lock)
+        return
+    }
 
     // Update access pattern
     update_access_pattern(ra, offset, req_size)
@@ -317,8 +328,12 @@ export fn page_cache_readahead(
         // Check if we need async read-ahead
         let remaining = (ra.window.start + ra.window.size as u64) - page_num
         if remaining <= READAHEAD_ASYNC_TRIGGER as u64 and not ra.pending_async {
-            // Trigger async read-ahead
-            schedule_async_readahead(ra, ra.window.start + ra.window.size as u64)
+            io_start = ra.window.start + ra.window.size as u64
+            io_pages = ra.window.async_size
+            ra.pending_start = io_start
+            ra.pending_pages = io_pages
+            ra.pending_async = true
+            issue_async = true
         }
     } else {
         ra.window.misses = ra.window.misses + 1
@@ -341,11 +356,23 @@ export fn page_cache_readahead(
 
         // Start new read-ahead window
         ra.window.start = page_num
-        schedule_sync_readahead(ra, page_num, ra.window.size)
+        io_start = page_num
+        io_pages = ra.window.size
+        ra.pending_start = io_start
+        ra.pending_pages = io_pages
+        ra.pending_async = false
+        issue_sync = true
     }
 
     ra.window.prev_pos = offset
     ra.window.prev_read = true
+    spinlock.spinlock_release_irq(&readahead_lock)
+
+    if issue_sync {
+        do_readahead(inode, io_start, io_pages)
+    } else if issue_async {
+        do_readahead_async(inode, io_start, io_pages)
+    }
 }
 
 fn update_access_pattern(ra: *FileReadAhead, offset: u64, size: u32): void {
@@ -449,14 +476,12 @@ fn find_readahead(inode: u64): *FileReadAhead {
 // Write-Behind Logic
 // ============================================
 
-var writeback_lock: u32 = 0
-
 export fn mark_page_dirty(inode: u64, page_num: u64, data: *u8): void {
     if not writeback_initialized {
         return
     }
 
-    spin_lock(&writeback_lock)
+    spinlock.spinlock_acquire_irq(&writeback_lock)
 
     // Deduplicate: if (inode, page_num) is already queued dirty, update in-place instead of leaking
     var existing = writeback_mgr.dirty_head
@@ -465,7 +490,7 @@ export fn mark_page_dirty(inode: u64, page_num: u64, data: *u8): void {
             existing.data = data
             existing.flags = existing.flags | DIRTY_FLAG
             existing.dirty_time = foundation.timer_get_ticks()
-            spin_unlock(&writeback_lock)
+            spinlock.spinlock_release_irq(&writeback_lock)
             return
         }
         existing = existing.next
@@ -481,7 +506,7 @@ export fn mark_page_dirty(inode: u64, page_num: u64, data: *u8): void {
     let raw_page: u64 = memory.kmalloc(@sizeOf(DirtyPage))
     var page: *DirtyPage = @ptrFromInt(raw_page)
     if page == null {
-        spin_unlock(&writeback_lock)
+        spinlock.spinlock_release_irq(&writeback_lock)
         return
     }
 
@@ -513,7 +538,7 @@ export fn mark_page_dirty(inode: u64, page_num: u64, data: *u8): void {
         start_async_writeback()
     }
 
-    spin_unlock(&writeback_lock)
+    spinlock.spinlock_release_irq(&writeback_lock)
 }
 
 export fn sync_dirty_pages(inode: u64): void {
@@ -521,7 +546,7 @@ export fn sync_dirty_pages(inode: u64): void {
         return
     }
 
-    spin_lock(&writeback_lock)
+    spinlock.spinlock_acquire_irq(&writeback_lock)
     // Find and write all dirty pages for this inode
     var page = writeback_mgr.dirty_head
     while page != null {
@@ -536,7 +561,7 @@ export fn sync_dirty_pages(inode: u64): void {
     }
 
     writeback_mgr.sync_writes = writeback_mgr.sync_writes + 1
-    spin_unlock(&writeback_lock)
+    spinlock.spinlock_release_irq(&writeback_lock)
 }
 
 export fn sync_all_dirty(): void {
@@ -544,13 +569,13 @@ export fn sync_all_dirty(): void {
         return
     }
 
-    spin_lock(&writeback_lock)
+    spinlock.spinlock_acquire_irq(&writeback_lock)
     while writeback_mgr.dirty_head != null {
         let page = writeback_mgr.dirty_head
         write_dirty_page(page)
         remove_dirty_page(page)
     }
-    spin_unlock(&writeback_lock)
+    spinlock.spinlock_release_irq(&writeback_lock)
 }
 
 fn start_async_writeback(): void {
@@ -653,15 +678,17 @@ export fn writeback_timer_tick(): void {
         return
     }
 
+    spinlock.spinlock_acquire_irq(&writeback_lock)
     let now: u64 = foundation.timer_get_ticks() as u64
     let elapsed: u64 = if now >= writeback_mgr.last_writeback { now - writeback_mgr.last_writeback } else { 0 }
 
-    // Periodic writeback every 5 seconds
-    if elapsed >= WRITEBACK_INTERVAL_MS * 1000000 {
+    // Periodic writeback every 5 seconds (converted from ms to kernel timer ticks)
+    if elapsed >= WRITEBACK_INTERVAL_TICKS {
         if writeback_mgr.dirty_count > 0 and not writeback_mgr.writeback_running {
             start_async_writeback()
         }
     }
+    spinlock.spinlock_release_irq(&writeback_lock)
 }
 
 // ============================================
@@ -672,37 +699,29 @@ export fn get_readahead_stats(hits: *u64, misses: *u64): void {
     var total_hits: u64 = 0
     var total_misses: u64 = 0
 
-    spin_lock(&readahead_lock)
+    spinlock.spinlock_acquire_irq(&readahead_lock)
     var i: u32 = 0
-    while i < num_readahead_files {
+    while i < MAX_READAHEAD_FILES and i < readahead_files.len {
         let idx: u32 = i
         if idx < readahead_files.len {
-            total_hits = total_hits + readahead_files[idx].window.hits
-            total_misses = total_misses + readahead_files[idx].window.misses
+            if readahead_files[idx].inode != 0 and readahead_files[idx].enabled {
+                total_hits = total_hits + readahead_files[idx].window.hits
+                total_misses = total_misses + readahead_files[idx].window.misses
+            }
         }
         i = i + 1
     }
-    spin_unlock(&readahead_lock)
+    spinlock.spinlock_release_irq(&readahead_lock)
 
     if hits != null { *hits = total_hits }
     if misses != null { *misses = total_misses }
 }
 
 export fn get_writeback_stats(dirty: *u32, written: *u64): void {
-    if dirty != null { *dirty = writeback_mgr.dirty_count }
-    if written != null { *written = writeback_mgr.pages_written }
-}
-
-// ============================================
-// Helpers
-// ============================================
-
-fn spin_lock(lock: *u32): void {
-    while spinlock.atomic_cmpxchg_u32(lock, 0, 1) != 0 {
-        foundation.cpu_pause()
-    }
-}
-
-fn spin_unlock(lock: *u32): void {
-    spinlock.atomic_store_u32(lock, 0)
+    spinlock.spinlock_acquire_irq(&writeback_lock)
+    let d: u32 = writeback_mgr.dirty_count
+    let w: u64 = writeback_mgr.pages_written
+    spinlock.spinlock_release_irq(&writeback_lock)
+    if dirty != null { *dirty = d }
+    if written != null { *written = w }
 }

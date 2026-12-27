@@ -88,11 +88,18 @@ export fn extent_header_validate(h: ExtentHeader): bool {
 }
 
 export fn extent_init(logical: u64, physical: u64, len: u32): Extent {
+    // Reject >32-bit logical block numbers rather than truncating and aliasing
+    if logical > 0xFFFFFFFF or physical > 0xFFFFFFFFFFFF {
+        return empty_extent()
+    }
     // Clamp length to 15-bit max (32767 blocks) instead of masking high bits
     var clamped: u32 = len
     if clamped > MAX_EXTENT_LEN { clamped = MAX_EXTENT_LEN }
+    if @as(u64, clamped) > 0x100000000 - logical {
+        return empty_extent()
+    }
     return Extent {
-        logical_block: @as(u32, logical & 0xFFFFFFFF),
+        logical_block: @as(u32, logical),
         length: @as(u16, clamped),
         physical_hi: @as(u16, (physical >> 32) & 0xFFFF),
         physical_lo: @as(u32, physical & 0xFFFFFFFF),
@@ -224,9 +231,11 @@ fn try_merge_extent(tree: *ExtentTree, logical: u64, physical: u64, count: u32, 
 
 export fn extent_tree_map(tree: *ExtentTree, logical_start: u64, count: u32, flags: u32): u64 {
     if @intFromPtr(tree) == 0 or count == 0 { return INVALID_BLOCK }
+    if logical_start > 0xFFFFFFFF { return INVALID_BLOCK }
 
     var clamped_count: u32 = count
     if clamped_count > MAX_EXTENT_LEN { clamped_count = MAX_EXTENT_LEN }
+    if @as(u64, clamped_count) > 0x100000000 - logical_start { return INVALID_BLOCK }
     let req_end: u64 = logical_start + @as(u64, clamped_count)
 
     // Reject overlapping inserts across the ENTIRE [logical_start, req_end) range
@@ -245,6 +254,7 @@ export fn extent_tree_map(tree: *ExtentTree, logical_start: u64, count: u32, fla
         chk += 1
     }
 
+    if tree.next_alloc_block > 0xFFFFFFFFFFFF - @as(u64, clamped_count) { return INVALID_BLOCK }
     let unwritten_flag: u16 = if (flags & ALLOC_HINT_NO_DELAY) == 0 { 0x8000 } else { 0 }
     let physical: u64 = tree.next_alloc_block
 
@@ -298,7 +308,11 @@ export fn extent_tree_map(tree: *ExtentTree, logical_start: u64, count: u32, fla
 export fn extent_tree_unmap(tree: *ExtentTree, logical_start: u64, count: u32): i32 {
     if @intFromPtr(tree) == 0 or count == 0 { return 0 }
 
-    let unmap_end: u64 = logical_start + @as(u64, count)
+    let unmap_end: u64 = if logical_start > 0xFFFFFFFFFFFFFFFF - @as(u64, count) {
+        0xFFFFFFFFFFFFFFFF
+    } else {
+        logical_start + @as(u64, count)
+    }
     var i: usize = 0
 
     while i < @as(usize, tree.header.entries) and i < MAX_INLINE_EXTENTS {
@@ -409,8 +423,77 @@ export fn extent_tree_truncate(tree: *ExtentTree, new_size: u64): i32 {
     return extent_tree_unmap(tree, new_blocks, 0xFFFFFFFF)
 }
 
+export fn extent_tree_mark_written(tree: *ExtentTree, logical_block: u64): i32 {
+    if @intFromPtr(tree) == 0 or logical_block > 0xFFFFFFFF { return -1 }
+    let n: usize = @as(usize, tree.header.entries)
+    var i: usize = 0
+    while i < n and i < MAX_INLINE_EXTENTS {
+        let ext: Extent = tree.extents[i]
+        let ext_len: u32 = extent_get_length(ext)
+        let ext_start: u64 = @as(u64, ext.logical_block)
+        let ext_end: u64 = ext_start + @as(u64, ext_len)
+        if logical_block >= ext_start and logical_block < ext_end {
+            if !extent_is_unwritten(ext) { return 0 }
+            let ext_phys: u64 = extent_get_physical(ext)
+            if ext_len == 1 {
+                tree.extents[i].length = ext.length & 0x7FFF
+                return 0
+            }
+            if logical_block == ext_start {
+                if n >= MAX_INLINE_EXTENTS { return -28 }
+                var sh: usize = n
+                while sh > i + 1 {
+                    tree.extents[sh] = tree.extents[sh - 1]
+                    sh -= 1
+                }
+                tree.extents[i] = extent_init(ext_start, ext_phys, 1)
+                var right_ext: Extent = extent_init(ext_start + 1, ext_phys + 1, ext_len - 1)
+                right_ext.length = right_ext.length | 0x8000
+                tree.extents[i + 1] = right_ext
+                tree.header.entries = @as(u16, n + 1)
+                tree.extents_count += 1
+                return 0
+            }
+            if logical_block + 1 == ext_end {
+                if n >= MAX_INLINE_EXTENTS { return -28 }
+                var sh: usize = n
+                while sh > i + 1 {
+                    tree.extents[sh] = tree.extents[sh - 1]
+                    sh -= 1
+                }
+                tree.extents[i].length = 0x8000 | @as(u16, (ext_len - 1) & 0x7FFF)
+                tree.extents[i + 1] = extent_init(logical_block, ext_phys + (logical_block - ext_start), 1)
+                tree.header.entries = @as(u16, n + 1)
+                tree.extents_count += 1
+                return 0
+            }
+            // Middle split into 3 extents: left (unwritten), mid (written), right (unwritten)
+            if n + 2 > MAX_INLINE_EXTENTS { return -28 }
+            var sh: usize = n + 1
+            while sh > i + 2 {
+                tree.extents[sh] = tree.extents[sh - 2]
+                sh -= 1
+            }
+            let left_len: u32 = @as(u32, logical_block - ext_start)
+            let right_len: u32 = @as(u32, ext_end - (logical_block + 1))
+            tree.extents[i].length = 0x8000 | @as(u16, left_len & 0x7FFF)
+            tree.extents[i + 1] = extent_init(logical_block, ext_phys + @as(u64, left_len), 1)
+            var right_ext: Extent = extent_init(logical_block + 1, ext_phys + @as(u64, left_len) + 1, right_len)
+            right_ext.length = right_ext.length | 0x8000
+            tree.extents[i + 2] = right_ext
+            tree.header.entries = @as(u16, n + 2)
+            tree.extents_count += 2
+            return 0
+        }
+        i += 1
+    }
+    return -1
+}
+
 export fn extent_tree_shift_left(tree: *ExtentTree, start_block: u64, shift: u32) {
     if @intFromPtr(tree) == 0 or shift == 0 { return }
+    if start_block > 0xFFFFFFFFFFFFFFFF - @as(u64, shift) { return }
+    let threshold: u64 = start_block + @as(u64, shift)
     var n: usize = @as(usize, tree.header.entries)
     if n > MAX_INLINE_EXTENTS { n = MAX_INLINE_EXTENTS }
     var i: usize = 0
@@ -418,8 +501,8 @@ export fn extent_tree_shift_left(tree: *ExtentTree, start_block: u64, shift: u32
         let idx: usize = i
         if idx < MAX_INLINE_EXTENTS {
             let log: u64 = @as(u64, tree.extents[idx].logical_block)
-            if log >= start_block + @as(u64, shift) {
-                tree.extents[idx].logical_block = @as(u32, (log - @as(u64, shift)) & 0xFFFFFFFF)
+            if log >= threshold {
+                tree.extents[idx].logical_block = @as(u32, log - @as(u64, shift))
             }
         }
         i += 1
@@ -430,13 +513,24 @@ export fn extent_tree_shift_right(tree: *ExtentTree, start_block: u64, shift: u3
     if @intFromPtr(tree) == 0 or shift == 0 { return }
     var n: usize = @as(usize, tree.header.entries)
     if n > MAX_INLINE_EXTENTS { n = MAX_INLINE_EXTENTS }
+    // Pre-validate that no shifted extent overflows 32-bit logical_block space
+    var chk: usize = 0
+    while chk < n {
+        let log: u64 = @as(u64, tree.extents[chk].logical_block)
+        let ext_len: u64 = @as(u64, extent_get_length(tree.extents[chk]))
+        if log >= start_block {
+            if log > 0xFFFFFFFF - @as(u64, shift) { return }
+            if log + @as(u64, shift) > 0x100000000 - ext_len { return }
+        }
+        chk += 1
+    }
     var i: usize = 0
     while i < n {
         let idx: usize = i
         if idx < MAX_INLINE_EXTENTS {
             let log: u64 = @as(u64, tree.extents[idx].logical_block)
             if log >= start_block {
-                tree.extents[idx].logical_block = @as(u32, (log + @as(u64, shift)) & 0xFFFFFFFF)
+                tree.extents[idx].logical_block = @as(u32, log + @as(u64, shift))
             }
         }
         i += 1

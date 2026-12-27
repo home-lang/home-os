@@ -337,6 +337,16 @@ fn read_inode(ino: u64, info: *XfsInodeInfo): u32 {
 // FILE OPERATIONS
 // ============================================================================
 
+fn fsblock_to_daddr(fsbno: u64): u64 {
+  let agno: u64 = fsbno >> superblock.agblklog
+  let agbno_mask: u64 = (@as(u64, 1) << superblock.agblklog) - 1
+  let agbno: u64 = fsbno & agbno_mask
+  if agno >= @as(u64, superblock.agcount) or agbno >= @as(u64, ag_blocks) {
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  return (agno * @as(u64, ag_blocks)) + agbno
+}
+
 fn find_extent_for_offset(info: *XfsInodeInfo, file_block: u64, extent: *XfsExtent): u32 {
   var i: u32 = 0
   while i < info.nextents and i < 32 {
@@ -347,6 +357,7 @@ fn find_extent_for_offset(info: *XfsInodeInfo, file_block: u64, extent: *XfsExte
       extent.startblock = ext.startblock
       extent.blockcount = ext.blockcount
       extent.flag = ext.flag
+      extent.state = ext.state
       return 0
     }
     i = i + 1
@@ -371,21 +382,43 @@ fn read_file_data(info: *XfsInodeInfo, offset: u64, buffer: *u8, size: u32): u32
     var file_block: u64 = current_offset / bs64
     var block_offset: u32 = @intCast(current_offset % bs64)
 
-    var extent: XfsExtent = undefined
-    if find_extent_for_offset(info, file_block, &extent) != 0 {
-      break  // No extent for this offset (sparse file or error)
-    }
-
-    var extent_offset: u64 = file_block - extent.startoff
-    var phys_block: u64 = extent.startblock + extent_offset
-
-    if read_block(phys_block, @ptrFromInt(@intFromPtr(&io_buffer))) != 0 {
-      break
-    }
-
     var to_copy: u32 = bs - block_offset
     if to_copy > remaining - bytes_read {
       to_copy = remaining - bytes_read
+    }
+
+    var extent: XfsExtent = undefined
+    if find_extent_for_offset(info, file_block, &extent) != 0 {
+      // Sparse hole: return zeroes
+      var zi: u32 = 0
+      while zi < to_copy {
+        unsafe { @as(*u8, @ptrFromInt(@intFromPtr(buffer) + @as(u64, bytes_read) + @as(u64, zi))).* = 0 }
+        zi = zi + 1
+      }
+      bytes_read = bytes_read + to_copy
+      current_offset = current_offset + to_copy
+      continue
+    }
+
+    // Unwritten / preallocated extent: zero-fill rather than disclosing raw disk blocks
+    if extent.flag != 0 {
+      var ui: u32 = 0
+      while ui < to_copy {
+        unsafe { @as(*u8, @ptrFromInt(@intFromPtr(buffer) + @as(u64, bytes_read) + @as(u64, ui))).* = 0 }
+        ui = ui + 1
+      }
+      bytes_read = bytes_read + to_copy
+      current_offset = current_offset + to_copy
+      continue
+    }
+
+    var extent_offset: u64 = file_block - extent.startoff
+    var base_daddr: u64 = fsblock_to_daddr(extent.startblock)
+    if base_daddr == 0xFFFFFFFFFFFFFFFF { break }
+    var phys_block: u64 = base_daddr + extent_offset
+
+    if read_block(phys_block, @ptrFromInt(@intFromPtr(&io_buffer))) != 0 {
+      break
     }
 
     // Copy data
@@ -488,10 +521,18 @@ fn lookup_in_dir(dir_info: *XfsInodeInfo, name: *u8, name_len: u32, found_ino: *
     var block_idx: u32 = 0
     while block_idx < dir_info.nextents and block_idx < 32 {
       var extent: *XfsExtent = &dir_info.extents[block_idx]
+      if extent.flag != 0 {
+        block_idx = block_idx + 1
+        continue
+      }
+      let base_daddr: u64 = fsblock_to_daddr(extent.startblock)
+      if base_daddr == 0xFFFFFFFFFFFFFFFF {
+        return 1
+      }
 
       var b: u32 = 0
       while b < extent.blockcount {
-        var phys_block: u64 = extent.startblock + b
+        var phys_block: u64 = base_daddr + @as(u64, b)
 
         if read_block(phys_block, @ptrFromInt(@intFromPtr(&io_buffer))) != 0 {
           return 1
@@ -556,8 +597,9 @@ fn lookup_in_dir(dir_info: *XfsInodeInfo, name: *u8, name_len: u32, found_ino: *
             }
           }
 
-          // Move to next entry (8-byte aligned)
-          var entry_len: u32 = 9 + elen + 1 + 2  // header + name + ftype + tag
+          // Move to next entry (8-byte aligned). Include 1-byte ftype only on v5/DIR3.
+          let ftype_len: u32 = if magic == XFS_DIR3_DATA_MAGIC or (superblock.versionnum & 0x000F) >= 5 { 1 } else { 0 }
+          var entry_len: u32 = 9 + elen + ftype_len + 2  // header + name + [ftype] + tag
           entry_len = (entry_len + 7) & 0xFFFFFFF8  // Align to 8
           if entry_len == 0 or entry_len > block_size - ptr { break }
           ptr = ptr + entry_len
@@ -578,6 +620,10 @@ fn lookup_in_dir(dir_info: *XfsInodeInfo, name: *u8, name_len: u32, found_ino: *
 // ============================================================================
 
 fn resolve_path(path: *u8, info: *XfsInodeInfo): u32 {
+  if @intFromPtr(path) == 0 or @intFromPtr(info) == 0 {
+    return 1
+  }
+
   // Start from root inode
   if read_inode(superblock.rootino, info) != 0 {
     return 1
@@ -594,11 +640,22 @@ fn resolve_path(path: *u8, info: *XfsInodeInfo): u32 {
     return 0
   }
 
+  const MAX_PATH_DEPTH: u32 = 64
+  const MAX_COMPONENT_LEN: u32 = 255
+  var depth: u32 = 0
+
   while unsafe { ptr.* } != 0 {
-    // Find end of component
+    if depth >= MAX_PATH_DEPTH {
+      return 1
+    }
+
+    // Find end of component (bounded)
     var start: *u8 = ptr
     var len: u32 = 0
     while unsafe { ptr.* } != 0 and unsafe { ptr.* } != 47 {
+      if len >= MAX_COMPONENT_LEN {
+        return 1
+      }
       len = len + 1
       ptr = @ptrFromInt(@intFromPtr(ptr) + 1)
     }
@@ -609,6 +666,12 @@ fn resolve_path(path: *u8, info: *XfsInodeInfo): u32 {
       }
       continue
     }
+
+    // Current inode must be a directory before descending into it (S_IFDIR = 0x4000)
+    if (info.mode & 0xF000) != 0x4000 {
+      return 1
+    }
+    depth = depth + 1
 
     // Lookup component
     var found_ino: u64 = 0
@@ -658,6 +721,7 @@ export fn xfs_init(): u32 {
   superblock.rootino = bswap64(sb_ptr.rootino)
   superblock.agblocks = bswap32(sb_ptr.agblocks)
   superblock.agcount = bswap32(sb_ptr.agcount)
+  superblock.versionnum = bswap16(sb_ptr.versionnum)
   superblock.inodesize = bswap16(sb_ptr.inodesize)
   superblock.inopblock = bswap16(sb_ptr.inopblock)
   superblock.blocklog = sb_ptr.blocklog
@@ -704,7 +768,7 @@ export fn xfs_init(): u32 {
 }
 
 export fn xfs_read_file(path: *u8, buffer: *u8, size: u32): u32 {
-  if xfs_initialized == 0 { return 0 }
+  if xfs_initialized == 0 or @intFromPtr(path) == 0 or @intFromPtr(buffer) == 0 or size == 0 { return 0 }
 
   var info: XfsInodeInfo = undefined
   if resolve_path(path, &info) != 0 {
@@ -720,7 +784,7 @@ export fn xfs_read_file(path: *u8, buffer: *u8, size: u32): u32 {
 }
 
 export fn xfs_stat(path: *u8, size: *u64, mode: *u16): u32 {
-  if xfs_initialized == 0 { return 1 }
+  if xfs_initialized == 0 or @intFromPtr(path) == 0 or @intFromPtr(size) == 0 or @intFromPtr(mode) == 0 { return 1 }
 
   var info: XfsInodeInfo = undefined
   if resolve_path(path, &info) != 0 {
@@ -734,6 +798,6 @@ export fn xfs_stat(path: *u8, size: *u64, mode: *u16): u32 {
 }
 
 export fn xfs_get_stats(reads: *u64, inodes: *u64) {
-  reads.* = reads_count
-  inodes.* = inodes_read
+  if @intFromPtr(reads) != 0 { reads.* = reads_count }
+  if @intFromPtr(inodes) != 0 { inodes.* = inodes_read }
 }
