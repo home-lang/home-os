@@ -7,6 +7,8 @@ import "../security/capabilities.home" as capabilities
 import "../sync/spinlock.home" as spinlock
 
 const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
+const CGROUP_MEM_UNLIMITED: u64 = 0xFFFFFFFFFFFFFFFF
+const CGROUP_MAX_DEPTH: u32 = 64
 
 var cg_lock: spinlock.Spinlock = spinlock.Spinlock {
   locked: 0,
@@ -780,11 +782,11 @@ export fn cgroup_set_cpu_quota(cg_id: u32, quota_us: i64, period_us: u64): u32 {
   // System timer runs at 100 Hz (10,000 us per tick)
   cg.cpu.period_start_us = foundation.timer_get_ticks() * 10000
   cg.cpu.period_usage_us = 0
-  cg_lock_release()
 
   foundation.serial_write_string("[Cgroups] CPU quota set for ")
   foundation.serial_write_string(@intFromPtr(&cg.name[0]))
   foundation.serial_write_string("\n")
+  cg_lock_release()
 
   return 1
 }
@@ -912,13 +914,13 @@ export fn cgroup_set_memory_limit(cg_id: u32, limit_bytes: u64): u32 {
   }
 
   cg.memory.limit_bytes = limit_bytes
-  cg_lock_release()
 
   foundation.serial_write_string("[Cgroups] Memory limit set for ")
   foundation.serial_write_string(@intFromPtr(&cg.name[0]))
   foundation.serial_write_string(": ")
   foundation.serial_write_hex(limit_bytes >> 20)
   foundation.serial_write_string(" MB\n")
+  cg_lock_release()
 
   return 1
 }
@@ -968,8 +970,8 @@ export fn cgroup_set_memory_high(cg_id: u32, high_bytes: u64): u32 {
   return 1
 }
 
-// Memory controller: charge memory.
-export fn cgroup_memory_charge(cg_id: u32, bytes: u64): u32 {
+fn cgroup_memory_charge_depth(cg_id: u32, bytes: u64, depth: u32): u32 {
+  if depth >= CGROUP_MAX_DEPTH { return 0 }
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 { return 0 }
   if (cg.enabled_controllers & CGROUP_MEMORY) == 0 { return 1 }
@@ -978,9 +980,9 @@ export fn cgroup_memory_charge(cg_id: u32, bytes: u64): u32 {
 
   loop {
     var current: u64 = foundation.atomic_load_u64(@intFromPtr(&cg.memory.current_bytes))
-    // Check overflow-safely: reject bytes > limit BEFORE subtracting (limit - bytes)
-    // so requesting more than the hard limit cannot underflow u64 and bypass the cap.
-    if limit > 0 and (bytes > limit or current > limit - bytes) {
+    // Treat only CGROUP_MEM_UNLIMITED (0xFFFFFFFFFFFFFFFF) as unlimited;
+    // limit_bytes == 0 is a strict 0-byte deny-all cap.
+    if limit != CGROUP_MEM_UNLIMITED and (bytes > limit or current > limit - bytes) {
       // Increment failcnt atomically and bail.
       foundation.atomic_add_u64(@intFromPtr(&cg.memory.failcnt), 1)
       return 0
@@ -1004,13 +1006,18 @@ export fn cgroup_memory_charge(cg_id: u32, bytes: u64): u32 {
   // Propagate to parent; roll back ONLY this cgroup's local charge if parent rejects
   // so we never double-uncharge ancestors that rejected the allocation.
   if cg.parent != 0xFFFFFFFF {
-    if cgroup_memory_charge(cg.parent, bytes) == 0 {
+    if cgroup_memory_charge_depth(cg.parent, bytes, depth + 1) == 0 {
       cgroup_memory_uncharge_local(cg_id, bytes)
       return 0
     }
   }
 
   return 1
+}
+
+// Memory controller: charge memory.
+export fn cgroup_memory_charge(cg_id: u32, bytes: u64): u32 {
+  return cgroup_memory_charge_depth(cg_id, bytes, 0)
 }
 
 // Non-recursive local uncharge for rollback when an ancestor charge fails
@@ -1028,9 +1035,8 @@ fn cgroup_memory_uncharge_local(cg_id: u32, bytes: u64) {
   }
 }
 
-// Memory controller: uncharge memory atomically via CAS saturating subtraction
-// Prevents losing concurrent charge updates under SMP.
-export fn cgroup_memory_uncharge(cg_id: u32, bytes: u64) {
+fn cgroup_memory_uncharge_depth(cg_id: u32, bytes: u64, depth: u32) {
+  if depth >= CGROUP_MAX_DEPTH { return }
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 { return }
 
@@ -1038,8 +1044,14 @@ export fn cgroup_memory_uncharge(cg_id: u32, bytes: u64) {
 
   // Propagate to parent
   if cg.parent != 0xFFFFFFFF {
-    cgroup_memory_uncharge(cg.parent, bytes)
+    cgroup_memory_uncharge_depth(cg.parent, bytes, depth + 1)
   }
+}
+
+// Memory controller: uncharge memory atomically via CAS saturating subtraction
+// Prevents losing concurrent charge updates under SMP.
+export fn cgroup_memory_uncharge(cg_id: u32, bytes: u64) {
+  cgroup_memory_uncharge_depth(cg_id, bytes, 0)
 }
 
 // Memory controller: check if under memory pressure
@@ -1216,16 +1228,19 @@ export fn cgroup_devices_check(cg_id: u32, dev_type: u8, major: u32, minor: u32,
 export fn cgroup_freeze(cg_id: u32): u32 {
   if cg_id == 0 or cg_caller_has_admin() == 0 { return 0 }
   cg_lock_acquire()
-  let ok: u32 = cgroup_freeze_locked(cg_id)
+  let ok: u32 = cgroup_freeze_locked(cg_id, 1, 0)
   cg_lock_release()
   return ok
 }
 
-fn cgroup_freeze_locked(cg_id: u32): u32 {
+fn cgroup_freeze_locked(cg_id: u32, is_self: u32, depth: u32): u32 {
+  if depth >= CGROUP_MAX_DEPTH { return 0 }
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_FREEZER) == 0 { return 0 }
 
-  cg.freezer.self_freezing = 1
+  if is_self != 0 {
+    cg.freezer.self_freezing = 1
+  }
   cg.freezer.state = FREEZER_FROZEN
 
   var i: u32 = 0
@@ -1234,7 +1249,7 @@ fn cgroup_freeze_locked(cg_id: u32): u32 {
     let ccg: *Cgroup = get_cg(child)
     if @intFromPtr(ccg) != 0 {
       ccg.freezer.parent_freezing = 1
-      _ = cgroup_freeze_locked(child)
+      _ = cgroup_freeze_locked(child, 0, depth + 1)
     }
     i = i + 1
   }
@@ -1245,17 +1260,20 @@ fn cgroup_freeze_locked(cg_id: u32): u32 {
 export fn cgroup_thaw(cg_id: u32): u32 {
   if cg_caller_has_admin() == 0 { return 0 }
   cg_lock_acquire()
-  let ok: u32 = cgroup_thaw_locked(cg_id)
+  let ok: u32 = cgroup_thaw_locked(cg_id, 1, 0)
   cg_lock_release()
   return ok
 }
 
-fn cgroup_thaw_locked(cg_id: u32): u32 {
+fn cgroup_thaw_locked(cg_id: u32, is_self: u32, depth: u32): u32 {
+  if depth >= CGROUP_MAX_DEPTH { return 0 }
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 or (cg.enabled_controllers & CGROUP_FREEZER) == 0 { return 0 }
 
-  cg.freezer.self_freezing = 0
-  if cg.freezer.parent_freezing == 0 {
+  if is_self != 0 {
+    cg.freezer.self_freezing = 0
+  }
+  if cg.freezer.self_freezing == 0 and cg.freezer.parent_freezing == 0 {
     cg.freezer.state = FREEZER_RUNNING
     var i: u32 = 0
     while i < cg.child_count and i < MAX_CHILDREN {
@@ -1264,7 +1282,7 @@ fn cgroup_thaw_locked(cg_id: u32): u32 {
       if @intFromPtr(ccg) != 0 {
         ccg.freezer.parent_freezing = 0
         if ccg.freezer.self_freezing == 0 {
-          _ = cgroup_thaw_locked(child)
+          _ = cgroup_thaw_locked(child, 0, depth + 1)
         }
       }
       i = i + 1
@@ -1292,22 +1310,24 @@ export fn cgroup_set_subtree_control(cg_id: u32, enable: u32, disable: u32): u32
   return 1
 }
 
-// Find cgroup by path
+// Find cgroup by path (locked)
 export fn cgroup_find(path: u64): u32 {
   if path == 0 { return 0xFFFFFFFF }
+  cg_lock_acquire()
   var i: u32 = 0
   while i < cgroup_count {
     let ci: u32 = i
     if ci < cgroups.len {
       if cgroups[ci].active == 1 {
-        if cgroup_strcmp(cgroups[ci].name, path) == 1 {
+        if cgroup_strcmp(@intFromPtr(&cgroups[ci].name[0]), path) == 1 {
+          cg_lock_release()
           return ci
         }
       }
     }
     i = i + 1
   }
-
+  cg_lock_release()
   return 0xFFFFFFFF
 }
 
@@ -1344,13 +1364,13 @@ export fn cgroup_destroy(cg_id: u32): u32 {
     }
   }
 
-  cg.active = 0
-  cg_stats.total_destroyed = cg_stats.total_destroyed + 1
-  cg_lock_release()
-
   foundation.serial_write_string("[Cgroups] Destroyed: ")
   foundation.serial_write_string(@intFromPtr(&cg.name[0]))
   foundation.serial_write_string("\n")
+
+  cg.active = 0
+  cg_stats.total_destroyed = cg_stats.total_destroyed + 1
+  cg_lock_release()
 
   return 1
 }
@@ -1404,8 +1424,8 @@ export fn cgroup_get_global_stats(stats_out: u64): u32 {
   return 1
 }
 
-// Helper: count total pids including descendants
-fn cgroup_count_pids(cg_id: u32): u32 {
+fn cgroup_count_pids_depth(cg_id: u32, depth: u32): u32 {
+  if depth >= CGROUP_MAX_DEPTH { return 0 }
   let cg: *Cgroup = get_cg(cg_id)
   if @intFromPtr(cg) == 0 { return 0 }
 
@@ -1413,20 +1433,30 @@ fn cgroup_count_pids(cg_id: u32): u32 {
 
   var i: u32 = 0
   while i < cg.child_count and i < MAX_CHILDREN {
-    count = count + cgroup_count_pids(cg.children[i])
+    count = count + cgroup_count_pids_depth(cg.children[i], depth + 1)
     i = i + 1
   }
 
   return count
 }
 
-// Helper: get cgroup depth
-fn cgroup_get_depth(cg_id: u32): u32 {
-  let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
-  if cg.parent == 0xFFFFFFFF { return 0 }
+// Helper: count total pids including descendants (bounded depth)
+fn cgroup_count_pids(cg_id: u32): u32 {
+  return cgroup_count_pids_depth(cg_id, 0)
+}
 
-  return 1 + cgroup_get_depth(cg.parent)
+fn cgroup_get_depth_bounded(cg_id: u32, depth: u32): u32 {
+  if depth >= CGROUP_MAX_DEPTH { return depth }
+  let cg: *Cgroup = get_cg(cg_id)
+  if @intFromPtr(cg) == 0 { return depth }
+  if cg.parent == 0xFFFFFFFF or cg.parent == cg_id { return depth }
+
+  return cgroup_get_depth_bounded(cg.parent, depth + 1)
+}
+
+// Helper: get cgroup depth (bounded against cycles/deep trees)
+fn cgroup_get_depth(cg_id: u32): u32 {
+  return cgroup_get_depth_bounded(cg_id, 0)
 }
 
 // Helper: set cgroup name
@@ -1445,32 +1475,42 @@ fn cgroup_set_name(cg_id: u32, name: u64, len: u32) {
   cg.name[i] = 0
 }
 
-// Helper: compare strings
-fn cgroup_strcmp(s1: [u8; 256], s2: u64): u32 {
-  if s2 == 0 { return 0 }
+// Helper: compare strings (pointer-based, bounded)
+fn cgroup_strcmp(s1: u64, s2: u64): u32 {
+  if s1 == 0 or s2 == 0 { return 0 }
   var i: u32 = 0
   while i < 256 {
-    let ii: u32 = i
-    if ii < s1.len {
-      var c1: u8 = s1[ii]
-      var c2: u8 = unsafe { @as(*u8, @ptrFromInt(s2 + ii)).* }
+    var c1: u8 = unsafe { @as(*u8, @ptrFromInt(s1 + @as(u64, i))).* }
+    var c2: u8 = unsafe { @as(*u8, @ptrFromInt(s2 + @as(u64, i))).* }
 
-      if c1 != c2 { return 0 }
-      if c1 == 0 { return 1 }
-    }
+    if c1 != c2 { return 0 }
+    if c1 == 0 { return 1 }
 
     i = i + 1
   }
   return 0
 }
 
-// Helper: notify on release
+// Helper: notify on release (copies name under lock to avoid post-unlock UAF)
 fn cgroup_notify_release(cg_id: u32) {
+  var name_copy: [u8; 256] = [0; 256]
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return }
-  // In real implementation, invoke release_agent
+  if @intFromPtr(cg) == 0 or cg.active == 0 {
+    cg_lock_release()
+    return
+  }
+  var i: u32 = 0
+  while i < 255 {
+    name_copy[i] = cg.name[i]
+    if cg.name[i] == 0 { break }
+    i = i + 1
+  }
+  name_copy[i] = 0
+  cg_lock_release()
+
   foundation.serial_write_string("[Cgroups] Release notification for ")
-  foundation.serial_write_string(@intFromPtr(&cg.name[0]))
+  foundation.serial_write_string(@intFromPtr(&name_copy[0]))
   foundation.serial_write_string("\n")
 }
 

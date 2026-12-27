@@ -5,9 +5,11 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../arch/arm64/timer.home" as timer
+import "../sync/spinlock.home" as spinlock
 
 const MAX_PROFILE_POINTS: u32 = 1000
 const MAX_CALL_STACK: u32 = 64
+const MAX_PROFILER_CPUS: u32 = 32
 const MAX_SAMPLES: u32 = 10000
 const MAX_HOTSPOTS: u32 = 100
 const SAMPLE_INTERVAL_US: u64 = 1000  // 1ms sampling
@@ -65,10 +67,50 @@ struct CPUUsage {
 
 var profile_points: [MAX_PROFILE_POINTS]ProfilePoint = undefined
 var profile_count: u32 = 0
-var call_stack: [MAX_CALL_STACK]CallStackEntry = undefined
-var stack_depth: u32 = 0
+var per_cpu_call_stack: [MAX_PROFILER_CPUS][MAX_CALL_STACK]CallStackEntry = undefined
+var per_cpu_stack_depth: [MAX_PROFILER_CPUS]u32 = [0; MAX_PROFILER_CPUS]
 var profiling_mode: u32 = PROFILE_MODE_DISABLED
 var profiler_initialized: u32 = 0
+var profiler_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+fn profiler_cpu_slot(): u32 {
+  return foundation.get_cpu_id() % MAX_PROFILER_CPUS
+}
+
+fn profiler_is_valid_kernel_fp(fp: u64): u32 {
+  if fp == 0 or (fp & 7) != 0 { return 0 }
+  if fp < 0xFFFF800000000000 or fp > 0xFFFFFFFFFFFFEFF0 { return 0 }
+  if memory.vmm_get_kernel_physical(fp) == 0 { return 0 }
+  if memory.vmm_get_kernel_physical(fp + 8) == 0 { return 0 }
+  return 1
+}
+
+// Safely capture up to 16 validated kernel stack return addresses and zero unused tail slots
+fn profiler_capture_stack(stack_base: u64): u32 {
+  var i: u32 = 0
+  var rbp: u64 = foundation.get_frame_pointer()
+  while i < 16 and profiler_is_valid_kernel_fp(rbp) != 0 {
+    let ret_addr: u64 = unsafe { @as(*u64, @ptrFromInt(rbp + 8)).* }
+    if ret_addr == 0 { break }
+    unsafe { @as(*u64, @ptrFromInt(stack_base + @as(u64, i) * 8)).* = ret_addr }
+    let next_rbp: u64 = unsafe { @as(*u64, @ptrFromInt(rbp)).* }
+    i = i + 1
+    if next_rbp <= rbp or (next_rbp - rbp) > 0x100000 { break }
+    rbp = next_rbp
+  }
+  var clear_i: u32 = i
+  while clear_i < 16 {
+    unsafe { @as(*u64, @ptrFromInt(stack_base + @as(u64, clear_i) * 8)).* = 0 }
+    clear_i = clear_i + 1
+  }
+  return i
+}
 
 // Sampling profiler state
 var samples: [MAX_SAMPLES]Sample = undefined
@@ -96,12 +138,18 @@ export fn profiler_get_samples_overflowed(): u32 {
 
 // Initialize profiler
 export fn profiler_init() {
-  if profiler_initialized == 1 { return }
-
-  foundation.serial_write_string("[PROFILER] Initializing enhanced profiler...\n")
+  spinlock.spinlock_acquire_irq(&profiler_lock)
+  if profiler_initialized == 1 {
+    spinlock.spinlock_release_irq(&profiler_lock)
+    return
+  }
 
   profile_count = 0
-  stack_depth = 0
+  var c: u32 = 0
+  while c < MAX_PROFILER_CPUS {
+    per_cpu_stack_depth[c] = 0
+    c = c + 1
+  }
   profiling_mode = PROFILE_MODE_INSTRUMENTED
   sample_count = 0
   sampling_enabled = 0
@@ -117,182 +165,186 @@ export fn profiler_init() {
   total_profile_overhead = 0
   max_stack_depth_seen = 0
   samples_dropped = 0
+  samples_overflowed = 0
 
   profiler_initialized = 1
+  spinlock.spinlock_release_irq(&profiler_lock)
   foundation.serial_write_string("[PROFILER] Profiler initialized\n")
 }
 
 // Register a profile point
 export fn profiler_register(name: *u8, file: *u8, line: u32): u32 {
+  if name == null { return 0xFFFFFFFF }
+  spinlock.spinlock_acquire_irq(&profiler_lock)
   let id: u32 = profile_count
-  if id >= MAX_PROFILE_POINTS or id >= profile_points.len { return 0xFFFFFFFF }
-
-  if id < profile_points.len {
-    let dst_name: u64 = @intFromPtr(&profile_points[id].name)
-    var i: u32 = 0
-    while i < 63 {
-      let ch: u8 = memory.read_u8(name as u64 + i as u64)
-      memory.write_u8(dst_name + i as u64, ch)
-      if ch == 0 { break }
-      i = i + 1
-    }
-    memory.write_u8(dst_name + i as u64, 0)
-
-    profile_points[id].hit_count = 0
-    profile_points[id].total_time = 0
-    profile_points[id].min_time = 0xFFFFFFFFFFFFFFFF
-    profile_points[id].max_time = 0
-    profile_points[id].self_time = 0
-    profile_points[id].enabled = 1
-    profile_points[id].file = file
-    profile_points[id].line = line
+  if id >= MAX_PROFILE_POINTS or id >= profile_points.len {
+    spinlock.spinlock_release_irq(&profiler_lock)
+    return 0xFFFFFFFF
   }
 
+  let dst_name: u64 = @intFromPtr(&profile_points[id].name)
+  var i: u32 = 0
+  while i < 63 {
+    let ch: u8 = memory.read_u8(name as u64 + i as u64)
+    memory.write_u8(dst_name + i as u64, ch)
+    if ch == 0 { break }
+    i = i + 1
+  }
+  memory.write_u8(dst_name + i as u64, 0)
+
+  profile_points[id].hit_count = 0
+  profile_points[id].total_time = 0
+  profile_points[id].min_time = 0xFFFFFFFFFFFFFFFF
+  profile_points[id].max_time = 0
+  profile_points[id].self_time = 0
+  profile_points[id].enabled = 1
+  profile_points[id].file = file
+  profile_points[id].line = line
+
   profile_count = id + 1
+  spinlock.spinlock_release_irq(&profiler_lock)
 
   return id
 }
 
-// Enter a profiled function
+// Enter a profiled function (per-CPU call stack under IRQ-safe spinlock)
 export fn profiler_enter(id: u32) {
   if profiling_mode == PROFILE_MODE_DISABLED { return }
-  if id >= profile_count or id >= profile_points.len { return }
-  let sd: u32 = stack_depth
-  if sd >= MAX_CALL_STACK or sd >= call_stack.len { return }
+  spinlock.spinlock_acquire_irq(&profiler_lock)
+  if profiling_mode == PROFILE_MODE_DISABLED or id >= profile_count or id >= profile_points.len {
+    spinlock.spinlock_release_irq(&profiler_lock)
+    return
+  }
+  let cpu: u32 = profiler_cpu_slot()
+  let sd: u32 = per_cpu_stack_depth[cpu]
+  if sd >= MAX_CALL_STACK {
+    spinlock.spinlock_release_irq(&profiler_lock)
+    return
+  }
 
   let overhead_start: u64 = timer.timer_get_us()
 
-  if sd < call_stack.len {
-    if id < profile_points.len {
-      // Copy name to call stack
-      let src_name: u64 = @intFromPtr(&profile_points[id].name)
-      let dst_name: u64 = @intFromPtr(&call_stack[sd].name)
-      var i: u32 = 0
-      while i < 64 {
-        memory.write_u8(dst_name + i as u64, memory.read_u8(src_name + i as u64))
-        i = i + 1
-      }
-    }
-
-    call_stack[sd].start_time = timer.timer_get_us()
-    call_stack[sd].profile_id = id
-    call_stack[sd].child_time = 0
+  let src_name: u64 = @intFromPtr(&profile_points[id].name)
+  let dst_name: u64 = @intFromPtr(&per_cpu_call_stack[cpu][sd].name)
+  var i: u32 = 0
+  while i < 64 {
+    memory.write_u8(dst_name + i as u64, memory.read_u8(src_name + i as u64))
+    i = i + 1
   }
 
-  stack_depth = sd + 1
+  per_cpu_call_stack[cpu][sd].start_time = timer.timer_get_us()
+  per_cpu_call_stack[cpu][sd].profile_id = id
+  per_cpu_call_stack[cpu][sd].child_time = 0
 
-  if stack_depth > max_stack_depth_seen {
-    max_stack_depth_seen = stack_depth
+  let new_sd: u32 = sd + 1
+  per_cpu_stack_depth[cpu] = new_sd
+
+  if new_sd > max_stack_depth_seen {
+    max_stack_depth_seen = new_sd
   }
 
   let overhead_end: u64 = timer.timer_get_us()
   if overhead_end >= overhead_start {
     total_profile_overhead = total_profile_overhead + (overhead_end - overhead_start)
   }
+  spinlock.spinlock_release_irq(&profiler_lock)
 }
 
-// Exit a profiled function
+// Exit a profiled function (per-CPU call stack under IRQ-safe spinlock)
 export fn profiler_exit(id: u32) {
   if profiling_mode == PROFILE_MODE_DISABLED { return }
-  if id >= profile_count or id >= profile_points.len { return }
-  let sd: u32 = stack_depth
-  if sd == 0 { return }
+  spinlock.spinlock_acquire_irq(&profiler_lock)
+  if profiling_mode == PROFILE_MODE_DISABLED or id >= profile_count or id >= profile_points.len {
+    spinlock.spinlock_release_irq(&profiler_lock)
+    return
+  }
+  let cpu: u32 = profiler_cpu_slot()
+  let sd: u32 = per_cpu_stack_depth[cpu]
+  if sd == 0 {
+    spinlock.spinlock_release_irq(&profiler_lock)
+    return
+  }
 
   let overhead_start: u64 = timer.timer_get_us()
 
   let top: u32 = sd - 1
-  stack_depth = top
-  if top >= call_stack.len { return }
+  per_cpu_stack_depth[cpu] = top
 
   let end_time: u64 = timer.timer_get_us()
-  var start_time: u64 = 0
-  var child_time: u64 = 0
-  if top < call_stack.len {
-    start_time = call_stack[top].start_time
-    child_time = call_stack[top].child_time
-  }
+  let start_time: u64 = per_cpu_call_stack[cpu][top].start_time
+  let child_time: u64 = per_cpu_call_stack[cpu][top].child_time
   let elapsed: u64 = if end_time >= start_time { end_time - start_time } else { 0 }
   let self_time: u64 = if elapsed > child_time { elapsed - child_time } else { 0 }
 
-  if id < profile_points.len {
-    profile_points[id].hit_count = profile_points[id].hit_count + 1
-    profile_points[id].total_time = profile_points[id].total_time + elapsed
-    profile_points[id].self_time = profile_points[id].self_time + self_time
+  profile_points[id].hit_count = profile_points[id].hit_count + 1
+  profile_points[id].total_time = profile_points[id].total_time + elapsed
+  profile_points[id].self_time = profile_points[id].self_time + self_time
 
-    if elapsed < profile_points[id].min_time {
-      profile_points[id].min_time = elapsed
-    }
-
-    if elapsed > profile_points[id].max_time {
-      profile_points[id].max_time = elapsed
-    }
+  if elapsed < profile_points[id].min_time {
+    profile_points[id].min_time = elapsed
   }
 
-  // Update parent's child time
+  if elapsed > profile_points[id].max_time {
+    profile_points[id].max_time = elapsed
+  }
+
+  // Update parent's child time on this CPU's call stack
   if top > 0 {
     let par: u32 = top - 1
-    if par < call_stack.len {
-      call_stack[par].child_time = call_stack[par].child_time + elapsed
-    }
+    per_cpu_call_stack[cpu][par].child_time = per_cpu_call_stack[cpu][par].child_time + elapsed
   }
 
   let overhead_end: u64 = timer.timer_get_us()
   if overhead_end >= overhead_start {
     total_profile_overhead = total_profile_overhead + (overhead_end - overhead_start)
   }
+  spinlock.spinlock_release_irq(&profiler_lock)
 }
 
-// Take a sample (called from timer interrupt)
+// Take a sample (called from timer interrupt, IRQ-safe locked)
 export fn profiler_sample(pc: u64, cpu_id: u32) {
   if sampling_enabled == 0 { return }
+
+  spinlock.spinlock_acquire_irq(&profiler_lock)
+  if sampling_enabled == 0 {
+    spinlock.spinlock_release_irq(&profiler_lock)
+    return
+  }
 
   let now: u64 = timer.timer_get_us()
 
   // Check if it's time for a sample
   if now >= last_sample_time and now - last_sample_time < SAMPLE_INTERVAL_US {
+    spinlock.spinlock_release_irq(&profiler_lock)
     return
   }
 
   last_sample_time = now
 
-  // Ring-buffer semantics instead of silent drop.
+  // Ring-buffer semantics: refresh stack[] on overwrite as well as normal append
   let sc: u32 = sample_count
+  var target_idx: u32 = sc
+  var is_overwrite: u32 = 0
   if sc >= MAX_SAMPLES or sc >= samples.len {
     samples_dropped = samples_dropped + 1
-    samples_overflowed = 1  // Sticky flag for userspace readers
-    let overwrite_idx: u32 = @truncate(samples_dropped % @as(u64, MAX_SAMPLES), u32)
-    if overwrite_idx < samples.len {
-      samples[overwrite_idx].pc = pc
-      samples[overwrite_idx].timestamp = now
-      samples[overwrite_idx].cpu_id = cpu_id
-      samples[overwrite_idx].stack_depth = stack_depth
-    }
-    cpu_usage.total_samples = cpu_usage.total_samples + 1
-    return
+    samples_overflowed = 1
+    target_idx = @truncate(samples_dropped % @as(u64, MAX_SAMPLES), u32)
+    is_overwrite = 1
   }
 
-  if sc < samples.len {
-    // Record sample
-    samples[sc].pc = pc
-    samples[sc].timestamp = now
-    samples[sc].cpu_id = cpu_id
-    samples[sc].stack_depth = stack_depth
-
-    // Capture current call stack by walking frame pointers
-    let stack_base: u64 = @intFromPtr(&samples[sc].stack)
-    var i: u32 = 0
-    var rbp: u64 = foundation.get_frame_pointer()
-    while i < 16 and i < stack_depth and rbp >= 0x1000 {
-      var ret_addr: u64 = unsafe { @as(*u64, @ptrFromInt(rbp + 8)).* }
-      if ret_addr == 0 { break }
-      unsafe { @as(*u64, @ptrFromInt(stack_base + @as(u64, i) * 8)).* = ret_addr }
-      rbp = unsafe { @as(*u64, @ptrFromInt(rbp)).* }
-      i = i + 1
-    }
+  if target_idx < samples.len {
+    samples[target_idx].pc = pc
+    samples[target_idx].timestamp = now
+    samples[target_idx].cpu_id = cpu_id
+    let captured: u32 = profiler_capture_stack(@intFromPtr(&samples[target_idx].stack[0]))
+    samples[target_idx].stack_depth = captured
   }
 
-  sample_count = sc + 1
+  if is_overwrite == 0 {
+    sample_count = sc + 1
+  }
   cpu_usage.total_samples = cpu_usage.total_samples + 1
+  spinlock.spinlock_release_irq(&profiler_lock)
 }
 
 // Analyze samples and identify hot spots
@@ -531,6 +583,7 @@ export fn profiler_report() {
 
 // Reset profiler data
 export fn profiler_reset() {
+  spinlock.spinlock_acquire_irq(&profiler_lock)
   var i: u32 = 0
   while i < profile_count and i < profile_points.len {
     let ii: u32 = i
@@ -544,17 +597,25 @@ export fn profiler_reset() {
     i = i + 1
   }
 
+  var c: u32 = 0
+  while c < MAX_PROFILER_CPUS {
+    per_cpu_stack_depth[c] = 0
+    c = c + 1
+  }
+
   sample_count = 0
   hotspot_count = 0
   total_profile_overhead = 0
   max_stack_depth_seen = 0
   samples_dropped = 0
+  samples_overflowed = 0
 
   cpu_usage.user_time = 0
   cpu_usage.kernel_time = 0
   cpu_usage.idle_time = 0
   cpu_usage.irq_time = 0
   cpu_usage.total_samples = 0
+  spinlock.spinlock_release_irq(&profiler_lock)
 
   foundation.serial_write_string("[PROFILER] Reset complete\n")
 }

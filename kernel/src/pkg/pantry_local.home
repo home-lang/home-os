@@ -12,17 +12,22 @@
 
 import "../core/foundation.home" as foundation
 import "../core/filesystem.home" as filesystem
+import "../core/process.home" as process
 import "../crypto/ed25519.home" as ed25519
 import "../fs/homefs.home" as homefs
+import "../security/capabilities.home" as capabilities
+import "../sync/spinlock.home" as spinlock
 
 const PKG_MAX_BYTES: u32 = 65536
 const PKG_HEADER_BYTES: u32 = 16
 const PKG_MAX_FILES: u32 = 64
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
 
 // Ed25519 public key (32 bytes) and signature (64 bytes).
 const PANTRY_KEY_BYTES: u32 = 32
 const PANTRY_SIG_BYTES: u32 = 64
 const FILE_TYPE_REGULAR: u32 = 1
+const FILE_TYPE_DIRECTORY: u32 = 2
 const FILE_TYPE_SYMLINK: u32 = 3
 
 var pkg_buf: [65536]u8 = undefined
@@ -33,6 +38,28 @@ var temp_install_path: [256]u8 = undefined
 var last_install_snapshot: u64 = 0
 var installed_member_count: u32 = 0
 var installed_names: [64][64]u8 = undefined
+var pantry_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+fn pantry_caller_authorized(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  if process.process_get_uid(caller) == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT)
+}
+
+fn pantry_dir_is_root_trusted(dir_path: u64): u32 {
+  var st: filesystem.StatInfo = undefined
+  if filesystem.vfs_lstat(dir_path, &st) != 0 { return 0 }
+  if st.file_type != FILE_TYPE_DIRECTORY { return 0 }
+  if st.uid != 0 or (st.mode & 0o022) != 0 { return 0 }
+  return 1
+}
 
 // Read a little-endian u32 from the package at `at`, or 0 when it would run
 // off the end. Every multi-byte field goes through here.
@@ -126,6 +153,15 @@ fn pkg_signature_ok(): u32 {
   }
   if pkg_len - body_len - 4 != sig_len {
     foundation.serial_write_string("[pantry] REFUSED: truncated signature or trailing bytes after signature\n")
+    return 0
+  }
+
+  // Validate every parent directory of /etc/pantry/keys/default.pub is root-owned,
+  // non-symlink, and not group/world-writable before opening the key file.
+  if pantry_dir_is_root_trusted(@intFromPtr("/etc")) == 0 or
+     pantry_dir_is_root_trusted(@intFromPtr("/etc/pantry")) == 0 or
+     pantry_dir_is_root_trusted(@intFromPtr("/etc/pantry/keys")) == 0 {
+    foundation.serial_write_string("[pantry] REFUSED: untrusted parent directory for Ed25519 key\n")
     return 0
   }
 
@@ -338,35 +374,45 @@ fn pkg_write_member(name_at: u32, name_len: u32, data_at: u32, data_len: u32): u
 var last_install_prev_count: u32 = 0
 
 export fn pantry_last_snapshot(): u64 {
-  return last_install_snapshot
+  spinlock.spinlock_acquire(&pantry_lock)
+  let snap: u64 = last_install_snapshot
+  spinlock.spinlock_release(&pantry_lock)
+  return snap
 }
 
 export fn pantry_rollback_last(): u32 {
+  if pantry_caller_authorized() == 0 { return 0 }
+  spinlock.spinlock_acquire(&pantry_lock)
   if last_install_snapshot == 0 {
+    spinlock.spinlock_release(&pantry_lock)
     foundation.serial_write_string("[pantry] no homefs snapshot recorded to roll back\n")
     return 0
   }
   if homefs.homefs_is_mounted() == 0 {
+    spinlock.spinlock_release(&pantry_lock)
     foundation.serial_write_string("[pantry] homefs is not mounted; cannot roll back\n")
     return 0
   }
-  let ok: u32 = homefs.homefs_snapshot_rollback(last_install_snapshot)
+  let snap: u64 = last_install_snapshot
+  let ok: u32 = homefs.homefs_snapshot_rollback(snap)
   if ok == 1 {
-    // Sync in-memory installed_names count back to pre-install state
     if last_install_prev_count <= installed_member_count {
       installed_member_count = last_install_prev_count
     }
     last_install_snapshot = 0
+    spinlock.spinlock_release(&pantry_lock)
     foundation.serial_write_string("[pantry] rolled back homefs snapshot\n")
     return 1
   }
+  spinlock.spinlock_release(&pantry_lock)
   foundation.serial_write_string("[pantry] rollback failed for snapshot ")
-  foundation.serial_write_u64(last_install_snapshot)
+  foundation.serial_write_u64(snap)
   foundation.serial_write_string("\n")
   return 0
 }
 
 export fn pantry_list_installed(): u32 {
+  spinlock.spinlock_acquire(&pantry_lock)
   foundation.serial_write_string("[pantry] installed members (")
   foundation.serial_write_u64(@as(u64, installed_member_count))
   foundation.serial_write_string("):\n")
@@ -380,16 +426,19 @@ export fn pantry_list_installed(): u32 {
     }
     i = i + 1
   }
-  return installed_member_count
+  let cnt: u32 = installed_member_count
+  spinlock.spinlock_release(&pantry_lock)
+  return cnt
 }
 
 export fn pantry_remove_local(name: u64): u32 {
+  if pantry_caller_authorized() == 0 { return 0 }
   if name == 0 { return 0 }
   var name_len: u32 = 0
   while name_len < 64 {
     let c: u8 = unsafe { @as(*u8, @ptrFromInt(name + @as(u64, name_len))).* }
     if c == 0 { break }
-    if c == 47 {
+    if c == 47 or c == 92 {
       foundation.serial_write_string("[pantry] REFUSED: package name contains a separator\n")
       return 0
     }
@@ -399,6 +448,7 @@ export fn pantry_remove_local(name: u64): u32 {
   let first_c: u8 = unsafe { @as(*u8, @ptrFromInt(name)).* }
   if first_c == 46 { return 0 }
 
+  spinlock.spinlock_acquire(&pantry_lock)
   let prefix: u64 = @intFromPtr("/usr/local/pantry/")
   var at: u32 = 0
   while at < 18 {
@@ -422,9 +472,8 @@ export fn pantry_remove_local(name: u64): u32 {
   }
 
   if filesystem.vfs_unlink(@intFromPtr(&install_path)) != 0 {
-    foundation.serial_write_string("[pantry] could not remove ")
-    foundation.serial_write_string(@intFromPtr(&install_path))
-    foundation.serial_write_string("\n")
+    spinlock.spinlock_release(&pantry_lock)
+    foundation.serial_write_string("[pantry] could not remove member\n")
     return 0
   }
 
@@ -472,29 +521,65 @@ export fn pantry_remove_local(name: u64): u32 {
       break
     }
   }
+  spinlock.spinlock_release(&pantry_lock)
 
-  foundation.serial_write_string("[pantry] removed ")
-  foundation.serial_write_string(@intFromPtr(&install_path))
-  foundation.serial_write_string("\n")
+  foundation.serial_write_string("[pantry] removed package member\n")
   return 1
 }
 
-// Install a signed package. Returns the number of files written, or 0.
+// Helper: clean up partially written members [from_idx .. installed_member_count) on error
+fn pkg_cleanup_partial_members_locked(from_idx: u32) {
+  let prefix: u64 = @intFromPtr("/usr/local/pantry/")
+  var m: u32 = from_idx
+  while m < installed_member_count and m < PKG_MAX_FILES and m < installed_names.len {
+    var rm_path: [256]u8 = [0; 256]
+    var p: u32 = 0
+    while p < 18 {
+      rm_path[p] = unsafe { @as(*u8, @ptrFromInt(prefix + @as(u64, p))).* }
+      p = p + 1
+    }
+    var k: u32 = 0
+    while k < 63 and installed_names[m][k] != 0 {
+      rm_path[18 + k] = installed_names[m][k]
+      k = k + 1
+    }
+    rm_path[18 + k] = 0
+    _ = filesystem.vfs_unlink(@intFromPtr(&rm_path[0]))
+    m = m + 1
+  }
+  installed_member_count = from_idx
+}
+
+// Install a signed package. Requires root/CAP_SYS_ADMIN and serializes pkg_buf with pantry_lock
+// across read, Ed25519 verification, and extraction (prevents TOCTOU signature bypass).
 export fn pantry_install_local(path: u64): u32 {
+  if pantry_caller_authorized() == 0 { return 0 }
+  if path == 0 { return 0 }
+
+  spinlock.spinlock_acquire(&pantry_lock)
+
   if pkg_read(path) == 0 {
+    spinlock.spinlock_release(&pantry_lock)
     foundation.serial_write_string("[pantry] cannot read the package\n")
     return 0
   }
-  if pkg_signature_ok() == 0 { return 0 }
+  if pkg_signature_ok() == 0 {
+    spinlock.spinlock_release(&pantry_lock)
+    return 0
+  }
 
   let payload_len: u32 = pkg_u32(12)
-  if pkg_len < PKG_HEADER_BYTES or payload_len > pkg_len - PKG_HEADER_BYTES { return 0 }
+  if pkg_len < PKG_HEADER_BYTES or payload_len > pkg_len - PKG_HEADER_BYTES {
+    spinlock.spinlock_release(&pantry_lock)
+    return 0
+  }
   let body_len: u32 = PKG_HEADER_BYTES + payload_len
 
-  // Validate member count BEFORE mutating snapshot state or creating directories.
+  // Reject both count == 0 (would leak snapshot) and count > PKG_MAX_FILES BEFORE creating snapshot
   let count: u32 = pkg_u32(8)
-  if count > PKG_MAX_FILES {
-    foundation.serial_write_string("[pantry] REFUSED: too many members\n")
+  if count == 0 or count > PKG_MAX_FILES {
+    spinlock.spinlock_release(&pantry_lock)
+    foundation.serial_write_string("[pantry] REFUSED: invalid member count\n")
     return 0
   }
 
@@ -517,20 +602,18 @@ export fn pantry_install_local(path: u64): u32 {
   }
 
   // Verify parent directory chain has no symlinks before writing members
-  filesystem.vfs_mkdir(@intFromPtr("/usr"), 0o755)
-  filesystem.vfs_mkdir(@intFromPtr("/usr/local"), 0o755)
-  filesystem.vfs_mkdir(@intFromPtr("/usr/local/pantry"), 0o755)
+  _ = filesystem.vfs_mkdir(@intFromPtr("/usr"), 0o755)
+  _ = filesystem.vfs_mkdir(@intFromPtr("/usr/local"), 0o755)
+  _ = filesystem.vfs_mkdir(@intFromPtr("/usr/local/pantry"), 0o755)
   var p_st: filesystem.StatInfo = undefined
-  if filesystem.vfs_lstat(@intFromPtr("/usr"), &p_st) == 0 and p_st.file_type == FILE_TYPE_SYMLINK {
-    if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
-    return 0
-  }
-  if filesystem.vfs_lstat(@intFromPtr("/usr/local"), &p_st) == 0 and p_st.file_type == FILE_TYPE_SYMLINK {
-    if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
-    return 0
-  }
-  if filesystem.vfs_lstat(@intFromPtr("/usr/local/pantry"), &p_st) == 0 and p_st.file_type == FILE_TYPE_SYMLINK {
-    if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
+  if (filesystem.vfs_lstat(@intFromPtr("/usr"), &p_st) == 0 and p_st.file_type == FILE_TYPE_SYMLINK) or
+     (filesystem.vfs_lstat(@intFromPtr("/usr/local"), &p_st) == 0 and p_st.file_type == FILE_TYPE_SYMLINK) or
+     (filesystem.vfs_lstat(@intFromPtr("/usr/local/pantry"), &p_st) == 0 and p_st.file_type == FILE_TYPE_SYMLINK) {
+    if snap_id != 0 {
+      _ = homefs.homefs_snapshot_rollback(snap_id)
+      last_install_snapshot = 0
+    }
+    spinlock.spinlock_release(&pantry_lock)
     return 0
   }
   last_install_prev_count = prev_installed_count
@@ -539,60 +622,64 @@ export fn pantry_install_local(path: u64): u32 {
   var written: u32 = 0
   var n: u32 = 0
   while n < count {
-    // Each field is bounded against the end of the entries section, not
-    // against the end of the buffer: a length that reaches into the signature
-    // is as wrong as one that reaches off the end. Subtraction-form bounds
-    // also prevent u32 addition wraparound on untrusted length fields.
     if at > body_len or body_len - at < 4 {
-      installed_member_count = prev_installed_count
-      if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
+      pkg_cleanup_partial_members_locked(prev_installed_count)
+      if snap_id != 0 { _ = homefs.homefs_snapshot_rollback(snap_id); last_install_snapshot = 0 }
+      spinlock.spinlock_release(&pantry_lock)
       return 0
     }
     let name_len: u32 = pkg_u32(at)
     at = at + 4
     if name_len > body_len - at {
-      installed_member_count = prev_installed_count
-      if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
+      pkg_cleanup_partial_members_locked(prev_installed_count)
+      if snap_id != 0 { _ = homefs.homefs_snapshot_rollback(snap_id); last_install_snapshot = 0 }
+      spinlock.spinlock_release(&pantry_lock)
       return 0
     }
     let name_at: u32 = at
     let name_pad: u32 = (name_len + 3) & ~3
     if name_pad > body_len - at {
-      installed_member_count = prev_installed_count
-      if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
+      pkg_cleanup_partial_members_locked(prev_installed_count)
+      if snap_id != 0 { _ = homefs.homefs_snapshot_rollback(snap_id); last_install_snapshot = 0 }
+      spinlock.spinlock_release(&pantry_lock)
       return 0
     }
     at = at + name_pad
 
     if body_len - at < 4 {
-      installed_member_count = prev_installed_count
-      if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
+      pkg_cleanup_partial_members_locked(prev_installed_count)
+      if snap_id != 0 { _ = homefs.homefs_snapshot_rollback(snap_id); last_install_snapshot = 0 }
+      spinlock.spinlock_release(&pantry_lock)
       return 0
     }
     let data_len: u32 = pkg_u32(at)
     at = at + 4
     if data_len > body_len - at {
-      installed_member_count = prev_installed_count
-      if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
+      pkg_cleanup_partial_members_locked(prev_installed_count)
+      if snap_id != 0 { _ = homefs.homefs_snapshot_rollback(snap_id); last_install_snapshot = 0 }
+      spinlock.spinlock_release(&pantry_lock)
       return 0
     }
     let data_at: u32 = at
     let data_pad: u32 = (data_len + 3) & ~3
     if data_pad > body_len - at {
-      installed_member_count = prev_installed_count
-      if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
+      pkg_cleanup_partial_members_locked(prev_installed_count)
+      if snap_id != 0 { _ = homefs.homefs_snapshot_rollback(snap_id); last_install_snapshot = 0 }
+      spinlock.spinlock_release(&pantry_lock)
       return 0
     }
     at = at + data_pad
 
     if pkg_write_member(name_at, name_len, data_at, data_len) == 0 {
-      installed_member_count = prev_installed_count
+      pkg_cleanup_partial_members_locked(prev_installed_count)
       if snap_id != 0 {
         foundation.serial_write_string("[pantry] rolling back to snapshot ")
         foundation.serial_write_u64(snap_id)
         foundation.serial_write_string("\n")
-        homefs.homefs_snapshot_rollback(snap_id)
+        _ = homefs.homefs_snapshot_rollback(snap_id)
+        last_install_snapshot = 0
       }
+      spinlock.spinlock_release(&pantry_lock)
       return 0
     }
     written = written + 1
@@ -601,12 +688,14 @@ export fn pantry_install_local(path: u64): u32 {
 
   // Reject trailing unconsumed bytes inside the signed body
   if at != body_len {
-    installed_member_count = prev_installed_count
-    if snap_id != 0 { homefs.homefs_snapshot_rollback(snap_id) }
+    pkg_cleanup_partial_members_locked(prev_installed_count)
+    if snap_id != 0 { _ = homefs.homefs_snapshot_rollback(snap_id); last_install_snapshot = 0 }
+    spinlock.spinlock_release(&pantry_lock)
     foundation.serial_write_string("[pantry] REFUSED: trailing bytes in package payload\n")
     return 0
   }
 
+  spinlock.spinlock_release(&pantry_lock)
   foundation.serial_write_string("[pantry] installed ")
   foundation.serial_write_u64(@as(u64, written))
   foundation.serial_write_string(" file(s) into /usr/local/pantry\n")

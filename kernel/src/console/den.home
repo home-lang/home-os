@@ -16,6 +16,10 @@
 
 import "../core/foundation.home" as foundation
 import "../core/filesystem.home" as filesystem
+import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
+import "../security/random.home" as random
+import "../security/hardened_usercopy.home" as hardened_usercopy
 import "../arch/x86_64/usermode.home" as usermode
 
 // ============================================================================
@@ -113,6 +117,84 @@ var out_fd_active: u32 = 0
 var out_buf: [256]u8 = undefined
 var out_used: u32 = 0
 
+// Global shell state lock (CPU-reentrant so internal calls from den_run_line
+// do not self-deadlock while concurrent multi-CPU callers strictly serialize).
+var den_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+fn den_state_lock(): u32 {
+  let cpu: u32 = foundation.get_cpu_id()
+  if spinlock.spinlock_is_locked(&den_lock) != 0 and den_lock.owner_cpu == cpu {
+    den_lock.lock_count = den_lock.lock_count + 1
+    return 0
+  }
+  spinlock.spinlock_acquire(&den_lock)
+  den_lock.lock_count = 1
+  return 1
+}
+
+fn den_state_unlock(acquired: u32) {
+  if acquired == 0 {
+    if den_lock.lock_count > 1 {
+      den_lock.lock_count = den_lock.lock_count - 1
+    }
+    return
+  }
+  den_lock.lock_count = 0
+  spinlock.spinlock_release(&den_lock)
+}
+
+fn den_create_mode(): u32 {
+  return 0o666 & (~(umask_value & 0o777))
+}
+
+// Safely copy a NUL-terminated string from either a kernel or user pointer
+// into a kernel destination buffer. Returns length written, or -1 on error.
+fn den_copy_in_cstr(src: u64, dst: u64, cap: u32): i32 {
+  if src == 0 or dst == 0 or cap == 0 { return -1 }
+  if hardened_usercopy.is_user_address(src) {
+    let rc: i64 = hardened_usercopy.strncpy_from_user(dst, src, @as(u64, cap))
+    if rc < 0 {
+      @as(*u8, @ptrFromInt(dst)).* = 0
+      return -1
+    }
+    @as(*u8, @ptrFromInt(dst + @as(u64, cap - 1))).* = 0
+    return @as(i32, rc)
+  }
+  return @as(i32, cstr_copy(dst, src, cap))
+}
+
+// Safely copy up to `len` bytes from a kernel or user pointer into `dst`
+// (always NUL-terminating within `cap`). Returns bytes copied, or -1 on error.
+fn den_copy_in_bytes(src: u64, len: u32, dst: u64, cap: u32): i32 {
+  if src == 0 or dst == 0 or cap == 0 { return -1 }
+  var n: u32 = len
+  if n > cap - 1 { n = cap - 1 }
+  if hardened_usercopy.is_user_address(src) {
+    if n > 0 {
+      let rc: i64 = hardened_usercopy.copy_from_user(dst, src, @as(u64, n))
+      if rc < 0 {
+        @as(*u8, @ptrFromInt(dst)).* = 0
+        return -1
+      }
+    }
+    @as(*u8, @ptrFromInt(dst + @as(u64, n))).* = 0
+    return @as(i32, n)
+  }
+  var i: u32 = 0
+  while i < n {
+    @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+    i = i + 1
+  }
+  @as(*u8, @ptrFromInt(dst + @as(u64, n))).* = 0
+  return @as(i32, n)
+}
+
 // ============================================================================
 // OUTPUT
 // ============================================================================
@@ -145,8 +227,10 @@ fn den_flush() {
 }
 
 export fn den_putc(c: u8) {
+  let lk: u32 = den_state_lock()
   if out_fd_active == 0 {
     foundation.serial_write_char(c)
+    den_state_unlock(lk)
     return
   }
   let pos: u32 = out_used
@@ -155,18 +239,45 @@ export fn den_putc(c: u8) {
     out_used = pos + 1
   }
   if out_used >= 256 { den_flush() }
+  den_state_unlock(lk)
 }
 
 // Write a NUL-terminated string. Takes an address so string literals and
 // buffers are both callable without a second entry point.
 export fn den_puts(s: u64) {
+  if s == 0 { return }
+  let lk: u32 = den_state_lock()
+  if hardened_usercopy.is_user_address(s) {
+    var ubuf: [256]u8 = [0; 256]
+    var offset: u64 = 0
+    while offset < 4096 {
+      let rc: i64 = hardened_usercopy.strncpy_from_user(@intFromPtr(&ubuf), s + offset, 256)
+      if rc <= 0 { break }
+      var k: u32 = 0
+      var hit_nul: u32 = 0
+      while k < 256 {
+        let c: u8 = ubuf[k]
+        if c == 0 {
+          hit_nul = 1
+          break
+        }
+        den_putc(c)
+        k = k + 1
+      }
+      if hit_nul == 1 { break }
+      offset = offset + @as(u64, k)
+    }
+    den_state_unlock(lk)
+    return
+  }
   var i: u64 = 0
   while i < 4096 {
     var c: u8 = unsafe { @as(*u8, @ptrFromInt(s + i)).* }
-    if c == 0 { return }
+    if c == 0 { break }
     den_putc(c)
     i = i + 1
   }
+  den_state_unlock(lk)
 }
 
 fn den_put_u64(value: u64) {
@@ -220,6 +331,7 @@ fn den_read_stdin(dst: u64, max: u32): u32 {
 // ============================================================================
 
 fn cstr_len(s: u64): u32 {
+  if s == 0 { return 0 }
   var i: u32 = 0
   while i < 4096 {
     if unsafe { @as(*u8, @ptrFromInt(s + @as(u64, i))).* } == 0 { return i }
@@ -229,6 +341,8 @@ fn cstr_len(s: u64): u32 {
 }
 
 fn cstr_eq(a: u64, b: u64): u32 {
+  if a == 0 and b == 0 { return 1 }
+  if a == 0 or b == 0 { return 0 }
   var i: u32 = 0
   while i < 4096 {
     var ca: u8 = unsafe { @as(*u8, @ptrFromInt(a + @as(u64, i))).* }
@@ -242,7 +356,11 @@ fn cstr_eq(a: u64, b: u64): u32 {
 
 // Copy at most max-1 bytes and terminate. Returns the length written.
 fn cstr_copy(dest: u64, src: u64, max: u32): u32 {
-  if max == 0 { return 0 }
+  if dest == 0 or max == 0 { return 0 }
+  if src == 0 {
+    @as(*u8, @ptrFromInt(dest)).* = 0
+    return 0
+  }
   var i: u32 = 0
   while i < (max - 1) {
     var c: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
@@ -275,24 +393,42 @@ fn is_name_char(c: u8): u32 {
 }
 
 fn parse_u64(s: u64, len: u32): u64 {
+  if s == 0 or len == 0 { return 0 }
   var v: u64 = 0
   var i: u32 = 0
   while i < len {
     var c: u8 = unsafe { @as(*u8, @ptrFromInt(s + @as(u64, i))).* }
     if is_digit(c) == 0 { return v }
-    v = v * 10 + @as(u64, c - 48)
+    v = (v *% 10) +% @as(u64, c - 48)
     i = i + 1
   }
   return v
 }
 
 fn parse_i64(s: u64, len: u32): i64 {
-  if len == 0 { return 0 }
+  if s == 0 or len == 0 { return 0 }
   var first: u8 = unsafe { @as(*u8, @ptrFromInt(s)).* }
   if first == 45 {
-    return 0 - @as(i64, @bitCast(parse_u64(s + 1, len - 1)))
+    // Unsigned negation handles INT64_MIN (-9223372036854775808) without signed overflow.
+    let mag: u64 = parse_u64(s + 1, len - 1)
+    return @as(i64, @bitCast(@as(u64, 0) -% mag))
+  }
+  if first == 43 {
+    return @as(i64, @bitCast(parse_u64(s + 1, len - 1)))
   }
   return @as(i64, @bitCast(parse_u64(s, len)))
+}
+
+fn i64_add_wrap(a: i64, b: i64): i64 {
+  return @as(i64, @bitCast(@as(u64, @bitCast(a)) +% @as(u64, @bitCast(b))))
+}
+
+fn i64_sub_wrap(a: i64, b: i64): i64 {
+  return @as(i64, @bitCast(@as(u64, @bitCast(a)) -% @as(u64, @bitCast(b))))
+}
+
+fn i64_mul_wrap(a: i64, b: i64): i64 {
+  return @as(i64, @bitCast(@as(u64, @bitCast(a)) *% @as(u64, @bitCast(b))))
 }
 
 // ============================================================================
@@ -339,36 +475,67 @@ fn var_find(name: u64): u32 {
   return DEN_MAX_VARS
 }
 
-// Set a variable. Returns 0 on success, 1 when the table is full, 2 when the
-// variable is readonly.
+// Set a variable. Returns 0 on success, 1 when the table is full or invalid,
+// 2 when the variable is readonly.
 export fn den_setvar(name: u64, value: u64): u32 {
-  let idx: u32 = var_find(name)
+  if name == 0 or value == 0 { return 1 }
+  var kname: [32]u8 = [0; 32]
+  var kval: [128]u8 = [0; 128]
+  if den_copy_in_cstr(name, @intFromPtr(&kname), DEN_VAR_NAME_MAX) < 0 { return 1 }
+  if den_copy_in_cstr(value, @intFromPtr(&kval), DEN_VAR_VALUE_MAX) < 0 { return 1 }
+
+  let lk: u32 = den_state_lock()
+  let idx: u32 = var_find(@intFromPtr(&kname))
   if idx < DEN_MAX_VARS and idx < var_readonly.len {
-    if var_readonly[idx] == 1 { return 2 }
-    cstr_copy(var_value_addr(idx), value, DEN_VAR_VALUE_MAX)
+    if var_readonly[idx] == 1 {
+      den_state_unlock(lk)
+      return 2
+    }
+    cstr_copy(var_value_addr(idx), @intFromPtr(&kval), DEN_VAR_VALUE_MAX)
+    den_state_unlock(lk)
     return 0
   }
   let slot: u32 = var_count
-  if slot >= DEN_MAX_VARS or slot >= var_exported.len or slot >= var_readonly.len { return 1 }
-  cstr_copy(var_name_addr(slot), name, DEN_VAR_NAME_MAX)
-  cstr_copy(var_value_addr(slot), value, DEN_VAR_VALUE_MAX)
+  if slot >= DEN_MAX_VARS or slot >= var_exported.len or slot >= var_readonly.len {
+    den_state_unlock(lk)
+    return 1
+  }
+  cstr_copy(var_name_addr(slot), @intFromPtr(&kname), DEN_VAR_NAME_MAX)
+  cstr_copy(var_value_addr(slot), @intFromPtr(&kval), DEN_VAR_VALUE_MAX)
   var_exported[slot] = 0
   var_readonly[slot] = 0
   var_count = slot + 1
+  den_state_unlock(lk)
   return 0
 }
 
 // The value's address, or 0 when the variable is unset.
 export fn den_getvar(name: u64): u64 {
-  var idx: u32 = var_find(name)
-  if idx >= DEN_MAX_VARS { return 0 }
-  return var_value_addr(idx)
+  if name == 0 { return 0 }
+  var kname: [32]u8 = [0; 32]
+  if den_copy_in_cstr(name, @intFromPtr(&kname), DEN_VAR_NAME_MAX) < 0 { return 0 }
+  let lk: u32 = den_state_lock()
+  var idx: u32 = var_find(@intFromPtr(&kname))
+  var res: u64 = 0
+  if idx < DEN_MAX_VARS { res = var_value_addr(idx) }
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_unsetvar(name: u64): u32 {
-  let idx: u32 = var_find(name)
-  if idx >= DEN_MAX_VARS or idx >= var_readonly.len { return 0 }
-  if var_readonly[idx] == 1 { return 2 }
+  if name == 0 { return 1 }
+  var kname: [32]u8 = [0; 32]
+  if den_copy_in_cstr(name, @intFromPtr(&kname), DEN_VAR_NAME_MAX) < 0 { return 1 }
+  let lk: u32 = den_state_lock()
+  let idx: u32 = var_find(@intFromPtr(&kname))
+  if idx >= DEN_MAX_VARS or idx >= var_readonly.len {
+    den_state_unlock(lk)
+    return 0
+  }
+  if var_readonly[idx] == 1 {
+    den_state_unlock(lk)
+    return 2
+  }
   // Compact rather than tombstone: the table is walked far more often than
   // it is modified, and a hole would have to be checked on every walk.
   var i: u32 = idx
@@ -388,6 +555,7 @@ export fn den_unsetvar(name: u64): u32 {
   if var_count > 0 {
     var_count = var_count - 1
   }
+  den_state_unlock(lk)
   return 0
 }
 
@@ -404,34 +572,58 @@ fn alias_value_addr(i: u32): u64 {
 }
 
 export fn den_alias_set(name: u64, value: u64): u32 {
+  if name == 0 or value == 0 { return 1 }
+  var kname: [32]u8 = [0; 32]
+  var kval: [128]u8 = [0; 128]
+  if den_copy_in_cstr(name, @intFromPtr(&kname), DEN_ALIAS_NAME_MAX) < 0 { return 1 }
+  if den_copy_in_cstr(value, @intFromPtr(&kval), DEN_ALIAS_VALUE_MAX) < 0 { return 1 }
+  let lk: u32 = den_state_lock()
   var i: u32 = 0
   while i < alias_count {
-    if cstr_eq(alias_name_addr(i), name) == 1 {
-      cstr_copy(alias_value_addr(i), value, DEN_ALIAS_VALUE_MAX)
+    if cstr_eq(alias_name_addr(i), @intFromPtr(&kname)) == 1 {
+      cstr_copy(alias_value_addr(i), @intFromPtr(&kval), DEN_ALIAS_VALUE_MAX)
+      den_state_unlock(lk)
       return 0
     }
     i = i + 1
   }
-  if alias_count >= DEN_MAX_ALIASES { return 1 }
-  cstr_copy(alias_name_addr(alias_count), name, DEN_ALIAS_NAME_MAX)
-  cstr_copy(alias_value_addr(alias_count), value, DEN_ALIAS_VALUE_MAX)
+  if alias_count >= DEN_MAX_ALIASES {
+    den_state_unlock(lk)
+    return 1
+  }
+  cstr_copy(alias_name_addr(alias_count), @intFromPtr(&kname), DEN_ALIAS_NAME_MAX)
+  cstr_copy(alias_value_addr(alias_count), @intFromPtr(&kval), DEN_ALIAS_VALUE_MAX)
   alias_count = alias_count + 1
+  den_state_unlock(lk)
   return 0
 }
 
 export fn den_alias_get(name: u64): u64 {
+  if name == 0 { return 0 }
+  var kname: [32]u8 = [0; 32]
+  if den_copy_in_cstr(name, @intFromPtr(&kname), DEN_ALIAS_NAME_MAX) < 0 { return 0 }
+  let lk: u32 = den_state_lock()
   var i: u32 = 0
+  var res: u64 = 0
   while i < alias_count {
-    if cstr_eq(alias_name_addr(i), name) == 1 { return alias_value_addr(i) }
+    if cstr_eq(alias_name_addr(i), @intFromPtr(&kname)) == 1 {
+      res = alias_value_addr(i)
+      break
+    }
     i = i + 1
   }
-  return 0
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_alias_remove(name: u64): u32 {
+  if name == 0 { return 1 }
+  var kname: [32]u8 = [0; 32]
+  if den_copy_in_cstr(name, @intFromPtr(&kname), DEN_ALIAS_NAME_MAX) < 0 { return 1 }
+  let lk: u32 = den_state_lock()
   var i: u32 = 0
   while i < alias_count {
-    if cstr_eq(alias_name_addr(i), name) == 1 {
+    if cstr_eq(alias_name_addr(i), @intFromPtr(&kname)) == 1 {
       var j: u32 = i
       while j + 1 < alias_count {
         cstr_copy(alias_name_addr(j), alias_name_addr(j + 1), DEN_ALIAS_NAME_MAX)
@@ -439,10 +631,12 @@ export fn den_alias_remove(name: u64): u32 {
         j = j + 1
       }
       alias_count = alias_count - 1
+      den_state_unlock(lk)
       return 0
     }
     i = i + 1
   }
+  den_state_unlock(lk)
   return 1
 }
 
@@ -459,7 +653,7 @@ fn hist_addr(i: u32): u64 {
 }
 
 fn hist_add(src: u64) {
-  if cstr_len(src) == 0 { return }
+  if src == 0 or cstr_len(src) == 0 { return }
   if hist_count >= DEN_HISTORY_MAX {
     // Drop the oldest. The table is small and shifting it is cheaper than
     // carrying a ring index through every reader.
@@ -475,7 +669,10 @@ fn hist_add(src: u64) {
 }
 
 export fn den_history_count(): u32 {
-  return hist_count
+  let lk: u32 = den_state_lock()
+  let count: u32 = hist_count
+  den_state_unlock(lk)
+  return count
 }
 
 // ============================================================================
@@ -489,11 +686,15 @@ export fn den_history_count(): u32 {
 
 var in_word: u32 = 0
 var lex_err: u32 = 0
+var alias_err: u32 = 0
 
 fn tok_begin() {
   if in_word == 1 { return }
   let tc: u32 = tok_count
-  if tc >= DEN_MAX_TOKENS or tc >= tok_kind.len or tc >= tok_off.len { return }
+  if tc >= DEN_MAX_TOKENS or tc >= tok_kind.len or tc >= tok_off.len {
+    lex_err = 1
+    return
+  }
   tok_kind[tc] = TOK_WORD
   tok_off[tc] = arena_used
   in_word = 1
@@ -502,21 +703,36 @@ fn tok_begin() {
 fn tok_end() {
   if in_word == 0 { return }
   let tc: u32 = tok_count
-  if tc >= DEN_MAX_TOKENS or tc >= tok_len.len or tc >= tok_off.len { return }
+  if tc >= DEN_MAX_TOKENS or tc >= tok_len.len or tc >= tok_off.len {
+    lex_err = 1
+    in_word = 0
+    return
+  }
   tok_len[tc] = arena_used - tok_off[tc]
-  arena_putc(0)
+  if arena_putc(0) == 0 {
+    lex_err = 1
+    in_word = 0
+    return
+  }
   tok_count = tc + 1
   in_word = 0
 }
 
 fn tok_operator(kind: u32) {
   tok_end()
+  if lex_err != 0 { return }
   let tc: u32 = tok_count
-  if tc >= DEN_MAX_TOKENS or tc >= tok_kind.len or tc >= tok_off.len or tc >= tok_len.len { return }
+  if tc >= DEN_MAX_TOKENS or tc >= tok_kind.len or tc >= tok_off.len or tc >= tok_len.len {
+    lex_err = 1
+    return
+  }
   tok_kind[tc] = kind
   tok_off[tc] = arena_used
   tok_len[tc] = 0
-  arena_putc(0)
+  if arena_putc(0) == 0 {
+    lex_err = 1
+    return
+  }
   tok_count = tc + 1
 }
 
@@ -530,7 +746,7 @@ fn emit_var(name: u64) {
     var n: u32 = 0
     var v: u64 = @as(u64, last_status)
     if v == 0 {
-      arena_putc(48)
+      if arena_putc(48) == 0 { lex_err = 1 }
       return
     }
     while v > 0 and n < 24 {
@@ -545,7 +761,10 @@ fn emit_var(name: u64) {
       n = n - 1
       let di: u32 = n
       if di < d.len {
-        arena_putc(d[di])
+        if arena_putc(d[di]) == 0 {
+          lex_err = 1
+          return
+        }
       }
     }
     return
@@ -556,7 +775,10 @@ fn emit_var(name: u64) {
   while i < DEN_VAR_VALUE_MAX {
     var c: u8 = unsafe { @as(*u8, @ptrFromInt(val + @as(u64, i))).* }
     if c == 0 { return }
-    arena_putc(c)
+    if arena_putc(c) == 0 {
+      lex_err = 1
+      return
+    }
     i = i + 1
   }
 }
@@ -566,7 +788,7 @@ fn emit_var(name: u64) {
 fn expand_dollar(src: u64, len: u32, at: u32): u32 {
   var i: u32 = at
   if i >= len {
-    arena_putc(36)   // a trailing `$` is a literal `$`
+    if arena_putc(36) == 0 { lex_err = 1 }   // a trailing `$` is a literal `$`
     return i
   }
   var name: [40]u8 = [0; 40]
@@ -614,7 +836,7 @@ fn expand_dollar(src: u64, len: u32, at: u32): u32 {
 
   if is_name_char(c) == 0 {
     // `$` followed by anything that cannot start a name is a literal `$`.
-    arena_putc(36)
+    if arena_putc(36) == 0 { lex_err = 1 }
     return i
   }
 
@@ -650,6 +872,7 @@ fn den_lex(src: u64, len: u32): u32 {
 
     if is_space(c) == 1 {
       tok_end()
+      if lex_err != 0 { return lex_err }
       i = i + 1
       continue
     }
@@ -661,6 +884,7 @@ fn den_lex(src: u64, len: u32): u32 {
 
     if c == 59 {   // ;
       tok_operator(TOK_SEMI)
+      if lex_err != 0 { return lex_err }
       i = i + 1
       continue
     }
@@ -668,10 +892,12 @@ fn den_lex(src: u64, len: u32): u32 {
     if c == 124 {  // | or ||
       if (i + 1) < len and unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i + 1))).* } == 124 {
         tok_operator(TOK_OR)
+        if lex_err != 0 { return lex_err }
         i = i + 2
         continue
       }
       tok_operator(TOK_PIPE)
+      if lex_err != 0 { return lex_err }
       i = i + 1
       continue
     }
@@ -679,16 +905,19 @@ fn den_lex(src: u64, len: u32): u32 {
     if c == 38 {   // & or &&
       if (i + 1) < len and unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i + 1))).* } == 38 {
         tok_operator(TOK_AND)
+        if lex_err != 0 { return lex_err }
         i = i + 2
         continue
       }
       tok_operator(TOK_BACKGROUND)
+      if lex_err != 0 { return lex_err }
       i = i + 1
       continue
     }
 
     if c == 60 {   // <
       tok_operator(TOK_REDIR_IN)
+      if lex_err != 0 { return lex_err }
       i = i + 1
       continue
     }
@@ -696,16 +925,19 @@ fn den_lex(src: u64, len: u32): u32 {
     if c == 62 {   // > or >>
       if (i + 1) < len and unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i + 1))).* } == 62 {
         tok_operator(TOK_REDIR_APP)
+        if lex_err != 0 { return lex_err }
         i = i + 2
         continue
       }
       tok_operator(TOK_REDIR_OUT)
+      if lex_err != 0 { return lex_err }
       i = i + 1
       continue
     }
 
     if c == 39 {   // single quote: everything to the next quote is literal
       tok_begin()
+      if lex_err != 0 { return lex_err }
       i = i + 1
       var closed: u32 = 0
       while i < len {
@@ -715,7 +947,7 @@ fn den_lex(src: u64, len: u32): u32 {
           i = i + 1
           break
         }
-        arena_putc(b)
+        if arena_putc(b) == 0 { return 1 }
         i = i + 1
       }
       if closed == 0 { return 2 }
@@ -724,6 +956,7 @@ fn den_lex(src: u64, len: u32): u32 {
 
     if c == 34 {   // double quote: expansion happens, splitting does not
       tok_begin()
+      if lex_err != 0 { return lex_err }
       i = i + 1
       var closed2: u32 = 0
       while i < len {
@@ -737,11 +970,11 @@ fn den_lex(src: u64, len: u32): u32 {
           // Inside double quotes a backslash only escapes these four.
           var nxt: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i + 1))).* }
           if nxt == 34 or nxt == 92 or nxt == 36 or nxt == 96 {
-            arena_putc(nxt)
+            if arena_putc(nxt) == 0 { return 1 }
             i = i + 2
             continue
           }
-          arena_putc(b)
+          if arena_putc(b) == 0 { return 1 }
           i = i + 1
           continue
         }
@@ -750,7 +983,7 @@ fn den_lex(src: u64, len: u32): u32 {
           if lex_err != 0 { return lex_err }
           continue
         }
-        arena_putc(b)
+        if arena_putc(b) == 0 { return 1 }
         i = i + 1
       }
       if closed2 == 0 { return 2 }
@@ -759,8 +992,9 @@ fn den_lex(src: u64, len: u32): u32 {
 
     if c == 92 {   // backslash escapes the next byte
       tok_begin()
+      if lex_err != 0 { return lex_err }
       if (i + 1) < len {
-        arena_putc(unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i + 1))).* })
+        if arena_putc(unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i + 1))).* }) == 0 { return 1 }
         i = i + 2
         continue
       }
@@ -780,25 +1014,26 @@ fn den_lex(src: u64, len: u32): u32 {
         if lex_err != 0 { return lex_err }
         if arena_used > start_pos {
           let tc: u32 = tok_count
-          if tc < DEN_MAX_TOKENS and tc < tok_kind.len and tc < tok_off.len {
-            tok_kind[tc] = TOK_WORD
-            tok_off[tc] = start_pos
-            in_word = 1
-          }
+          if tc >= DEN_MAX_TOKENS or tc >= tok_kind.len or tc >= tok_off.len { return 1 }
+          tok_kind[tc] = TOK_WORD
+          tok_off[tc] = start_pos
+          in_word = 1
         }
       }
       continue
     }
 
     tok_begin()
-    arena_putc(c)
+    if lex_err != 0 { return lex_err }
+    if arena_putc(c) == 0 { return 1 }
     i = i + 1
   }
 
   if lex_err != 0 { return lex_err }
   tok_end()
-  if arena_used >= DEN_ARENA { return 1 }
-  if tok_count >= DEN_MAX_TOKENS { return 1 }
+  if lex_err != 0 { return lex_err }
+  if arena_used > DEN_ARENA { return 1 }
+  if tok_count > DEN_MAX_TOKENS { return 1 }
   return 0
 }
 
@@ -1032,7 +1267,7 @@ fn test_eval(from: u32, to: u32): u32 {
       var fr: [256]u8 = undefined
       resolve_path(target, @intFromPtr(&fr), 256)
       var fd: u32 = filesystem.vfs_open(@intFromPtr(&fr), 0, 0)
-      if fd == 0 { return 0 }
+      if fd == 0 or fd == 0xFFFFFFFF { return 0 }
       filesystem.vfs_close(fd)
       return 1
     }
@@ -1040,7 +1275,7 @@ fn test_eval(from: u32, to: u32): u32 {
       var fw: [256]u8 = undefined
       resolve_path(target, @intFromPtr(&fw), 256)
       var fdw: u32 = filesystem.vfs_open(@intFromPtr(&fw), 1, 0)
-      if fdw == 0 { return 0 }
+      if fdw == 0 or fdw == 0xFFFFFFFF { return 0 }
       filesystem.vfs_close(fdw)
       return 1
     }
@@ -1256,18 +1491,37 @@ fn pantry_path_has_prefix(path: u64, prefix: u64): u32 {
   return 0
 }
 
+// Validate that a directory is a real non-symlink directory owned by cur_uid
+// (or root) and neither group- nor world-writable. Fails closed on lstat errors.
+fn pantry_dir_is_safe(dir_path: u64, cur_uid: u32, must_exist: u32): u32 {
+  var st: filesystem.StatInfo = undefined
+  if filesystem.vfs_lstat(dir_path, &st) != 0 {
+    if must_exist == 1 { return 0 }
+    if filesystem.vfs_exists(dir_path) == 1 { return 0 }
+    return 1
+  }
+  if st.file_type != 2 { return 0 }
+  if st.uid != cur_uid and st.uid != 0 { return 0 }
+  if (st.mode & 0o022) != 0 { return 0 }
+  return 1
+}
+
 // Refuse auto-activating project bin paths from untrusted shared/temp directories
-// (such as /tmp, /var/tmp, /dev) unless explicitly opted in via PANTRY_AUTO_TRUST=1.
+// (such as /tmp, /var/tmp, /dev) or directories failing strict owner/mode/symlink checks.
 fn pantry_cwd_is_trusted(): u32 {
   let cwd_ptr: u64 = @intFromPtr(&cwd)
   if pantry_path_has_prefix(cwd_ptr, @intFromPtr("/tmp")) == 1 { return 0 }
   if pantry_path_has_prefix(cwd_ptr, @intFromPtr("/var/tmp")) == 1 { return 0 }
   if pantry_path_has_prefix(cwd_ptr, @intFromPtr("/dev")) == 1 { return 0 }
-  var st: filesystem.StatInfo = undefined
-  if filesystem.vfs_lstat(cwd_ptr, &st) == 0 {
-    // Reject world-writable directories (mode & 0o002)
-    if (st.mode & 0o002) != 0 { return 0 }
-  }
+  let cur_uid: u32 = process.process_get_uid(process.process_get_current())
+  if pantry_dir_is_safe(cwd_ptr, cur_uid, 1) == 0 { return 0 }
+
+  var pantry_dir: [256]u8 = [0; 256]
+  var pantry_bin: [256]u8 = [0; 256]
+  pantry_join_path(cwd_ptr, @intFromPtr("pantry"), @intFromPtr(&pantry_dir), 256)
+  pantry_join_path(cwd_ptr, @intFromPtr("pantry/.bin"), @intFromPtr(&pantry_bin), 256)
+  if pantry_dir_is_safe(@intFromPtr(&pantry_dir), cur_uid, 0) == 0 { return 0 }
+  if pantry_dir_is_safe(@intFromPtr(&pantry_bin), cur_uid, 0) == 0 { return 0 }
   return 1
 }
 
@@ -1291,6 +1545,15 @@ fn pantry_activate_for_cwd() {
     found = 1
   } else if pantry_probe_manifest(@intFromPtr(&cwd), @intFromPtr("dependencies.yaml"), @intFromPtr(&candidate), 256) == 1 {
     found = 1
+  }
+
+  if found == 1 {
+    let cur_uid: u32 = process.process_get_uid(process.process_get_current())
+    var mst: filesystem.StatInfo = undefined
+    if filesystem.vfs_lstat(@intFromPtr(&candidate), &mst) != 0 or mst.file_type != 1 or
+       (mst.uid != cur_uid and mst.uid != 0) or (mst.mode & 0o022) != 0 {
+      found = 0
+    }
   }
 
   if found == 1 {
@@ -1846,7 +2109,10 @@ fn bi_which(): u32 {
 var extra_help: u64 = 0
 
 export fn den_set_extra_help(text: u64) {
+  if text != 0 and hardened_usercopy.is_user_address(text) { return }
+  let lk: u32 = den_state_lock()
   extra_help = text
+  den_state_unlock(lk)
 }
 
 fn bi_help(): u32 {
@@ -2082,6 +2348,9 @@ fn run_builtin(id: u32): u32 {
 // Appending rather than re-lexing is deliberate: den_lex resets the table, and
 // the caller is in the middle of walking it.
 fn alias_words_append(body: u64): u32 {
+  alias_err = 0
+  let start_tok_count: u32 = tok_count
+  let start_arena_used: u32 = arena_used
   var added: u32 = 0
   var i: u32 = 0
   var n: u32 = cstr_len(body)
@@ -2092,7 +2361,12 @@ fn alias_words_append(body: u64): u32 {
     }
     if i >= n { break }
     let tc: u32 = tok_count
-    if tc >= DEN_MAX_TOKENS or tc >= tok_kind.len or tc >= tok_off.len or tc >= tok_len.len { return added }
+    if tc >= DEN_MAX_TOKENS or tc >= tok_kind.len or tc >= tok_off.len or tc >= tok_len.len {
+      alias_err = 1
+      tok_count = start_tok_count
+      arena_used = start_arena_used
+      return 0
+    }
 
     tok_kind[tc] = TOK_WORD
     tok_off[tc] = arena_used
@@ -2108,7 +2382,12 @@ fn alias_words_append(body: u64): u32 {
             i = i + 1
             break
           }
-          arena_putc(q)
+          if arena_putc(q) == 0 {
+            alias_err = 1
+            tok_count = start_tok_count
+            arena_used = start_arena_used
+            return 0
+          }
           i = i + 1
         }
         continue
@@ -2121,17 +2400,32 @@ fn alias_words_append(body: u64): u32 {
             i = i + 1
             break
           }
-          arena_putc(d)
+          if arena_putc(d) == 0 {
+            alias_err = 1
+            tok_count = start_tok_count
+            arena_used = start_arena_used
+            return 0
+          }
           i = i + 1
         }
         continue
       }
-      arena_putc(c)
+      if arena_putc(c) == 0 {
+        alias_err = 1
+        tok_count = start_tok_count
+        arena_used = start_arena_used
+        return 0
+      }
       i = i + 1
     }
 
     tok_len[tc] = arena_used - tok_off[tc]
-    arena_putc(0)
+    if arena_putc(0) == 0 {
+      alias_err = 1
+      tok_count = start_tok_count
+      arena_used = start_arena_used
+      return 0
+    }
     tok_count = tc + 1
     added = added + 1
   }
@@ -2186,27 +2480,24 @@ fn apply_assignment(word: u64): u32 {
   return 0
 }
 
-// Run one simple command: the word tokens in [from, to), with any redirection
-// operators in that span applied first and removed from argv.
-//
-// Redirection is set up around the call and torn down after it, so a builtin
-// never has to know whether its output is going to the console or a file.
-fn run_simple(from: u32, to: u32): u32 {
+// Extract argv words and redirection operators from token span [from, to).
+// Excludes redirection operators and their target filenames from argv.
+// Returns 0 on success, 2 on syntax error.
+fn parse_span_and_redirs(
+  from: u32,
+  to: u32,
+  out_redir_in: *u32,
+  out_in_target: *u32,
+  out_redir_out: *u32,
+  out_redir_app: *u32,
+  out_out_target: *u32
+): u32 {
   argc = 0
-
-  // Alias expansion appends its words to the token table, and the caller's
-  // walk is bounded by tok_count. Left grown, those words would be read as a
-  // further command once this one returned: `alias hi=printf` would run
-  // `printf` a second time with no arguments. The table is restored on the
-  // way out, once dispatch no longer needs the spliced words.
-  var entry_tok_count: u32 = tok_count
-  var entry_arena: u32 = arena_used
-
-  var redirect_out: u32 = 0
-  var redirect_append: u32 = 0
-  var redirect_target: u32 = DEN_MAX_TOKENS
-  var redirect_in: u32 = 0
-  var redirect_in_target: u32 = DEN_MAX_TOKENS
+  out_redir_in.* = 0
+  out_in_target.* = DEN_MAX_TOKENS
+  out_redir_out.* = 0
+  out_redir_app.* = 0
+  out_out_target.* = DEN_MAX_TOKENS
 
   var i: u32 = from
   while i < to {
@@ -2236,13 +2527,13 @@ fn run_simple(from: u32, to: u32): u32 {
         den_puts("den: syntax error near redirection\n")
         return 2
       }
-      redirect_out = 1
+      out_redir_out.* = 1
       if k == TOK_REDIR_APP {
-        redirect_append = 1
+        out_redir_app.* = 1
       } else {
-        redirect_append = 0
+        out_redir_app.* = 0
       }
-      redirect_target = nxt
+      out_out_target.* = nxt
       i = i + 2
       continue
     }
@@ -2260,12 +2551,74 @@ fn run_simple(from: u32, to: u32): u32 {
         den_puts("den: syntax error near redirection\n")
         return 2
       }
-      redirect_in = 1
-      redirect_in_target = nxt
+      out_redir_in.* = 1
+      out_in_target.* = nxt
       i = i + 2
       continue
     }
     i = i + 1
+  }
+  return 0
+}
+
+fn open_redir_out(target_tok: u32, append: u32): u32 {
+  var full: [256]u8 = undefined
+  resolve_path(tok_addr(target_tok), @intFromPtr(&full), 256)
+  // O_WRONLY | O_CREAT, honoring umask_value.
+  var fd: u32 = filesystem.vfs_open(@intFromPtr(&full), 65, den_create_mode())
+  if fd == 0 or fd == 0xFFFFFFFF {
+    den_puts("den: cannot open for writing: ")
+    den_puts(tok_addr(target_tok))
+    den_putc(10)
+    return 0
+  }
+  if append == 1 {
+    filesystem.vfs_lseek(fd, 0, 2)   // SEEK_END
+  } else {
+    filesystem.vfs_ftruncate(fd, 0)
+  }
+  return fd
+}
+
+fn open_redir_in(target_tok: u32): u32 {
+  var in_full: [256]u8 = undefined
+  resolve_path(tok_addr(target_tok), @intFromPtr(&in_full), 256)
+  var fd: u32 = filesystem.vfs_open(@intFromPtr(&in_full), 0, 0)
+  if fd == 0 or fd == 0xFFFFFFFF {
+    den_puts("den: cannot open for reading: ")
+    den_puts(tok_addr(target_tok))
+    den_putc(10)
+    return 0
+  }
+  return fd
+}
+
+// Run one simple command: the word tokens in [from, to), with any redirection
+// operators in that span applied first and removed from argv.
+//
+// Redirection is set up around the call and torn down after it, so a builtin
+// never has to know whether its output is going to the console or a file.
+fn run_simple(from: u32, to: u32): u32 {
+  // Alias expansion appends its words to the token table, and the caller's
+  // walk is bounded by tok_count. Left grown, those words would be read as a
+  // further command once this one returned: `alias hi=printf` would run
+  // `printf` a second time with no arguments. The table is restored on the
+  // way out, once dispatch no longer needs the spliced words.
+  var entry_tok_count: u32 = tok_count
+  var entry_arena: u32 = arena_used
+
+  var redirect_out: u32 = 0
+  var redirect_append: u32 = 0
+  var redirect_target: u32 = DEN_MAX_TOKENS
+  var redirect_in: u32 = 0
+  var redirect_in_target: u32 = DEN_MAX_TOKENS
+
+  if parse_span_and_redirs(
+    from, to,
+    &redirect_in, &redirect_in_target,
+    &redirect_out, &redirect_append, &redirect_target
+  ) != 0 {
+    return 2
   }
 
   if argc == 0 { return last_status }
@@ -2314,9 +2667,13 @@ fn run_simple(from: u32, to: u32): u32 {
 
     var added: u32 = alias_words_append(alias_value)
     if added == 0 {
-      den_puts("den: alias expands to nothing: ")
-      den_puts(arg_addr(0))
-      den_putc(10)
+      if alias_err != 0 {
+        den_puts("den: alias expansion too large\n")
+      } else {
+        den_puts("den: alias expands to nothing: ")
+        den_puts(arg_addr(0))
+        den_putc(10)
+      }
       tok_count = entry_tok_count
       arena_used = entry_arena
       return 1
@@ -2355,24 +2712,11 @@ fn run_simple(from: u32, to: u32): u32 {
   var prev_stdin_fd: u32 = stdin_fd
 
   if redirect_out == 1 {
-    var full: [256]u8 = undefined
-    resolve_path(tok_addr(redirect_target), @intFromPtr(&full), 256)
-    // O_WRONLY | O_CREAT.
-    var fd: u32 = filesystem.vfs_open(@intFromPtr(&full), 65, 0o644)
-    if fd == 0 or fd == 0xFFFFFFFF {
-      den_puts("den: cannot open for writing: ")
-      den_puts(tok_addr(redirect_target))
-      den_putc(10)
+    var fd: u32 = open_redir_out(redirect_target, redirect_append)
+    if fd == 0 {
       tok_count = entry_tok_count
       arena_used = entry_arena
       return 1
-    }
-    if redirect_append == 1 {
-      filesystem.vfs_lseek(fd, 0, 2)   // SEEK_END
-    } else {
-      // `>` shortens the file. Without this the new output is followed by
-      // whatever the old, longer file still had past the end of it.
-      filesystem.vfs_ftruncate(fd, 0)
     }
     den_flush()
     out_fd = fd
@@ -2385,13 +2729,8 @@ fn run_simple(from: u32, to: u32): u32 {
   // where standard input points.
   var in_fd: u32 = 0
   if redirect_in == 1 {
-    var in_full: [256]u8 = undefined
-    resolve_path(tok_addr(redirect_in_target), @intFromPtr(&in_full), 256)
-    in_fd = filesystem.vfs_open(@intFromPtr(&in_full), 0, 0)
-    if in_fd == 0 or in_fd == 0xFFFFFFFF {
-      den_puts("den: cannot open for reading: ")
-      den_puts(tok_addr(redirect_in_target))
-      den_putc(10)
+    in_fd = open_redir_in(redirect_in_target)
+    if in_fd == 0 {
       if redirect_out == 1 {
         den_flush()
         filesystem.vfs_close(out_fd)
@@ -2497,18 +2836,18 @@ fn run_external(): u32 {
 // Only an external program can be a job: a builtin runs inside this shell and
 // has nothing to run it from. Saying so beats forking a shell to run `echo`.
 fn run_background(from: u32, to: u32): u32 {
-  argc = 0
-  var i: u32 = from
-  while i < to {
-    let idx: u32 = i
-    let ac: u32 = argc
-    if idx < tok_kind.len and ac < 64 and ac < argv_idx.len {
-      if tok_kind[idx] == TOK_WORD {
-        argv_idx[ac] = idx
-        argc = ac + 1
-      }
-    }
-    i = i + 1
+  var redirect_in: u32 = 0
+  var redirect_in_target: u32 = DEN_MAX_TOKENS
+  var redirect_out: u32 = 0
+  var redirect_append: u32 = 0
+  var redirect_target: u32 = DEN_MAX_TOKENS
+
+  if parse_span_and_redirs(
+    from, to,
+    &redirect_in, &redirect_in_target,
+    &redirect_out, &redirect_append, &redirect_target
+  ) != 0 {
+    return 2
   }
   if argc == 0 { return last_status }
 
@@ -2527,14 +2866,34 @@ fn run_background(from: u32, to: u32): u32 {
     return 127
   }
 
+  var bg_out_fd: u32 = 0
+  if redirect_out == 1 {
+    bg_out_fd = open_redir_out(redirect_target, redirect_append)
+    if bg_out_fd == 0 { return 1 }
+  }
+
+  var bg_in_fd: u32 = 0
+  if redirect_in == 1 {
+    bg_in_fd = open_redir_in(redirect_in_target)
+    if bg_in_fd == 0 {
+      if bg_out_fd != 0 { filesystem.vfs_close(bg_out_fd) }
+      return 1
+    }
+  }
+
   var argv_ptrs: [64]u64 = [0; 64]
   let n_args: u32 = build_exec_argv(&argv_ptrs)
 
   den_flush()
   let job: u32 = usermode.spawn_background_argv(@intFromPtr(&full), @intFromPtr(&argv_ptrs), n_args)
   if job == 0 {
+    if bg_in_fd != 0 { filesystem.vfs_close(bg_in_fd) }
+    if bg_out_fd != 0 { filesystem.vfs_close(bg_out_fd) }
     den_puts("den: could not start the job\n")
     return 1
+  }
+  if bg_in_fd != 0 or bg_out_fd != 0 {
+    usermode.set_task_stdio(job, bg_in_fd, bg_out_fd)
   }
   den_putc(91)
   den_put_u64(@as(u64, job))
@@ -2551,18 +2910,18 @@ fn run_background(from: u32, to: u32): u32 {
 // so closing it here would take it out from under a task that is about to
 // read or write through it.
 fn spawn_stage(from: u32, to: u32, in_fd: u32, out_fd: u32): u32 {
-  argc = 0
-  var i: u32 = from
-  while i < to {
-    let idx: u32 = i
-    let ac: u32 = argc
-    if idx < tok_kind.len and ac < 64 and ac < argv_idx.len {
-      if tok_kind[idx] == TOK_WORD {
-        argv_idx[ac] = idx
-        argc = ac + 1
-      }
-    }
-    i = i + 1
+  var redirect_in: u32 = 0
+  var redirect_in_target: u32 = DEN_MAX_TOKENS
+  var redirect_out: u32 = 0
+  var redirect_append: u32 = 0
+  var redirect_target: u32 = DEN_MAX_TOKENS
+
+  if parse_span_and_redirs(
+    from, to,
+    &redirect_in, &redirect_in_target,
+    &redirect_out, &redirect_append, &redirect_target
+  ) != 0 {
+    return 0
   }
   if argc == 0 { return 0 }
 
@@ -2574,17 +2933,45 @@ fn spawn_stage(from: u32, to: u32, in_fd: u32, out_fd: u32): u32 {
     return 0
   }
 
+  var eff_in_fd: u32 = in_fd
+  var eff_out_fd: u32 = out_fd
+  var opened_in: u32 = 0
+  var opened_out: u32 = 0
+
+  if redirect_out == 1 {
+    opened_out = open_redir_out(redirect_target, redirect_append)
+    if opened_out == 0 { return 0 }
+    eff_out_fd = opened_out
+  }
+  if redirect_in == 1 {
+    opened_in = open_redir_in(redirect_in_target)
+    if opened_in == 0 {
+      if opened_out != 0 { filesystem.vfs_close(opened_out) }
+      return 0
+    }
+    eff_in_fd = opened_in
+  }
+
   var argv_ptrs: [64]u64 = [0; 64]
   let n_args: u32 = build_exec_argv(&argv_ptrs)
 
   den_flush()
   let task: u32 = usermode.spawn_background_argv(@intFromPtr(&full), @intFromPtr(&argv_ptrs), n_args)
-  if task == 0 { return 0 }
+  if task == 0 {
+    if opened_in != 0 { filesystem.vfs_close(opened_in) }
+    if opened_out != 0 { filesystem.vfs_close(opened_out) }
+    return 0
+  }
+
+  // If a stage overrides its pipeline stdio via explicit redirection, close
+  // the superseded pipe end so it neither leaks nor stalls downstream EOF.
+  if opened_in != 0 and in_fd != 0 { filesystem.vfs_close(in_fd) }
+  if opened_out != 0 and out_fd != 0 { filesystem.vfs_close(out_fd) }
 
   // Attached after the spawn and before anything runs. Nothing is scheduled
   // between the two — this shell is running and scheduling is cooperative —
   // so the task has its ends before its first instruction.
-  usermode.set_task_stdio(task, in_fd, out_fd)
+  usermode.set_task_stdio(task, eff_in_fd, eff_out_fd)
   return task
 }
 
@@ -2785,7 +3172,12 @@ fn stage_is_builtin(from: u32, to: u32): u32 {
   while i < to {
     let idx: u32 = i
     if idx >= tok_kind.len { return 0 }
-    if tok_kind[idx] == TOK_WORD {
+    let k: u32 = tok_kind[idx]
+    if k == TOK_REDIR_IN or k == TOK_REDIR_OUT or k == TOK_REDIR_APP {
+      i = i + 2
+      continue
+    }
+    if k == TOK_WORD {
       if builtin_id(tok_addr(idx)) != BI_NONE { return 1 }
       return 0
     }
@@ -2794,11 +3186,37 @@ fn stage_is_builtin(from: u32, to: u32): u32 {
   return 0
 }
 
-fn build_pipe_path(buf: u64, depth: u32, seq: u32, suffix: u8) {
-  // "/den.pipe.D.S.a" (max 24 bytes)
-  let pfx: u64 = @intFromPtr("/den.pipe.")
+// Ensure the private 0o700 directory for staged pipeline holding files exists,
+// is not a symlink, is owned by root or the current UID, and has no group/other bits.
+fn ensure_pipe_dir(): u32 {
+  let dir_path: u64 = @intFromPtr("/.den_pipes")
+  let cur_uid: u32 = process.process_get_uid(process.process_get_current())
+  var st: filesystem.StatInfo = undefined
+  if filesystem.vfs_lstat(dir_path, &st) != 0 {
+    let _mk: u32 = filesystem.vfs_mkdir(dir_path, 0o700)
+    if filesystem.vfs_lstat(dir_path, &st) != 0 { return 0 }
+  }
+  if st.file_type != 2 { return 0 }
+  if st.uid != 0 and st.uid != cur_uid { return 0 }
+  if (st.mode & 0o077) != 0 { return 0 }
+  return 1
+}
+
+fn hex_nibble(v: u8): u8 {
+  let n: u8 = v & 0x0F
+  if n < 10 { return 48 + n }
+  return 97 + (n - 10)
+}
+
+fn build_pipe_path(buf: u64, cap: u32, depth: u32) {
+  // "/.den_pipes/p.D.<16-hex-csprng>" (33 bytes incl NUL)
+  if cap < 40 {
+    if cap > 0 { @as(*u8, @ptrFromInt(buf)).* = 0 }
+    return
+  }
+  let pfx: u64 = @intFromPtr("/.den_pipes/p.")
   var pos: u32 = 0
-  while pos < 10 {
+  while pos < 14 {
     @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = unsafe { @as(*u8, @ptrFromInt(pfx + @as(u64, pos))).* }
     pos = pos + 1
   }
@@ -2806,39 +3224,45 @@ fn build_pipe_path(buf: u64, depth: u32, seq: u32, suffix: u8) {
   pos = pos + 1
   @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = 46
   pos = pos + 1
-  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = @as(u8, 48 + @as(u8, @truncate((seq / 10) % 10)))
-  pos = pos + 1
-  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = @as(u8, 48 + @as(u8, @truncate(seq % 10)))
-  pos = pos + 1
-  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = 46
-  pos = pos + 1
-  @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = suffix
-  pos = pos + 1
+
+  var rnd: [8]u8 = [0; 8]
+  random.random_get_bytes(@intFromPtr(&rnd), 8)
+  pipe_seq = pipe_seq +% 1
+  rnd[0] = rnd[0] ^ @as(u8, @truncate(pipe_seq & 0xFF))
+  rnd[1] = rnd[1] ^ @as(u8, @truncate((pipe_seq >> 8) & 0xFF))
+
+  var r: u32 = 0
+  while r < 8 {
+    let b: u8 = rnd[r]
+    @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = hex_nibble(b >> 4)
+    pos = pos + 1
+    @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = hex_nibble(b)
+    pos = pos + 1
+    r = r + 1
+  }
   @as(*u8, @ptrFromInt(buf + @as(u64, pos))).* = 0
 }
 
 fn run_pipeline_staged(from: u32, to: u32): u32 {
-  // Two unique holding files per pipeline invocation so nested pipelines
-  // (e.g. inside `eval` or `source`) never overwrite each other.
-  var hold_a_buf: [24]u8 = [0; 24]
-  var hold_b_buf: [24]u8 = [0; 24]
-  let seq: u32 = pipe_seq
-  pipe_seq = (pipe_seq + 1) % 100
-  build_pipe_path(@intFromPtr(&hold_a_buf), nest_depth, seq, 97)
-  build_pipe_path(@intFromPtr(&hold_b_buf), nest_depth, seq, 98)
-  let hold_a: u64 = @intFromPtr(&hold_a_buf)
-  let hold_b: u64 = @intFromPtr(&hold_b_buf)
+  // Use private 0o700 directory + CSPRNG names + O_CREAT|O_EXCL|O_NOFOLLOW 0o600
+  // so holding files cannot be predicted, symlink-hijacked, or read by others.
+  if ensure_pipe_dir() == 0 {
+    den_puts("den: cannot prepare private pipeline directory\n")
+    return 2
+  }
+
+  let cur_uid: u32 = process.process_get_uid(process.process_get_current())
+  var in_path_buf: [48]u8 = [0; 48]
+  var out_path_buf: [48]u8 = [0; 48]
+  var has_in_path: u32 = 0
 
   let prev_out_fd: u32 = out_fd
   let prev_out_active: u32 = out_fd_active
   let prev_stdin_fd: u32 = stdin_fd
 
-  var in_path: u64 = 0
   var status: u32 = 0
   var stage_start: u32 = from
-  var use_a: u32 = 1
 
-  var i: u32 = from
   loop {
     // The end of this stage: the next `|` in the span, or the span's end.
     var stage_end: u32 = stage_start
@@ -2853,7 +3277,7 @@ fn run_pipeline_staged(from: u32, to: u32): u32 {
     }
     if stage_end == stage_start {
       den_puts("den: syntax error near |\n")
-      if in_path != 0 { filesystem.vfs_unlink(in_path) }
+      if has_in_path == 1 { filesystem.vfs_unlink(@intFromPtr(&in_path_buf)) }
       out_fd = prev_out_fd
       out_fd_active = prev_out_active
       stdin_fd = prev_stdin_fd
@@ -2865,11 +3289,33 @@ fn run_pipeline_staged(from: u32, to: u32): u32 {
 
     // Attach this stage's input to the previous stage's output.
     var in_fd: u32 = 0
-    if in_path != 0 {
-      in_fd = filesystem.vfs_open(in_path, 0, 0)
-      if in_fd == 0 {
+    if has_in_path == 1 {
+      var in_lst: filesystem.StatInfo = undefined
+      if filesystem.vfs_lstat(@intFromPtr(&in_path_buf), &in_lst) != 0 or
+         in_lst.file_type != 1 or (in_lst.mode & 0o077) != 0 or
+         (in_lst.uid != 0 and in_lst.uid != cur_uid) {
+        den_puts("den: pipeline holding file integrity check failed\n")
+        filesystem.vfs_unlink(@intFromPtr(&in_path_buf))
+        out_fd = prev_out_fd
+        out_fd_active = prev_out_active
+        stdin_fd = prev_stdin_fd
+        return 2
+      }
+      // O_RDONLY | O_NOFOLLOW (0x20000)
+      in_fd = filesystem.vfs_open(@intFromPtr(&in_path_buf), 0x20000, 0)
+      if in_fd == 0 or in_fd == 0xFFFFFFFF {
         den_puts("den: cannot read the pipeline's holding file\n")
-        filesystem.vfs_unlink(in_path)
+        filesystem.vfs_unlink(@intFromPtr(&in_path_buf))
+        out_fd = prev_out_fd
+        out_fd_active = prev_out_active
+        stdin_fd = prev_stdin_fd
+        return 2
+      }
+      var in_fst: filesystem.StatInfo = undefined
+      if filesystem.vfs_fstat(in_fd, &in_fst) != 0 or in_fst.file_type != 1 or
+         in_fst.ino != in_lst.ino or (in_fst.mode & 0o077) != 0 {
+        filesystem.vfs_close(in_fd)
+        filesystem.vfs_unlink(@intFromPtr(&in_path_buf))
         out_fd = prev_out_fd
         out_fd_active = prev_out_active
         stdin_fd = prev_stdin_fd
@@ -2879,23 +3325,40 @@ fn run_pipeline_staged(from: u32, to: u32): u32 {
     }
     var saved_in: u32 = usermode.set_user_stdin(in_fd)
 
-    // Every stage but the last writes to a holding file.
-    var out_path: u64 = 0
+    // Every stage but the last writes to a fresh CSPRNG 0o600 holding file.
     var stage_fd: u32 = 0
     var saved_out: u32 = 0
     if last == 0 {
-      if use_a == 1 {
-        out_path = hold_a
-      } else {
-        out_path = hold_b
+      var attempt: u32 = 0
+      while attempt < 4 {
+        build_pipe_path(@intFromPtr(&out_path_buf), 48, nest_depth)
+        // O_WRONLY (1) | O_CREAT (0x40) | O_EXCL (0x80) | O_NOFOLLOW (0x20000)
+        stage_fd = filesystem.vfs_open(@intFromPtr(&out_path_buf), 0x200C1, 0o600)
+        if stage_fd != 0 and stage_fd != 0xFFFFFFFF { break }
+        stage_fd = 0
+        attempt = attempt + 1
       }
-      stage_fd = filesystem.vfs_open(out_path, 65, 0o644)
-      if stage_fd == 0 {
+      if stage_fd == 0 or stage_fd == 0xFFFFFFFF {
         den_puts("den: cannot open the pipeline's holding file\n")
         usermode.set_user_stdin(saved_in)
         if in_fd != 0 {
           filesystem.vfs_close(in_fd)
-          filesystem.vfs_unlink(in_path)
+          filesystem.vfs_unlink(@intFromPtr(&in_path_buf))
+        }
+        out_fd = prev_out_fd
+        out_fd_active = prev_out_active
+        stdin_fd = prev_stdin_fd
+        return 2
+      }
+      var out_fst: filesystem.StatInfo = undefined
+      if filesystem.vfs_fstat(stage_fd, &out_fst) != 0 or out_fst.file_type != 1 or
+         (out_fst.mode & 0o077) != 0 {
+        filesystem.vfs_close(stage_fd)
+        filesystem.vfs_unlink(@intFromPtr(&out_path_buf))
+        usermode.set_user_stdin(saved_in)
+        if in_fd != 0 {
+          filesystem.vfs_close(in_fd)
+          filesystem.vfs_unlink(@intFromPtr(&in_path_buf))
         }
         out_fd = prev_out_fd
         out_fd_active = prev_out_active
@@ -2925,24 +3388,21 @@ fn run_pipeline_staged(from: u32, to: u32): u32 {
       filesystem.vfs_close(in_fd)
       stdin_fd = prev_stdin_fd
       // The stage that produced it has been consumed; the file is not needed.
-      filesystem.vfs_unlink(in_path)
+      filesystem.vfs_unlink(@intFromPtr(&in_path_buf))
+      has_in_path = 0
     }
 
     if last == 1 { break }
 
-    in_path = out_path
-    if use_a == 1 {
-      use_a = 0
-    } else {
-      use_a = 1
-    }
+    cstr_copy(@intFromPtr(&in_path_buf), @intFromPtr(&out_path_buf), 48)
+    has_in_path = 1
     stage_start = stage_end + 1
   }
 
   out_fd = prev_out_fd
   out_fd_active = prev_out_active
   stdin_fd = prev_stdin_fd
-  if in_path != 0 { filesystem.vfs_unlink(in_path) }
+  if has_in_path == 1 { filesystem.vfs_unlink(@intFromPtr(&in_path_buf)) }
 
   // A pipeline's status is its last stage's, as POSIX says.
   return status
@@ -3279,10 +3739,21 @@ var let_pos: u32 = 0
 var let_bad: u32 = 0
 
 fn let_value(i: u32): i64 {
-  if i >= let_words.len { return 0 }
+  if i >= let_words.len {
+    let_bad = 1
+    return 0
+  }
   var a: u64 = arg_addr(let_words[i])
+  if a == 0 {
+    let_bad = 1
+    return 0
+  }
   var c: u8 = unsafe { @as(*u8, @ptrFromInt(a)).* }
-  if is_digit(c) == 1 or c == 45 { return parse_i64(a, cstr_len(a)) }
+  if c == 0 {
+    let_bad = 1
+    return 0
+  }
+  if is_digit(c) == 1 or c == 45 or c == 43 { return parse_i64(a, cstr_len(a)) }
   var v: u64 = den_getvar(a)
   if v == 0 { return 0 }
   return parse_i64(v, cstr_len(v))
@@ -3294,7 +3765,9 @@ fn let_term(): i64 {
     return 0
   }
   var acc: i64 = let_value(let_pos)
+  if let_bad == 1 { return 0 }
   let_pos = let_pos + 1
+  let int64_min: i64 = @as(i64, @bitCast(@as(u64, 0x8000000000000000)))
   while let_pos + 1 < let_n {
     let lp: u32 = let_pos
     var op: u64 = 0
@@ -3303,12 +3776,17 @@ fn let_term(): i64 {
     } else {
       break
     }
+    if op == 0 {
+      let_bad = 1
+      return 0
+    }
     if cstr_eq(op, "*") == 0 and cstr_eq(op, "/") == 0 and cstr_eq(op, "%") == 0 {
       return acc
     }
     var rhs: i64 = let_value(lp + 1)
+    if let_bad == 1 { return 0 }
     if cstr_eq(op, "*") == 1 {
-      acc = acc * rhs
+      acc = i64_mul_wrap(acc, rhs)
     } else {
       if rhs == 0 {
         den_puts("let: division by zero\n")
@@ -3316,9 +3794,9 @@ fn let_term(): i64 {
         return 0
       }
       // Guard x86_64 #DE on INT64_MIN / -1 and INT64_MIN % -1.
-      if acc == (-9223372036854775807 - 1) and rhs == -1 {
+      if acc == int64_min and rhs == -1 {
         if cstr_eq(op, "/") == 1 {
-          acc = -9223372036854775807 - 1
+          acc = int64_min
         } else {
           acc = 0
         }
@@ -3333,6 +3811,7 @@ fn let_term(): i64 {
 
 fn let_expr(): i64 {
   var acc: i64 = let_term()
+  if let_bad == 1 { return 0 }
   while let_pos + 1 < let_n and let_bad == 0 {
     let lp: u32 = let_pos
     var op: u64 = 0
@@ -3341,12 +3820,20 @@ fn let_expr(): i64 {
     } else {
       break
     }
+    if op == 0 {
+      let_bad = 1
+      return 0
+    }
     if cstr_eq(op, "+") == 1 {
       let_pos = lp + 1
-      acc = acc + let_term()
+      let rhs: i64 = let_term()
+      if let_bad == 1 { return 0 }
+      acc = i64_add_wrap(acc, rhs)
     } else if cstr_eq(op, "-") == 1 {
       let_pos = lp + 1
-      acc = acc - let_term()
+      let rhs: i64 = let_term()
+      if let_bad == 1 { return 0 }
+      acc = i64_sub_wrap(acc, rhs)
     } else {
       den_puts("let: unexpected operator: ")
       den_puts(op)
@@ -3369,6 +3856,10 @@ fn bi_let(): u32 {
   var name: [40]u8 = [0; 40]
   var n: u32 = 0
   var first: u64 = arg_addr(1)
+  if first == 0 {
+    den_puts("let: missing expression\n")
+    return 1
+  }
   var j: u32 = 0
   var packed_rhs: u32 = 0
   while j < 39 {
@@ -3401,6 +3892,10 @@ fn bi_let(): u32 {
   let_bad = 0
   var packed_value: [64]u8 = [0; 64]
   if packed_rhs == 1 {
+    if argc > 2 {
+      den_puts("let: unexpected trailing token\n")
+      return 1
+    }
     var pv: u32 = 0
     var q: u32 = j + 1
     while pv < 63 {
@@ -3417,9 +3912,11 @@ fn bi_let(): u32 {
     if nul_pv < packed_value.len {
       packed_value[nul_pv] = 0
     }
+    if pv == 0 {
+      den_puts("let: missing expression\n")
+      return 1
+    }
     // A packed right-hand side is a single term; anything more needs spaces.
-    var out: [40]u8 = undefined
-    cstr_copy(@intFromPtr(&out), @intFromPtr(&packed_value), 40)
     var val: i64 = parse_i64(@intFromPtr(&packed_value), cstr_len(@intFromPtr(&packed_value)))
     var vv: u64 = den_getvar(@intFromPtr(&packed_value))
     if vv != 0 { val = parse_i64(vv, cstr_len(vv)) }
@@ -3445,6 +3942,15 @@ fn bi_let(): u32 {
 
   var result: i64 = let_expr()
   if let_bad == 1 { return 1 }
+  if let_pos < let_n {
+    den_puts("let: unexpected trailing token: ")
+    if let_pos < let_words.len {
+      let tok: u64 = arg_addr(let_words[let_pos])
+      if tok != 0 { den_puts(tok) }
+    }
+    den_putc(10)
+    return 1
+  }
   return let_store(@intFromPtr(&name), result)
 }
 
@@ -3613,6 +4119,7 @@ fn bi_popd(): u32 {
   den_setvar("OLDPWD", @intFromPtr(&cwd))
   cstr_copy(@intFromPtr(&cwd), @intFromPtr(&back), 256)
   den_setvar("PWD", @intFromPtr(&cwd))
+  pantry_activate_for_cwd()
   return bi_dirs()
 }
 
@@ -3640,6 +4147,7 @@ fn bi_clear(): u32 {
 // ============================================================================
 
 export fn den_init() {
+  let lk: u32 = den_state_lock()
   var_count = 0
   alias_count = 0
   hist_count = 0
@@ -3668,51 +4176,53 @@ export fn den_init() {
   if home_idx < DEN_MAX_VARS and home_idx < var_exported.len { var_exported[home_idx] = 1 }
   let path_idx: u32 = var_find("PATH")
   if path_idx < DEN_MAX_VARS and path_idx < var_exported.len { var_exported[path_idx] = 1 }
+  den_state_unlock(lk)
 }
 
 // Run one line. `src` is the line's bytes, `len` its length; the line need not
 // be NUL-terminated. Returns the exit status.
 export fn den_run_line(src: u64, len: u32): u32 {
-  if len == 0 { return last_status }
+  if len == 0 {
+    let lk0: u32 = den_state_lock()
+    let st0: u32 = last_status
+    den_state_unlock(lk0)
+    return st0
+  }
+  if src == 0 { return 2 }
 
   var copy: [512]u8 = [0; 512]
-  var n: u32 = len
-  if n > 511 { n = 511 }
-  var i: u32 = 0
-  while i < n {
-    let idx: u32 = i
-    if idx < copy.len {
-      copy[idx] = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, idx))).* }
-    }
-    i = i + 1
-  }
-  let nul_n: u32 = n
-  if nul_n < copy.len {
-    copy[nul_n] = 0
-  }
+  let copied: i32 = den_copy_in_bytes(src, len, @intFromPtr(&copy), 512)
+  if copied < 0 { return 2 }
+  let n: u32 = @as(u32, copied)
 
+  let lk: u32 = den_state_lock()
   hist_add(@intFromPtr(&copy))
 
   var lex: u32 = den_lex(@intFromPtr(&copy), n)
   if lex == 2 {
     den_puts("den: unterminated quote\n")
     last_status = 2
+    den_state_unlock(lk)
     return 2
   }
   if lex == 3 {
     den_puts("den: syntax error: unclosed ${...}\n")
     last_status = 2
+    den_state_unlock(lk)
     return 2
   }
   if lex != 0 {
     den_puts("den: line too complex\n")
     last_status = 2
+    den_state_unlock(lk)
     return 2
   }
 
   last_status = den_exec_tokens()
   den_flush()
-  return last_status
+  let res: u32 = last_status
+  den_state_unlock(lk)
+  return res
 }
 
 // ============================================================================
@@ -3730,35 +4240,61 @@ export fn den_run_line(src: u64, len: u32): u32 {
 
 // Run a NUL-terminated command line. Returns its exit status.
 export fn den_execute(command_line: u64): u32 {
-  return den_run_line(command_line, cstr_len(command_line))
+  if command_line == 0 { return 2 }
+  var kbuf: [512]u8 = [0; 512]
+  let n: i32 = den_copy_in_cstr(command_line, @intFromPtr(&kbuf), 512)
+  if n < 0 { return 2 }
+  return den_run_line(@intFromPtr(&kbuf), @as(u32, n))
 }
 
 // The same, for a caller that already knows the length.
 export fn den_execute_command(command_line: u64, len: u32): u32 {
+  if len == 0 { return den_get_last_exit_code() }
+  if command_line == 0 { return 2 }
   return den_run_line(command_line, len)
 }
 
 export fn den_get_cwd(): u64 {
-  return @intFromPtr(&cwd)
+  let lk: u32 = den_state_lock()
+  let res: u64 = @intFromPtr(&cwd)
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_set_cwd(path: u64): u32 {
+  if path == 0 { return 1 }
+  var kpath: [256]u8 = [0; 256]
+  if den_copy_in_cstr(path, @intFromPtr(&kpath), 256) < 0 { return 1 }
+  let lk: u32 = den_state_lock()
   var full: [256]u8 = undefined
-  resolve_path(path, @intFromPtr(&full), 256)
-  if filesystem.vfs_exists(@intFromPtr(&full)) == 0 { return 1 }
-  if filesystem.vfs_get_type(@intFromPtr(&full)) != 2 { return 1 }
+  resolve_path(@intFromPtr(&kpath), @intFromPtr(&full), 256)
+  if filesystem.vfs_exists(@intFromPtr(&full)) == 0 {
+    den_state_unlock(lk)
+    return 1
+  }
+  if filesystem.vfs_get_type(@intFromPtr(&full)) != 2 {
+    den_state_unlock(lk)
+    return 1
+  }
   den_setvar("OLDPWD", @intFromPtr(&cwd))
   cstr_copy(@intFromPtr(&cwd), @intFromPtr(&full), 256)
   den_setvar("PWD", @intFromPtr(&cwd))
+  pantry_activate_for_cwd()
+  den_state_unlock(lk)
   return 0
 }
 
 export fn den_get_last_exit_code(): u32 {
-  return last_status
+  let lk: u32 = den_state_lock()
+  let st: u32 = last_status
+  den_state_unlock(lk)
+  return st
 }
 
 export fn den_set_last_exit_code(code: u32) {
+  let lk: u32 = den_state_lock()
   last_status = code
+  den_state_unlock(lk)
 }
 
 export fn den_setenv(name: u64, value: u64): u32 {
@@ -3782,18 +4318,28 @@ export fn den_unalias(name: u64): u32 {
 }
 
 export fn den_history_add(command: u64, exit_code: u32): u32 {
-  hist_add(command)
+  if command == 0 { return 1 }
+  var kcmd: [128]u8 = [0; 128]
+  if den_copy_in_cstr(command, @intFromPtr(&kcmd), DEN_HISTORY_LINE_MAX) < 0 { return 1 }
+  let lk: u32 = den_state_lock()
+  hist_add(@intFromPtr(&kcmd))
   last_status = exit_code
+  den_state_unlock(lk)
   return 0
 }
 
 export fn den_history_get(index: u32): u64 {
-  if index >= hist_count { return 0 }
-  return hist_addr(index)
+  let lk: u32 = den_state_lock()
+  var res: u64 = 0
+  if index < hist_count { res = hist_addr(index) }
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_history_clear(): u32 {
+  let lk: u32 = den_state_lock()
   hist_count = 0
+  den_state_unlock(lk)
   return 0
 }
 
@@ -3805,54 +4351,103 @@ export fn den_history_clear(): u32 {
 // a task the scheduler does not know about would be the same lie in a new
 // place.
 export fn den_job_list(): u32 {
-  return bi_jobs()
+  let lk: u32 = den_state_lock()
+  let res: u32 = bi_jobs()
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_job_fg(job_id: u32): u32 {
-  if job_id == 0 or job_id >= usermode.job_max() { return 1 }
-  if usermode.job_state(job_id) == 0 { return 1 }
+  let lk: u32 = den_state_lock()
+  if job_id == 0 or job_id >= usermode.job_max() {
+    den_state_unlock(lk)
+    return 1
+  }
+  if usermode.job_state(job_id) == 0 {
+    den_state_unlock(lk)
+    return 1
+  }
   var guard: u32 = 0
   while usermode.job_state(job_id) != 3 and guard < 100000 {
     if usermode.scheduler_run_ready() == 0 { break }
     guard = guard + 1
   }
-  if usermode.job_state(job_id) != 3 { return 1 }
-  return @as(u32, usermode.job_exit_code(job_id))
+  if usermode.job_state(job_id) != 3 {
+    den_state_unlock(lk)
+    return 1
+  }
+  let res: u32 = @as(u32, usermode.job_exit_code(job_id))
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_job_bg(job_id: u32): u32 {
-  if job_id == 0 or job_id >= usermode.job_max() { return 1 }
-  if usermode.job_state(job_id) == 0 { return 1 }
+  let lk: u32 = den_state_lock()
+  if job_id == 0 or job_id >= usermode.job_max() {
+    den_state_unlock(lk)
+    return 1
+  }
+  if usermode.job_state(job_id) == 0 {
+    den_state_unlock(lk)
+    return 1
+  }
   let _ran: u32 = usermode.scheduler_run_ready()
+  den_state_unlock(lk)
   return 0
 }
 
 export fn den_job_get(job_id: u32): u64 {
-  if job_id == 0 or job_id >= usermode.job_max() { return 0 }
-  return @as(u64, usermode.job_state(job_id))
+  let lk: u32 = den_state_lock()
+  var res: u64 = 0
+  if job_id != 0 and job_id < usermode.job_max() {
+    res = @as(u64, usermode.job_state(job_id))
+  }
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_job_remove(job_id: u32): u32 {
-  if job_id == 0 or job_id >= usermode.job_max() { return 1 }
-  return usermode.job_reap(job_id)
+  let lk: u32 = den_state_lock()
+  var res: u32 = 1
+  if job_id != 0 and job_id < usermode.job_max() {
+    res = usermode.job_reap(job_id)
+  }
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_exit_requested(): u32 {
-  return exit_requested
+  let lk: u32 = den_state_lock()
+  let res: u32 = exit_requested
+  den_state_unlock(lk)
+  return res
 }
 
 export fn den_last_status(): u32 {
-  return last_status
+  let lk: u32 = den_state_lock()
+  let res: u32 = last_status
+  den_state_unlock(lk)
+  return res
 }
 
 // Whether `name` is a command den handles itself. serial_shell uses this to
 // decide whether a word belongs to the shell or to its own kernel-debug
 // commands, so there is one answer rather than two lists drifting apart.
 export fn den_handles(name: u64): u32 {
-  if builtin_id(name) != BI_NONE { return 1 }
-  if den_alias_get(name) != 0 { return 1 }
-  if is_assignment(name) == 1 { return 1 }
-  return 0
+  if name == 0 { return 0 }
+  var kname: [64]u8 = [0; 64]
+  if den_copy_in_cstr(name, @intFromPtr(&kname), 64) < 0 { return 0 }
+  let lk: u32 = den_state_lock()
+  var res: u32 = 0
+  if builtin_id(@intFromPtr(&kname)) != BI_NONE {
+    res = 1
+  } else if den_alias_get(@intFromPtr(&kname)) != 0 {
+    res = 1
+  } else if is_assignment(@intFromPtr(&kname)) == 1 {
+    res = 1
+  }
+  den_state_unlock(lk)
+  return res
 }
 
 // Whether den should take this line rather than leaving it to the kernel's
@@ -3864,9 +4459,15 @@ export fn den_handles(name: u64): u32 {
 // redirection, and the debug dispatcher would write to the console and drop
 // the file on the floor without saying so.
 export fn den_should_handle(src: u64, len: u32): u32 {
+  if src == 0 or len == 0 { return 0 }
+  var kbuf: [512]u8 = [0; 512]
+  let copied: i32 = den_copy_in_bytes(src, len, @intFromPtr(&kbuf), 512)
+  if copied <= 0 { return 0 }
+  let nlen: u32 = @as(u32, copied)
+
   var i: u32 = 0
-  while i < len {
-    var c: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+  while i < nlen {
+    var c: u8 = kbuf[i]
     if c == 39 or c == 34 { return 1 }        // quotes
     if c == 36 { return 1 }                   // $
     if c == 62 or c == 60 { return 1 }        // > <
@@ -3883,12 +4484,12 @@ export fn den_should_handle(src: u64, len: u32): u32 {
 
   // Otherwise it comes down to the first word.
   var start: u32 = 0
-  while start < len and is_space(unsafe { @as(*u8, @ptrFromInt(src + @as(u64, start))).* }) == 1 {
+  while start < nlen and is_space(kbuf[start]) == 1 {
     start = start + 1
   }
-  if start >= len { return 0 }
+  if start >= nlen { return 0 }
   var end: u32 = start
-  while end < len and is_space(unsafe { @as(*u8, @ptrFromInt(src + @as(u64, end))).* }) == 0 {
+  while end < nlen and is_space(kbuf[end]) == 0 {
     end = end + 1
   }
 
@@ -3898,8 +4499,8 @@ export fn den_should_handle(src: u64, len: u32): u32 {
   var k: u32 = 0
   while k < n {
     let idx: u32 = k
-    if idx < word.len {
-      word[idx] = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, start + idx))).* }
+    if idx < word.len and (start + idx) < kbuf.len {
+      word[idx] = kbuf[start + idx]
     }
     k = k + 1
   }

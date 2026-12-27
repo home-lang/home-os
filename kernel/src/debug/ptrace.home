@@ -2,18 +2,31 @@
 // User-space debugging interface
 
 import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
 import "../core/process.home" as process
 import "../security/capabilities.home" as capabilities
 import "../security/ptr_safety.home" as ptr_safety
 import "../sync/spinlock.home" as spinlock
 
 const USER_SPACE_LIMIT: u64 = 0x00007FFFFFFFFFFF
+const PTRACE_MAX_SIGNAL: u32 = 64
 const CAP_SYS_PTRACE: u64 = 1 << 19
 const PTRACE_USER_CS: u64 = 0x1B
 const PTRACE_USER_SS: u64 = 0x23
 // Allow only safe user-visible flags (CF, PF, AF, ZF, SF, DF, OF) + mandatory IF (0x200) and bit 1 (0x2)
 const PTRACE_USER_RFLAGS_MASK: u64 = 0x00000CD5
 const PTRACE_USER_RFLAGS_SET: u64 = 0x00000202
+
+// Typed register frame matching process_get_registers/process_set_registers layout
+struct PtraceRegs {
+  rip: u64,
+  rsp: u64,
+  rbp: u64,
+  rflags: u64,
+  cs: u64,
+  ss: u64,
+  gprs: [u64; 10]
+}
 
 // Ptrace requests
 const PTRACE_TRACEME: u32 = 0
@@ -96,6 +109,38 @@ export fn ptrace_on_exit(pid: u32) {
   spinlock.spinlock_release(&ptrace_lock)
 }
 
+// Detach non-privileged tracer on setuid/privileged execve to prevent privilege escalation
+export fn ptrace_on_exec(pid: u32, is_setuid: u32) {
+  if pid == 0 or is_setuid == 0 { return }
+  var resume_pid: u32 = 0
+  spinlock.spinlock_acquire(&ptrace_lock)
+  var i: u32 = 0
+  while i < traced_count {
+    if traced_processes[i].pid == pid {
+      let tracer: u32 = traced_processes[i].tracer_pid
+      if capabilities.cap_has_capability(tracer, CAP_SYS_PTRACE) == 0 {
+        if traced_processes[i].stopped != 0 {
+          resume_pid = pid
+        }
+        let last: u32 = traced_count - 1
+        traced_processes[i] = traced_processes[last]
+        traced_processes[last].pid = 0
+        traced_processes[last].tracer_pid = 0
+        traced_processes[last].options = 0
+        traced_processes[last].stopped = 0
+        traced_processes[last].signal = 0
+        traced_count = last
+      }
+      break
+    }
+    i = i + 1
+  }
+  spinlock.spinlock_release(&ptrace_lock)
+  if resume_pid != 0 {
+    _ = process.process_resume(resume_pid)
+  }
+}
+
 export fn ptrace(request: u32, pid: u32, addr: u64, data: u64): i64 {
   if request == PTRACE_TRACEME {
     return ptrace_traceme()
@@ -128,6 +173,23 @@ fn ptrace_is_user_range(addr: u64, len: u64, writable: u32): u32 {
   if addr == 0 or len == 0 { return 0 }
   if addr >= USER_SPACE_LIMIT or len > USER_SPACE_LIMIT - addr { return 0 }
   return ptr_safety.ptr_check_user_range(addr, len, writable)
+}
+
+// Validate a user-space range against the *tracee's* CR3/page table rather than the tracer's
+fn ptrace_is_tracee_user_range(pid: u32, addr: u64, len: u64): u32 {
+  if addr < 0x1000 or len == 0 { return 0 }
+  if addr >= USER_SPACE_LIMIT or len > USER_SPACE_LIMIT - addr { return 0 }
+  let start_page: u64 = addr & ~@as(u64, 0xFFF)
+  let end_page: u64 = (addr + len - 1) & ~@as(u64, 0xFFF)
+  var cur: u64 = start_page
+  while cur <= end_page {
+    if memory.vmm_get_physical(pid, cur) == 0 {
+      return 0
+    }
+    if cur >= 0xFFFFFFFFFFFFF000 { break }
+    cur = cur + 4096
+  }
+  return 1
 }
 
 fn ptrace_find_owned_locked(pid: u32, require_stopped: u32): i32 {
@@ -302,75 +364,111 @@ fn ptrace_detach(pid: u32): i64 {
 }
 
 fn ptrace_cont(pid: u32, signal: u32): i64 {
-  var idx: i32 = ptrace_find_owned(pid, 1)
-  if idx < 0 { return -1 }
-  let slot: u32 = @as(u32, idx)
-  if slot >= traced_processes.len { return -1 }
-  
-  traced_processes[slot].stopped = 0
-  
-  // Resume process
-  process.process_resume(pid)
-  
-  // Deliver signal if specified
-  if signal != 0 {
-    process.process_signal(pid, signal)
+  if signal > PTRACE_MAX_SIGNAL { return -1 }
+  spinlock.spinlock_acquire(&ptrace_lock)
+  var idx: i32 = ptrace_find_owned_locked(pid, 1)
+  if idx < 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
   }
-  
+  let slot: u32 = @as(u32, idx)
+  if slot >= traced_processes.len {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
+
+  traced_processes[slot].stopped = 0
+  traced_processes[slot].signal = signal
+  spinlock.spinlock_release(&ptrace_lock)
+
+  // Resume process outside lock
+  _ = process.process_resume(pid)
+
+  // Deliver validated signal if specified
+  if signal != 0 {
+    _ = process.process_signal(pid, signal)
+  }
+
   return 0
 }
 
 fn ptrace_singlestep(pid: u32): i64 {
-  var idx: i32 = ptrace_find_owned(pid, 1)
-  if idx < 0 { return -1 }
+  spinlock.spinlock_acquire(&ptrace_lock)
+  var idx: i32 = ptrace_find_owned_locked(pid, 1)
+  if idx < 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
   let slot: u32 = @as(u32, idx)
-  if slot >= traced_processes.len { return -1 }
-  
+  if slot >= traced_processes.len {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
+
   traced_processes[slot].stopped = 0
-  // Enable single-step mode
-  process.process_set_single_step(pid, 1)
-  
-  // Resume for one instruction
-  process.process_resume(pid)
-  
+  spinlock.spinlock_release(&ptrace_lock)
+
+  // Enable single-step mode and resume for one instruction
+  _ = process.process_set_single_step(pid, 1)
+  _ = process.process_resume(pid)
+
   return 0
 }
 
 fn ptrace_syscall(pid: u32, signal: u32): i64 {
-  var idx: i32 = ptrace_find_owned(pid, 1)
-  if idx < 0 { return -1 }
+  if signal > PTRACE_MAX_SIGNAL { return -1 }
+  spinlock.spinlock_acquire(&ptrace_lock)
+  var idx: i32 = ptrace_find_owned_locked(pid, 1)
+  if idx < 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
   let slot: u32 = @as(u32, idx)
-  if slot >= traced_processes.len { return -1 }
+  if slot >= traced_processes.len {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
 
   traced_processes[slot].options = traced_processes[slot].options | PTRACE_O_TRACESYSGOOD
   traced_processes[slot].stopped = 0
+  traced_processes[slot].signal = signal
+  spinlock.spinlock_release(&ptrace_lock)
 
-  process.process_resume(pid)
+  _ = process.process_resume(pid)
   if signal != 0 {
-    process.process_signal(pid, signal)
+    _ = process.process_signal(pid, signal)
   }
   return 0
 }
 
 // Return 1 if owned tracee is currently stopped, 0 if running, -1 if not traced/exited.
 export fn ptrace_wait_stop(pid: u32): i32 {
-  var idx: i32 = ptrace_find_owned(pid, 0)
-  if idx < 0 { return -1 }
+  spinlock.spinlock_acquire(&ptrace_lock)
+  var idx: i32 = ptrace_find_owned_locked(pid, 0)
+  if idx < 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
   let slot: u32 = @as(u32, idx)
-  if slot >= traced_processes.len { return -1 }
-  return if traced_processes[slot].stopped != 0 { 1 } else { 0 }
+  if slot >= traced_processes.len {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
+  let is_stopped: i32 = if traced_processes[slot].stopped != 0 { 1 } else { 0 }
+  spinlock.spinlock_release(&ptrace_lock)
+  return is_stopped
 }
 
-const PTRACE_REGS_SIZE: u32 = 128  // 16 x u64 general-purpose registers
+const PTRACE_REGS_SIZE: u32 = 128  // 16 x u64 typed PtraceRegs frame
 
 fn ptrace_getregs(pid: u32, regs_out: u64): i64 {
   if ptrace_find_owned(pid, 1) < 0 { return -1 }
   if ptrace_is_user_range(regs_out, @as(u64, PTRACE_REGS_SIZE), 1) == 0 { return -1 }
   // Get process registers
   var regs: u64 = process.process_get_registers(pid)
-  
+
   if regs == 0 { return -1 }
-  
+
   // Copy full 128-byte register frame to user space with SMAP guarding
   foundation.asm_stac()
   var i: u32 = 0
@@ -379,7 +477,7 @@ fn ptrace_getregs(pid: u32, regs_out: u64): i64 {
     i = i + 1
   }
   foundation.asm_clac()
-  
+
   return 0
 }
 
@@ -387,9 +485,13 @@ fn ptrace_setregs(pid: u32, regs: u64): i64 {
   if ptrace_find_owned(pid, 1) < 0 { return -1 }
   if ptrace_is_user_range(regs, @as(u64, PTRACE_REGS_SIZE), 0) == 0 { return -1 }
 
-  // Copy register frame into kernel stack with SMAP guarding and sanitize ring-3 selectors/RFLAGS
-  var kregs: [u64; 16] = [0; 16]
-  let dst: u64 = @intFromPtr(&kregs[0])
+  // Copy register frame into typed kernel struct with SMAP guarding
+  var kregs: PtraceRegs = PtraceRegs {
+    rip: 0, rsp: 0, rbp: 0, rflags: 0,
+    cs: PTRACE_USER_CS, ss: PTRACE_USER_SS,
+    gprs: [0; 10]
+  }
+  let dst: u64 = @intFromPtr(&kregs)
   foundation.asm_stac()
   var i: u32 = 0
   while i < PTRACE_REGS_SIZE {
@@ -398,12 +500,13 @@ fn ptrace_setregs(pid: u32, regs: u64): i64 {
   }
   foundation.asm_clac()
 
-  // Ensure RIP/RSP stay canonical user addresses and CS/SS/RFLAGS cannot elevate privilege
-  // (slots 13=RIP/CS, 14=RFLAGS, 15=RSP/SS in 16-word frame; enforce safe RFLAGS mask)
-  if kregs[12] >= USER_SPACE_LIMIT { return -1 }
-  kregs[13] = PTRACE_USER_CS
-  kregs[14] = (kregs[14] & PTRACE_USER_RFLAGS_MASK) | PTRACE_USER_RFLAGS_SET
-  if kregs[15] >= USER_SPACE_LIMIT { kregs[15] = PTRACE_USER_SS }
+  // Enforce canonical user RIP/RSP/RBP, ALWAYS force ring-3 CS/SS, and sanitize RFLAGS
+  if kregs.rip >= USER_SPACE_LIMIT or kregs.rsp >= USER_SPACE_LIMIT or kregs.rbp >= USER_SPACE_LIMIT {
+    return -1
+  }
+  kregs.cs = PTRACE_USER_CS
+  kregs.ss = PTRACE_USER_SS
+  kregs.rflags = (kregs.rflags & PTRACE_USER_RFLAGS_MASK) | PTRACE_USER_RFLAGS_SET
 
   return @bitCast(process.process_set_registers(pid, dst), i64)
 }
@@ -412,7 +515,7 @@ fn ptrace_setregs(pid: u32, regs: u64): i64 {
 export fn ptrace_peekdata_safe(pid: u32, addr: u64, out_value: u64): i64 {
   if ptrace_is_user_range(out_value, 8, 1) == 0 { return -1 }
   if ptrace_find_owned(pid, 1) < 0 { return -1 }
-  if ptrace_is_user_range(addr, 8, 0) == 0 { return -1 }
+  if ptrace_is_tracee_user_range(pid, addr, 8) == 0 { return -1 }
   var value: u64 = process.process_read_memory(pid, addr, 8)
   foundation.asm_stac()
   unsafe { @as(*u64, @ptrFromInt(out_value)).* = value }
@@ -422,43 +525,50 @@ export fn ptrace_peekdata_safe(pid: u32, addr: u64, out_value: u64): i64 {
 
 fn ptrace_peekdata(pid: u32, addr: u64): i64 {
   if ptrace_find_owned(pid, 1) < 0 { return -1 }
-  if ptrace_is_user_range(addr, 8, 0) == 0 { return -1 }
-  // Read word from process memory
+  if ptrace_is_tracee_user_range(pid, addr, 8) == 0 { return -1 }
+  // Read word from tracee process memory
   var value: u64 = process.process_read_memory(pid, addr, 8)
   return @bitCast(value, i64)
 }
 
 fn ptrace_pokedata(pid: u32, addr: u64, data: u64): i64 {
   if ptrace_find_owned(pid, 1) < 0 { return -1 }
-  if ptrace_is_user_range(addr, 8, 1) == 0 { return -1 }
-  // Write word to process memory
+  if ptrace_is_tracee_user_range(pid, addr, 8) == 0 { return -1 }
+  // Write word to tracee process memory
   return @bitCast(process.process_write_memory(pid, addr, data, 8), i64)
 }
 
 fn ptrace_setoptions(pid: u32, options: u32): i64 {
-  var idx: i32 = ptrace_find_owned(pid, 0)
-  if idx < 0 { return -1 }
+  spinlock.spinlock_acquire(&ptrace_lock)
+  var idx: i32 = ptrace_find_owned_locked(pid, 0)
+  if idx < 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
   let slot: u32 = @as(u32, idx)
-  if slot >= traced_processes.len { return -1 }
+  if slot >= traced_processes.len {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
   traced_processes[slot].options = options
+  spinlock.spinlock_release(&ptrace_lock)
   return 0
 }
 
 export fn ptrace_notify_syscall(pid: u32, syscall_nr: u32, entering: u32) {
   let _ = syscall_nr
   let _ = entering
+  var notify_tracer: u32 = 0
+  spinlock.spinlock_acquire(&ptrace_lock)
   var i: u32 = 0
   while i < traced_count {
     let idx: u32 = i
     if idx < traced_processes.len {
       if traced_processes[idx].pid == pid {
         if (traced_processes[idx].options & PTRACE_O_TRACESYSGOOD) != 0 {
-          // Stop process and notify tracer
           traced_processes[idx].stopped = 1
           traced_processes[idx].signal = 0x80 | 5  // SIGTRAP with syscall bit
-          
-          process.process_stop(pid)
-          process.process_signal(traced_processes[idx].tracer_pid, 17)  // SIGCHLD
+          notify_tracer = traced_processes[idx].tracer_pid
         }
         break
       }
@@ -467,14 +577,22 @@ export fn ptrace_notify_syscall(pid: u32, syscall_nr: u32, entering: u32) {
     }
     i = i + 1
   }
+  spinlock.spinlock_release(&ptrace_lock)
+
+  if notify_tracer != 0 {
+    _ = process.process_stop(pid)
+    _ = process.process_signal(notify_tracer, 17)  // SIGCHLD
+  }
 }
 
 export fn ptrace_is_traced(pid: u32): u32 {
+  spinlock.spinlock_acquire(&ptrace_lock)
   var i: u32 = 0
   while i < traced_count {
     let idx: u32 = i
     if idx < traced_processes.len {
       if traced_processes[idx].pid == pid {
+        spinlock.spinlock_release(&ptrace_lock)
         return 1
       }
     } else {
@@ -482,5 +600,6 @@ export fn ptrace_is_traced(pid: u32): u32 {
     }
     i = i + 1
   }
+  spinlock.spinlock_release(&ptrace_lock)
   return 0
 }

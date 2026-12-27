@@ -4,7 +4,17 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
 import "../arch/arm64/exceptions.home" as exceptions
+
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
+
+fn gdb_caller_authorized(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT)
+}
 
 // GDB packet constants
 const GDB_PACKET_START: u8 = '$' as u8
@@ -413,6 +423,7 @@ fn gdb_process_packet() {
 
 // Initialize GDB stub
 export fn gdb_init(): u32 {
+  if gdb_caller_authorized() == 0 { return 1 }
   if initialized == 1 {
     foundation.serial_write_string("[GDB] Already initialized\n")
     return 0
@@ -465,6 +476,7 @@ export fn gdb_init(): u32 {
 
 // Enable GDB debugging
 export fn gdb_enable() {
+  if gdb_caller_authorized() == 0 { return }
   if initialized == 0 { return }
 
   gdb_state.enabled = 1
@@ -475,6 +487,7 @@ export fn gdb_enable() {
 
 // Disable GDB debugging
 export fn gdb_disable() {
+  if gdb_caller_authorized() == 0 { return }
   gdb_state.enabled = 0
   gdb_state.connected = 0
 
@@ -567,8 +580,38 @@ fn gdb_write_code_u8(addr: u64, val: u8) {
   }
 }
 
-// Insert software breakpoint (architecture-aware: x86_64 INT3 0xCC vs ARM64 BRK 0xD4200000)
+// Validate & temporarily remap RO executable page writable on ARM64, patch 32-bit opcode,
+// flush D-cache to PoU + invalidate I-cache, then restore RO permissions (W^X safe).
+fn gdb_write_code_u32_arm64(addr: u64, val: u32): u32 {
+  if addr == 0 or (addr & 3) != 0 { return 1 }
+  // Require canonical kernel address or RAM identity-mapped executable region
+  let is_high_kernel: u32 = if addr >= 0xFFFF800000000000 and addr <= 0xFFFFFFFFFFFFFFFC { 1 } else { 0 }
+  let is_low_kernel: u32 = if addr >= 0x0000000000080000 and addr <= 0x00000000FFFFFFFC { 1 } else { 0 }
+  if is_high_kernel == 0 and is_low_kernel == 0 { return 1 }
+
+  let page_virt: u64 = addr & ~@as(u64, 0xFFF)
+  let phys: u64 = memory.vmm_get_kernel_physical(page_virt)
+  let flags: u64 = foundation.irq_save()
+  if phys != 0 {
+    // Temporarily remap page Present | Writable (0x3) to patch RO .text safely
+    if memory.vmm_map_page(page_virt, phys, 0x3) != 0 {
+      foundation.irq_restore(flags)
+      return 1
+    }
+  }
+  unsafe { @as(*volatile u32, @ptrFromInt(addr)).* = val }
+  gdb_sync_icache(addr)
+  if phys != 0 {
+    // Restore Read-Only executable mapping (0x1)
+    _ = memory.vmm_map_page(page_virt, phys, 0x1)
+  }
+  foundation.irq_restore(flags)
+  return 0
+}
+
+// Insert software breakpoint (requires CAP_SYS_ADMIN, arch-aware: x86_64 INT3 vs ARM64 BRK)
 export fn gdb_insert_breakpoint(addr: u64): u32 {
+  if gdb_caller_authorized() == 0 { return 1 }
   if addr == 0 { return 1 }
   if @targetIs("aarch64") {
     if (addr & 3) != 0 { return 1 }
@@ -597,15 +640,18 @@ export fn gdb_insert_breakpoint(addr: u64): u32 {
     if idx < gdb_state.breakpoints.len {
       if gdb_state.breakpoints[idx].active == 0 {
         if @targetIs("aarch64") {
-          gdb_state.breakpoints[idx].saved_inst = memory.read_u32(addr)
-          memory.write_u32(addr, ARM64_BREAKPOINT_INST)
+          let orig: u32 = memory.read_u32(addr)
+          if gdb_write_code_u32_arm64(addr, ARM64_BREAKPOINT_INST) != 0 {
+            return 1
+          }
+          gdb_state.breakpoints[idx].saved_inst = orig
           gdb_state.breakpoints[idx].size = 4
         } else {
           gdb_state.breakpoints[idx].saved_inst = @as(u32, memory.read_u8(addr))
           gdb_write_code_u8(addr, 0xCC)
           gdb_state.breakpoints[idx].size = 1
+          gdb_sync_icache(addr)
         }
-        gdb_sync_icache(addr)
 
         gdb_state.breakpoints[idx].active = 1
         gdb_state.breakpoints[idx].type_ = BP_TYPE_SOFTWARE
@@ -623,8 +669,9 @@ export fn gdb_insert_breakpoint(addr: u64): u32 {
   return 1
 }
 
-// Remove software breakpoint
+// Remove software breakpoint (requires CAP_SYS_ADMIN)
 export fn gdb_remove_breakpoint(addr: u64): u32 {
+  if gdb_caller_authorized() == 0 { return 1 }
   if addr == 0 { return 1 }
   if @targetIs("aarch64") {
     if (addr & 3) != 0 { return 1 }
@@ -635,11 +682,13 @@ export fn gdb_remove_breakpoint(addr: u64): u32 {
     if idx < gdb_state.breakpoints.len {
       if gdb_state.breakpoints[idx].active == 1 && gdb_state.breakpoints[idx].addr == addr {
         if @targetIs("aarch64") {
-          memory.write_u32(addr, gdb_state.breakpoints[idx].saved_inst)
+          if gdb_write_code_u32_arm64(addr, gdb_state.breakpoints[idx].saved_inst) != 0 {
+            return 1
+          }
         } else {
           gdb_write_code_u8(addr, @truncate(gdb_state.breakpoints[idx].saved_inst & 0xFF, u8))
+          gdb_sync_icache(addr)
         }
-        gdb_sync_icache(addr)
 
         gdb_state.breakpoints[idx].active = 0
         gdb_state.num_breakpoints = gdb_state.num_breakpoints - 1

@@ -3,6 +3,41 @@
 // Outputs data compatible with Brendan Gregg's flamegraph.pl
 
 import "../drivers/serial.home" as serial
+import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
+import "../security/hardened_usercopy.home" as usercopy
+import "../sync/spinlock.home" as spinlock
+
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
+const CAP_PERFMON_BIT: u64 = 1 << 38
+const FLAMEGRAPH_MAX_OUT: u32 = 65536
+
+var flamegraph_lock: spinlock.Spinlock = spinlock.Spinlock {
+    locked: 0,
+    owner_cpu: 0xFFFFFFFF,
+    irq_flags: 0,
+    lock_count: 0,
+    contention_count: 0
+}
+
+fn flamegraph_caller_authorized() u32 {
+    let caller: u32 = process.process_get_current()
+    if (caller == 0) { return 1 }
+    if (capabilities.cap_has_capability(caller, CAP_PERFMON_BIT) != 0) { return 1 }
+    if (capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT) != 0) { return 1 }
+    return 0
+}
+
+fn flamegraph_is_valid_kernel_fp(fp: u64) u32 {
+    if (fp == 0 or (fp & 7) != 0) { return 0 }
+    // Restrict IRQ stack walk strictly to canonical higher-half mapped kernel stacks
+    if (fp < 0xFFFF800000000000 or fp > 0xFFFFFFFFFFFFEFF0) { return 0 }
+    if (memory.vmm_get_kernel_physical(fp) == 0) { return 0 }
+    if (memory.vmm_get_kernel_physical(fp + 8) == 0) { return 0 }
+    return 1
+}
 
 // ============================================================================
 // Sample Collection
@@ -50,11 +85,14 @@ var collection_end_time: u64 = 0
 // ============================================================================
 
 export fn flamegraph_init() void {
+    if (flamegraph_caller_authorized() == 0) { return }
+    spinlock.spinlock_acquire_irq(&flamegraph_lock)
     sample_count = 0
     aggregated_count = 0
     sampling_enabled = 0
     total_samples = 0
     dropped_samples = 0
+    spinlock.spinlock_release_irq(&flamegraph_lock)
 
     serial.write_string("[FLAMEGRAPH] Initialized\n")
 }
@@ -64,30 +102,40 @@ export fn flamegraph_init() void {
 // ============================================================================
 
 export fn flamegraph_start(interval_ms: u32) void {
+    if (flamegraph_caller_authorized() == 0) { return }
+    spinlock.spinlock_acquire_irq(&flamegraph_lock)
     sample_count = 0
     aggregated_count = 0
     sample_interval = if (interval_ms > 0) { interval_ms } else { SAMPLE_INTERVAL_MS }
     sampling_enabled = 1
     collection_start_time = get_timestamp()
+    let iv: u32 = sample_interval
+    spinlock.spinlock_release_irq(&flamegraph_lock)
 
     serial.write_string("[FLAMEGRAPH] Sampling started (interval: ")
-    serial.write_u32(sample_interval)
+    serial.write_u32(iv)
     serial.write_string("ms)\n")
 }
 
 export fn flamegraph_stop() void {
+    if (flamegraph_caller_authorized() == 0) { return }
+    spinlock.spinlock_acquire_irq(&flamegraph_lock)
     sampling_enabled = 0
     collection_end_time = get_timestamp()
+    let t_samples: u64 = total_samples
+    let s_count: u32 = sample_count
+    let d_samples: u64 = dropped_samples
+    spinlock.spinlock_release_irq(&flamegraph_lock)
 
     serial.write_string("[FLAMEGRAPH] Sampling stopped\n")
     serial.write_string("  Total samples: ")
-    serial.write_u64(total_samples)
+    serial.write_u64(t_samples)
     serial.write_string("\n")
     serial.write_string("  Unique stacks: ")
-    serial.write_u32(sample_count)
+    serial.write_u32(s_count)
     serial.write_string("\n")
     serial.write_string("  Dropped: ")
-    serial.write_u64(dropped_samples)
+    serial.write_u64(d_samples)
     serial.write_string("\n")
 }
 
@@ -102,15 +150,18 @@ export fn flamegraph_is_enabled() u32 {
 export fn flamegraph_record_sample(rip: u64, rbp: u64, cpu: u32, pid: u32, tid: u32) void {
     if (sampling_enabled == 0) { return }
 
+    spinlock.spinlock_acquire_irq(&flamegraph_lock)
+    if (sampling_enabled == 0) {
+        spinlock.spinlock_release_irq(&flamegraph_lock)
+        return
+    }
+
     total_samples += 1
 
     let sidx: u32 = sample_count
-    if (sidx >= MAX_SAMPLES) {
+    if (sidx >= MAX_SAMPLES or sidx >= samples.len) {
         dropped_samples += 1
-        return
-    }
-    if (sidx >= samples.len) {
-        dropped_samples += 1
+        spinlock.spinlock_release_irq(&flamegraph_lock)
         return
     }
 
@@ -125,17 +176,11 @@ export fn flamegraph_record_sample(rip: u64, rbp: u64, cpu: u32, pid: u32, tid: 
     sample.stack[0] = rip
     sample.depth = 1
 
-    // Walk the stack using frame pointers
+    // Walk only canonical, 8-byte-aligned, mapped kernel stack frames
     var frame_ptr: u64 = rbp
     var depth: u32 = 1
 
-    while (depth < MAX_STACK_DEPTH and frame_ptr != 0) {
-        // Validate frame pointer is in valid range
-        if (frame_ptr < 0x1000 or frame_ptr > 0xFFFFFFFFFFFF0000) {
-            break
-        }
-
-        // Read return address (frame_ptr + 8 on x86-64)
+    while (depth < MAX_STACK_DEPTH and flamegraph_is_valid_kernel_fp(frame_ptr) != 0) {
         var ret_addr_ptr: *u64 = @ptrFromInt(frame_ptr + 8)
         var ret_addr: u64 = unsafe { ret_addr_ptr.* }
 
@@ -144,13 +189,17 @@ export fn flamegraph_record_sample(rip: u64, rbp: u64, cpu: u32, pid: u32, tid: 
         sample.stack[depth] = ret_addr
         depth += 1
 
-        // Read previous frame pointer
         var prev_frame_ptr: *u64 = @ptrFromInt(frame_ptr)
-        frame_ptr = unsafe { prev_frame_ptr.* }
+        let next_fp: u64 = unsafe { prev_frame_ptr.* }
+        if (next_fp <= frame_ptr or (next_fp - frame_ptr) > 0x100000) {
+            break
+        }
+        frame_ptr = next_fp
     }
 
     sample.depth = depth
-    sample_count += 1
+    sample_count = sidx + 1
+    spinlock.spinlock_release_irq(&flamegraph_lock)
 }
 
 // ============================================================================
@@ -233,9 +282,7 @@ fn stacks_equal(a: *StackSample, b: *StackSample) u32 {
     return 1
 }
 
-export fn flamegraph_aggregate() void {
-    serial.write_string("[FLAMEGRAPH] Aggregating samples...\n")
-
+fn flamegraph_aggregate_locked() void {
     aggregated_count = 0
 
     var i: u32 = 0
@@ -249,9 +296,19 @@ export fn flamegraph_aggregate() void {
         }
         i += 1
     }
+}
+
+export fn flamegraph_aggregate() void {
+    if (flamegraph_caller_authorized() == 0) { return }
+    serial.write_string("[FLAMEGRAPH] Aggregating samples...\n")
+
+    spinlock.spinlock_acquire_irq(&flamegraph_lock)
+    flamegraph_aggregate_locked()
+    let agg_cnt: u32 = aggregated_count
+    spinlock.spinlock_release_irq(&flamegraph_lock)
 
     serial.write_string("  Aggregated to ")
-    serial.write_u32(aggregated_count)
+    serial.write_u32(agg_cnt)
     serial.write_string(" unique stacks\n")
 }
 
@@ -259,31 +316,50 @@ export fn flamegraph_aggregate() void {
 // Output Generation
 // ============================================================================
 
-// Output in folded stack format for flamegraph.pl
+fn flamegraph_copy_out(dst_buffer: u64, src_kbuf: u64, len: u32) u32 {
+    if (len == 0) { return 0 }
+    if (dst_buffer < 0x0000800000000000) {
+        if (usercopy.copy_to_user(dst_buffer, src_kbuf, @as(u64, len)) < 0) {
+            return 0
+        }
+    } else {
+        memory.memcpy(dst_buffer, src_kbuf, @as(u64, len))
+    }
+    return len
+}
+
+// Output in folded stack format for flamegraph.pl (requires CAP_PERFMON/CAP_SYS_ADMIN)
 // Format: stack_frame1;stack_frame2;stack_frame3 count
 export fn flamegraph_output_folded(buffer: u64, max_len: u32) u32 {
+    if (flamegraph_caller_authorized() == 0) { return 0 }
     if (buffer == 0 or max_len < 256) { return 0 }
+
+    let out_cap: u32 = if (max_len > FLAMEGRAPH_MAX_OUT) { FLAMEGRAPH_MAX_OUT } else { max_len }
+    let kbuf: u64 = memory.kmalloc(@as(u64, out_cap))
+    if (kbuf == 0) { return 0 }
+    memory.memset(kbuf, 0, @as(u64, out_cap))
+
+    spinlock.spinlock_acquire_irq(&flamegraph_lock)
     if (aggregated_count == 0) {
-        flamegraph_aggregate()
+        flamegraph_aggregate_locked()
     }
 
-    var buf: *u8 = @ptrFromInt(buffer)
+    var buf: *u8 = @ptrFromInt(kbuf)
     var pos: u32 = 0
 
     var i: u32 = 0
-    while (i < aggregated_count and pos < max_len - 256) {
+    while (i < aggregated_count and pos < out_cap - 256) {
         let ai: u32 = i
         if (ai < aggregated.len) {
             var entry: *AggregatedStack = &aggregated[ai]
 
             // Output stack frames (bottom to top for flamegraph)
             var j: i32 = @as(i32, entry.sample.depth) - 1
-            while (j >= 0 and pos < max_len - 64) {
-                // Output hex address (would be symbol name in production)
-                pos = append_hex(buf, pos, max_len, entry.sample.stack[@as(u32, j)])
+            while (j >= 0 and pos < out_cap - 64) {
+                pos = append_hex(buf, pos, out_cap, entry.sample.stack[@as(u32, j)])
 
-                if (j > 0 and pos < max_len) {
-                    unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = ';' }
+                if (j > 0 and pos < out_cap) {
+                    unsafe { @as(*u8, @ptrFromInt(kbuf + @as(u64, pos))).* = ';' }
                     pos += 1
                 }
 
@@ -291,13 +367,13 @@ export fn flamegraph_output_folded(buffer: u64, max_len: u32) u32 {
             }
 
             // Output count
-            if (pos < max_len) {
-                unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = ' ' }
+            if (pos < out_cap) {
+                unsafe { @as(*u8, @ptrFromInt(kbuf + @as(u64, pos))).* = ' ' }
                 pos += 1
             }
-            pos = append_u32(buf, pos, max_len, entry.total_count)
-            if (pos < max_len) {
-                unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = '\n' }
+            pos = append_u32(buf, pos, out_cap, entry.total_count)
+            if (pos < out_cap) {
+                unsafe { @as(*u8, @ptrFromInt(kbuf + @as(u64, pos))).* = '\n' }
                 pos += 1
             }
         } else {
@@ -306,51 +382,62 @@ export fn flamegraph_output_folded(buffer: u64, max_len: u32) u32 {
 
         i += 1
     }
+    spinlock.spinlock_release_irq(&flamegraph_lock)
 
-    return pos
+    let written: u32 = flamegraph_copy_out(buffer, kbuf, pos)
+    memory.kfree(kbuf)
+    return written
 }
 
-// Output for perf script format
+// Output for perf script format (requires CAP_PERFMON/CAP_SYS_ADMIN)
 export fn flamegraph_output_perf(buffer: u64, max_len: u32) u32 {
+    if (flamegraph_caller_authorized() == 0) { return 0 }
     if (buffer == 0 or max_len < 512) { return 0 }
+
+    let out_cap: u32 = if (max_len > FLAMEGRAPH_MAX_OUT) { FLAMEGRAPH_MAX_OUT } else { max_len }
+    let kbuf: u64 = memory.kmalloc(@as(u64, out_cap))
+    if (kbuf == 0) { return 0 }
+    memory.memset(kbuf, 0, @as(u64, out_cap))
+
+    spinlock.spinlock_acquire_irq(&flamegraph_lock)
     if (aggregated_count == 0) {
-        flamegraph_aggregate()
+        flamegraph_aggregate_locked()
     }
 
-    var buf: *u8 = @ptrFromInt(buffer)
+    var buf: *u8 = @ptrFromInt(kbuf)
     var pos: u32 = 0
 
     var i: u32 = 0
-    while (i < aggregated_count and pos < max_len - 512) {
+    while (i < aggregated_count and pos < out_cap - 512) {
         let ai: u32 = i
         if (ai < aggregated.len) {
             var entry: *AggregatedStack = &aggregated[ai]
 
             // Header: comm pid/tid timestamp:
-            pos = append_str(buf, pos, max_len, "home-os ")
-            pos = append_u32(buf, pos, max_len, entry.sample.pid)
-            if (pos < max_len) {
-                unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = '/' }
+            pos = append_str(buf, pos, out_cap, @intFromPtr("home-os "))
+            pos = append_u32(buf, pos, out_cap, entry.sample.pid)
+            if (pos < out_cap) {
+                unsafe { @as(*u8, @ptrFromInt(kbuf + @as(u64, pos))).* = '/' }
                 pos += 1
             }
-            pos = append_u32(buf, pos, max_len, entry.sample.tid)
-            pos = append_str(buf, pos, max_len, " [")
-            pos = append_u32(buf, pos, max_len, entry.sample.cpu)
-            pos = append_str(buf, pos, max_len, "] ")
-            pos = append_u32(buf, pos, max_len, entry.total_count)
-            pos = append_str(buf, pos, max_len, ".000000: cycles:\n")
+            pos = append_u32(buf, pos, out_cap, entry.sample.tid)
+            pos = append_str(buf, pos, out_cap, @intFromPtr(" ["))
+            pos = append_u32(buf, pos, out_cap, entry.sample.cpu)
+            pos = append_str(buf, pos, out_cap, @intFromPtr("] "))
+            pos = append_u32(buf, pos, out_cap, entry.total_count)
+            pos = append_str(buf, pos, out_cap, @intFromPtr(".000000: cycles:\n"))
 
             // Stack trace
             var j: u32 = 0
-            while (j < entry.sample.depth and pos < max_len - 64) {
-                pos = append_str(buf, pos, max_len, "\t")
-                pos = append_hex(buf, pos, max_len, entry.sample.stack[j])
-                pos = append_str(buf, pos, max_len, " [unknown]\n")
+            while (j < entry.sample.depth and pos < out_cap - 64) {
+                pos = append_str(buf, pos, out_cap, @intFromPtr("\t"))
+                pos = append_hex(buf, pos, out_cap, entry.sample.stack[j])
+                pos = append_str(buf, pos, out_cap, @intFromPtr(" [unknown]\n"))
                 j += 1
             }
 
-            if (pos < max_len) {
-                unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = '\n' }
+            if (pos < out_cap) {
+                unsafe { @as(*u8, @ptrFromInt(kbuf + @as(u64, pos))).* = '\n' }
                 pos += 1
             }
         } else {
@@ -359,8 +446,11 @@ export fn flamegraph_output_perf(buffer: u64, max_len: u32) u32 {
 
         i += 1
     }
+    spinlock.spinlock_release_irq(&flamegraph_lock)
 
-    return pos
+    let written: u32 = flamegraph_copy_out(buffer, kbuf, pos)
+    memory.kfree(kbuf)
+    return written
 }
 
 // ============================================================================
@@ -499,11 +589,14 @@ export fn flamegraph_print_stats() void {
 }
 
 export fn flamegraph_reset() void {
+    if (flamegraph_caller_authorized() == 0) { return }
+    spinlock.spinlock_acquire_irq(&flamegraph_lock)
     sample_count = 0
     aggregated_count = 0
     total_samples = 0
     dropped_samples = 0
     sampling_enabled = 0
+    spinlock.spinlock_release_irq(&flamegraph_lock)
 
     serial.write_string("[FLAMEGRAPH] Reset\n")
 }

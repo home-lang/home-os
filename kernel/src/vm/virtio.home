@@ -3,18 +3,23 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
 import "../sync/spinlock.home" as spinlock
 
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
 const VIRTIO_DEVICE_NETWORK: u32 = 1
 const VIRTIO_DEVICE_BLOCK: u32 = 2
 const VIRTIO_DEVICE_CONSOLE: u32 = 3
 
 const VIRTIO_MAX_DEVICES: u32 = 8
 const VIRTIO_QUEUE_SIZE: u32 = 256
+const VIRTIO_PAGE_SIZE: u64 = 4096
 
 struct VmVirtioDevice {
   dev_type: u32,
   queue_base: u64,
+  queue_pages: u64,
   queue_size: u32,
   features: u32,
   status: u32,
@@ -23,6 +28,7 @@ struct VmVirtioDevice {
 
 var vm_virtio_devices: [VmVirtioDevice; 8] = undefined
 var vm_virtio_device_count: u32 = 0
+var vm_virtio_initialized: u32 = 0
 var vm_virtio_lock: spinlock.Spinlock = spinlock.Spinlock {
   locked: 0,
   owner_cpu: 0xFFFFFFFF,
@@ -31,12 +37,48 @@ var vm_virtio_lock: spinlock.Spinlock = spinlock.Spinlock {
   contention_count: 0
 }
 
+fn vm_virtio_caller_authorized(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT)
+}
+
+// Compute page count for a full VirtIO 1.0 split virtqueue:
+//   - Descriptor table: 16 * N bytes
+//   - Available ring:   6 + 2 * N bytes (padded up to 4096 boundary before Used ring)
+//   - Used ring:        6 + 8 * N bytes (page-aligned)
+fn vm_virtio_split_queue_pages(qsize: u32): u64 {
+  let n: u64 = @as(u64, qsize)
+  let desc_and_avail: u64 = n * 16 + 6 + n * 2
+  let used_offset: u64 = (desc_and_avail + VIRTIO_PAGE_SIZE - 1) & ~(VIRTIO_PAGE_SIZE - 1)
+  let used_bytes: u64 = 6 + n * 8
+  let total_bytes: u64 = used_offset + used_bytes
+  return (total_bytes + VIRTIO_PAGE_SIZE - 1) / VIRTIO_PAGE_SIZE
+}
+
+fn vm_virtio_free_queue_pages(base: u64, pages: u64) {
+  if base == 0 or pages == 0 { return }
+  var p: u64 = 0
+  while p < pages {
+    let page_addr: u64 = base + p * VIRTIO_PAGE_SIZE
+    memory.memset(page_addr, 0, VIRTIO_PAGE_SIZE)
+    memory.pmm_free_page(page_addr)
+    p = p + 1
+  }
+}
+
 export fn vm_virtio_init() {
+  if vm_virtio_caller_authorized() == 0 { return }
   spinlock.spinlock_acquire(&vm_virtio_lock)
+  if vm_virtio_initialized == 1 {
+    spinlock.spinlock_release(&vm_virtio_lock)
+    return
+  }
   var i: u32 = 0
   while i < VIRTIO_MAX_DEVICES and i < vm_virtio_devices.len {
     vm_virtio_devices[i].dev_type = 0
     vm_virtio_devices[i].queue_base = 0
+    vm_virtio_devices[i].queue_pages = 0
     vm_virtio_devices[i].queue_size = 0
     vm_virtio_devices[i].features = 0
     vm_virtio_devices[i].status = 0
@@ -44,18 +86,23 @@ export fn vm_virtio_init() {
     i = i + 1
   }
   vm_virtio_device_count = 0
+  vm_virtio_initialized = 1
   spinlock.spinlock_release(&vm_virtio_lock)
   foundation.serial_write_string("[VM-VirtIO] Framework initialized\n")
 }
 
 export fn vm_virtio_register_device(dev_type: u32): u32 {
+  if vm_virtio_caller_authorized() == 0 { return 0xFFFFFFFF }
   if dev_type != VIRTIO_DEVICE_NETWORK and dev_type != VIRTIO_DEVICE_BLOCK and dev_type != VIRTIO_DEVICE_CONSOLE {
     return 0xFFFFFFFF
   }
 
-  // Zero guest-visible virtqueue memory to prevent leaking kernel heap data to guests.
-  let queue_bytes: u64 = @as(u64, VIRTIO_QUEUE_SIZE) * 16
-  var queue: u64 = memory.kmalloc(queue_bytes)
+  // Allocate full page-aligned VirtIO 1.0 split queue (desc + avail + used rings) via PMM
+  // and zero all pages before publishing to guest.
+  let pages: u64 = vm_virtio_split_queue_pages(VIRTIO_QUEUE_SIZE)
+  if pages == 0 { return 0xFFFFFFFF }
+  let queue_bytes: u64 = pages * VIRTIO_PAGE_SIZE
+  var queue: u64 = memory.pmm_alloc_pages(pages)
   if queue == 0 { return 0xFFFFFFFF }
   memory.memset(queue, 0, queue_bytes)
 
@@ -71,12 +118,13 @@ export fn vm_virtio_register_device(dev_type: u32): u32 {
   }
   if slot == 0xFFFFFFFF {
     spinlock.spinlock_release(&vm_virtio_lock)
-    memory.kfree(queue)
+    vm_virtio_free_queue_pages(queue, pages)
     return 0xFFFFFFFF
   }
 
   vm_virtio_devices[slot].dev_type = dev_type
   vm_virtio_devices[slot].queue_base = queue
+  vm_virtio_devices[slot].queue_pages = pages
   vm_virtio_devices[slot].queue_size = VIRTIO_QUEUE_SIZE
   vm_virtio_devices[slot].features = 0
   vm_virtio_devices[slot].status = 0
@@ -88,6 +136,7 @@ export fn vm_virtio_register_device(dev_type: u32): u32 {
 }
 
 export fn vm_virtio_unregister_device(device_id: u32): u32 {
+  if vm_virtio_caller_authorized() == 0 { return 0 }
   if device_id >= VIRTIO_MAX_DEVICES or device_id >= vm_virtio_devices.len { return 0 }
   spinlock.spinlock_acquire(&vm_virtio_lock)
   if vm_virtio_devices[device_id].active == 0 {
@@ -95,9 +144,10 @@ export fn vm_virtio_unregister_device(device_id: u32): u32 {
     return 0
   }
   let queue: u64 = vm_virtio_devices[device_id].queue_base
-  let qbytes: u64 = @as(u64, vm_virtio_devices[device_id].queue_size) * 16
+  let pages: u64 = vm_virtio_devices[device_id].queue_pages
   vm_virtio_devices[device_id].active = 0
   vm_virtio_devices[device_id].queue_base = 0
+  vm_virtio_devices[device_id].queue_pages = 0
   vm_virtio_devices[device_id].queue_size = 0
   vm_virtio_devices[device_id].dev_type = 0
   vm_virtio_devices[device_id].features = 0
@@ -105,14 +155,12 @@ export fn vm_virtio_unregister_device(device_id: u32): u32 {
   if vm_virtio_device_count > 0 { vm_virtio_device_count = vm_virtio_device_count - 1 }
   spinlock.spinlock_release(&vm_virtio_lock)
 
-  if queue != 0 {
-    if qbytes > 0 { memory.memset(queue, 0, qbytes) }
-    memory.kfree(queue)
-  }
+  vm_virtio_free_queue_pages(queue, pages)
   return 1
 }
 
 export fn vm_virtio_queue_notify(device_id: u32, queue_id: u32) {
+  if vm_virtio_caller_authorized() == 0 { return }
   if device_id >= VIRTIO_MAX_DEVICES or device_id >= vm_virtio_devices.len { return }
   spinlock.spinlock_acquire(&vm_virtio_lock)
   let is_active: u32 = vm_virtio_devices[device_id].active

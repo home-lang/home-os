@@ -3,9 +3,20 @@
 
 import "../kernel/src/core/foundation.home" as foundation
 import "../kernel/src/core/filesystem.home" as vfs
+import "../kernel/src/core/process.home" as process
 import "../kernel/src/video/compositor.home" as compositor
 import "../kernel/src/crypto/sha256.home" as sha256
+import "../kernel/src/security/capabilities.home" as capabilities
 import "../kernel/src/security/random.home" as random
+
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
+
+fn installer_caller_authorized(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  if process.process_get_uid(caller) == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT)
+}
 
 // ============================================================================
 // INSTALLER CONSTANTS
@@ -145,6 +156,10 @@ var language_count: u32 = 0
 // ============================================================================
 // DISK DETECTION
 // ============================================================================
+
+export fn installer_get_disk_count(): u32 {
+  return disk_count
+}
 
 export fn installer_detect_disks(): u32 {
   disk_count = 0
@@ -353,20 +368,26 @@ fn create_auto_partitions(disk_size_mb: u64) {
 var destructive_ops_confirmed: u32 = 0
 
 // Explicit confirmation gate required before any destructive partition/format call.
-// Caller must pass the exact token "CONFIRM-WIPE".
+// Uses constant-time byte comparison against "CONFIRM-WIPE\0" and requires root/CAP_SYS_ADMIN.
 export fn installer_confirm_disk_wipe(token: u64): u32 {
-  if token == 0 { return 0 }
+  if installer_caller_authorized() == 0 {
+    destructive_ops_confirmed = 0
+    return 0
+  }
+  if token == 0 {
+    destructive_ops_confirmed = 0
+    return 0
+  }
   let want: u64 = @intFromPtr("CONFIRM-WIPE")
+  var diff: u8 = 0
   var i: u32 = 0
-  while i < 12 {
-    if unsafe { @as(*u8, @ptrFromInt(token + @as(u64, i))).* } !=
-       unsafe { @as(*u8, @ptrFromInt(want + @as(u64, i))).* } {
-      destructive_ops_confirmed = 0
-      return 0
-    }
+  while i < 13 {
+    let tc: u8 = unsafe { @as(*u8, @ptrFromInt(token + @as(u64, i))).* }
+    let wc: u8 = if i < 12 { unsafe { @as(*u8, @ptrFromInt(want + @as(u64, i))).* } } else { 0 }
+    diff = diff | (tc ^ wc)
     i = i + 1
   }
-  if unsafe { @as(*u8, @ptrFromInt(token + 12)).* } != 0 {
+  if diff != 0 {
     destructive_ops_confirmed = 0
     return 0
   }
@@ -375,6 +396,7 @@ export fn installer_confirm_disk_wipe(token: u64): u32 {
 }
 
 export fn installer_apply_partition_plan(disk_index: u32): u32 {
+  if installer_caller_authorized() == 0 { return 0 }
   if destructive_ops_confirmed == 0 {
     foundation.serial_write_string("[Installer] REFUSED: destructive disk wipe requires installer_confirm_disk_wipe(\"CONFIRM-WIPE\")\n")
     return 0
@@ -560,6 +582,7 @@ export fn installer_set_language(lang_index: u32): u32 {
 // ============================================================================
 
 export fn installer_set_hostname(hostname: u64): u32 {
+  if installer_caller_authorized() == 0 { return 0 }
   // Validate hostname. Null pointer must be rejected before we call
   // string_length, which would otherwise deref @ptrFromInt(0).
   if hostname == 0 { return 0 }
@@ -611,6 +634,7 @@ fn is_reserved_root_name(username: u64, ulen: u32): u32 {
 }
 
 export fn installer_create_user(username: u64, password: u64, fullname: u64): u32 {
+  if installer_caller_authorized() == 0 { return 0 }
   // Null-check the three string pointers before any use; string_length
   // would otherwise deref address 0.
   if username == 0 or password == 0 or fullname == 0 { return 0 }
@@ -638,10 +662,15 @@ export fn installer_create_user(username: u64, password: u64, fullname: u64): u3
 
   // Validate password strength
   var plen: u32 = string_length(password)
-  if plen < 8 { return 0 }
+  if plen < 8 {
+    installer_secure_zero(password, plen)
+    return 0
+  }
 
-  // Hash password
-  hash_password(password, &installer_config.password_hash)
+  // Hash password, verify success, and immediately volatile-zero caller's plaintext password
+  let hashed: u32 = hash_password(password, &installer_config.password_hash)
+  installer_secure_zero(password, plen)
+  if hashed == 0 { return 0 }
 
   copy_string_bounded(@intFromPtr(&installer_config.username[0]), username, 32)
   copy_string_bounded(@intFromPtr(&installer_config.user_fullname[0]), fullname, 128)
@@ -650,12 +679,17 @@ export fn installer_create_user(username: u64, password: u64, fullname: u64): u3
 }
 
 export fn installer_set_root_password(password: u64): u32 {
+  if installer_caller_authorized() == 0 { return 0 }
   if password == 0 { return 0 }
   var plen: u32 = string_length(password)
-  if plen < 8 { return 0 }
+  if plen < 8 {
+    installer_secure_zero(password, plen)
+    return 0
+  }
 
-  hash_password(password, &installer_config.root_password_hash)
-  return 1
+  let hashed: u32 = hash_password(password, &installer_config.root_password_hash)
+  installer_secure_zero(password, plen)
+  return hashed
 }
 
 fn installer_secure_zero(buf: u64, len: u32) {
@@ -715,14 +749,23 @@ fn hmac_sha256(key: u64, key_len: u32, msg: u64, msg_len: u32, out: *u8) {
   installer_secure_zero(@intFromPtr(&inner_digest[0]), 32)
 }
 
-fn hash_password(password: u64, hash_out: *[u8; 64]) {
-  // Standard RFC 2898 PBKDF2-HMAC-SHA256 (10,000 iterations, 16-byte CSPRNG salt).
+fn hash_password(password: u64, hash_out: *[u8; 64]): u32 {
+  if password == 0 or @intFromPtr(hash_out) == 0 { return 0 }
+  var plen: u32 = string_length(password)
+  if plen < 8 { return 0 }
+
+  // Standard RFC 2898 PBKDF2-HMAC-SHA256 (600,000 iterations per OWASP 2023+, 16-byte CSPRNG salt).
   sha256.sha256_init()
 
   var salt: [u8; 16] = [0; 16]
   random.random_get_bytes(@intFromPtr(&salt[0]), 16)
-
-  var plen: u32 = string_length(password)
+  var salt_nonzero: u8 = 0
+  var si: u32 = 0
+  while si < 16 {
+    salt_nonzero = salt_nonzero | salt[si]
+    si = si + 1
+  }
+  if salt_nonzero == 0 { return 0 }
 
   // U_1 = HMAC-SHA256(password, salt || INT_32_BE(1))
   var salt_blk: [u8; 20] = [0; 20]
@@ -753,8 +796,8 @@ fn hash_password(password: u64, hash_out: *[u8; 64]) {
     i = i + 1
   }
 
-  // U_c = HMAC-SHA256(password, U_{c-1}); DK = U_1 ^ U_2 ^ ... ^ U_10000
-  const PBKDF2_ROUNDS: u32 = 10000
+  // U_c = HMAC-SHA256(password, U_{c-1}); DK = U_1 ^ U_2 ^ ... ^ U_600000
+  const PBKDF2_ROUNDS: u32 = 600000
   var round: u32 = 1
   while round < PBKDF2_ROUNDS {
     hmac_sha256(password, plen, @intFromPtr(&u_cur[0]), 32, &u_next[0])
@@ -799,6 +842,7 @@ fn hash_password(password: u64, hash_out: *[u8; 64]) {
     unsafe { @as(*u8, @ptrFromInt(out_base + @as(u64, idx))).* = 0 }
     i = i + 1
   }
+  return 1
 }
 
 // ============================================================================

@@ -6,11 +6,43 @@ import "../core/memory.home" as memory
 import "../core/process.home" as process
 import "../core/filesystem.home" as filesystem
 import "../core/vfs_path.home" as vfs_path
+import "../security/hardened_usercopy.home" as usercopy
 import "../sys/syscall.home" as syscall
 import "../sched/scheduler.home" as scheduler
 import "../net/socket.home" as socket
 import "../net/dns.home" as dns
 import "../console/den.home" as den
+
+// Never trust caller-supplied PID from userspace (prevents cross-PID state spoofing)
+fn shell_effective_pid(req_pid: u32): u32 {
+  let cur: u32 = process.process_get_current()
+  if cur != 0 { return cur }
+  return req_pid
+}
+
+// Copy a NUL-terminated string into kernel buffer `dst[0..cap)` using SMAP-safe usercopy
+// when `src` is a userspace address. Returns 1 on success, 0 on fault/invalid pointer.
+fn shell_copy_in_cstr(dst: u64, src: u64, cap: u32): u32 {
+  if dst == 0 or src == 0 or cap == 0 { return 0 }
+  if src < 0x0000800000000000 {
+    let rc: i64 = usercopy.strncpy_from_user(dst, src, @as(u64, cap))
+    if rc < 0 {
+      unsafe { @as(*u8, @ptrFromInt(dst)).* = 0 }
+      return 0
+    }
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, cap - 1))).* = 0 }
+    return 1
+  }
+  var i: u32 = 0
+  while i < cap - 1 {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = ch }
+    if ch == 0 { return 1 }
+    i = i + 1
+  }
+  unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, cap - 1))).* = 0 }
+  return 1
+}
 
 // ============================================================================
 // CONSTANTS
@@ -111,10 +143,11 @@ export fn shell_syscall_init() {
 }
 
 export fn shell_syscall_free_process(pid: u32) {
-  if pid >= 256 or pid >= shell_states.len { return }
-  if shell_states[pid] != 0 {
-    memory.kfree(shell_states[pid])
-    shell_states[pid] = 0
+  let eff_pid: u32 = shell_effective_pid(pid)
+  if eff_pid >= 256 or eff_pid >= shell_states.len { return }
+  if shell_states[eff_pid] != 0 {
+    memory.kfree(shell_states[eff_pid])
+    shell_states[eff_pid] = 0
   }
 }
 
@@ -222,10 +255,16 @@ fn unset_env_var(pid: u32, name: []const u8) {
 // ============================================================================
 
 export fn shell_builtin_cd(pid: u32, path: u64): u32 {
-  let st: *ShellState = get_shell_state(pid)
+  let eff_pid: u32 = shell_effective_pid(pid)
+  let st: *ShellState = get_shell_state(eff_pid)
   if st == null { return 1 }
 
-  var path_addr: u64 = path
+  var kpath: [256]u8 = [0; 256]
+  var path_addr: u64 = 0
+  if path != 0 {
+    if shell_copy_in_cstr(@intFromPtr(&kpath[0]), path, 256) == 0 { return 1 }
+    path_addr = @intFromPtr(&kpath[0])
+  }
   var home: [256]u8 = [0; 256]
   var oldpwd: [256]u8 = [0; 256]
   var new_path: [256]u8 = [0; 256]
@@ -242,14 +281,14 @@ export fn shell_builtin_cd(pid: u32, path: u64): u32 {
 
   if path_addr == 0 or first_ch == 0 or (first_ch == '~' and second_ch == 0) {
     // cd to HOME
-    if get_env_var(pid, "HOME", &home) == 0 and home.len > 0 {
+    if get_env_var(eff_pid, "HOME", &home) == 0 and home.len > 0 {
       path_addr = @intFromPtr(&home[0])
     } else {
       path_addr = @intFromPtr("/")
     }
   } else if first_ch == '-' and second_ch == 0 {
     // cd to OLDPWD
-    if get_env_var(pid, "OLDPWD", &oldpwd) != 0 or oldpwd.len == 0 {
+    if get_env_var(eff_pid, "OLDPWD", &oldpwd) != 0 or oldpwd.len == 0 {
       return 1
     }
     path_addr = @intFromPtr(&oldpwd[0])
@@ -357,7 +396,7 @@ export fn shell_builtin_cd(pid: u32, path: u64): u32 {
   // Update OLDPWD
   var old_len: u32 = st.cwd_len
   if old_len > 255 { old_len = 255 }
-  set_env_var(pid, "OLDPWD", st.cwd[0..old_len])
+  set_env_var(eff_pid, "OLDPWD", st.cwd[0..old_len])
 
   // Update CWD
   var len: u32 = 0
@@ -372,54 +411,76 @@ export fn shell_builtin_cd(pid: u32, path: u64): u32 {
 
   // Update PWD
   var path_str: *u8 = @ptrFromInt(path_addr)
-  set_env_var(pid, "PWD", path_str[0..len])
+  set_env_var(eff_pid, "PWD", path_str[0..len])
 
   return 0
 }
 
 export fn shell_builtin_pwd(pid: u32, buffer: u64, size: u32): u32 {
   if buffer == 0 or size == 0 { return 1 }
-  let st: *ShellState = get_shell_state(pid)
+  let eff_pid: u32 = shell_effective_pid(pid)
+  let st: *ShellState = get_shell_state(eff_pid)
   if st == null { return 1 }
 
+  var kbuf: [256]u8 = [0; 256]
+  var copy_n: u32 = st.cwd_len
+  if copy_n >= size { copy_n = size - 1 }
+  if copy_n > 255 { copy_n = 255 }
   var i: u32 = 0
-  while i < st.cwd_len and i < size - 1 and i < 255 {
-    unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, i))).* = st.cwd[i] }
+  while i < copy_n {
+    kbuf[i] = st.cwd[i]
     i = i + 1
   }
-  unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, i))).* = 0 }
+  kbuf[copy_n] = 0
+
+  if buffer < 0x0000800000000000 {
+    if usercopy.copy_to_user(buffer, @intFromPtr(&kbuf[0]), @as(u64, copy_n) + 1) < 0 {
+      return 1
+    }
+  } else {
+    var j: u32 = 0
+    while j <= copy_n {
+      unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, j))).* = kbuf[j] }
+      j = j + 1
+    }
+  }
 
   return 0
 }
 
 export fn shell_builtin_export(pid: u32, name: u64, value: u64): u32 {
   if name == 0 or value == 0 { return 1 }
-  let st: *ShellState = get_shell_state(pid)
+  let eff_pid: u32 = shell_effective_pid(pid)
+  let st: *ShellState = get_shell_state(eff_pid)
   if st == null { return 1 }
 
-  var name_ptr: *u8 = @ptrFromInt(name)
-  var value_ptr: *u8 = @ptrFromInt(value)
-  var name_len: u32 = cstr_len(name_ptr, MAX_ENV_NAME)
-  var value_len: u32 = cstr_len(value_ptr, MAX_ENV_VALUE)
+  var kname: [64]u8 = [0; 64]
+  var kvalue: [256]u8 = [0; 256]
+  if shell_copy_in_cstr(@intFromPtr(&kname[0]), name, 64) == 0 { return 1 }
+  if shell_copy_in_cstr(@intFromPtr(&kvalue[0]), value, 256) == 0 { return 1 }
+  var name_len: u32 = cstr_len(&kname[0], MAX_ENV_NAME)
+  var value_len: u32 = cstr_len(&kvalue[0], MAX_ENV_VALUE)
 
-  set_env_var(pid, name_ptr[0..name_len], value_ptr[0..value_len])
+  set_env_var(eff_pid, kname[0..name_len], kvalue[0..value_len])
   return 0
 }
 
 export fn shell_builtin_unset(pid: u32, name: u64): u32 {
   if name == 0 { return 1 }
-  let st: *ShellState = get_shell_state(pid)
+  let eff_pid: u32 = shell_effective_pid(pid)
+  let st: *ShellState = get_shell_state(eff_pid)
   if st == null { return 1 }
 
-  var name_ptr: *u8 = @ptrFromInt(name)
-  var name_len: u32 = cstr_len(name_ptr, MAX_ENV_NAME)
-  unset_env_var(pid, name_ptr[0..name_len])
+  var kname: [64]u8 = [0; 64]
+  if shell_copy_in_cstr(@intFromPtr(&kname[0]), name, 64) == 0 { return 1 }
+  var name_len: u32 = cstr_len(&kname[0], MAX_ENV_NAME)
+  unset_env_var(eff_pid, kname[0..name_len])
   return 0
 }
 
 export fn shell_builtin_exit(pid: u32, code: u32): u32 {
-  // This triggers process exit
-  shell_syscall_free_process(pid)
+  let eff_pid: u32 = shell_effective_pid(pid)
+  shell_syscall_free_process(eff_pid)
   process.sys_exit(code)
   return code
 }
@@ -430,30 +491,33 @@ export fn shell_builtin_exit(pid: u32, code: u32): u32 {
 
 export fn shell_execute(pid: u32, cmdline: u64): u32 {
   if cmdline == 0 { return 0 }
-  let st: *ShellState = get_shell_state(pid)
+  let eff_pid: u32 = shell_effective_pid(pid)
+  let st: *ShellState = get_shell_state(eff_pid)
   if st == null { return 1 }
 
-  let first: u8 = unsafe { @as(*u8, @ptrFromInt(cmdline)).* }
-  if first == 0 { return 0 }
-  var cmd: *u8 = @ptrFromInt(cmdline)
+  var kcmdline: [1024]u8 = [0; 1024]
+  if shell_copy_in_cstr(@intFromPtr(&kcmdline[0]), cmdline, MAX_CMD_LEN) == 0 { return 1 }
+  if kcmdline[0] == 0 { return 0 }
+  let kcmd_addr: u64 = @intFromPtr(&kcmdline[0])
+  var cmd: *u8 = &kcmdline[0]
 
   // Check for builtins first
   var builtin: u32 = check_builtin(cmd)
   if builtin != 0 {
-    return execute_builtin(pid, builtin, cmdline)
+    return execute_builtin(eff_pid, builtin, kcmd_addr)
   }
 
   // Copy and tokenize command into bounded scratch buffer (never mutate caller's cmdline)
   var cmd_buf: [1024]u8 = [0; 1024]
   var argv: [*u8; 16] = [null; 16]
   var argc: u32 = 0
-  parse_args(cmdline, &cmd_buf, &argv, &argc)
+  parse_args(kcmd_addr, &cmd_buf, &argv, &argc)
 
   if argc == 0 or argv.len == 0 { return 0 }
 
   // Look up command in PATH
   var full_path: [256]u8 = [0; 256]
-  if resolve_command(pid, argv[0], &full_path) != 0 {
+  if resolve_command(eff_pid, argv[0], &full_path) != 0 {
     foundation.serial_write_string("hsh: command not found: ")
     foundation.serial_write_string(argv[0])
     foundation.serial_write_string("\n")
@@ -461,8 +525,8 @@ export fn shell_execute(pid: u32, cmdline: u64): u32 {
   }
 
   // Fork and exec
-  var child_pid: u32 = fork_and_exec(pid, &full_path, &argv, argc)
-  if child_pid == 0 {
+  var child_pid: u32 = fork_and_exec(eff_pid, &full_path, &argv, argc)
+  if child_pid == 0 or child_pid == 0xFFFFFFFF {
     return 1  // Fork failed
   }
 
@@ -623,18 +687,18 @@ fn resolve_command(pid: u32, cmd: *u8, full_path: *[256]u8): u32 {
 fn fork_and_exec(parent_pid: u32, path: *[256]u8, argv: *[*u8; 16], argc: u32): u32 {
   let path_base: u64 = @intFromPtr(path)
   if path_base == 0 { return 0 }
-  // Fork
+  // Fork and reject both 0 and 0xFFFFFFFF error sentinels
   var child_pid: u32 = @intCast(syscall.syscall_handler(1, 0, 0, 0, 0))  // SYS_FORK
-  if child_pid == 0 {
+  if child_pid == 0 or child_pid == 0xFFFFFFFF {
     return 0  // Fork failed
   }
 
-  // Set up child for exec
+  // Set up child for exec using kernel process_exec directly (never pass kernel stack
+  // pointers into userspace SYS_EXEC syscall handler)
   scheduler.scheduler_fork(parent_pid, child_pid)
-
-  // Exec in child, passing argv and restoring parent_pid afterward
   syscall.syscall_set_current_pid(child_pid)
-  syscall.syscall_handler(7, path_base, @intFromPtr(argv), @as(u64, argc), 0)  // SYS_EXEC
+  let _ = argc
+  _ = process.process_exec(path_base, @intFromPtr(argv), 0)
   syscall.syscall_set_current_pid(parent_pid)
 
   return child_pid
@@ -709,8 +773,9 @@ fn cstr_len(p: *u8, max: u32): u32 {
 fn str_match(a: *u8, b: []const u8): bool {
   let base: u64 = @intFromPtr(a)
   if base == 0 { return false }
+  if b.len > MAX_ENV_NAME { return false }
   var i: u32 = 0
-  while i < b.len {
+  while i < b.len and i < MAX_ENV_NAME {
     let idx: u32 = i
     if idx < b.len {
       let ac: u8 = unsafe { @as(*u8, @ptrFromInt(base + @as(u64, idx))).* }
@@ -718,6 +783,8 @@ fn str_match(a: *u8, b: []const u8): bool {
     }
     i = i + 1
   }
+  // Never read index 64 past 64-byte env_names slots
+  if i >= MAX_ENV_NAME { return true }
   let end_c: u8 = unsafe { @as(*u8, @ptrFromInt(base + @as(u64, i))).* }
   return end_c == 0 or end_c == ' '
 }
@@ -821,24 +888,29 @@ fn parse_int(s: *u8): u32 {
 
 export fn shell_execute_pipeline(pid: u32, cmdline: u64): u32 {
   if cmdline == 0 { return 0 }
-  // Parse pipeline
+  let eff_pid: u32 = shell_effective_pid(pid)
+
+  // Copy cmdline into bounded kernel buffer before scanning
+  var kline: [1024]u8 = [0; 1024]
+  if shell_copy_in_cstr(@intFromPtr(&kline[0]), cmdline, MAX_CMD_LEN) == 0 { return 1 }
+
+  // Parse pipeline within MAX_CMD_LEN - 1
   var commands: [8][256]u8 = [[0; 256]; 8]
   var cmd_count: u32 = 0
 
   var i: u32 = 0
   var start: u32 = 0
 
-  while cmd_count < 8 {
-    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(cmdline + @as(u64, i))).* }
+  while i < MAX_CMD_LEN - 1 and cmd_count < 8 {
+    let ch: u8 = kline[i]
     if ch == 0 { break }
     if ch == '|' {
-      // Copy command
       let cslot: u32 = cmd_count
       if cslot < commands.len {
         var j: u32 = 0
         var k: u32 = start
         while k < i and j < 255 {
-          commands[cslot][j] = unsafe { @as(*u8, @ptrFromInt(cmdline + @as(u64, k))).* }
+          commands[cslot][j] = kline[k]
           j = j + 1
           k = k + 1
         }
@@ -850,14 +922,14 @@ export fn shell_execute_pipeline(pid: u32, cmdline: u64): u32 {
     i = i + 1
   }
 
-  // Copy last command (bounded to commands.len to prevent overflow on 8+ pipes)
+  // Copy last command (bounded to commands.len)
   if start < i and cmd_count < 8 {
     let cslot: u32 = cmd_count
     if cslot < commands.len {
       var j: u32 = 0
       var k: u32 = start
       while k < i and j < 255 {
-        commands[cslot][j] = unsafe { @as(*u8, @ptrFromInt(cmdline + @as(u64, k))).* }
+        commands[cslot][j] = kline[k]
         j = j + 1
         k = k + 1
       }
@@ -868,62 +940,85 @@ export fn shell_execute_pipeline(pid: u32, cmdline: u64): u32 {
 
   if cmd_count == 0 { return 0 }
   if cmd_count == 1 {
-    // Single command, no pipeline
-    return shell_execute(pid, cmdline)
+    return shell_execute(eff_pid, @intFromPtr(&kline[0]))
   }
 
-  // Execute pipeline
-  var prev_read_fd: u32 = 0
+  // Execute pipeline with proper SYS_PIPE validation, SYS_DUP2 wiring, and FD cleanup
+  var prev_read_fd: u32 = 0xFFFFFFFF
   var child_pids: [u32; 8] = [0; 8]
+  var spawned_count: u32 = 0
   var c: u32 = 0
 
   while c < cmd_count {
     let ci: u32 = c
-    // Create pipe for all but last command
-    var pipe_fds: [2]u32 = [0, 0]
-    if ci < cmd_count - 1 and pipe_fds.len >= 2 {
-      syscall.syscall_handler(95, @intFromPtr(&pipe_fds[0]), 0, 0, 0)  // SYS_PIPE
+    var pipe_fds: [2]u32 = [0xFFFFFFFF, 0xFFFFFFFF]
+    let has_next: u32 = if ci < cmd_count - 1 { 1 } else { 0 }
+    if has_next != 0 {
+      let prc: u64 = syscall.syscall_handler(95, @intFromPtr(&pipe_fds[0]), 0, 0, 0)  // SYS_PIPE
+      if prc != 0 or pipe_fds[0] <= 2 or pipe_fds[0] == 0xFFFFFFFF or
+         pipe_fds[1] <= 2 or pipe_fds[1] == 0xFFFFFFFF {
+        if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
+          _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)
+        }
+        break
+      }
     }
 
-    // Fork
     var child_pid: u32 = @intCast(syscall.syscall_handler(1, 0, 0, 0, 0))
-    if child_pid == 0 {
-      return 1  // Fork failed
+    if child_pid == 0 or child_pid == 0xFFFFFFFF {
+      if has_next != 0 {
+        _ = syscall.syscall_handler(5, pipe_fds[0], 0, 0, 0)
+        _ = syscall.syscall_handler(5, pipe_fds[1], 0, 0, 0)
+      }
+      if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
+        _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)
+      }
+      return 1
     }
     if ci < child_pids.len {
       child_pids[ci] = child_pid
+      spawned_count = spawned_count + 1
     }
 
-    // Execute command and restore parent PID
-    scheduler.scheduler_fork(pid, child_pid)
+    // Wire pipeline stage stdin/stdout via SYS_DUP2 in child before executing stage
+    scheduler.scheduler_fork(eff_pid, child_pid)
     syscall.syscall_set_current_pid(child_pid)
+    if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
+      _ = syscall.syscall_handler(93, prev_read_fd, 0, 0, 0)  // SYS_DUP2 -> stdin
+      _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)   // close original read FD
+    }
+    if has_next != 0 {
+      _ = syscall.syscall_handler(93, pipe_fds[1], 1, 0, 0)   // SYS_DUP2 -> stdout
+      _ = syscall.syscall_handler(5, pipe_fds[0], 0, 0, 0)    // close unused read end in stage
+      _ = syscall.syscall_handler(5, pipe_fds[1], 0, 0, 0)    // close original write FD
+    }
     if ci < commands.len {
-      shell_execute(child_pid, @intFromPtr(&commands[ci][0]))
+      _ = shell_execute(child_pid, @intFromPtr(&commands[ci][0]))
     }
-    syscall.syscall_set_current_pid(pid)
+    syscall.syscall_set_current_pid(eff_pid)
 
-    // Close write end of pipe in parent
-    if ci < cmd_count - 1 and pipe_fds.len >= 2 {
-      syscall.syscall_handler(5, pipe_fds[1], 0, 0, 0)  // SYS_CLOSE
+    // Close write end and previous read end in parent (never close stdin FD 0)
+    if has_next != 0 and pipe_fds[1] > 2 and pipe_fds[1] != 0xFFFFFFFF {
+      _ = syscall.syscall_handler(5, pipe_fds[1], 0, 0, 0)
     }
-
-    // Close previous read end
-    if prev_read_fd != 0 {
-      syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)  // SYS_CLOSE
+    if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
+      _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)
     }
 
-    if pipe_fds.len > 0 {
-      prev_read_fd = pipe_fds[0]
-    }
+    prev_read_fd = if has_next != 0 { pipe_fds[0] } else { 0xFFFFFFFF }
     c = c + 1
   }
 
-  // Wait for all children
+  if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
+    _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)
+  }
+
+  // Wait for all spawned children
   var status: u32 = 0
   c = 0
-  while c < cmd_count {
+  while c < spawned_count {
     let ci: u32 = c
-    if ci < child_pids.len {
+    if ci < child_pids.len and child_pids[ci] != 0 and child_pids[ci] != 0xFFFFFFFF {
       process.sys_waitpid(child_pids[ci], &status, 0)
     }
     c = c + 1
@@ -937,42 +1032,65 @@ export fn shell_execute_pipeline(pid: u32, cmdline: u64): u32 {
 // ============================================================================
 
 export fn shell_execute_with_redirect(pid: u32, cmdline: u64, in_file: u64, out_file: u64, append: u32): u32 {
-  // Fork
+  if cmdline == 0 { return 1 }
+  let eff_pid: u32 = shell_effective_pid(pid)
+
+  var kcmdline: [1024]u8 = [0; 1024]
+  var kin_file: [256]u8 = [0; 256]
+  var kout_file: [256]u8 = [0; 256]
+  if shell_copy_in_cstr(@intFromPtr(&kcmdline[0]), cmdline, MAX_CMD_LEN) == 0 { return 1 }
+  if in_file != 0 and shell_copy_in_cstr(@intFromPtr(&kin_file[0]), in_file, 256) == 0 { return 1 }
+  if out_file != 0 and shell_copy_in_cstr(@intFromPtr(&kout_file[0]), out_file, 256) == 0 { return 1 }
+
+  // Fork and reject 0 / 0xFFFFFFFF
   var child_pid: u32 = @intCast(syscall.syscall_handler(1, 0, 0, 0, 0))
-  if child_pid == 0 {
+  if child_pid == 0 or child_pid == 0xFFFFFFFF {
     return 1
   }
 
-  scheduler.scheduler_fork(pid, child_pid)
+  scheduler.scheduler_fork(eff_pid, child_pid)
   syscall.syscall_set_current_pid(child_pid)
 
-  // Set up redirections
+  // Set up redirections, rejecting 0xFFFFFFFF and closing temp FDs after SYS_DUP2
+  var redir_ok: u32 = 1
   if in_file != 0 {
-    var in_fd: u32 = filesystem.vfs_open(in_file, 0)  // O_RDONLY
-    if in_fd != 0 {
-      syscall.syscall_handler(93, in_fd, 0, 0, 0)  // SYS_DUP2 to stdin
+    var in_fd: u32 = filesystem.vfs_open(@intFromPtr(&kin_file[0]), 0, 0)  // O_RDONLY
+    if in_fd == 0 or in_fd == 0xFFFFFFFF {
+      redir_ok = 0
+    } else {
+      _ = syscall.syscall_handler(93, in_fd, 0, 0, 0)  // SYS_DUP2 to stdin
+      if in_fd > 2 {
+        _ = syscall.syscall_handler(5, in_fd, 0, 0, 0) // close temp FD
+      }
     }
   }
 
-  if out_file != 0 {
-    var flags: u32 = 1  // O_WRONLY
+  if redir_ok != 0 and out_file != 0 {
+    var flags: u32 = 1 | 0x40  // O_WRONLY | O_CREAT
     if append != 0 {
       flags = flags | 0x400  // O_APPEND
     } else {
       flags = flags | 0x200  // O_TRUNC
     }
-    var out_fd: u32 = filesystem.vfs_open(out_file, flags)
-    if out_fd != 0 {
-      syscall.syscall_handler(93, out_fd, 1, 0, 0)  // SYS_DUP2 to stdout
+    var out_fd: u32 = filesystem.vfs_open(@intFromPtr(&kout_file[0]), flags, 0o644)
+    if out_fd == 0 or out_fd == 0xFFFFFFFF {
+      redir_ok = 0
+    } else {
+      _ = syscall.syscall_handler(93, out_fd, 1, 0, 0)  // SYS_DUP2 to stdout
+      if out_fd > 2 {
+        _ = syscall.syscall_handler(5, out_fd, 0, 0, 0) // close temp FD
+      }
     }
   }
 
-  // Execute command and restore parent PID
-  var result: u32 = shell_execute(child_pid, cmdline)
-  syscall.syscall_set_current_pid(pid)
+  var result: u32 = 1
+  if redir_ok != 0 {
+    result = shell_execute(child_pid, @intFromPtr(&kcmdline[0]))
+  }
+  syscall.syscall_set_current_pid(eff_pid)
 
   // Wait for child
-  var status: u32 = 0
+  var status: u32 = result
   process.sys_waitpid(child_pid, &status, 0)
 
   return status

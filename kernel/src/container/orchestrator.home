@@ -2,8 +2,37 @@
 // Lightweight Kubernetes-like orchestration for edge computing (k3s-inspired)
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
+import "../sync/spinlock.home" as spinlock
 import "runtime.home" as runtime
 import "namespaces.home" as ns
+
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
+
+var orch_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+fn orch_caller_authorized(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT)
+}
+
+fn sat_add_u32(a: u32, b: u32): u32 {
+  if b > 0xFFFFFFFF - a { return 0xFFFFFFFF }
+  return a + b
+}
+
+fn sat_add_u64(a: u64, b: u64): u64 {
+  if b > 0xFFFFFFFFFFFFFFFF - a { return 0xFFFFFFFFFFFFFFFF }
+  return a + b
+}
 
 // ============================================================================
 // ORCHESTRATOR CONSTANTS
@@ -24,6 +53,7 @@ const POD_RUNNING: u32 = 1
 const POD_SUCCEEDED: u32 = 2
 const POD_FAILED: u32 = 3
 const POD_UNKNOWN: u32 = 4
+const POD_DELETED: u32 = 5
 
 // Container states
 const CONTAINER_WAITING: u32 = 0
@@ -225,6 +255,12 @@ var orch_next_cluster_ip: u32 = 0x0A600001  // 10.96.0.1
 // ============================================================================
 
 export fn orchestrator_init(): u32 {
+  if orch_caller_authorized() == 0 { return 0 }
+  spinlock.spinlock_acquire(&orch_lock)
+  if orch_initialized == 1 {
+    spinlock.spinlock_release(&orch_lock)
+    return 1
+  }
   foundation.serial_write_string("[Orchestrator] Initializing...\n")
 
   orch_pod_count = 0
@@ -237,6 +273,7 @@ export fn orchestrator_init(): u32 {
   register_local_node()
 
   orch_initialized = 1
+  spinlock.spinlock_release(&orch_lock)
 
   foundation.serial_write_string("[Orchestrator] Ready\n")
   return 1
@@ -276,9 +313,25 @@ fn register_local_node() {
 // POD MANAGEMENT
 // ============================================================================
 
-export fn create_pod(name: u64, namespace: u64, spec: *PodSpec): u32 {
+fn create_pod_locked(name: u64, namespace: u64, spec: *PodSpec): u32 {
   if spec == 0 { return 0xFFFFFFFF }
-  let idx: u32 = orch_pod_count
+
+  // Recycle a POD_DELETED slot before growing orch_pod_count so slots never exhaust at 128
+  var slot: u32 = 0xFFFFFFFF
+  var s: u32 = 0
+  while s < orch_pod_count and s < MAX_PODS and s < orch_pods.len {
+    if orch_pods[s].status.phase == POD_DELETED {
+      slot = s
+      break
+    }
+    s = s + 1
+  }
+  var reusing: u32 = 1
+  if slot == 0xFFFFFFFF {
+    reusing = 0
+    slot = orch_pod_count
+  }
+  let idx: u32 = slot
   if idx >= MAX_PODS or idx >= orch_pods.len { return 0xFFFFFFFF }
 
   var pod: *Pod = &orch_pods[idx]
@@ -302,13 +355,16 @@ export fn create_pod(name: u64, namespace: u64, spec: *PodSpec): u32 {
     pod.status.container_statuses[ci].container_id = 0xFFFFFFFF
     pod.status.container_statuses[ci].state = CONTAINER_WAITING
     pod.status.container_statuses[ci].ready = 0
+    pod.status.container_statuses[ci].restart_count = 0
     ci = ci + 1
   }
   pod.label_count = 0
   pod.status.phase = POD_PENDING
   pod.created_at = foundation.get_tick_count()
 
-  orch_pod_count = idx + 1
+  if reusing == 0 {
+    orch_pod_count = idx + 1
+  }
 
   foundation.serial_write_string("[Orchestrator] Pod created: ")
   foundation.serial_write_string(@intFromPtr(&pod.name[0]))
@@ -320,8 +376,18 @@ export fn create_pod(name: u64, namespace: u64, spec: *PodSpec): u32 {
   return idx
 }
 
-export fn delete_pod(pod_idx: u32): u32 {
+export fn create_pod(name: u64, namespace: u64, spec: *PodSpec): u32 {
+  if orch_caller_authorized() == 0 { return 0xFFFFFFFF }
+  if spec == 0 { return 0xFFFFFFFF }
+  spinlock.spinlock_acquire(&orch_lock)
+  let idx: u32 = create_pod_locked(name, namespace, spec)
+  spinlock.spinlock_release(&orch_lock)
+  return idx
+}
+
+fn delete_pod_locked(pod_idx: u32): u32 {
   if pod_idx >= orch_pod_count or pod_idx >= orch_pods.len { return 0 }
+  if orch_pods[pod_idx].status.phase == POD_DELETED { return 0 }
 
   var pod: *Pod = &orch_pods[pod_idx]
 
@@ -345,7 +411,7 @@ export fn delete_pod(pod_idx: u32): u32 {
     i = i + 1
   }
 
-  // Reclaim allocated CPU and memory from the scheduled node
+  // Reclaim allocated CPU and memory from the scheduled node (saturating sums)
   let nidx: u32 = pod.node_idx
   if nidx < orch_node_count and nidx < orch_nodes.len {
     var node: *Node = &orch_nodes[nidx]
@@ -353,8 +419,8 @@ export fn delete_pod(pod_idx: u32): u32 {
     var total_mem: u64 = 0
     i = 0
     while i < pod.spec.container_count and i < MAX_CONTAINERS_PER_POD {
-      total_cpu = total_cpu + pod.spec.containers[i].resources.cpu_millicores
-      total_mem = total_mem + pod.spec.containers[i].resources.memory_bytes
+      total_cpu = sat_add_u32(total_cpu, pod.spec.containers[i].resources.cpu_millicores)
+      total_mem = sat_add_u64(total_mem, pod.spec.containers[i].resources.memory_bytes)
       i = i + 1
     }
     if node.allocated.cpu_millicores >= total_cpu {
@@ -370,10 +436,19 @@ export fn delete_pod(pod_idx: u32): u32 {
     pod.node_idx = 0xFFFFFFFF
   }
 
-  // Mark as terminated
-  pod.status.phase = POD_SUCCEEDED
+  // Mark slot deleted so create_pod can recycle it
+  pod.deployment_uid = 0
+  pod.status.phase = POD_DELETED
 
   return 1
+}
+
+export fn delete_pod(pod_idx: u32): u32 {
+  if orch_caller_authorized() == 0 { return 0 }
+  spinlock.spinlock_acquire(&orch_lock)
+  let ok: u32 = delete_pod_locked(pod_idx)
+  spinlock.spinlock_release(&orch_lock)
+  return ok
 }
 
 fn schedule_pod(pod_idx: u32) {
@@ -388,20 +463,20 @@ fn schedule_pod(pod_idx: u32) {
     return
   }
 
-  // Allocate resources on node
+  // Allocate resources on node using overflow-safe saturating sums
   var node: *Node = &orch_nodes[node_idx]
   var total_cpu: u32 = 0
   var total_mem: u64 = 0
 
   var i: u32 = 0
   while i < pod.spec.container_count and i < MAX_CONTAINERS_PER_POD {
-    total_cpu = total_cpu + pod.spec.containers[i].resources.cpu_millicores
-    total_mem = total_mem + pod.spec.containers[i].resources.memory_bytes
+    total_cpu = sat_add_u32(total_cpu, pod.spec.containers[i].resources.cpu_millicores)
+    total_mem = sat_add_u64(total_mem, pod.spec.containers[i].resources.memory_bytes)
     i = i + 1
   }
 
-  node.allocated.cpu_millicores = node.allocated.cpu_millicores + total_cpu
-  node.allocated.memory_bytes = node.allocated.memory_bytes + total_mem
+  node.allocated.cpu_millicores = sat_add_u32(node.allocated.cpu_millicores, total_cpu)
+  node.allocated.memory_bytes = sat_add_u64(node.allocated.memory_bytes, total_mem)
   pod.node_idx = node_idx
 
   // Start containers
@@ -414,9 +489,13 @@ fn find_suitable_node(pod: *Pod): u32 {
 
   var i: u32 = 0
   while i < pod.spec.container_count and i < MAX_CONTAINERS_PER_POD {
-    total_cpu = total_cpu + pod.spec.containers[i].resources.cpu_millicores
-    total_mem = total_mem + pod.spec.containers[i].resources.memory_bytes
+    total_cpu = sat_add_u32(total_cpu, pod.spec.containers[i].resources.cpu_millicores)
+    total_mem = sat_add_u64(total_mem, pod.spec.containers[i].resources.memory_bytes)
     i = i + 1
+  }
+  // Reject overflowed resource requests immediately
+  if total_cpu == 0xFFFFFFFF or total_mem == 0xFFFFFFFFFFFFFFFF {
+    return 0xFFFFFFFF
   }
 
   // Find node with enough resources
@@ -481,6 +560,8 @@ fn start_pod_containers(pod_idx: u32) {
   if pod_idx >= orch_pods.len { return }
   var pod: *Pod = &orch_pods[pod_idx]
 
+  var started_count: u32 = 0
+  var failed_count: u32 = 0
   var i: u32 = 0
   while i < pod.spec.container_count and i < MAX_CONTAINERS_PER_POD {
     var container: *ContainerSpec = &pod.spec.containers[i]
@@ -488,6 +569,7 @@ fn start_pod_containers(pod_idx: u32) {
 
     copy_string(&status.name, @intFromPtr(&container.name[0]))
     status.state = CONTAINER_WAITING
+    status.ready = 0
     status.restart_count = 0
 
     // Create container via runtime
@@ -498,6 +580,15 @@ fn start_pod_containers(pod_idx: u32) {
       @intFromPtr(&container.rootfs)
     )
     if container_id != 0xFFFFFFFF {
+      // Apply cgroup memory and CPU limits from container resource spec BEFORE start
+      var mem_mb: u32 = 0
+      if container.resources.memory_bytes > 0 {
+        let mb64: u64 = (container.resources.memory_bytes + 1048575) / 1048576
+        mem_mb = if mb64 > 0xFFFFFFFF { 0xFFFFFFFF } else { @truncate(mb64, u32) }
+      }
+      let cpu_shares: u32 = if container.resources.cpu_millicores > 0 { container.resources.cpu_millicores } else { 1024 }
+      _ = runtime.container_set_limits(container_id, mem_mb, cpu_shares)
+
       status.container_id = container_id
 
       // Start container
@@ -505,15 +596,28 @@ fn start_pod_containers(pod_idx: u32) {
         status.state = CONTAINER_RUNNING
         status.started_at = foundation.get_tick_count()
         status.ready = 1
+        started_count = started_count + 1
+      } else {
+        _ = runtime.container_delete(container_id)
+        status.container_id = 0xFFFFFFFF
+        status.state = CONTAINER_TERMINATED
+        failed_count = failed_count + 1
       }
+    } else {
+      status.state = CONTAINER_TERMINATED
+      failed_count = failed_count + 1
     }
 
     i = i + 1
   }
 
-  // Update pod phase
-  pod.status.phase = POD_RUNNING
-  pod.status.start_time = foundation.get_tick_count()
+  // Only transition to POD_RUNNING if all containers started; otherwise POD_FAILED
+  if started_count > 0 and failed_count == 0 {
+    pod.status.phase = POD_RUNNING
+    pod.status.start_time = foundation.get_tick_count()
+  } else {
+    pod.status.phase = POD_FAILED
+  }
 }
 
 fn stop_container(container_id: u32) {
@@ -521,13 +625,29 @@ fn stop_container(container_id: u32) {
 }
 
 export fn get_pod(pod_idx: u32, pod: *Pod): u32 {
-  if pod == 0 or pod_idx >= orch_pod_count or pod_idx >= orch_pods.len { return 0 }
+  if pod == 0 { return 0 }
+  spinlock.spinlock_acquire(&orch_lock)
+  if pod_idx >= orch_pod_count or pod_idx >= orch_pods.len or orch_pods[pod_idx].status.phase == POD_DELETED {
+    spinlock.spinlock_release(&orch_lock)
+    return 0
+  }
   *pod = orch_pods[pod_idx]
+  spinlock.spinlock_release(&orch_lock)
   return 1
 }
 
 export fn get_pod_count(): u32 {
-  return orch_pod_count
+  spinlock.spinlock_acquire(&orch_lock)
+  var active: u32 = 0
+  var i: u32 = 0
+  while i < orch_pod_count and i < orch_pods.len {
+    if orch_pods[i].status.phase != POD_DELETED {
+      active = active + 1
+    }
+    i = i + 1
+  }
+  spinlock.spinlock_release(&orch_lock)
+  return active
 }
 
 // ============================================================================
@@ -535,8 +655,13 @@ export fn get_pod_count(): u32 {
 // ============================================================================
 
 export fn create_service(name: u64, namespace: u64, svc_type: u32): u32 {
+  if orch_caller_authorized() == 0 { return 0xFFFFFFFF }
+  spinlock.spinlock_acquire(&orch_lock)
   let idx: u32 = orch_service_count
-  if idx >= MAX_SERVICES or idx >= orch_services.len { return 0xFFFFFFFF }
+  if idx >= MAX_SERVICES or idx >= orch_services.len {
+    spinlock.spinlock_release(&orch_lock)
+    return 0xFFFFFFFF
+  }
 
   var svc: *Service = &orch_services[idx]
 
@@ -554,21 +679,31 @@ export fn create_service(name: u64, namespace: u64, svc_type: u32): u32 {
   svc.port_count = 0
 
   orch_service_count = idx + 1
+  let cip: u32 = svc.cluster_ip
+  spinlock.spinlock_release(&orch_lock)
 
   foundation.serial_write_string("[Orchestrator] Service created: ")
-  
+
   foundation.serial_write_string(" ClusterIP=")
-  foundation.serial_write_hex(svc.cluster_ip)
+  foundation.serial_write_hex(cip)
   foundation.serial_write_string("\n")
 
   return idx
 }
 
 export fn service_add_port(svc_idx: u32, name: u64, port: u16, target_port: u16, protocol: u32): u32 {
-  if svc_idx >= orch_service_count or svc_idx >= orch_services.len { return 0 }
+  if orch_caller_authorized() == 0 { return 0 }
+  spinlock.spinlock_acquire(&orch_lock)
+  if svc_idx >= orch_service_count or svc_idx >= orch_services.len {
+    spinlock.spinlock_release(&orch_lock)
+    return 0
+  }
 
   var svc: *Service = &orch_services[svc_idx]
-  if svc.port_count >= 8 { return 0 }
+  if svc.port_count >= 8 {
+    spinlock.spinlock_release(&orch_lock)
+    return 0
+  }
 
   var idx: u32 = svc.port_count
   copy_string_32(&svc.ports[idx].name, name)
@@ -581,25 +716,40 @@ export fn service_add_port(svc_idx: u32, name: u64, port: u16, target_port: u16,
   }
 
   svc.port_count = svc.port_count + 1
+  spinlock.spinlock_release(&orch_lock)
   return 1
 }
 
 export fn service_add_selector(svc_idx: u32, key: u64, value: u64): u32 {
-  if svc_idx >= orch_service_count or svc_idx >= orch_services.len { return 0 }
+  if orch_caller_authorized() == 0 { return 0 }
+  spinlock.spinlock_acquire(&orch_lock)
+  if svc_idx >= orch_service_count or svc_idx >= orch_services.len {
+    spinlock.spinlock_release(&orch_lock)
+    return 0
+  }
 
   var svc: *Service = &orch_services[svc_idx]
-  if svc.selector_count >= 8 { return 0 }
+  if svc.selector_count >= 8 {
+    spinlock.spinlock_release(&orch_lock)
+    return 0
+  }
 
   var idx: u32 = svc.selector_count
   copy_string(&svc.selector[idx].key, key)
   copy_string_128(&svc.selector[idx].value, value)
   svc.selector_count = svc.selector_count + 1
+  spinlock.spinlock_release(&orch_lock)
 
   return 1
 }
 
 export fn get_service_endpoints(svc_idx: u32, endpoints: *[u32; 32]): u32 {
-  if endpoints == 0 or svc_idx >= orch_service_count or svc_idx >= orch_services.len { return 0 }
+  if endpoints == 0 { return 0 }
+  spinlock.spinlock_acquire(&orch_lock)
+  if svc_idx >= orch_service_count or svc_idx >= orch_services.len {
+    spinlock.spinlock_release(&orch_lock)
+    return 0
+  }
 
   var svc: *Service = &orch_services[svc_idx]
   var count: u32 = 0
@@ -622,6 +772,7 @@ export fn get_service_endpoints(svc_idx: u32, endpoints: *[u32; 32]): u32 {
     }
     i = i + 1
   }
+  spinlock.spinlock_release(&orch_lock)
 
   return count
 }
@@ -652,9 +803,14 @@ fn pod_matches_selector(pod: *Pod, svc: *Service): u32 {
 // ============================================================================
 
 export fn create_deployment(name: u64, namespace: u64, replicas: u32, pod_spec: *PodSpec): u32 {
+  if orch_caller_authorized() == 0 { return 0xFFFFFFFF }
   if pod_spec == 0 { return 0xFFFFFFFF }
+  spinlock.spinlock_acquire(&orch_lock)
   let idx: u32 = orch_deployment_count
-  if idx >= MAX_DEPLOYMENTS or idx >= orch_deployments.len { return 0xFFFFFFFF }
+  if idx >= MAX_DEPLOYMENTS or idx >= orch_deployments.len {
+    spinlock.spinlock_release(&orch_lock)
+    return 0xFFFFFFFF
+  }
 
   var deploy: *Deployment = &orch_deployments[idx]
 
@@ -678,19 +834,25 @@ export fn create_deployment(name: u64, namespace: u64, replicas: u32, pod_spec: 
   orch_deployment_count = idx + 1
 
   foundation.serial_write_string("[Orchestrator] Deployment created: ")
-  
+
   foundation.serial_write_string(" replicas=")
   foundation.serial_write_hex(replicas)
   foundation.serial_write_string("\n")
 
   // Create initial pods
   reconcile_deployment(idx)
+  spinlock.spinlock_release(&orch_lock)
 
   return idx
 }
 
 export fn scale_deployment(deploy_idx: u32, replicas: u32): u32 {
-  if deploy_idx >= orch_deployment_count or deploy_idx >= orch_deployments.len { return 0 }
+  if orch_caller_authorized() == 0 { return 0 }
+  spinlock.spinlock_acquire(&orch_lock)
+  if deploy_idx >= orch_deployment_count or deploy_idx >= orch_deployments.len {
+    spinlock.spinlock_release(&orch_lock)
+    return 0
+  }
 
   orch_deployments[deploy_idx].spec.replicas = replicas
 
@@ -699,6 +861,7 @@ export fn scale_deployment(deploy_idx: u32, replicas: u32): u32 {
   foundation.serial_write_string(" replicas\n")
 
   reconcile_deployment(deploy_idx)
+  spinlock.spinlock_release(&orch_lock)
 
   return 1
 }
@@ -797,7 +960,7 @@ fn create_deployment_pod(deploy_idx: u32, replica_num: u32) {
     pod_name[p2] = 0
   }
 
-  let pod_idx: u32 = create_pod(@intFromPtr(&pod_name[0]), @intFromPtr(&deploy.namespace[0]), &deploy.spec.pod_template)
+  let pod_idx: u32 = create_pod_locked(@intFromPtr(&pod_name[0]), @intFromPtr(&deploy.namespace[0]), &deploy.spec.pod_template)
   if pod_idx != 0xFFFFFFFF and pod_idx < orch_pods.len {
     orch_pods[pod_idx].deployment_uid = deploy.uid
   }
@@ -813,7 +976,7 @@ fn delete_excess_pods(deploy_idx: u32, count: u32) {
     if i < orch_pods.len {
       if orch_pods[i].deployment_uid == deploy_uid {
         if orch_pods[i].status.phase == POD_PENDING or orch_pods[i].status.phase == POD_RUNNING {
-          _ = delete_pod(i)
+          _ = delete_pod_locked(i)
           removed = removed + 1
         }
       }
@@ -826,7 +989,12 @@ fn delete_excess_pods(deploy_idx: u32, count: u32) {
 // ============================================================================
 
 export fn orchestrator_run_once() {
-  if orch_initialized == 0 { return }
+  if orch_caller_authorized() == 0 { return }
+  spinlock.spinlock_acquire(&orch_lock)
+  if orch_initialized == 0 {
+    spinlock.spinlock_release(&orch_lock)
+    return
+  }
 
   // Check node health
   check_node_health()
@@ -843,6 +1011,7 @@ export fn orchestrator_run_once() {
 
   // Update service endpoints
   update_service_endpoints()
+  spinlock.spinlock_release(&orch_lock)
 }
 
 fn check_node_health() {

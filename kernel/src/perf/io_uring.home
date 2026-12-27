@@ -295,14 +295,15 @@ var io_rings: [u64; 256] = undefined    // Array of io_uring_ctx pointers
 var io_ring_vmas: [IoUringVma; 256] = undefined
 var ring_count: u32 = 0
 var io_uring_initialized: u32 = 0
-var io_uring_lock: spinlock.Spinlock = undefined
-var io_uring_lock_init: u32 = 0
+var io_uring_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 fn io_ring_lock() {
-  if io_uring_lock_init == 0 {
-    spinlock.spinlock_init(&io_uring_lock)
-    io_uring_lock_init = 1
-  }
   spinlock.spinlock_acquire_irq(&io_uring_lock)
 }
 
@@ -416,12 +417,11 @@ fn io_uring_ctx_put(ctx: u64) {
 // =============================================================================
 
 export fn io_uring_init() {
+  io_ring_lock()
   if io_uring_initialized == 1 {
+    io_ring_unlock()
     return
   }
-
-  spinlock.spinlock_init(&io_uring_lock)
-  io_uring_lock_init = 1
 
   var i: u32 = 0
   while i < MAX_IO_RINGS {
@@ -441,6 +441,7 @@ export fn io_uring_init() {
 
   ring_count = 0
   io_uring_initialized = 1
+  io_ring_unlock()
 
   foundation.serial_write_string("[io_uring] Subsystem initialized\n")
 }
@@ -454,38 +455,17 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
     io_uring_init()
   }
 
-  // Find a free ring slot (reclaims destroyed slots instead of exhausting MAX_IO_RINGS)
-  io_ring_lock()
-  var ring_id: u32 = 0xFFFFFFFF
-  var si: u32 = 0
-  while si < MAX_IO_RINGS and si < io_rings.len {
-    let idx: u32 = si
-    if idx < io_rings.len {
-      if io_rings[idx] == 0 {
-        ring_id = idx
-        break
-      }
-    }
-    si = si + 1
-  }
-  if ring_id == 0xFFFFFFFF {
-    io_ring_unlock()
-    return -12  // ENOMEM
-  }
-
-  // Validate entries (must be power of 2)
+  // Validate entries (must be power of 2) and copy user params OUTSIDE IRQ-off lock
   var sq_entries: u32 = entries
   if sq_entries == 0 {
     sq_entries = DEFAULT_SQ_SIZE
   }
 
-  // Round up to power of 2
   sq_entries = next_power_of_2(sq_entries)
   if sq_entries > MAX_SQ_SIZE {
     sq_entries = MAX_SQ_SIZE
   }
 
-  // Read flags from user params safely via SMAP copy
   var flags: u32 = 0
   var cq_entries: u32 = sq_entries * 2  // Default: CQ is 2x SQ
   var kparams: io_uring_params = undefined
@@ -493,7 +473,6 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
 
   if params != 0 {
     if io_uring_copy_from_user(@intFromPtr(&kparams), params, @sizeOf(io_uring_params)) == 0 {
-      io_ring_unlock()
       return -14  // EFAULT
     }
     flags = kparams.flags
@@ -510,50 +489,43 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
     }
   }
 
-  // Allocate and zero context
+  // Allocate context and page-aligned rings OUTSIDE IRQ-off lock to avoid allocator deadlock
   var ctx_size: u64 = @sizeOf(io_uring_ctx)
   var ctx_raw: u64 = memory.kmalloc(ctx_size)
   if ctx_raw == 0 {
-    io_ring_unlock()
     return -12  // ENOMEM
   }
   memory.memset(ctx_raw, 0, ctx_size)
   let c: *io_uring_ctx = @ptrFromInt(ctx_raw)
 
-  // Allocate page-aligned SQ ring via PMM (matches pmm_free_pages in io_uring_ctx_free)
   var sq_ring_size: u64 = io_uring_round_page(@zext(sq_entries, u64) * 4 + RING_HEADER_SIZE)
   var sq_ring: u64 = memory.pmm_alloc_pages(sq_ring_size / IO_URING_PAGE_SIZE)
   if sq_ring == 0 {
     memory.kfree(ctx_raw)
-    io_ring_unlock()
     return -12
   }
   memory.memset(sq_ring, 0, sq_ring_size)
 
-  // Allocate page-aligned SQE array via PMM
   var sqe_size: u64 = io_uring_round_page(@zext(sq_entries, u64) * @sizeOf(io_uring_sqe))
   var sqes: u64 = memory.pmm_alloc_pages(sqe_size / IO_URING_PAGE_SIZE)
   if sqes == 0 {
     memory.pmm_free_pages(sq_ring, sq_ring_size / IO_URING_PAGE_SIZE)
     memory.kfree(ctx_raw)
-    io_ring_unlock()
     return -12
   }
   memory.memset(sqes, 0, sqe_size)
 
-  // Allocate page-aligned CQ ring via PMM
   var cq_ring_size: u64 = io_uring_round_page(@zext(cq_entries, u64) * @sizeOf(io_uring_cqe) + RING_HEADER_SIZE)
   var cq_ring: u64 = memory.pmm_alloc_pages(cq_ring_size / IO_URING_PAGE_SIZE)
   if cq_ring == 0 {
     memory.pmm_free_pages(sqes, sqe_size / IO_URING_PAGE_SIZE)
     memory.pmm_free_pages(sq_ring, sq_ring_size / IO_URING_PAGE_SIZE)
     memory.kfree(ctx_raw)
-    io_ring_unlock()
     return -12
   }
   memory.memset(cq_ring, 0, cq_ring_size)
 
-  // Populate typed context fields (no raw offset drift)
+  // Populate typed context fields
   c.sq_entries = sq_entries
   c.cq_entries = cq_entries
   c.flags = flags
@@ -593,6 +565,23 @@ export fn io_uring_setup(entries: u32, params: u64): i32 {
   c.io_issued = 0
   c.io_completed = 0
   lockfree.seqlock_init(@intFromPtr(&c.ctx_lock))
+
+  // Briefly lock only to claim a ring slot and publish ctx_raw
+  io_ring_lock()
+  var ring_id: u32 = 0xFFFFFFFF
+  var si: u32 = 0
+  while si < MAX_IO_RINGS and si < io_rings.len {
+    if io_rings[si] == 0 {
+      ring_id = si
+      break
+    }
+    si = si + 1
+  }
+  if ring_id == 0xFFFFFFFF {
+    io_ring_unlock()
+    io_uring_ctx_free(ctx_raw)
+    return -12  // ENOMEM
+  }
 
   let rid: u32 = ring_id
   if rid < io_rings.len {
@@ -689,11 +678,9 @@ export fn io_uring_enter(ring_id: u32, to_submit: u32, min_complete: u32, flags:
 
   var submitted: u32 = 0
 
-  // Enqueue SQEs under the per-ring lock, then release before blocking VFS I/O
+  // Allocate io_kiocb outside IRQ-off ring_lock, then enqueue SQEs under ring_lock
   if real_to_submit > 0 {
-    spinlock.spinlock_acquire_irq(&c.ring_lock)
     submitted = io_submit(ctx, real_to_submit)
-    spinlock.spinlock_release_irq(&c.ring_lock)
   }
 
   // Process work unlocked so VFS I/O can block/sleep safely
@@ -708,33 +695,42 @@ export fn io_uring_enter(ring_id: u32, to_submit: u32, min_complete: u32, flags:
   return @bitCast(submitted, i32)
 }
 
+// Compute modular 32-bit ring delta safely across wraparound, clamped to ring capacity
+fn io_uring_sync_sq_tail_locked(c: *io_uring_ctx) {
+  if c.sq_ring_ptr == 0 { return }
+  let user_tail: u32 = foundation.atomic_load_u32(c.sq_ring_ptr + 4)
+  foundation.memory_barrier_acquire()
+  let cur_tail32: u32 = @truncate(c.sq_tail, u32)
+  let delta: u32 = user_tail -% cur_tail32
+  let pending: u64 = if c.sq_tail >= c.sq_head { c.sq_tail - c.sq_head } else { 0 }
+  let room: u64 = if @zext(c.sq_entries, u64) > pending { @zext(c.sq_entries, u64) - pending } else { 0 }
+  if delta > 0 and @zext(delta, u64) <= room {
+    c.sq_tail = c.sq_tail + @zext(delta, u64)
+  }
+}
+
 fn io_submit(ctx: u64, count: u32): u32 {
   let c: *io_uring_ctx = @ptrFromInt(ctx)
-  // Sync sq_tail from user-mapped SQ ring header (offset 4) with acquire barrier
-  if c.sq_ring_ptr != 0 {
-    let user_tail: u32 = foundation.atomic_load_u32(c.sq_ring_ptr + 4)
-    foundation.memory_barrier_acquire()
-    if @zext(user_tail, u64) > c.sq_tail {
-      c.sq_tail = @zext(user_tail, u64)
-    }
-  }
-  var sq_head: u64 = c.sq_head
-  var sq_tail: u64 = c.sq_tail
-  var sq_mask: u32 = c.sq_mask
-  var sqes: u64 = c.sq_sqes
-
   var submitted: u32 = 0
 
-  while submitted < count && sq_head != sq_tail {
-    var idx: u32 = @truncate(sq_head, u32) & sq_mask
-    var sqe_addr: u64 = sqes + (@zext(idx, u64) * @sizeOf(io_uring_sqe))
-
-    // Create work item
+  while submitted < count {
+    // Allocate io_kiocb OUTSIDE IRQ-off ring_lock to prevent allocator deadlock
     var work_raw: u64 = memory.kmalloc(@sizeOf(io_kiocb))
     if work_raw == 0 {
       break
     }
     memory.memset(work_raw, 0, @sizeOf(io_kiocb))
+
+    spinlock.spinlock_acquire_irq(&c.ring_lock)
+    io_uring_sync_sq_tail_locked(c)
+    if c.sq_head == c.sq_tail {
+      spinlock.spinlock_release_irq(&c.ring_lock)
+      memory.kfree(work_raw)
+      break
+    }
+
+    var idx: u32 = @truncate(c.sq_head, u32) & c.sq_mask
+    var sqe_addr: u64 = c.sq_sqes + (@zext(idx, u64) * @sizeOf(io_uring_sqe))
 
     let w: *io_kiocb = @ptrFromInt(work_raw)
     w.ctx = ctx
@@ -746,20 +742,19 @@ fn io_submit(ctx: u64, count: u32): u32 {
     w.cancel_seq = 0
     w.cqe_flags = 0
 
-    // Add to pending queue
     add_pending_work(ctx, work_raw)
 
-    sq_head = sq_head + 1
+    let new_head: u64 = c.sq_head + 1
+    c.sq_head = new_head
+    if c.sq_ring_ptr != 0 {
+      foundation.memory_barrier_release()
+      foundation.atomic_store_u32(c.sq_ring_ptr, @truncate(new_head, u32))
+    }
+    c.sq_submissions = c.sq_submissions + 1
+    spinlock.spinlock_release_irq(&c.ring_lock)
+
     submitted = submitted + 1
   }
-
-  // Update kernel head & publish to user-mapped SQ ring header (offset 0) with release barrier
-  c.sq_head = sq_head
-  if c.sq_ring_ptr != 0 {
-    foundation.memory_barrier_release()
-    foundation.atomic_store_u32(c.sq_ring_ptr, @truncate(sq_head, u32))
-  }
-  c.sq_submissions = c.sq_submissions + @zext(submitted, u64)
 
   return submitted
 }
@@ -1107,12 +1102,15 @@ fn get_fixed_file(ctx: u64, index: u32): i32 {
 
 fn post_cqe(ctx: u64, work_raw: u64) {
   let c: *io_uring_ctx = @ptrFromInt(ctx)
-  // Sync cq_head from user-mapped CQ ring header (offset 0) with acquire barrier
+  // Sync cq_head from user-mapped CQ ring header (offset 0) via modular 32-bit delta
   if c.cq_ring_ptr != 0 {
     let user_head: u32 = foundation.atomic_load_u32(c.cq_ring_ptr)
     foundation.memory_barrier_acquire()
-    if @zext(user_head, u64) > c.cq_head {
-      c.cq_head = @zext(user_head, u64)
+    let cur_head32: u32 = @truncate(c.cq_head, u32)
+    let delta: u32 = user_head -% cur_head32
+    let ready: u64 = if c.cq_tail >= c.cq_head { c.cq_tail - c.cq_head } else { 0 }
+    if delta > 0 and @zext(delta, u64) <= ready {
+      c.cq_head = c.cq_head + @zext(delta, u64)
     }
   }
   var cq_tail: u64 = c.cq_tail
@@ -1420,33 +1418,40 @@ export fn io_uring_get_stats(ring_id: u32, stats: u64): i32 {
 }
 
 export fn io_uring_get_sq_pending(ring_id: u32): u32 {
-  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
-    return 0
-  }
-
-  var ctx: u64 = io_rings[ring_id]
+  var ctx: u64 = io_uring_ctx_get_by_id(ring_id)
   if ctx == 0 {
     return 0
   }
 
   let c: *io_uring_ctx = @ptrFromInt(ctx)
-  if c.sq_tail < c.sq_head { return 0 }
-  return @truncate(c.sq_tail - c.sq_head, u32)
+  spinlock.spinlock_acquire_irq(&c.ring_lock)
+  io_uring_sync_sq_tail_locked(c)
+  var pending: u32 = 0
+  if c.sq_tail >= c.sq_head {
+    let diff: u64 = c.sq_tail - c.sq_head
+    pending = if diff > @zext(c.sq_entries, u64) { c.sq_entries } else { @truncate(diff, u32) }
+  }
+  spinlock.spinlock_release_irq(&c.ring_lock)
+  io_uring_ctx_put(ctx)
+  return pending
 }
 
 export fn io_uring_get_cq_ready(ring_id: u32): u32 {
-  if ring_id >= MAX_IO_RINGS or ring_id >= io_rings.len {
-    return 0
-  }
-
-  var ctx: u64 = io_rings[ring_id]
+  var ctx: u64 = io_uring_ctx_get_by_id(ring_id)
   if ctx == 0 {
     return 0
   }
 
   let c: *io_uring_ctx = @ptrFromInt(ctx)
-  if c.cq_tail < c.cq_head { return 0 }
-  return @truncate(c.cq_tail - c.cq_head, u32)
+  spinlock.spinlock_acquire_irq(&c.ring_lock)
+  var ready: u32 = 0
+  if c.cq_tail >= c.cq_head {
+    let diff: u64 = c.cq_tail - c.cq_head
+    ready = if diff > @zext(c.cq_entries, u64) { c.cq_entries } else { @truncate(diff, u32) }
+  }
+  spinlock.spinlock_release_irq(&c.ring_lock)
+  io_uring_ctx_put(ctx)
+  return ready
 }
 
 // =============================================================================

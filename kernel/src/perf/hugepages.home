@@ -4,6 +4,15 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../arch/x86_64/apic.home" as apic
+import "../sync/spinlock.home" as spinlock
+
+var hugepage_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
 
 const TLB_SHOOTDOWN_VECTOR: u32 = 0xFD
 const PTE_PRESENT: u64 = 0x1
@@ -68,35 +77,71 @@ fn hugepage_check_support(): u32 {
   return 1
 }
 
+// Allocate `pages` physically contiguous pages aligned to `align_bytes` via PMM.
+// Frees any leading/trailing unaligned padding frames immediately.
+fn hugepage_alloc_aligned_pmm(pages: u64, align_bytes: u64): u64 {
+  let raw: u64 = memory.pmm_alloc_pages(pages)
+  if raw != 0 and (raw & (align_bytes - 1)) == 0 {
+    memory.memset(raw, 0, pages * @as(u64, PAGE_SIZE_4K))
+    return raw
+  }
+  if raw != 0 {
+    memory.pmm_free_pages(raw, pages)
+  }
+
+  // Over-allocate 2x contiguous pages so a naturally aligned range is guaranteed within
+  let total_pages: u64 = pages * 2
+  let base: u64 = memory.pmm_alloc_pages(total_pages)
+  if base == 0 { return 0 }
+  let aligned: u64 = (base + align_bytes - 1) & ~(align_bytes - 1)
+  let lead_pages: u64 = (aligned - base) / @as(u64, PAGE_SIZE_4K)
+  let tail_start: u64 = aligned + pages * @as(u64, PAGE_SIZE_4K)
+  let tail_pages: u64 = total_pages - lead_pages - pages
+  if lead_pages > 0 {
+    memory.pmm_free_pages(base, lead_pages)
+  }
+  if tail_pages > 0 {
+    memory.pmm_free_pages(tail_start, tail_pages)
+  }
+  memory.memset(aligned, 0, pages * @as(u64, PAGE_SIZE_4K))
+  return aligned
+}
+
 export fn hugepage_alloc_2m(): u64 {
   if hugepage_enabled == 0 { return 0 }
-  
-  // Allocate 2MB huge page
-  var addr: u64 = memory.memory_alloc_aligned(PAGE_SIZE_2M, PAGE_SIZE_2M)
-  
-  if addr != 0 {
-    hugepage_2m_count = hugepage_2m_count + 1
-    
-    // Set huge page bit in page table
-    hugepage_set_pte_2m(addr)
+
+  let pages_2m: u64 = @as(u64, PAGE_SIZE_2M) / @as(u64, PAGE_SIZE_4K)
+  var addr: u64 = hugepage_alloc_aligned_pmm(pages_2m, @as(u64, PAGE_SIZE_2M))
+  if addr == 0 { return 0 }
+
+  spinlock.spinlock_acquire(&hugepage_lock)
+  if hugepage_set_pte_2m_locked(addr, addr) == 0 {
+    spinlock.spinlock_release(&hugepage_lock)
+    memory.pmm_free_pages(addr, pages_2m)
+    return 0
   }
-  
+  hugepage_2m_count = hugepage_2m_count + 1
+  spinlock.spinlock_release(&hugepage_lock)
+
   return addr
 }
 
 export fn hugepage_alloc_1g(): u64 {
   if hugepage_enabled == 0 or hugepage_1g_supported == 0 { return 0 }
-  
-  // Allocate 1GB huge page
-  var addr: u64 = memory.memory_alloc_aligned(PAGE_SIZE_1G, PAGE_SIZE_1G)
-  
-  if addr != 0 {
-    hugepage_1g_count = hugepage_1g_count + 1
-    
-    // Set huge page bit in page table
-    hugepage_set_pte_1g(addr)
+
+  let pages_1g: u64 = @as(u64, PAGE_SIZE_1G) / @as(u64, PAGE_SIZE_4K)
+  var addr: u64 = hugepage_alloc_aligned_pmm(pages_1g, @as(u64, PAGE_SIZE_1G))
+  if addr == 0 { return 0 }
+
+  spinlock.spinlock_acquire(&hugepage_lock)
+  if hugepage_set_pte_1g_locked(addr, addr) == 0 {
+    spinlock.spinlock_release(&hugepage_lock)
+    memory.pmm_free_pages(addr, pages_1g)
+    return 0
   }
-  
+  hugepage_1g_count = hugepage_1g_count + 1
+  spinlock.spinlock_release(&hugepage_lock)
+
   return addr
 }
 
@@ -123,24 +168,35 @@ fn walk_to_pde_addr(virt: u64): u64 {
   return pd_phys + pd_idx * 8
 }
 
-fn hugepage_set_pte_2m(addr: u64) {
-  let aligned_addr: u64 = addr & ~@as(u64, PAGE_SIZE_2M - 1)
-  let pde_addr: u64 = walk_to_pde_addr(aligned_addr)
-  if pde_addr == 0 { return }
+// Caller MUST hold hugepage_lock. Verifies strict 2 MiB virtual AND physical alignment
+// (never silently masking off low 21 bits of an unaligned frame).
+fn hugepage_set_pte_2m_locked(addr: u64, explicit_phys: u64): u32 {
+  if (addr & @as(u64, PAGE_SIZE_2M - 1)) != 0 { return 0 }
+  let pde_addr: u64 = walk_to_pde_addr(addr)
+  if pde_addr == 0 { return 0 }
   let cur_pde: u64 = unsafe { @as(*u64, @ptrFromInt(pde_addr)).* }
-  let base_pte: u64 = memory.memory_get_pte(aligned_addr)
-  if (base_pte & PTE_PRESENT) == 0 { return }
-  let phys_2m: u64 = base_pte & 0x000FFFFFFFE00000
-  // Preserve NX (bit 63) and leaf permission bits from the 4 KiB PTE
-  let flags: u64 = ((base_pte & 0xFFF) | (base_pte & PTE_NX)) & ~PTE_PS
+
+  var phys_2m: u64 = 0
+  var flags: u64 = PTE_PRESENT | PTE_WRITABLE
+  if explicit_phys != 0 {
+    if (explicit_phys & @as(u64, PAGE_SIZE_2M - 1)) != 0 { return 0 }
+    phys_2m = explicit_phys
+  } else {
+    let base_pte: u64 = memory.memory_get_pte(addr)
+    if (base_pte & PTE_PRESENT) == 0 { return 0 }
+    let base_phys: u64 = base_pte & PTE_ADDR_MASK
+    if (base_phys & @as(u64, PAGE_SIZE_2M - 1)) != 0 { return 0 }
+    phys_2m = base_phys
+    flags = ((base_pte & 0xFFF) | (base_pte & PTE_NX)) & ~PTE_PS
+  }
   let old_pt_phys: u64 = if (cur_pde & PTE_PRESENT) != 0 and (cur_pde & PTE_PS) == 0 { cur_pde & PTE_ADDR_MASK } else { 0 }
 
   unsafe { @as(*u64, @ptrFromInt(pde_addr)).* = phys_2m | flags | PTE_PS | PTE_PRESENT }
   foundation.memory_barrier()
-  // Flush ALL 512 collapsed 4 KiB TLB entries locally (not just the first) + remote shootdown
+  // Flush ALL 512 collapsed 4 KiB TLB entries locally + remote shootdown
   var off: u64 = 0
   while off < @as(u64, PAGE_SIZE_2M) {
-    foundation.invlpg(aligned_addr + off)
+    foundation.invlpg(addr + off)
     off = off + @as(u64, PAGE_SIZE_4K)
   }
   apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
@@ -149,18 +205,30 @@ fn hugepage_set_pte_2m(addr: u64) {
   if old_pt_phys != 0 {
     memory.pmm_free_page(old_pt_phys)
   }
+  return 1
 }
 
-fn hugepage_set_pte_1g(addr: u64) {
-  if hugepage_1g_supported == 0 { return }
-  let aligned_addr: u64 = addr & ~@as(u64, PAGE_SIZE_1G - 1)
-  let pdpe_addr: u64 = walk_to_pdpe_addr(aligned_addr)
-  if pdpe_addr == 0 { return }
+// Caller MUST hold hugepage_lock. Verifies strict 1 GiB virtual AND physical alignment.
+fn hugepage_set_pte_1g_locked(addr: u64, explicit_phys: u64): u32 {
+  if hugepage_1g_supported == 0 { return 0 }
+  if (addr & @as(u64, PAGE_SIZE_1G - 1)) != 0 { return 0 }
+  let pdpe_addr: u64 = walk_to_pdpe_addr(addr)
+  if pdpe_addr == 0 { return 0 }
   let cur_pdpe: u64 = unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* }
-  let base_pte: u64 = memory.memory_get_pte(aligned_addr)
-  if (base_pte & PTE_PRESENT) == 0 { return }
-  let phys_1g: u64 = base_pte & 0x000FFFFFC0000000
-  let flags: u64 = ((base_pte & 0xFFF) | (base_pte & PTE_NX)) & ~PTE_PS
+
+  var phys_1g: u64 = 0
+  var flags: u64 = PTE_PRESENT | PTE_WRITABLE
+  if explicit_phys != 0 {
+    if (explicit_phys & @as(u64, PAGE_SIZE_1G - 1)) != 0 { return 0 }
+    phys_1g = explicit_phys
+  } else {
+    let base_pte: u64 = memory.memory_get_pte(addr)
+    if (base_pte & PTE_PRESENT) == 0 { return 0 }
+    let base_phys: u64 = base_pte & PTE_ADDR_MASK
+    if (base_phys & @as(u64, PAGE_SIZE_1G - 1)) != 0 { return 0 }
+    phys_1g = base_phys
+    flags = ((base_pte & 0xFFF) | (base_pte & PTE_NX)) & ~PTE_PS
+  }
   let old_pd_phys: u64 = if (cur_pdpe & PTE_PRESENT) != 0 and (cur_pdpe & PTE_PS) == 0 { cur_pdpe & PTE_ADDR_MASK } else { 0 }
 
   unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* = phys_1g | flags | PTE_PS | PTE_PRESENT }
@@ -184,61 +252,77 @@ fn hugepage_set_pte_1g(addr: u64) {
     }
     memory.pmm_free_page(old_pd_phys)
   }
+  return 1
 }
 
 export fn hugepage_free_2m(addr: u64) {
-  if addr == 0 { return }
-  // Split/unmap active 2 MiB PTE_PS entry and flush TLB BEFORE freeing backing memory
-  let aligned_addr: u64 = addr & ~@as(u64, PAGE_SIZE_2M - 1)
-  let pde_addr: u64 = walk_to_pde_addr(aligned_addr)
+  if addr == 0 or (addr & @as(u64, PAGE_SIZE_2M - 1)) != 0 { return }
+  let pages_2m: u64 = @as(u64, PAGE_SIZE_2M) / @as(u64, PAGE_SIZE_4K)
+  var phys_to_free: u64 = addr
+
+  spinlock.spinlock_acquire(&hugepage_lock)
+  let pde_addr: u64 = walk_to_pde_addr(addr)
   if pde_addr != 0 {
     let pde: u64 = unsafe { @as(*u64, @ptrFromInt(pde_addr)).* }
     if (pde & PTE_PRESENT) != 0 and (pde & PTE_PS) != 0 {
-      if hugepage_split_2m(aligned_addr) == 0 {
-        // Fallback: unmap the 2 MiB PDE directly if splitting OOMs
-        unsafe { @as(*u64, @ptrFromInt(pde_addr)).* = 0 }
-        foundation.memory_barrier()
-        foundation.invlpg(aligned_addr)
-        apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
-      }
+      phys_to_free = pde & 0x000FFFFFFFE00000
+      unsafe { @as(*u64, @ptrFromInt(pde_addr)).* = 0 }
+      foundation.memory_barrier()
+      foundation.invlpg(addr)
+      apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
     }
   }
-  memory.memory_free(addr)
   if hugepage_2m_count > 0 { hugepage_2m_count = hugepage_2m_count - 1 }
+  spinlock.spinlock_release(&hugepage_lock)
+
+  if phys_to_free != 0 {
+    memory.pmm_free_pages(phys_to_free, pages_2m)
+  }
 }
 
 export fn hugepage_free_1g(addr: u64) {
-  if addr == 0 { return }
-  // Clear active 1 GiB PTE_PS entry and shoot down TLBs BEFORE freeing backing memory
-  let aligned_addr: u64 = addr & ~@as(u64, PAGE_SIZE_1G - 1)
-  let pdpe_addr: u64 = walk_to_pdpe_addr(aligned_addr)
+  if addr == 0 or (addr & @as(u64, PAGE_SIZE_1G - 1)) != 0 { return }
+  let pages_1g: u64 = @as(u64, PAGE_SIZE_1G) / @as(u64, PAGE_SIZE_4K)
+  var phys_to_free: u64 = addr
+
+  spinlock.spinlock_acquire(&hugepage_lock)
+  let pdpe_addr: u64 = walk_to_pdpe_addr(addr)
   if pdpe_addr != 0 {
     let pdpe: u64 = unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* }
     if (pdpe & PTE_PRESENT) != 0 and (pdpe & PTE_PS) != 0 {
+      phys_to_free = pdpe & 0x000FFFFFC0000000
       unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* = 0 }
       foundation.memory_barrier()
       foundation.write_cr3(foundation.read_cr3())
       apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
     }
   }
-  memory.memory_free(addr)
   if hugepage_1g_count > 0 { hugepage_1g_count = hugepage_1g_count - 1 }
+  spinlock.spinlock_release(&hugepage_lock)
+
+  if phys_to_free != 0 {
+    memory.pmm_free_pages(phys_to_free, pages_1g)
+  }
 }
 
 export fn hugepage_try_collapse(addr: u64, size: u64): u32 {
   if hugepage_enabled == 0 { return 0 }
   if (hugepage_mode & HP_TRANSPARENT) == 0 { return 0 }
-  
-  // Try to collapse 512 4K pages into one 2M page
-  if size >= PAGE_SIZE_2M and (addr & (PAGE_SIZE_2M - 1)) == 0 {
-    // Check if all pages are contiguous and allocated
-    if hugepage_can_collapse(addr, PAGE_SIZE_2M) == 1 {
-      hugepage_set_pte_2m(addr)
+  if size < @as(u64, PAGE_SIZE_2M) or (addr & @as(u64, PAGE_SIZE_2M - 1)) != 0 { return 0 }
+  if @as(u64, PAGE_SIZE_2M) > 0xFFFFFFFFFFFFFFFF - addr { return 0 }
+
+  // Hold hugepage_lock across BOTH contiguity/W^X permission check and PDE promotion
+  // so concurrent mprotect/unmap cannot create a TOCTOU W^X bypass.
+  spinlock.spinlock_acquire(&hugepage_lock)
+  if hugepage_can_collapse(addr, @as(u64, PAGE_SIZE_2M)) == 1 {
+    if hugepage_set_pte_2m_locked(addr, 0) == 1 {
       hugepage_2m_count = hugepage_2m_count + 1
+      spinlock.spinlock_release(&hugepage_lock)
       return 1
     }
   }
-  
+  spinlock.spinlock_release(&hugepage_lock)
+
   return 0
 }
 

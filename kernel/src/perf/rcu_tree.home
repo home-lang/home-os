@@ -100,6 +100,7 @@ export struct RcuData {
     active: bool,
     cpu: u32,
     grpmask: u64,
+    cb_lock: u32,
 
     // Segmented callback lists: 0=DONE, 1=WAIT, 2=NEXT_READY, 3=NEXT
     cb_segments: [RcuCbSegment; 4],
@@ -123,6 +124,7 @@ fn empty_rcu_data(): RcuData {
         active: false,
         cpu: 0,
         grpmask: 0,
+        cb_lock: 0,
         cb_segments: [empty_cb_segment(); 4],
         cb_total: 0,
         passed_quiesce: false,
@@ -148,7 +150,9 @@ struct RcuState {
     level_offsets: [u32; 4],
     num_levels: u32,
 
+    gp_lock: u32,
     gp_seq: u64,
+    gp_completed_seq: u64,
     gp_state: u32,
     gp_start: u64,
 
@@ -169,7 +173,9 @@ fn empty_rcu_state(): RcuState {
         node_count: 0,
         level_offsets: [0; 4],
         num_levels: 0,
+        gp_lock: 0,
         gp_seq: 0,
+        gp_completed_seq: 0,
         gp_state: GP_IDLE,
         gp_start: 0,
         flavor: RCU_FLAVOR_NORMAL,
@@ -197,10 +203,14 @@ var RCU: RcuGlobal = RcuGlobal {
 // =============================================================================
 
 fn get_timestamp(): u64 {
-    var lo: u32 = 0
-    var hi: u32 = 0
-    asm!("rdtsc", out("eax") lo, out("edx") hi)
-    return (@as(u64, hi) << 32) | @as(u64, lo)
+    if @targetIs("x86_64") {
+        return foundation.cpu_read_tsc()
+    } else if @targetIs("aarch64") {
+        var cnt: u64 = 0
+        asm volatile ("mrs %[v], cntvct_el0" : [v] "=r" (cnt))
+        return cnt
+    }
+    return foundation.get_tick_count()
 }
 
 fn get_cpu(): u32 {
@@ -208,7 +218,49 @@ fn get_cpu(): u32 {
 }
 
 fn cpu_relax() {
-    asm!("pause")
+    if @targetIs("x86_64") {
+        foundation.cpu_pause()
+    } else if @targetIs("aarch64") {
+        asm volatile ("yield")
+    } else {
+        foundation.nop()
+    }
+}
+
+fn lock_gp(f: usize): u64 {
+    let flags: u64 = foundation.irq_save()
+    if f < MAX_RCU_FLAVORS {
+        while spinlock.atomic_cmpxchg_u32(&RCU.states[f].gp_lock, 0, 1) != 0 {
+            cpu_relax()
+        }
+    }
+    return flags
+}
+
+fn unlock_gp(f: usize, flags: u64) {
+    if f < MAX_RCU_FLAVORS {
+        foundation.memory_barrier()
+        spinlock.atomic_store_u32(&RCU.states[f].gp_lock, 0)
+    }
+    foundation.irq_restore(flags)
+}
+
+fn lock_cb(f: usize, cpu: usize): u64 {
+    let flags: u64 = foundation.irq_save()
+    if f < MAX_RCU_FLAVORS and cpu < MAX_RCU_CPUS {
+        while spinlock.atomic_cmpxchg_u32(&RCU.states[f].per_cpu[cpu].cb_lock, 0, 1) != 0 {
+            cpu_relax()
+        }
+    }
+    return flags
+}
+
+fn unlock_cb(f: usize, cpu: usize, flags: u64) {
+    if f < MAX_RCU_FLAVORS and cpu < MAX_RCU_CPUS {
+        foundation.memory_barrier()
+        spinlock.atomic_store_u32(&RCU.states[f].per_cpu[cpu].cb_lock, 0)
+    }
+    foundation.irq_restore(flags)
 }
 
 fn lock_node(f: usize, node_idx: usize) {
@@ -355,6 +407,7 @@ fn queue_cb_on_cpu(f: usize, cpu: usize, cb_addr: u64) {
         @as(*RcuCallback, @ptrFromInt(cb_addr)).next = 0
     }
 
+    let cb_flags: u64 = lock_cb(f, cpu)
     let prev_tail: u64 = RCU.states[f].per_cpu[cpu].cb_segments[3].tail
     if prev_tail == 0 {
         RCU.states[f].per_cpu[cpu].cb_segments[3].head = cb_addr
@@ -372,11 +425,13 @@ fn queue_cb_on_cpu(f: usize, cpu: usize, cb_addr: u64) {
         RCU.states[f].per_cpu[cpu].cb_segments[3].gp_seq = target_gp
     }
     RCU.states[f].per_cpu[cpu].cb_total += 1
+    unlock_cb(f, cpu, cb_flags)
 }
 
 fn advance_cpu_callbacks(f: usize, cpu: usize, gp_seq: u64) {
     if f >= MAX_RCU_FLAVORS or cpu >= MAX_RCU_CPUS { return }
 
+    let cb_flags: u64 = lock_cb(f, cpu)
     // Move WAIT (1) into DONE (0) ONLY when it has callbacks whose grace period has actually completed
     let wait_head: u64 = RCU.states[f].per_cpu[cpu].cb_segments[1].head
     let wait_gp: u64 = RCU.states[f].per_cpu[cpu].cb_segments[1].gp_seq
@@ -409,6 +464,7 @@ fn advance_cpu_callbacks(f: usize, cpu: usize, gp_seq: u64) {
         }
         RCU.states[f].per_cpu[cpu].cb_segments[3] = empty_cb_segment()
     }
+    unlock_cb(f, cpu, cb_flags)
 }
 
 fn invoke_cpu_callbacks(f: usize, cpu: usize): u64 {
@@ -416,8 +472,12 @@ fn invoke_cpu_callbacks(f: usize, cpu: usize): u64 {
 
     var invoked: u64 = 0
     while invoked < @as(u64, RCU_BATCH_SIZE) {
+        let cb_flags: u64 = lock_cb(f, cpu)
         let cb_addr: u64 = RCU.states[f].per_cpu[cpu].cb_segments[0].head
-        if cb_addr == 0 { break }
+        if cb_addr == 0 {
+            unlock_cb(f, cpu, cb_flags)
+            break
+        }
         var next_addr: u64 = 0
         var fn_cb: RcuCallbackFn = @ptrFromInt(0)
         var arg_val: u64 = 0
@@ -438,31 +498,37 @@ fn invoke_cpu_callbacks(f: usize, cpu: usize): u64 {
         if RCU.states[f].per_cpu[cpu].cb_total > 0 {
             RCU.states[f].per_cpu[cpu].cb_total -= 1
         }
+        RCU.states[f].per_cpu[cpu].cb_invoked += 1
+        unlock_cb(f, cpu, cb_flags)
 
+        // Invoke callback outside cb_lock so callbacks may re-enter call_rcu safely
         fn_cb(arg_val)
         invoked += 1
     }
 
-    RCU.states[f].per_cpu[cpu].cb_invoked += invoked
     return invoked
 }
 
 fn start_gp_flavor(f: usize) {
     if f >= MAX_RCU_FLAVORS or !RCU.states[f].initialized { return }
-    if RCU.states[f].gp_state != GP_IDLE { return }
 
-    RCU.states[f].gp_state = GP_WAIT
-    RCU.states[f].gp_seq += 1
-    RCU.states[f].gp_start = get_timestamp()
+    // Hold gp_lock and initialize ALL node qsmasks + per-CPU flags BEFORE publishing GP_WAIT
+    let gp_flags: u64 = lock_gp(f)
+    if RCU.states[f].gp_state != GP_IDLE {
+        unlock_gp(f, gp_flags)
+        return
+    }
 
-    // Reset quiescent state masks across all nodes
+    // Reset quiescent state masks across all nodes first (under each node's lock)
     var n_limit: u32 = RCU.states[f].node_count
     if n_limit > @as(u32, MAX_RCU_NODES) { n_limit = @as(u32, MAX_RCU_NODES) }
     var ni: u32 = 0
     while ni < n_limit {
         let nu: usize = @as(usize, ni)
         if nu < MAX_RCU_NODES {
+            lock_node(f, nu)
             RCU.states[f].nodes[nu].qsmask = RCU.states[f].nodes[nu].qsmask_init
+            unlock_node(f, nu)
         }
         ni += 1
     }
@@ -479,11 +545,22 @@ fn start_gp_flavor(f: usize) {
         }
         c += 1
     }
+
+    RCU.states[f].gp_seq += 1
+    RCU.states[f].gp_start = get_timestamp()
+    foundation.memory_barrier()
+    RCU.states[f].gp_state = GP_WAIT
+    unlock_gp(f, gp_flags)
 }
 
 fn end_gp_flavor(f: usize) {
     if f >= MAX_RCU_FLAVORS { return }
 
+    let gp_flags: u64 = lock_gp(f)
+    if RCU.states[f].gp_state != GP_WAIT {
+        unlock_gp(f, gp_flags)
+        return
+    }
     RCU.states[f].gp_state = GP_CLEANUP
     let gp_seq: u64 = RCU.states[f].gp_seq
     let now: u64 = get_timestamp()
@@ -503,7 +580,10 @@ fn end_gp_flavor(f: usize) {
         c += 1
     }
 
+    RCU.states[f].gp_completed_seq = gp_seq
+    foundation.memory_barrier()
     RCU.states[f].gp_state = GP_IDLE
+    unlock_gp(f, gp_flags)
 }
 
 fn report_qs_to_node(f: usize, start_node: u32, start_mask: u64) {
@@ -580,15 +660,25 @@ fn gp_needed_flavor(f: usize): bool {
 
 fn synchronize_flavor(f: usize) {
     if f >= MAX_RCU_FLAVORS or !RCU.states[f].initialized { return }
-    if RCU.states[f].gp_state == GP_IDLE {
-        start_gp_flavor(f)
-    }
-    // Wait until the grace period genuinely completes (never time out while readers are active)
+
+    // If a grace period is already in progress, existing readers may have started
+    // AFTER that GP began; wait for a full new GP completing strictly after entry
+    // (gp_completed_seq >= start_seq + 2 when GP_WAIT, or start_seq + 1 when GP_IDLE).
+    let gp_flags: u64 = lock_gp(f)
+    let start_seq: u64 = RCU.states[f].gp_completed_seq
+    let target_seq: u64 = if RCU.states[f].gp_state == GP_IDLE { start_seq + 1 } else { start_seq + 2 }
+    unlock_gp(f, gp_flags)
+
     let cpu: usize = @as(usize, get_cpu())
     loop {
-        if RCU.states[f].gp_state == GP_IDLE { break }
-        report_cpu_qs(f, cpu)
-        if RCU.states[f].gp_state == GP_IDLE { break }
+        if RCU.states[f].gp_completed_seq >= target_seq { break }
+        if RCU.states[f].gp_state == GP_IDLE {
+            start_gp_flavor(f)
+        }
+        if RCU.states[f].gp_state == GP_WAIT {
+            report_cpu_qs(f, cpu)
+        }
+        if RCU.states[f].gp_completed_seq >= target_seq { break }
         cpu_relax()
     }
 }
@@ -701,14 +791,21 @@ export fn rcu_get_cb_invoked(cpu: u32): u64 {
 
 // =============================================================================
 // SRCU (Sleepable RCU)
+// Uses separate per-CPU monotonic lock_count and unlock_count arrays so tasks
+// migrating across CPUs between srcu_read_lock and srcu_read_unlock never
+// underflow a per-CPU counter.
 // =============================================================================
 
 struct SrcuPerCpu {
-    count: [u32; 2],
+    lock_count: [u64; 2],
+    unlock_count: [u64; 2],
 }
 
 fn empty_srcu_per_cpu(): SrcuPerCpu {
-    return SrcuPerCpu { count: [0; 2] }
+    return SrcuPerCpu {
+        lock_count: [0; 2],
+        unlock_count: [0; 2],
+    }
 }
 
 export struct SrcuStruct {
@@ -721,6 +818,7 @@ export struct SrcuStruct {
 export fn srcu_init(srcu: *SrcuStruct, num_cpus: u32) {
     if @intFromPtr(srcu) == 0 { return }
     var clamped: u32 = num_cpus
+    if clamped == 0 { clamped = 1 }
     if clamped > @as(u32, MAX_RCU_CPUS) { clamped = @as(u32, MAX_RCU_CPUS) }
     srcu.num_cpus = clamped
     srcu.completed = 0
@@ -738,9 +836,10 @@ export fn srcu_init(srcu: *SrcuStruct, num_cpus: u32) {
 export fn srcu_read_lock(srcu: *SrcuStruct): u32 {
     if @intFromPtr(srcu) == 0 { return 0 }
     let cpu: usize = @as(usize, get_cpu())
-    let idx: usize = @as(usize, srcu.completed & 1)
+    let idx: usize = @as(usize, foundation.atomic_load_u64(@intFromPtr(&srcu.completed)) & 1)
     if cpu < MAX_RCU_CPUS and idx < 2 {
-        spinlock.atomic_fetch_add_u32(&srcu.per_cpu_ref[cpu].count[idx], 1)
+        _ = foundation.atomic_add_u64(@intFromPtr(&srcu.per_cpu_ref[cpu].lock_count[idx]), 1)
+        foundation.memory_barrier()
     }
     return @as(u32, idx)
 }
@@ -750,8 +849,30 @@ export fn srcu_read_unlock(srcu: *SrcuStruct, idx: u32) {
     let cpu: usize = @as(usize, get_cpu())
     let slot: usize = @as(usize, idx & 1)
     if cpu < MAX_RCU_CPUS and slot < 2 {
-        spinlock.atomic_fetch_sub_u32(&srcu.per_cpu_ref[cpu].count[slot], 1)
+        foundation.memory_barrier()
+        _ = foundation.atomic_add_u64(@intFromPtr(&srcu.per_cpu_ref[cpu].unlock_count[slot]), 1)
     }
+}
+
+fn srcu_readers_active_idx(srcu: *SrcuStruct, idx: usize): bool {
+    var c_limit: u32 = srcu.num_cpus
+    if c_limit > @as(u32, MAX_RCU_CPUS) { c_limit = @as(u32, MAX_RCU_CPUS) }
+    var total_unlocks: u64 = 0
+    var c: u32 = 0
+    while c < c_limit {
+        let cu: usize = @as(usize, c)
+        total_unlocks = total_unlocks + foundation.atomic_load_u64(@intFromPtr(&srcu.per_cpu_ref[cu].unlock_count[idx]))
+        c += 1
+    }
+    foundation.memory_barrier()
+    var total_locks: u64 = 0
+    c = 0
+    while c < c_limit {
+        let cu: usize = @as(usize, c)
+        total_locks = total_locks + foundation.atomic_load_u64(@intFromPtr(&srcu.per_cpu_ref[cu].lock_count[idx]))
+        c += 1
+    }
+    return total_locks != total_unlocks
 }
 
 export fn srcu_synchronize(srcu: *SrcuStruct) {
@@ -761,21 +882,15 @@ export fn srcu_synchronize(srcu: *SrcuStruct) {
     }
 
     let idx: usize = @as(usize, srcu.completed & 1)
-    srcu.completed += 1
+    foundation.memory_barrier()
+    foundation.atomic_store_u64(@intFromPtr(&srcu.completed), srcu.completed + 1)
+    foundation.memory_barrier()
 
-    var c_limit: u32 = srcu.num_cpus
-    if c_limit > @as(u32, MAX_RCU_CPUS) { c_limit = @as(u32, MAX_RCU_CPUS) }
-    var c: u32 = 0
-    while c < c_limit {
-        let cu: usize = @as(usize, c)
-        if cu < MAX_RCU_CPUS and idx < 2 {
-            // Never return while SRCU readers on this CPU are still active
-            while spinlock.atomic_fetch_add_u32(&srcu.per_cpu_ref[cu].count[idx], 0) > 0 {
-                cpu_relax()
-            }
-        }
-        c += 1
+    // Wait until the global sum of lock_count[idx] equals unlock_count[idx] across all CPUs
+    while srcu_readers_active_idx(srcu, idx) {
+        cpu_relax()
     }
 
+    foundation.memory_barrier()
     spinlock.atomic_store_u32(&srcu.lock, 0)
 }
