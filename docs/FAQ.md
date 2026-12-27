@@ -413,7 +413,7 @@ Yes! Feature requests are welcome:
 
 The development roadmap is maintained at:
 - https://home-os.org/roadmap
-- TODO.md in the repository
+- [docs/MASTER_PLAN.md](MASTER_PLAN.md) in the repository
 
 ### How can I stay updated on home-os news?
 

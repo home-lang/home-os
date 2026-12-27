@@ -17,11 +17,22 @@ Usage:
   make-package.py --verify DIR PKG
 """
 import hashlib
+import hmac
 import json
 import os
 import secrets
 import struct
 import sys
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey as _CryptoEd25519PrivateKey,
+        Ed25519PublicKey as _CryptoEd25519PublicKey,
+    )
+    from cryptography.hazmat.primitives import serialization as _crypto_ser
+    _HAS_CRYPTOGRAPHY = True
+except Exception:
+    _HAS_CRYPTOGRAPHY = False
 
 MAGIC = b"HPKG0001"
 PKG_MAX_FILES = 64
@@ -69,14 +80,34 @@ def _point_add(p1, p2):
     return ((e * f) % _P, (g * h) % _P, (f * g) % _P, (e * h) % _P)
 
 
+def _cswap(bit, p1, p2):
+    mask = -bit
+    return (
+        tuple(a ^ ((a ^ b) & mask) for a, b in zip(p1, p2)),
+        tuple(b ^ ((a ^ b) & mask) for a, b in zip(p1, p2)),
+    )
+
+
 def _point_mul(s, p):
-    q = _ID
-    while s > 0:
-        if s & 1:
-            q = _point_add(q, p)
-        p = _point_add(p, p)
-        s >>= 1
-    return q
+    """Constant-time 256-bit Montgomery ladder scalar multiplication."""
+    s = s % _L
+    r0 = _ID
+    r1 = p
+    for i in range(255, -1, -1):
+        bit = (s >> i) & 1
+        r0, r1 = _cswap(bit, r0, r1)
+        r1 = _point_add(r0, r1)
+        r0 = _point_add(r0, r0)
+        r0, r1 = _cswap(bit, r0, r1)
+    return r0
+
+
+def _is_small_order(p):
+    """Return True if p is in the small-order (torsion) subgroup (8 * p == ID)."""
+    p2 = _point_add(p, p)
+    p4 = _point_add(p2, p2)
+    p8 = _point_add(p4, p4)
+    return (p8[0] % _P == 0) and ((p8[1] - p8[2]) % _P == 0)
 
 
 def _encode_point(p):
@@ -121,11 +152,20 @@ def _clamp_seed(seed):
 
 
 def ed25519_public_key(seed):
+    if _HAS_CRYPTOGRAPHY:
+        priv = _CryptoEd25519PrivateKey.from_private_bytes(seed)
+        return priv.public_key().public_bytes(
+            encoding=_crypto_ser.Encoding.Raw,
+            format=_crypto_ser.PublicFormat.Raw,
+        )
     a, _ = _clamp_seed(seed)
     return _encode_point(_point_mul(a, _B))
 
 
 def ed25519_sign(seed, message):
+    if _HAS_CRYPTOGRAPHY:
+        priv = _CryptoEd25519PrivateKey.from_private_bytes(seed)
+        return priv.sign(message)
     a, prefix = _clamp_seed(seed)
     pub = _encode_point(_point_mul(a, _B))
     r = int.from_bytes(hashlib.sha512(prefix + message).digest(), "little") % _L
@@ -142,33 +182,69 @@ def ed25519_verify(pub, message, sig):
     r_pt = _decode_point(sig[:32])
     if a_pt is None or r_pt is None:
         return False
+    # Reject small-order (torsion) public keys to prevent signature malleability/forgery.
+    if _is_small_order(a_pt):
+        return False
     s = int.from_bytes(sig[32:], "little")
     if s >= _L:
         return False
+    if _HAS_CRYPTOGRAPHY:
+        try:
+            _CryptoEd25519PublicKey.from_public_bytes(pub).verify(sig, message)
+            return True
+        except Exception:
+            return False
     k = int.from_bytes(hashlib.sha512(sig[:32] + pub + message).digest(), "little") % _L
     lhs = _point_mul(s, _B)
     rhs = _point_add(r_pt, _point_mul(k, a_pt))
-    return _encode_point(lhs) == _encode_point(rhs)
+    # Cofactored comparison (8*lhs == 8*rhs) per RFC 8032 §5.1.7.
+    diff_lhs = _point_add(_point_add(_point_add(lhs, lhs), _point_add(lhs, lhs)),
+                          _point_add(_point_add(lhs, lhs), _point_add(lhs, lhs)))
+    diff_rhs = _point_add(_point_add(_point_add(rhs, rhs), _point_add(rhs, rhs)),
+                          _point_add(_point_add(rhs, rhs), _point_add(rhs, rhs)))
+    return hmac.compare_digest(_encode_point(diff_lhs), _encode_point(diff_rhs))
 
 
 # ---------------------------------------------------------------------------
 # Package Keygen, Build, and Verification
 # ---------------------------------------------------------------------------
 
+def _atomic_write(path, data, mode, binary=False):
+    dirpath = os.path.dirname(path) or "."
+    tmp_path = os.path.join(dirpath, f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, mode)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb" if binary else "w") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def genkey(dirpath):
     seed = secrets.token_bytes(ED25519_KEY_BYTES)
     pub = ed25519_public_key(seed)
     os.makedirs(dirpath, exist_ok=True)
     key_path = os.path.join(dirpath, "signing.key")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(key_path, flags, 0o600)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"alg": "ed25519", "seed": seed.hex(), "pub": pub.hex()}, f)
-    with open(os.path.join(dirpath, "signing.pub"), "w") as f:
-        json.dump({"alg": "ed25519", "pub": pub.hex()}, f)
-    with open(os.path.join(dirpath, "default.pub"), "wb") as f:
-        f.write(pub)
+    _atomic_write(
+        key_path,
+        json.dumps({"alg": "ed25519", "seed": seed.hex(), "pub": pub.hex()}),
+        0o600,
+    )
+    _atomic_write(
+        os.path.join(dirpath, "signing.pub"),
+        json.dumps({"alg": "ed25519", "pub": pub.hex()}),
+        0o644,
+    )
+    _atomic_write(os.path.join(dirpath, "default.pub"), pub, 0o644, binary=True)
     print(f"wrote {dirpath}/signing.key (0600), signing.pub, and default.pub (Ed25519)")
 
 
@@ -266,7 +342,13 @@ def verify(keydir, pkg_path):
     if body_len + 4 + sig_len != len(blob):
         raise SystemExit("FAIL: truncated signature or trailing unauthenticated bytes")
 
-    # Validate every member entry before trusting the payload
+    # Verify cryptographic signature over raw bytes BEFORE parsing untrusted entries
+    body = blob[:body_len]
+    sig = blob[body_len + 4:body_len + 4 + sig_len]
+    if not ed25519_verify(pub, body, sig):
+        raise SystemExit("FAIL: Ed25519 signature verification failed")
+
+    # Validate every member entry after authenticating the payload
     at = 16
     seen_names = set()
     for _ in range(count):
@@ -302,10 +384,6 @@ def verify(keydir, pkg_path):
     if at != body_len:
         raise SystemExit(f"FAIL: trailing bytes inside payload ({body_len - at} unused bytes)")
 
-    body = blob[:body_len]
-    sig = blob[body_len + 4:body_len + 4 + sig_len]
-    if not ed25519_verify(pub, body, sig):
-        raise SystemExit("FAIL: Ed25519 signature verification failed")
     print(f"OK: {pkg_path} ({count} member(s), {body_len} bytes verified with Ed25519)")
 
 

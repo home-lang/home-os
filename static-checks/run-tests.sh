@@ -117,6 +117,26 @@ run_test() {
   python3 - "$test_script" "$output_file" 300 <<'PYRUN' || rc=$?
 import os, signal, subprocess, sys
 script, out_path, secs = sys.argv[1], sys.argv[2], int(sys.argv[3])
+proc = None
+def _reap_child_group():
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+def _handle_sig(signum, _frame):
+    _reap_child_group()
+    if proc is not None:
+        try:
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, _handle_sig)
+signal.signal(signal.SIGINT, _handle_sig)
+
 with open(out_path, "wb") as out:
     proc = subprocess.Popen(
         ["bash", script],
@@ -128,17 +148,11 @@ with open(out_path, "wb") as out:
     try:
         rc = proc.wait(timeout=secs)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        _reap_child_group()
         proc.wait()
         rc = 124
     finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):
-            pass
+        _reap_child_group()
 sys.exit(rc)
 PYRUN
 
@@ -203,9 +217,18 @@ cleanup_workers() {
   local p
   for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
     if [ -n "$p" ]; then
+      # Send SIGTERM first so PYRUN's signal handler reaps its child process group
       pkill -TERM -P "$p" 2>/dev/null || true
-      kill "$p" 2>/dev/null || true
+      kill -TERM -- "-$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true
+    fi
+  done
+  if [ "${#ACTIVE_PIDS[@]}" -gt 0 ]; then
+    sleep 0.2
+  fi
+  for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+    if [ -n "$p" ]; then
       pkill -KILL -P "$p" 2>/dev/null || true
+      kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true
     fi
   done
 }

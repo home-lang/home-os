@@ -75,8 +75,7 @@ When an ADR is superseded:
 ## Related Documentation
 
 - `/CLAUDE.md` - Development guidelines
-- `/TODO.md` - Development roadmap
-- `/TODO-UPDATES.md` - Priority implementation tasks
+- `/docs/MASTER_PLAN.md` - Development roadmap and priority implementation tasks
 - `/docs/architecture/` - Detailed architecture docs
 
 ## Questions?

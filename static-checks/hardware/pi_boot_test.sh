@@ -247,16 +247,21 @@ test_gpu_memory() {
     log_info "Checking GPU memory split..."
 
     if command -v vcgencmd &> /dev/null; then
-        local gpu_mem
-        gpu_mem=$(vcgencmd get_mem gpu | cut -d= -f2)
-        log_info "GPU memory: $gpu_mem"
+        local gpu_raw gpu_mem gpu_mb
+        gpu_raw=$(vcgencmd get_mem gpu 2>/dev/null || true)
+        gpu_mem=$(printf '%s\n' "$gpu_raw" | cut -d= -f2 || true)
+        log_info "GPU memory: ${gpu_mem:-N/A}"
 
-        # Check if at least 64MB for framebuffer
-        local gpu_mb=${gpu_mem%M}
-        if [ "$gpu_mb" -ge 64 ]; then
-            log_pass "GPU memory adequate for framebuffer"
+        # On Pi 5 (BCM2712), legacy VideoCore gpu_mem split is not used and vcgencmd may return non-numeric/empty
+        gpu_mb="${gpu_mem%M}"
+        if [[ "$gpu_mb" =~ ^[0-9]+$ ]]; then
+            if [ "$gpu_mb" -ge 64 ]; then
+                log_pass "GPU memory adequate for framebuffer"
+            else
+                log_warn "GPU memory may be insufficient"
+            fi
         else
-            log_warn "GPU memory may be insufficient"
+            log_info "GPU memory split not reported numerically (expected on Raspberry Pi 5)"
         fi
     else
         log_warn "vcgencmd not available"
@@ -278,7 +283,7 @@ test_serial_output() {
         CAPTURE_PID=$!
 
         local waited=0
-        local max_wait=$(( TIMEOUT < 30 ? TIMEOUT : 30 ))
+        local max_wait="$TIMEOUT"
         local found=0
         while [ "$waited" -lt "$max_wait" ]; do
             if grep -qaE "HomeOS|home-os" "$LOG_FILE" 2>/dev/null; then

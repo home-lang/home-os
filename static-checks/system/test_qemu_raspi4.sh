@@ -5,7 +5,7 @@ set -euo pipefail
 
 TEST_NAME="QEMU Raspberry Pi 4 Boot Test"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-KERNEL="${KERNEL:-$REPO_ROOT/build/rpi5/bin/home-kernel.elf}"
+KERNEL="${KERNEL:-$REPO_ROOT/build/rpi4/bin/home-kernel.elf}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-raspi4.XXXXXX")"
 SERIAL_LOG="$WORK_DIR/serial.log"
 QEMU_PID=""
@@ -48,7 +48,7 @@ fi
 echo "[1/3] Booting kernel in QEMU (raspi4b)..."
 qemu-system-aarch64 \
   -M raspi4b \
-  -m 1G \
+  -m 2G \
   -kernel "$KERNEL" \
   -nographic \
   -serial file:"$SERIAL_LOG" &

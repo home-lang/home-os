@@ -260,12 +260,12 @@ Once you have the kernel booting:
    - Scheduler
    - Context switching
 
-See [TODO.md](TODO.md) for the complete roadmap!
+See [MASTER_PLAN.md](MASTER_PLAN.md) for the complete roadmap!
 
 ## Resources
 
 - **Project Docs**: See `docs/` directory
-- **TODO List**: [TODO.md](TODO.md)
+- **Roadmap / Master Plan**: [MASTER_PLAN.md](MASTER_PLAN.md)
 - **Progress**: [PROGRESS.md](PROGRESS.md)
 - **Home Language**: `~/Code/home`
 - **OSDev Wiki**: https://wiki.osdev.org/

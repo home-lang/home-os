@@ -89,13 +89,25 @@ fn gdb_hex_nibble(ch: u8): u8 {
   return 0xFF
 }
 
+fn gdb_send_all(socket: u32, buf: u64, total: u32): u32 {
+  if buf == 0 or total == 0 { return 1 }
+  var sent: u32 = 0
+  while sent < total {
+    let n: u32 = network.socket_send(socket, buf + @as(u64, sent), total - sent)
+    if n == 0 or n == 0xFFFFFFFF { return 0 }
+    sent = sent + n
+  }
+  return 1
+}
+
 fn gdb_recv_packet(socket: u32, buffer: u64, max_len: u32): u32 {
   if buffer == 0 or max_len == 0 { return 0 }
   // Receive GDB packet: $<data>#<checksum>
   var pos: u32 = 0
   var in_packet: u32 = 0
   var overflowed: u32 = 0
-  var calc_sum: u8 = 0
+  var escaped: u32 = 0
+  var calc_sum: u32 = 0
 
   while true {
     var ch: u8 = 0
@@ -108,9 +120,10 @@ fn gdb_recv_packet(socket: u32, buffer: u64, max_len: u32): u32 {
     if ch == '$' {
       in_packet = 1
       overflowed = 0
+      escaped = 0
       pos = 0
       calc_sum = 0
-    } else if ch == '#' and in_packet == 1 {
+    } else if ch == '#' and in_packet == 1 and escaped == 0 {
       // Loop until all 2 ASCII hex checksum bytes are received (handles 1-byte short reads)
       var checksum: [u8; 2] = [0; 2]
       var cs_got: u32 = 0
@@ -121,10 +134,12 @@ fn gdb_recv_packet(socket: u32, buffer: u64, max_len: u32): u32 {
       }
       let hi: u8 = gdb_hex_nibble(checksum[0])
       let lo: u8 = gdb_hex_nibble(checksum[1])
-      if overflowed == 1 or hi == 0xFF or lo == 0xFF or ((hi << 4) | lo) != calc_sum {
+      let expected_sum: u32 = (@as(u32, hi) << 4) | @as(u32, lo)
+      if overflowed == 1 or hi == 0xFF or lo == 0xFF or expected_sum != (calc_sum & 0xFF) {
         gdb_send_nack(socket)
         in_packet = 0
         overflowed = 0
+        escaped = 0
         pos = 0
         calc_sum = 0
         continue
@@ -132,12 +147,26 @@ fn gdb_recv_packet(socket: u32, buffer: u64, max_len: u32): u32 {
       gdb_send_ack(socket)
       return pos
     } else if in_packet == 1 {
-      if pos < max_len {
-        unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = ch }
-        calc_sum = calc_sum + ch
-        pos = pos + 1
+      // Wrapping checksum over raw wire bytes per GDB RSP spec
+      calc_sum = (calc_sum + @as(u32, ch)) & 0xFF
+      if escaped == 1 {
+        let unescaped: u8 = ch ^ 0x20
+        escaped = 0
+        if pos < max_len {
+          unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = unescaped }
+          pos = pos + 1
+        } else {
+          overflowed = 1
+        }
+      } else if ch == 0x7d {
+        escaped = 1
       } else {
-        overflowed = 1
+        if pos < max_len {
+          unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = ch }
+          pos = pos + 1
+        } else {
+          overflowed = 1
+        }
       }
     }
   }
@@ -146,47 +175,54 @@ fn gdb_recv_packet(socket: u32, buffer: u64, max_len: u32): u32 {
 }
 
 fn gdb_send_packet(socket: u32, data: u64, len: u32) {
-  // Enforce framing budget: '$' + len bytes + '#' + 2 hex checksum bytes <= 4096.
-  if len > MAX_PACKET_SIZE - 4 { return }
   if len > 0 and data == 0 { return }
   var packet: [u8; 4096] = [0; 4096]
   if packet.len < 4 { return }
 
   packet[0] = '$'
 
-  var checksum: u8 = 0
+  var checksum: u32 = 0
+  var out_pos: u32 = 1
   var i: u32 = 0
   while i < len {
     let b: u8 = unsafe { @as(*u8, @ptrFromInt(data + @as(u64, i))).* }
-    let idx: u32 = 1 + i
-    if idx < packet.len {
-      packet[idx] = b
+    // Escape RSP framing/control bytes ('$', '#', '}', '*') with 0x7d prefix + XOR 0x20
+    if b == '$' or b == '#' or b == '}' or b == '*' {
+      if out_pos + 2 > packet.len - 3 { return }
+      let esc: u8 = b ^ 0x20
+      packet[out_pos] = 0x7d
+      packet[out_pos + 1] = esc
+      checksum = (checksum + 0x7d + @as(u32, esc)) & 0xFF
+      out_pos = out_pos + 2
     } else {
-      return
+      if out_pos + 1 > packet.len - 3 { return }
+      packet[out_pos] = b
+      checksum = (checksum + @as(u32, b)) & 0xFF
+      out_pos = out_pos + 1
     }
-    checksum = checksum + b
     i = i + 1
   }
 
-  let tail0: u32 = 1 + len
-  let tail1: u32 = 2 + len
-  let tail2: u32 = 3 + len
+  let tail0: u32 = out_pos
+  let tail1: u32 = out_pos + 1
+  let tail2: u32 = out_pos + 2
   if tail2 < packet.len {
+    let sum_u8: u8 = @truncate(checksum & 0xFF, u8)
     packet[tail0] = '#'
-    packet[tail1] = gdb_hex_char((checksum >> 4) & 0xF)
-    packet[tail2] = gdb_hex_char(checksum & 0xF)
-    network.socket_send(socket, @intFromPtr(&packet[0]), 4 + len)
+    packet[tail1] = gdb_hex_char((sum_u8 >> 4) & 0xF)
+    packet[tail2] = gdb_hex_char(sum_u8 & 0xF)
+    _ = gdb_send_all(socket, @intFromPtr(&packet[0]), out_pos + 3)
   }
 }
 
 fn gdb_send_ack(socket: u32) {
   var ack: u8 = '+'
-  network.socket_send(socket, @intFromPtr(&ack), 1)
+  _ = gdb_send_all(socket, @intFromPtr(&ack), 1)
 }
 
 fn gdb_send_nack(socket: u32) {
   var nack: u8 = '-'
-  network.socket_send(socket, @intFromPtr(&nack), 1)
+  _ = gdb_send_all(socket, @intFromPtr(&nack), 1)
 }
 
 fn gdb_hex_char(nibble: u8): u8 {
@@ -237,23 +273,46 @@ fn gdb_handle_packet(socket: u32, data: u64, len: u32) {
 }
 
 fn gdb_cmd_read_registers(socket: u32) {
-  var regs: [u64; 16] = [0; 16]
+  // GDB x86-64 'g' packet layout:
+  //   0..16: 17 x 64-bit registers (rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp, r8..r15, rip)
+  //   17..23: 7 x 32-bit registers (eflags, cs, ss, ds, es, fs, gs)
+  var regs: [u64; 24] = [0; 24]
   if ptrace.ptrace(12, target_pid, 0, @intFromPtr(&regs[0])) < 0 {
     gdb_send_packet(socket, @intFromPtr("E01"), 3)
     return
   }
 
-  // GDB RSP transmits x86_64 registers in little-endian byte order (LSB byte first).
-  var response: [u8; 256] = [0; 256]
+  // 17*16 + 7*8 = 328 ASCII hex bytes (fits inside 512-byte response buffer)
+  var response: [u8; 512] = [0; 512]
   var pos: u32 = 0
 
   var i: u32 = 0
-  while i < 16 {
+  while i < 17 {
     let ridx: u32 = i
     if ridx >= regs.len { break }
     let rval: u64 = regs[ridx]
     var b: u32 = 0
     while b < 8 {
+      let byte_val: u8 = @truncate((rval >> @as(u64, b * 8)) & 0xFF, u8)
+      let p0: u32 = pos
+      let p1: u32 = pos + 1
+      if p1 < response.len {
+        response[p0] = gdb_hex_char((byte_val >> 4) & 0xF)
+        response[p1] = gdb_hex_char(byte_val & 0xF)
+        pos = pos + 2
+      }
+      b = b + 1
+    }
+    i = i + 1
+  }
+
+  // Append 32-bit eflags + segment registers (cs, ss, ds, es, fs, gs)
+  while i < 24 {
+    let ridx: u32 = i
+    if ridx >= regs.len { break }
+    let rval: u64 = regs[ridx]
+    var b: u32 = 0
+    while b < 4 {
       let byte_val: u8 = @truncate((rval >> @as(u64, b * 8)) & 0xFF, u8)
       let p0: u32 = pos
       let p1: u32 = pos + 1

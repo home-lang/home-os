@@ -234,8 +234,14 @@ def check(path, expect):
     inodes, blocks, _, free_blocks, free_inodes, first_data = \
         struct.unpack_from('<IIIIII', data, 1024)
     log_bs = struct.unpack_from('<I', data, 1024 + 24)[0]
+    blocks_per_group = struct.unpack_from('<I', data, 1024 + 32)[0]
+    inodes_per_group = struct.unpack_from('<I', data, 1024 + 40)[0]
     state = struct.unpack_from('<H', data, 1024 + 58)[0]
     inode_size = struct.unpack_from('<H', data, 1024 + 88)[0]
+
+    if blocks_per_group == 0 or inodes_per_group == 0:
+        print(f'FAIL: invalid superblock geometry (blocks_per_group={blocks_per_group}, inodes_per_group={inodes_per_group})')
+        return 1
 
     if log_bs != 0:
         problems.append(f'block size is {1024 << log_bs}, this checker is 1024-only')
@@ -266,6 +272,13 @@ def check(path, expect):
     if it * BLOCK_SIZE + inodes * INODE_SIZE > len(data):
         print(f'FAIL: inode table at block {it} for {inodes} inodes exceeds image size')
         return 1
+    it_blocks = (inodes * INODE_SIZE + BLOCK_SIZE - 1) // BLOCK_SIZE
+    it_end = it + it_blocks
+    if bb == ib or (it <= bb < it_end) or (it <= ib < it_end):
+        print(f'FAIL: overlapping metadata blocks (bb={bb}, ib={ib}, it={it}..{it_end - 1})')
+        return 1
+    if bb <= 2 or ib <= 2 or it <= 2:
+        problems.append(f'metadata overlaps reserved boot/superblock/gdt blocks (bb={bb}, ib={ib}, it={it})')
 
     if gd_free_blocks != free_blocks:
         problems.append(f'free block count: superblock {free_blocks}, '
@@ -286,6 +299,9 @@ def check(path, expect):
         return (bitmap[i // 8] >> (i % 8)) & 1
 
     root = read_inode(data, it, ROOT_INO)
+    root_mode = struct.unpack_from('<H', root, 0)[0]
+    if (root_mode & 0xF000) != 0x4000:
+        problems.append(f'root inode mode 0x{root_mode:04X} is not S_IFDIR (0x4000)')
     root_block = struct.unpack_from('<I', root, 40)[0]
     if root_block < first_data or root_block >= blocks:
         print(f'FAIL: root inode data block {root_block} out of range')
@@ -306,7 +322,10 @@ def check(path, expect):
             break
         if ino != 0:
             name = data[off + pos + 8:off + pos + 8 + nlen].decode('latin1')
-            entries[name] = ino
+            if name in entries:
+                problems.append(f'duplicate directory entry {name!r} (inodes {entries[name]} and {ino})')
+            else:
+                entries[name] = ino
         pos += rec
     if pos != BLOCK_SIZE:
         problems.append(f'directory block slack: traversal ended at +{pos}, expected {BLOCK_SIZE}')

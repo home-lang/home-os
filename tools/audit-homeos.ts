@@ -239,9 +239,10 @@ export function runAudit(repoRoot: string): AuditReport {
     let out = "";
     let i = 0;
     const len = src.length;
-    let inString = false;
-    let inLineComment = false;
     let inBlockComment = false;
+    let inLineComment = false;
+    let inString = false;
+    let inChar = false;
     while (i < len) {
       const ch = src[i] ?? "";
       const next = i + 1 < len ? (src[i + 1] ?? "") : "";
@@ -265,6 +266,19 @@ export function runAudit(repoRoot: string): AuditReport {
         i += 1;
         continue;
       }
+      if (inChar) {
+        out += ch;
+        if (ch === "\\" && i + 1 < len) {
+          out += next;
+          i += 2;
+          continue;
+        }
+        if (ch === "'") {
+          inChar = false;
+        }
+        i += 1;
+        continue;
+      }
       if (inString) {
         out += ch;
         if (ch === "\\" && i + 1 < len) {
@@ -275,6 +289,12 @@ export function runAudit(repoRoot: string): AuditReport {
         if (ch === "\"") {
           inString = false;
         }
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inChar = true;
+        out += ch;
         i += 1;
         continue;
       }

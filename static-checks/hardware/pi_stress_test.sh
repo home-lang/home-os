@@ -220,9 +220,32 @@ stress_memory() {
 
     local wait_secs=$(( DURATION / 2 ))
     [ "$wait_secs" -lt 1 ] && wait_secs=1
-    sleep "$wait_secs"
-    reap_pid "$mem_pid"
+    local elapsed=0
+    local mem_rc=0
+    local exited_early=0
+    while [ "$elapsed" -lt "$wait_secs" ]; do
+        if ! kill -0 "$mem_pid" 2>/dev/null; then
+            wait "$mem_pid" || mem_rc=$?
+            exited_early=1
+            break
+        fi
+        sleep 1
+        elapsed=$((elapsed + 1))
+    done
+
+    if [ "$exited_early" -eq 0 ]; then
+        if kill -0 "$mem_pid" 2>/dev/null; then
+            reap_pid "$mem_pid"
+        else
+            wait "$mem_pid" || mem_rc=$?
+        fi
+    fi
     rm -f "$file"
+
+    if [ "$mem_rc" -ne 0 ]; then
+        log_fail "Memory stress worker failed (rc=$mem_rc)"
+        return 1
+    fi
 
     log_pass "Memory stress completed"
 }
@@ -273,7 +296,7 @@ stress_mixed() {
                 echo "scale=500; 4*a(1)" | bc -l > /dev/null 2>&1 || exit 1
             done
         ) &
-    else
+    elif command -v python3 >/dev/null 2>&1; then
         python3 - "$half_duration" <<'PYMIX' &
 import math, sys, time
 end = time.monotonic() + float(sys.argv[1])
@@ -282,6 +305,14 @@ while time.monotonic() < end:
     for k in range(1, 5000):
         acc += math.sqrt(k)
 PYMIX
+    else
+        (
+            end_time=$(($(date +%s) + half_duration))
+            acc=0
+            while [ "$(date +%s)" -lt "$end_time" ]; do
+                acc=$(( (acc + 1) % 1000003 ))
+            done
+        ) &
     fi
     local cpu_pid=$!
     WORKER_PIDS+=("$cpu_pid")

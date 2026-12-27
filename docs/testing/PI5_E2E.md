@@ -76,13 +76,13 @@ brew install qemu
 # Build the Home compiler
 export HOME_REPO=~/Code/Home/lang
 cd "$HOME_REPO"
-zig build release-safe
-ls -l zig-out/bin/home-release-safe
-export HOME_COMPILER="$HOME_REPO/zig-out/bin/home-release-safe"
+zig build -Doptimize=ReleaseSafe
+ls -l zig-out/bin/home
+export HOME_COMPILER="$HOME_REPO/zig-out/bin/home"
 ```
 
-**Expected output:** `zig build release-safe` completes without error and
-leaves an executable at `zig-out/bin/home-release-safe`;
+**Expected output:** `zig build -Doptimize=ReleaseSafe` completes without error and
+leaves an executable at `zig-out/bin/home`;
 `"$HOME_COMPILER" --version` prints a version and exits `0`.
 
 **Pass criterion:** from this repo,

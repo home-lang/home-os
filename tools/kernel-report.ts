@@ -82,11 +82,94 @@ export function buildKernelReport(repoRoot: string): KernelReport {
     }
 
     const content = fs.readFileSync(filePath, "utf8");
-    const lines = content.split("\n");
+    const rawLines = content.split("\n");
     bucket.files += 1;
-    bucket.lines += lines.length;
-    totalLines += lines.length;
+    bucket.lines += rawLines.length;
+    totalLines += rawLines.length;
 
+    // Strip /* ... */ block comments while preserving line numbers and string/char literals.
+    let stripped = "";
+    let inBlock = false;
+    let inLine = false;
+    let inStr = false;
+    let inChr = false;
+    for (let pos = 0; pos < content.length; ) {
+      const ch = content[pos] ?? "";
+      const nxt = pos + 1 < content.length ? (content[pos + 1] ?? "") : "";
+      if (inBlock) {
+        if (ch === "*" && nxt === "/") {
+          inBlock = false;
+          pos += 2;
+          continue;
+        }
+        if (ch === "\n") {
+          stripped += "\n";
+        }
+        pos += 1;
+        continue;
+      }
+      if (inLine) {
+        stripped += ch;
+        if (ch === "\n") {
+          inLine = false;
+        }
+        pos += 1;
+        continue;
+      }
+      if (inChr) {
+        stripped += ch;
+        if (ch === "\\" && pos + 1 < content.length) {
+          stripped += nxt;
+          pos += 2;
+          continue;
+        }
+        if (ch === "'") {
+          inChr = false;
+        }
+        pos += 1;
+        continue;
+      }
+      if (inStr) {
+        stripped += ch;
+        if (ch === "\\" && pos + 1 < content.length) {
+          stripped += nxt;
+          pos += 2;
+          continue;
+        }
+        if (ch === "\"") {
+          inStr = false;
+        }
+        pos += 1;
+        continue;
+      }
+      if (ch === "'") {
+        inChr = true;
+        stripped += ch;
+        pos += 1;
+        continue;
+      }
+      if (ch === "\"") {
+        inStr = true;
+        stripped += ch;
+        pos += 1;
+        continue;
+      }
+      if (ch === "/" && nxt === "/") {
+        inLine = true;
+        stripped += "//";
+        pos += 2;
+        continue;
+      }
+      if (ch === "/" && nxt === "*") {
+        inBlock = true;
+        pos += 2;
+        continue;
+      }
+      stripped += ch;
+      pos += 1;
+    }
+
+    const lines = stripped.split("\n");
     const seenInFile = new Set<string>();
     for (let i = 0; i < lines.length; i += 1) {
       const rawLine = lines[i] ?? "";

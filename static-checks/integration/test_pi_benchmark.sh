@@ -50,6 +50,13 @@ done
 detect_platform() {
     if [ -n "$MODEL_OVERRIDE" ]; then
         PLATFORM="$MODEL_OVERRIDE"
+        case "$MODEL_OVERRIDE" in
+            pi3_plus) PLATFORM_ID=31 ;;
+            pi3)      PLATFORM_ID=3 ;;
+            pi4)      PLATFORM_ID=4 ;;
+            pi5)      PLATFORM_ID=5 ;;
+            *)        PLATFORM_ID=100 ;;
+        esac
     elif [ -f /proc/device-tree/model ]; then
         MODEL=$(cat /proc/device-tree/model 2>/dev/null | tr -d '\0' || echo "")
         if [[ "$MODEL" == *"Raspberry Pi 3 Model B+"* ]]; then
@@ -293,7 +300,9 @@ if [[ "$PLATFORM" == pi* ]]; then
     # Memory test
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
     if [ -f /proc/meminfo ]; then
-        FREE_MB=$(($(grep MemAvailable /proc/meminfo | awk '{print $2}') / 1024))
+        mem_avail=$(grep -m1 MemAvailable /proc/meminfo 2>/dev/null | awk '{print $2}' || true)
+        mem_avail="${mem_avail:-0}"
+        FREE_MB=$((mem_avail / 1024))
         USED_MB=$((MEMORY_MB - FREE_MB))
         test_pass "Memory measurement" "Used: ${USED_MB}MB, Free: ${FREE_MB}MB"
     else
@@ -453,17 +462,24 @@ echo "  SD write:     Pi3: 10MB/s, Pi4: 25MB/s, Pi5: 45MB/s"
 
 if [ -n "$OUTPUT_DIR" ]; then
     mkdir -p "$OUTPUT_DIR"
-    cat > "$OUTPUT_DIR/benchmark-summary.json" <<JSONEOF
-{
-  "platform": "$PLATFORM",
-  "platform_id": $PLATFORM_ID,
-  "memory_mb": $MEMORY_MB,
-  "cpu_freq_mhz": $CPU_FREQ,
-  "total": $TESTS_TOTAL,
-  "passed": $TESTS_PASSED,
-  "failed": $TESTS_FAILED
+    python3 - "$OUTPUT_DIR/benchmark-summary.json" \
+        "$PLATFORM" "$PLATFORM_ID" "$MEMORY_MB" "$CPU_FREQ" \
+        "$TESTS_TOTAL" "$TESTS_PASSED" "$TESTS_FAILED" <<'PYJSON'
+import json, sys
+out_path = sys.argv[1]
+payload = {
+    "platform": sys.argv[2],
+    "platform_id": int(sys.argv[3]),
+    "memory_mb": int(sys.argv[4]),
+    "cpu_freq_mhz": int(sys.argv[5]),
+    "total": int(sys.argv[6]),
+    "passed": int(sys.argv[7]),
+    "failed": int(sys.argv[8]),
 }
-JSONEOF
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2)
+    f.write("\n")
+PYJSON
 fi
 
 if [ $TESTS_FAILED -eq 0 ]; then
