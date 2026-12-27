@@ -2,12 +2,14 @@
 // Advanced Linux Sound Architecture compatible API
 
 import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
 import "../drivers/audio.home" as audio
 
 const SND_PCM_STREAM_PLAYBACK: u32 = 0
 const SND_PCM_STREAM_CAPTURE: u32 = 1
 
 const SND_PCM_FORMAT_S16_LE: u32 = 2
+const ALSA_USER_ADDR_MAX: u64 = 0x00007FFFFFFFFFFF
 
 struct AlsaPcm {
   stream: u32,
@@ -16,12 +18,38 @@ struct AlsaPcm {
   channels: u32,
   buffer: u64,
   buffer_size: u32,
-  in_use: u32
+  in_use: u32,
+  refcount: u32,
+  closing: u32
 }
 
 const ALSA_MAX_PCMS: u32 = 16
 var alsa_pcms: [AlsaPcm; 16] = undefined
 var alsa_initialized: u32 = 0
+var alsa_lock_flag: u32 = 0
+
+fn alsa_lock() {
+  while foundation.atomic_cas_u32(@intFromPtr(&alsa_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  foundation.memory_barrier_acquire()
+}
+
+fn alsa_unlock() {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&alsa_lock_flag), 0)
+}
+
+fn alsa_is_valid_user_buf(addr: u64, len: u64): bool {
+  if addr == 0 or len == 0 { return false }
+  if addr > 0xFFFFFFFFFFFFFFFF - len { return false }
+  // Allow either valid user-space pointers or kernel-space pointers,
+  // rejecting non-canonical hole addresses.
+  if addr <= ALSA_USER_ADDR_MAX {
+    return (addr + len) <= (ALSA_USER_ADDR_MAX + 1)
+  }
+  return addr >= 0xFFFF800000000000
+}
 
 export fn alsa_init() {
   if alsa_initialized == 1 { return }
@@ -31,6 +59,8 @@ export fn alsa_init() {
     let idx: u32 = i
     if idx < alsa_pcms.len {
       alsa_pcms[idx].in_use = 0
+      alsa_pcms[idx].refcount = 0
+      alsa_pcms[idx].closing = 0
       alsa_pcms[idx].buffer = 0
       alsa_pcms[idx].buffer_size = 0
     }
@@ -44,24 +74,31 @@ export fn alsa_init() {
 
 export fn snd_pcm_open(name: u64, stream: u32, mode: u32): u64 {
   if alsa_initialized == 0 { return 0 }
-  if stream > SND_PCM_STREAM_CAPTURE { return 0 }
+  // Reject capture streams since only playback is supported.
+  if stream != SND_PCM_STREAM_PLAYBACK { return 0 }
 
-  // Allocate from static pool rather than returning a dangling stack pointer.
+  alsa_lock()
   var i: u32 = 0
   while i < ALSA_MAX_PCMS and i < alsa_pcms.len {
     let idx: u32 = i
     if idx < alsa_pcms.len and alsa_pcms[idx].in_use == 0 {
       alsa_pcms[idx].in_use = 1
+      alsa_pcms[idx].refcount = 1
+      alsa_pcms[idx].closing = 0
       alsa_pcms[idx].stream = stream
       alsa_pcms[idx].format = SND_PCM_FORMAT_S16_LE
       alsa_pcms[idx].rate = 44100
       alsa_pcms[idx].channels = 2
       alsa_pcms[idx].buffer = 0
       alsa_pcms[idx].buffer_size = 0
-      return @intFromPtr(&alsa_pcms[idx])
+      let handle: u64 = @intFromPtr(&alsa_pcms[idx])
+      alsa_unlock()
+      audio.audio_set_sample_rate(44100)
+      return handle
     }
     i = i + 1
   }
+  alsa_unlock()
 
   return 0
 }
@@ -69,7 +106,7 @@ export fn snd_pcm_open(name: u64, stream: u32, mode: u32): u64 {
 export fn snd_pcm_writei(pcm: u64, buffer: u64, frames: u32): u32 {
   if pcm == 0 or buffer == 0 or frames == 0 { return 0 }
 
-  // Validate handle is a live slot in alsa_pcms[] before dereferencing
+  alsa_lock()
   var slot: u32 = 0xFFFFFFFF
   var i: u32 = 0
   while i < ALSA_MAX_PCMS and i < alsa_pcms.len {
@@ -83,26 +120,117 @@ export fn snd_pcm_writei(pcm: u64, buffer: u64, frames: u32): u32 {
     i = i + 1
   }
   let sidx: u32 = slot
-  if sidx == 0xFFFFFFFF or sidx >= alsa_pcms.len { return 0 }
-  if alsa_pcms[sidx].in_use == 0 { return 0 }
-  if alsa_pcms[sidx].stream != SND_PCM_STREAM_PLAYBACK { return 0 }
+  if sidx == 0xFFFFFFFF or sidx >= alsa_pcms.len {
+    alsa_unlock()
+    return 0
+  }
+  if alsa_pcms[sidx].in_use == 0 or alsa_pcms[sidx].closing != 0 {
+    alsa_unlock()
+    return 0
+  }
+  if alsa_pcms[sidx].stream != SND_PCM_STREAM_PLAYBACK {
+    alsa_unlock()
+    return 0
+  }
+  if alsa_pcms[sidx].format != SND_PCM_FORMAT_S16_LE {
+    alsa_unlock()
+    return 0
+  }
   let ch: u32 = alsa_pcms[sidx].channels
-  if ch == 0 { return 0 }
-  if frames > 0xFFFFFFFF / ch { return 0 }
+  let rate: u32 = alsa_pcms[sidx].rate
+  if ch == 0 or ch > 8 {
+    alsa_unlock()
+    return 0
+  }
+  // Retain reference while write is in flight so concurrent close cannot UAF.
+  alsa_pcms[sidx].refcount = alsa_pcms[sidx].refcount + 1
+  alsa_unlock()
 
-  if audio.audio_play(buffer, frames * ch) != 0 { return 0 }
-  return frames
+  // Overflow-checked sample and byte count calculation (S16_LE = 2 bytes/sample).
+  let frames64: u64 = @as(u64, frames)
+  let ch64: u64 = @as(u64, ch)
+  if frames64 > 0xFFFFFFFF / ch64 {
+    alsa_release_slot(sidx)
+    return 0
+  }
+  let samples64: u64 = frames64 * ch64
+  if samples64 > 0xFFFFFFFF / 2 {
+    alsa_release_slot(sidx)
+    return 0
+  }
+  let byte_len: u64 = samples64 * 2
+  if !alsa_is_valid_user_buf(buffer, byte_len) {
+    alsa_release_slot(sidx)
+    return 0
+  }
+
+  // Copy caller PCM through a kernel bounce buffer (chunked at 4096 bytes)
+  // rather than forwarding an unvalidated user pointer directly to audio_play.
+  var bounce: [u8; 4096] = [0; 4096]
+  let bounce_ptr: u64 = @intFromPtr(&bounce)
+  let frame_bytes: u64 = ch64 * 2
+  let max_chunk_frames: u64 = 4096 / frame_bytes
+  if max_chunk_frames == 0 {
+    alsa_release_slot(sidx)
+    return 0
+  }
+
+  if rate > 0 {
+    audio.audio_set_sample_rate(rate)
+  }
+
+  var written_frames: u32 = 0
+  while written_frames < frames {
+    let rem_frames: u64 = @as(u64, frames - written_frames)
+    let chunk_frames: u64 = if rem_frames > max_chunk_frames { max_chunk_frames } else { rem_frames }
+    let chunk_bytes: u64 = chunk_frames * frame_bytes
+    let src_off: u64 = @as(u64, written_frames) * frame_bytes
+
+    memory.memcpy(bounce_ptr as *u8, (buffer + src_off) as *u8, chunk_bytes)
+    let chunk_samples: u32 = @truncate(chunk_frames * ch64, u32)
+    if audio.audio_play(bounce_ptr, chunk_samples) != 0 {
+      break
+    }
+    written_frames = written_frames + @truncate(chunk_frames, u32)
+  }
+
+  alsa_release_slot(sidx)
+  return written_frames
+}
+
+fn alsa_release_slot(sidx: u32) {
+  alsa_lock()
+  if sidx < alsa_pcms.len {
+    if alsa_pcms[sidx].refcount > 0 {
+      alsa_pcms[sidx].refcount = alsa_pcms[sidx].refcount - 1
+    }
+    if alsa_pcms[sidx].refcount == 0 and alsa_pcms[sidx].closing != 0 {
+      alsa_pcms[sidx].in_use = 0
+      alsa_pcms[sidx].closing = 0
+    }
+  }
+  alsa_unlock()
 }
 
 export fn snd_pcm_close(pcm: u64) {
   if pcm == 0 { return }
+  alsa_lock()
   var i: u32 = 0
   while i < ALSA_MAX_PCMS and i < alsa_pcms.len {
     let idx: u32 = i
     if idx < alsa_pcms.len and @intFromPtr(&alsa_pcms[idx]) == pcm {
-      alsa_pcms[idx].in_use = 0
+      alsa_pcms[idx].closing = 1
+      if alsa_pcms[idx].refcount > 0 {
+        alsa_pcms[idx].refcount = alsa_pcms[idx].refcount - 1
+      }
+      if alsa_pcms[idx].refcount == 0 {
+        alsa_pcms[idx].in_use = 0
+        alsa_pcms[idx].closing = 0
+      }
+      alsa_unlock()
       return
     }
     i = i + 1
   }
+  alsa_unlock()
 }

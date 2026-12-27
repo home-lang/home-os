@@ -4,6 +4,8 @@
 // this kernel module manages hardware/software decode callbacks and slot state.
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
 
 // Video codecs (aligned with zig-utils/zig-video)
 export const CODEC_H264: u32 = 1
@@ -37,30 +39,68 @@ struct VideoDecoder {
   fps: u32,
   bitrate: u32,
   hw_accel: u32,
-  active: u32
+  active: u32,
+  refcount: u32,
+  closing: u32
 }
 
 var decoders: [VideoDecoder; 8] = undefined
 var decoder_count: u32 = 0
 var hw_decode_cb: u64 = 0
 var sw_decode_cb: u64 = 0
+var video_lock_flag: u32 = 0
+
+fn video_lock() {
+  while foundation.atomic_cas_u32(@intFromPtr(&video_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  foundation.memory_barrier_acquire()
+}
+
+fn video_unlock() {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&video_lock_flag), 0)
+}
+
+fn video_caller_is_privileged(): bool {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return true }
+  return capabilities.cap_has_capability(caller, capabilities.CAP_SYS_ADMIN) != 0
+}
+
+fn video_is_valid_kernel_cb(cb: u64): bool {
+  // Allow clearing callback (0), or a kernel-space code pointer.
+  if cb == 0 { return true }
+  return cb >= 0xFFFF800000000000
+}
 
 export fn video_set_hw_decode_callback(cb: u64) {
+  if !video_caller_is_privileged() { return }
+  if !video_is_valid_kernel_cb(cb) { return }
+  video_lock()
   hw_decode_cb = cb
+  video_unlock()
 }
 
 // Register external software decode backend (e.g. zig-utils/zig-video bridge)
 export fn video_set_sw_decode_callback(cb: u64) {
+  if !video_caller_is_privileged() { return }
+  if !video_is_valid_kernel_cb(cb) { return }
+  video_lock()
   sw_decode_cb = cb
+  video_unlock()
 }
 
 export fn video_decoder_init() {
+  video_lock()
   decoder_count = 0
   var i: u32 = 0
   while i < MAX_DECODERS {
     let idx: u32 = i
     if idx < decoders.len {
       decoders[idx].active = 0
+      decoders[idx].refcount = 0
+      decoders[idx].closing = 0
       decoders[idx].codec = 0
       decoders[idx].width = 0
       decoders[idx].height = 0
@@ -72,6 +112,7 @@ export fn video_decoder_init() {
     }
     i = i + 1
   }
+  video_unlock()
   foundation.serial_write_string("[Video] Decoder initialized\n")
 }
 
@@ -79,13 +120,14 @@ export fn video_decoder_create(codec: u32, width: u32, height: u32, fps: u32): u
   if codec < CODEC_H264 or codec > CODEC_MJPEG { return 0xFFFFFFFF }
   if width == 0 or height == 0 or width > 16384 or height > 16384 or fps == 0 { return 0xFFFFFFFF }
 
+  video_lock()
   // Reuse inactive slot before growing decoder_count
   var decoder_id: u32 = 0xFFFFFFFF
   var i: u32 = 0
   while i < decoder_count {
     let idx: u32 = i
     if idx < decoders.len {
-      if decoders[idx].active == 0 {
+      if decoders[idx].active == 0 and decoders[idx].refcount == 0 {
         decoder_id = idx
         break
       }
@@ -95,12 +137,18 @@ export fn video_decoder_create(codec: u32, width: u32, height: u32, fps: u32): u
     i = i + 1
   }
   if decoder_id == 0xFFFFFFFF {
-    if decoder_count >= MAX_DECODERS or decoder_count >= decoders.len { return 0xFFFFFFFF }
+    if decoder_count >= MAX_DECODERS or decoder_count >= decoders.len {
+      video_unlock()
+      return 0xFFFFFFFF
+    }
     decoder_id = decoder_count
     decoder_count = decoder_count + 1
   }
   let slot: u32 = decoder_id
-  if slot >= decoders.len { return 0xFFFFFFFF }
+  if slot >= decoders.len {
+    video_unlock()
+    return 0xFFFFFFFF
+  }
   
   decoders[slot].codec = codec
   decoders[slot].width = width
@@ -109,6 +157,9 @@ export fn video_decoder_create(codec: u32, width: u32, height: u32, fps: u32): u
   decoders[slot].bitrate = 0
   decoders[slot].hw_accel = video_check_hw_accel(codec)
   decoders[slot].active = 1
+  decoders[slot].refcount = 1
+  decoders[slot].closing = 0
+  video_unlock()
   
   foundation.serial_write_string("[Video] Created decoder: ")
   foundation.serial_write_hex(width)
@@ -129,58 +180,117 @@ fn video_check_hw_accel(codec: u32): u32 {
   return 0
 }
 
-export fn video_decode_frame(decoder_id: u32, input: u64, input_size: u32, output: u64): u32 {
-  if decoder_id >= decoder_count or decoder_id >= decoders.len { return 0 }
-  if decoders[decoder_id].active == 0 { return 0 }
-  if input == 0 or input_size == 0 or output == 0 { return 0 }
-  
-  if decoders[decoder_id].hw_accel == 1 {
-    return video_decode_hw(decoder_id, input, input_size, output)
-  } else {
-    return video_decode_sw(decoder_id, input, input_size, output)
+fn video_release_slot(slot: u32) {
+  video_lock()
+  if slot < decoders.len {
+    if decoders[slot].refcount > 0 {
+      decoders[slot].refcount = decoders[slot].refcount - 1
+    }
+    if decoders[slot].refcount == 0 and decoders[slot].closing != 0 {
+      decoders[slot].active = 0
+      decoders[slot].closing = 0
+      decoders[slot].hw_accel = 0
+      decoders[slot].width = 0
+      decoders[slot].height = 0
+      decoders[slot].fps = 0
+    }
   }
+  video_unlock()
 }
 
-fn video_decode_hw(decoder_id: u32, input: u64, input_size: u32, output: u64): u32 {
-  if decoder_id >= decoders.len { return 0 }
-  // Dispatch to registered hardware GPU decoder, falling back to software decode
-  if hw_decode_cb != 0 {
-    var cb: fn(u64, u32, u64) u32 = @ptrFromInt(hw_decode_cb)
-    return cb(input, input_size, output)
-  }
-  return video_decode_sw(decoder_id, input, input_size, output)
-}
+export fn video_decode_frame(decoder_id: u32, input: u64, input_size: u32, output: u64, output_cap: u32): u32 {
+  if input == 0 or input_size == 0 or output == 0 or output_cap == 0 { return 0 }
 
-fn video_decode_sw(decoder_id: u32, input: u64, input_size: u32, output: u64): u32 {
-  if decoder_id >= decoders.len { return 0 }
-  if sw_decode_cb != 0 {
-    var cb: fn(u32, u64, u32, u64) u32 = @ptrFromInt(sw_decode_cb)
-    return cb(decoders[decoder_id].codec, input, input_size, output)
+  video_lock()
+  if decoder_id >= decoder_count or decoder_id >= decoders.len {
+    video_unlock()
+    return 0
   }
-  // Fail closed when no software decoder backend (zig-video) is bound,
-  // rather than returning fake success over uninitialized output buffers.
-  return 0
+  if decoders[decoder_id].active == 0 or decoders[decoder_id].closing != 0 {
+    video_unlock()
+    return 0
+  }
+  let width: u64 = @as(u64, decoders[decoder_id].width)
+  let height: u64 = @as(u64, decoders[decoder_id].height)
+  let codec: u32 = decoders[decoder_id].codec
+  let use_hw: u32 = decoders[decoder_id].hw_accel
+  let hw_cb: u64 = hw_decode_cb
+  let sw_cb: u64 = sw_decode_cb
+  decoders[decoder_id].refcount = decoders[decoder_id].refcount + 1
+  video_unlock()
+
+  // Overflow-checked frame buffer requirement: require output_cap >= width * height * 4 (RGBA32).
+  if width == 0 or height == 0 {
+    video_release_slot(decoder_id)
+    return 0
+  }
+  if height > (0xFFFFFFFF / 4) / width {
+    video_release_slot(decoder_id)
+    return 0
+  }
+  let required_bytes: u64 = width * height * 4
+  if @as(u64, output_cap) < required_bytes {
+    video_release_slot(decoder_id)
+    return 0
+  }
+
+  var rc: u32 = 0
+  if use_hw == 1 and hw_cb != 0 {
+    var cb: fn(u64, u32, u64) u32 = @ptrFromInt(hw_cb)
+    rc = cb(input, input_size, output)
+  } else if sw_cb != 0 {
+    var cb: fn(u32, u64, u32, u64) u32 = @ptrFromInt(sw_cb)
+    rc = cb(codec, input, input_size, output)
+  }
+
+  video_release_slot(decoder_id)
+  return rc
 }
 
 export fn video_decoder_destroy(decoder_id: u32): u32 {
-  if decoder_id >= decoder_count or decoder_id >= decoders.len { return 0 }
-  if decoders[decoder_id].active == 0 { return 0 }
-  
-  decoders[decoder_id].active = 0
-  decoders[decoder_id].hw_accel = 0
-  decoders[decoder_id].width = 0
-  decoders[decoder_id].height = 0
-  decoders[decoder_id].fps = 0
+  video_lock()
+  if decoder_id >= decoder_count or decoder_id >= decoders.len {
+    video_unlock()
+    return 0
+  }
+  if decoders[decoder_id].active == 0 or decoders[decoder_id].closing != 0 {
+    video_unlock()
+    return 0
+  }
+  decoders[decoder_id].closing = 1
+  if decoders[decoder_id].refcount > 0 {
+    decoders[decoder_id].refcount = decoders[decoder_id].refcount - 1
+  }
+  if decoders[decoder_id].refcount == 0 {
+    decoders[decoder_id].active = 0
+    decoders[decoder_id].closing = 0
+    decoders[decoder_id].hw_accel = 0
+    decoders[decoder_id].width = 0
+    decoders[decoder_id].height = 0
+    decoders[decoder_id].fps = 0
+  }
+  video_unlock()
   return 1
 }
 
 export fn video_get_info(decoder_id: u32, width_out: u64, height_out: u64, fps_out: u64): u32 {
-  if decoder_id >= decoder_count or decoder_id >= decoders.len { return 0 }
-  if decoders[decoder_id].active == 0 { return 0 }
-  
-  if width_out != 0 { @as(*volatile u32, @ptrFromInt(width_out)).* = decoders[decoder_id].width }
-  if height_out != 0 { @as(*volatile u32, @ptrFromInt(height_out)).* = decoders[decoder_id].height }
-  if fps_out != 0 { @as(*volatile u32, @ptrFromInt(fps_out)).* = decoders[decoder_id].fps }
-  
+  video_lock()
+  if decoder_id >= decoder_count or decoder_id >= decoders.len {
+    video_unlock()
+    return 0
+  }
+  if decoders[decoder_id].active == 0 or decoders[decoder_id].closing != 0 {
+    video_unlock()
+    return 0
+  }
+  let w: u32 = decoders[decoder_id].width
+  let h: u32 = decoders[decoder_id].height
+  let f: u32 = decoders[decoder_id].fps
+  video_unlock()
+
+  if width_out != 0 { @as(*volatile u32, @ptrFromInt(width_out)).* = w }
+  if height_out != 0 { @as(*volatile u32, @ptrFromInt(height_out)).* = h }
+  if fps_out != 0 { @as(*volatile u32, @ptrFromInt(fps_out)).* = f }
+
   return 1
 }

@@ -2,6 +2,7 @@
 // Hardware watchdog support with multiple backends
 
 import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
 import "pci.home" as pci
 
 // ============================================================================
@@ -36,6 +37,7 @@ const I6300ESB_CONFIG_INT_TYPE_MASK: u16 = 0x0003
 const I6300ESB_CONFIG_INT_IRQ: u16 = 0x0000
 const I6300ESB_CONFIG_INT_SMI: u16 = 0x0002
 const I6300ESB_CONFIG_INT_DISABLED: u16 = 0x0003
+const I6300ESB_CONFIG_PRESCALER_1MHZ: u16 = 0x0020  // Bit 5: 1 = 1MHz, 0 = 1kHz (1024 divider)
 
 // PCI Lock (0x68) bits
 const I6300ESB_LOCK_ENABLE: u16 = 0x0002
@@ -124,6 +126,19 @@ var pmc_base: u16 = 0
 // Soft watchdog state
 var soft_watchdog_ticks: u32 = 0
 var soft_watchdog_last_kick: u64 = 0
+var watchdog_lock_flag: u32 = 0
+
+fn watchdog_lock() {
+  while foundation.atomic_cas_u32(@intFromPtr(&watchdog_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  foundation.memory_barrier_acquire()
+}
+
+fn watchdog_unlock() {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&watchdog_lock_flag), 0)
+}
 
 // Callback for pre-reset actions
 var pre_reset_callback: fn() void = @ptrFromInt(0)
@@ -213,9 +228,25 @@ fn i6300esb_unlock() {
 }
 
 fn i6300esb_set_timeout(seconds: u32) {
-  // Timer runs at 1MHz (each tick is 1us), and 6300ESB Timer1/Timer2 are
-  // 20-bit hardware counters (max 0xFFFFF). Compute in u64 and clamp.
-  var half_ticks: u64 = (@as(u64, seconds) * 1000000) / 2
+  // Intel 6300ESB Timer1/Timer2 are 20-bit counters (max 0xFFFFF).
+  // When seconds > 2, enable the 1024-divider pre-scaler (bit 5 = 0 -> ~1 kHz)
+  // so long timeouts (e.g. 60s) don't saturate at ~2.09s.
+  var half_ticks: u64 = 0
+  if seconds > 2 {
+    if i6300esb_pci_dev != 0 {
+      var cfg: u16 = pci.pci_read_config16(i6300esb_pci_dev, I6300ESB_PCI_CONFIG_REG)
+      cfg = cfg & ~I6300ESB_CONFIG_PRESCALER_1MHZ
+      pci.pci_write_config16(i6300esb_pci_dev, I6300ESB_PCI_CONFIG_REG, cfg)
+    }
+    half_ticks = (@as(u64, seconds) * 1000) / 2
+  } else {
+    if i6300esb_pci_dev != 0 {
+      var cfg: u16 = pci.pci_read_config16(i6300esb_pci_dev, I6300ESB_PCI_CONFIG_REG)
+      cfg = cfg | I6300ESB_CONFIG_PRESCALER_1MHZ
+      pci.pci_write_config16(i6300esb_pci_dev, I6300ESB_PCI_CONFIG_REG, cfg)
+    }
+    half_ticks = (@as(u64, seconds) * 1000000) / 2
+  }
   if half_ticks < 1 { half_ticks = 1 }
   if half_ticks > 0xFFFFF { half_ticks = 0xFFFFF }
   let stage: u32 = @truncate(half_ticks, u32)
@@ -261,6 +292,8 @@ fn i6300esb_kick() {
 
 fn i6300esb_init(base: u64): u32 {
   if base == 0 { return 1 }
+  let page: u64 = base & ~@as(u64, 0xFFF)
+  if memory.vmm_map_page(page, page, 0x13) != 0 { return 1 }
   watchdog_base = base
   i6300esb_pci_dev = pci.pci_find_device(I6300ESB_PCI_VENDOR, I6300ESB_PCI_DEVICE)
 
@@ -355,6 +388,9 @@ fn sp5100_kick() {
 }
 
 fn sp5100_init(base: u64): u32 {
+  if base == 0 { return 1 }
+  let page: u64 = base & ~@as(u64, 0xFFF)
+  if memory.vmm_map_page(page, page, 0x13) != 0 { return 1 }
   watchdog_base = base
 
   sp5100_stop()
@@ -564,7 +600,13 @@ export fn watchdog_disable() {
 }
 
 export fn watchdog_kick() {
-  if watchdog_enabled == 0 { return }
+  let flags: u64 = foundation.irq_save()
+  watchdog_lock()
+  if watchdog_enabled == 0 {
+    watchdog_unlock()
+    foundation.irq_restore(flags)
+    return
+  }
 
   watchdog_counter = watchdog_timeout
 
@@ -577,6 +619,8 @@ export fn watchdog_kick() {
   } else if watchdog_type == WATCHDOG_TYPE_SOFT {
     soft_watchdog_kick()
   }
+  watchdog_unlock()
+  foundation.irq_restore(flags)
 }
 
 export fn watchdog_set_timeout(seconds: u32): u32 {
@@ -584,18 +628,25 @@ export fn watchdog_set_timeout(seconds: u32): u32 {
     return 1  // Invalid timeout
   }
 
+  let flags: u64 = foundation.irq_save()
+  watchdog_lock()
   watchdog_timeout = seconds
 
-  // Update hardware if enabled
+  // Update hardware and software countdown state if enabled
   if watchdog_enabled == 1 {
+    watchdog_counter = seconds
     if watchdog_type == WATCHDOG_TYPE_I6300ESB {
       i6300esb_set_timeout(seconds)
     } else if watchdog_type == WATCHDOG_TYPE_ICH {
       tco_set_timeout(seconds)
     } else if watchdog_type == WATCHDOG_TYPE_SP5100 {
       sp5100_set_timeout(seconds)
+    } else if watchdog_type == WATCHDOG_TYPE_SOFT {
+      soft_watchdog_ticks = seconds
     }
   }
+  watchdog_unlock()
+  foundation.irq_restore(flags)
 
   return 0
 }
@@ -623,21 +674,32 @@ export fn watchdog_set_pre_reset_callback(callback: fn() void) {
 
 // Called from timer interrupt every second
 export fn watchdog_tick() {
-  if watchdog_enabled == 0 { return }
+  let flags: u64 = foundation.irq_save()
+  watchdog_lock()
+  if watchdog_enabled == 0 {
+    watchdog_unlock()
+    foundation.irq_restore(flags)
+    return
+  }
 
   if watchdog_counter > 0 {
     watchdog_counter = watchdog_counter - 1
   }
 
-  // For software watchdog, handle timeout
+  var expired: bool = false
   if watchdog_type == WATCHDOG_TYPE_SOFT {
-    soft_watchdog_check()
+    if soft_watchdog_ticks > 0 {
+      soft_watchdog_ticks = soft_watchdog_ticks - 1
+    }
+    if soft_watchdog_ticks == 0 or watchdog_counter == 0 {
+      expired = true
+    }
   }
+  watchdog_unlock()
+  foundation.irq_restore(flags)
 
-  // For hardware watchdogs, the hardware handles timeout
-  // but we track counter for get_remaining()
-  if watchdog_counter == 0 and watchdog_type == WATCHDOG_TYPE_SOFT {
-    foundation.serial_write_string("[Watchdog] TIMEOUT! Rebooting...\n")
+  if expired {
+    foundation.serial_write_string("[Watchdog] SOFTWARE TIMEOUT! Rebooting...\n")
     watchdog_trigger_reset()
   }
 }
@@ -658,9 +720,10 @@ export fn watchdog_caused_reboot(): u32 {
 // Clear watchdog reboot status
 export fn watchdog_clear_status() {
   if watchdog_type == WATCHDOG_TYPE_ICH {
-    // Clear TCO status bits
-    tco_write16(TCO1_STS, 0xFF)
-    tco_write16(TCO2_STS, 0xFF)
+    // TCO1_STS / TCO2_STS are RW1C: write ONLY timeout status bits so
+    // unrelated latched bits are never cleared.
+    tco_write16(TCO1_STS, TCO_TIMEOUT)
+    tco_write16(TCO2_STS, 0x0002)
   }
 }
 

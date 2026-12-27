@@ -90,8 +90,12 @@ export fn audio_codec_create(codec_type: u32, sample_rate: u32, channels: u32): 
   audio_decoders[did].codec_type = codec_type
   audio_decoders[did].sample_rate = sample_rate
   audio_decoders[did].channels = channels
+  audio_decoders[did].bitrate = 0
   audio_decoders[did].active = 1
   audio_decoders[did].samples_decoded = 0
+  audio_decoders[did].input_buffer = 0
+  audio_decoders[did].output_buffer = 0
+  audio_decoders[did].buffer_size = 0
 
   // Set codec-specific defaults
   if codec_type == CODEC_MP3 {
@@ -321,7 +325,14 @@ fn aac_parse_adts_header(data: u64): AACFrameHeader {
   header.channels = ((b2 & 0x01) << 2) | ((b3 >> 6) & 0x03)
 
   // Parse frame length (widen u8 operands to u32 before shifting)
-  header.frame_length = (@as(u32, b3 & 0x03) << 11) | (@as(u32, b4) << 3) | @as(u32, (b5 >> 5) & 0x07)
+  let has_crc: bool = (b1 & 0x01) == 0
+  let min_hdr_len: u32 = if has_crc { 9 } else { 7 }
+  let raw_len: u32 = (@as(u32, b3 & 0x03) << 11) | (@as(u32, b4) << 3) | @as(u32, (b5 >> 5) & 0x07)
+  if raw_len < min_hdr_len {
+    header.frame_length = 0
+    return header
+  }
+  header.frame_length = raw_len
 
   return header
 }
@@ -362,6 +373,15 @@ struct FLACStreamInfo {
 
 fn flac_parse_streaminfo(data: u64): FLACStreamInfo {
   var info: FLACStreamInfo = undefined
+  info.min_block_size = 0
+  info.max_block_size = 0
+  info.min_frame_size = 0
+  info.max_frame_size = 0
+  info.sample_rate = 0
+  info.channels = 0
+  info.bits_per_sample = 0
+  info.total_samples = 0
+  if data == 0 { return info }
 
   // Parse STREAMINFO metadata block (34 bytes) — widen u8 to u32 before shifting
   var b0: u8 = unsafe { @as(*u8, @ptrFromInt(data)).* }
@@ -462,10 +482,57 @@ export fn opus_decode_frame(decoder_id: u32, input: u64, input_size: u32, output
 // GENERIC DECODE INTERFACE
 // ============================================================================
 
-export fn audio_codec_decode(decoder_id: u32, input: u64, input_size: u32, output: u64): u32 {
+fn wav_find_data_chunk(input: u64, input_size: u32, data_off_out: *u32, data_len_out: *u32): bool {
+  if input == 0 or input_size < 12 { return false }
+  let r0: u8 = unsafe { @as(*u8, @ptrFromInt(input)).* }
+  let r1: u8 = unsafe { @as(*u8, @ptrFromInt(input + 1)).* }
+  let r2: u8 = unsafe { @as(*u8, @ptrFromInt(input + 2)).* }
+  let r3: u8 = unsafe { @as(*u8, @ptrFromInt(input + 3)).* }
+  let w0: u8 = unsafe { @as(*u8, @ptrFromInt(input + 8)).* }
+  let w1: u8 = unsafe { @as(*u8, @ptrFromInt(input + 9)).* }
+  let w2: u8 = unsafe { @as(*u8, @ptrFromInt(input + 10)).* }
+  let w3: u8 = unsafe { @as(*u8, @ptrFromInt(input + 11)).* }
+  if r0 != 0x52 or r1 != 0x49 or r2 != 0x46 or r3 != 0x46 { return false }  // "RIFF"
+  if w0 != 0x57 or w1 != 0x41 or w2 != 0x56 or w3 != 0x45 { return false }  // "WAVE"
+
+  var pos: u32 = 12
+  while pos + 8 <= input_size {
+    let c0: u8 = unsafe { @as(*u8, @ptrFromInt(input + @as(u64, pos))).* }
+    let c1: u8 = unsafe { @as(*u8, @ptrFromInt(input + @as(u64, pos + 1))).* }
+    let c2: u8 = unsafe { @as(*u8, @ptrFromInt(input + @as(u64, pos + 2))).* }
+    let c3: u8 = unsafe { @as(*u8, @ptrFromInt(input + @as(u64, pos + 3))).* }
+    let s0: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(input + @as(u64, pos + 4))).* })
+    let s1: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(input + @as(u64, pos + 5))).* })
+    let s2: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(input + @as(u64, pos + 6))).* })
+    let s3: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(input + @as(u64, pos + 7))).* })
+    let chunk_size: u32 = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24)
+    let payload_off: u32 = pos + 8
+    if chunk_size > input_size - payload_off {
+      // Truncated chunk; clamp to available bytes if this is "data", else stop
+      if c0 == 0x64 and c1 == 0x61 and c2 == 0x74 and c3 == 0x61 {
+        *data_off_out = payload_off
+        *data_len_out = input_size - payload_off
+        return true
+      }
+      return false
+    }
+    if c0 == 0x64 and c1 == 0x61 and c2 == 0x74 and c3 == 0x61 {  // "data"
+      *data_off_out = payload_off
+      *data_len_out = chunk_size
+      return true
+    }
+    // RIFF chunks are padded to even byte boundaries
+    let pad: u32 = chunk_size & 1
+    if chunk_size > input_size - payload_off - pad { return false }
+    pos = payload_off + chunk_size + pad
+  }
+  return false
+}
+
+export fn audio_codec_decode(decoder_id: u32, input: u64, input_size: u32, output: u64, output_cap: u32): u32 {
   if decoder_id >= audio_decoder_count or decoder_id >= audio_decoders.len { return 0 }
   if audio_decoders[decoder_id].active == 0 { return 0 }
-  if input == 0 or output == 0 or input_size == 0 { return 0 }
+  if input == 0 or output == 0 or input_size == 0 or output_cap == 0 { return 0 }
 
   var codec_type: u32 = audio_decoders[decoder_id].codec_type
 
@@ -477,8 +544,24 @@ export fn audio_codec_decode(decoder_id: u32, input: u64, input_size: u32, outpu
     return flac_decode_frame(decoder_id, input, input_size, output)
   } else if codec_type == CODEC_OPUS {
     return opus_decode_frame(decoder_id, input, input_size, output)
-  } else if codec_type == CODEC_PCM or codec_type == CODEC_WAV {
-    // PCM passthrough: copy raw sample bytes into output buffer
+  } else if codec_type == CODEC_WAV {
+    // Parse RIFF/WAVE container to locate the "data" chunk rather than
+    // copying raw WAV headers as PCM audio.
+    var data_off: u32 = 0
+    var data_len: u32 = 0
+    if !wav_find_data_chunk(input, input_size, &data_off, &data_len) { return 0 }
+    if data_len == 0 or data_len > output_cap { return 0 }
+    foundation.mem_copy(output, input + @as(u64, data_off), @as(u64, data_len))
+    let bps: u32 = audio_decoders[decoder_id].bits_per_sample
+    let ch: u32 = audio_decoders[decoder_id].channels
+    let frame_bytes: u32 = (bps / 8) * ch
+    if frame_bytes > 0 {
+      audio_decoders[decoder_id].samples_decoded = audio_decoders[decoder_id].samples_decoded + (data_len / frame_bytes)
+    }
+    return data_len
+  } else if codec_type == CODEC_PCM {
+    // Bounds-checked PCM passthrough
+    if input_size > output_cap { return 0 }
     foundation.mem_copy(output, input, @as(u64, input_size))
     let bps: u32 = audio_decoders[decoder_id].bits_per_sample
     let ch: u32 = audio_decoders[decoder_id].channels
@@ -536,9 +619,16 @@ export fn audio_codec_detect_format(data: u64, size: u32): u32 {
     return CODEC_OPUS  // Simplified - would need to check further
   }
 
-  // Check WAV "RIFF"
+  // Check WAV: must have "RIFF" at offset 0 AND "WAVE" at offset 8
+  // so AVI/WebP/other RIFF containers are not misdetected as WAV.
   if b0 == 0x52 and b1 == 0x49 and b2 == 0x46 and b3 == 0x46 {
-    return CODEC_WAV
+    let w0: u8 = unsafe { @as(*u8, @ptrFromInt(data + 8)).* }
+    let w1: u8 = unsafe { @as(*u8, @ptrFromInt(data + 9)).* }
+    let w2: u8 = unsafe { @as(*u8, @ptrFromInt(data + 10)).* }
+    let w3: u8 = unsafe { @as(*u8, @ptrFromInt(data + 11)).* }
+    if w0 == 0x57 and w1 == 0x41 and w2 == 0x56 and w3 == 0x45 {
+      return CODEC_WAV
+    }
   }
 
   return CODEC_PCM

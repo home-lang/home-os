@@ -450,18 +450,92 @@ export fn spi_read(handle: u32, buffer: u64, length: u32): u32 {
     return spi_transfer(handle, 0, buffer, length)
 }
 
-// Write then read (half-duplex)
+var spi_ctrl_locks: [u32; 8] = [0; 8]
+
+fn spi_ctrl_lock_acquire(ctrl: u32): u64 {
+    let flags: u64 = foundation.irq_save()
+    if ctrl < spi_ctrl_locks.len {
+        while foundation.atomic_cas_u32(@intFromPtr(&spi_ctrl_locks[ctrl]), 0, 1) == 0 {
+            foundation.cpu_pause()
+        }
+        foundation.memory_barrier_acquire()
+    }
+    return flags
+}
+
+fn spi_ctrl_lock_release(ctrl: u32, flags: u64) {
+    if ctrl < spi_ctrl_locks.len {
+        foundation.memory_barrier_release()
+        foundation.atomic_store_u32(@intFromPtr(&spi_ctrl_locks[ctrl]), 0)
+    }
+    foundation.irq_restore(flags)
+}
+
+// Write then read (half-duplex) keeping Chip Select (TA=1) asserted across both phases (W8-248)
 export fn spi_write_then_read(handle: u32, tx_data: u64, tx_len: u32, rx_data: u64, rx_len: u32): u32 {
     if handle >= MAX_SPI_DEVICES or handle >= spi_devices.len { return 0 }
     if spi_devices[handle].active == 0 { return 0 }
+    if tx_len == 0 or rx_len == 0 or tx_data == 0 or rx_data == 0 { return 0 }
+    let ctrl_idx: u32 = @as(u32, spi_devices[handle].controller)
+    if ctrl_idx >= spi_controllers.len or spi_controllers[ctrl_idx].base_addr == 0 { return 0 }
 
-    // Write phase
-    if spi_transfer(handle, tx_data, 0, tx_len) == 0 {
-        return 0
+    let base: u64 = spi_controllers[ctrl_idx].base_addr
+    let device: *SpiDevice = &spi_devices[handle]
+    let irq_flags: u64 = spi_ctrl_lock_acquire(ctrl_idx)
+
+    var cdiv: u32 = 250000000 / (if device.speed_hz > 0 { device.speed_hz } else { 1000000 })
+    if cdiv < 2 { cdiv = 2 }
+    if cdiv > 65536 { cdiv = 0 }
+    spi_write_reg32(base + BCM_SPI_CLK, cdiv)
+
+    var cs_reg: u32 = device.cs & BCM_SPI_CS_CS
+    if (device.mode & 0x02) != 0 { cs_reg = cs_reg | BCM_SPI_CS_CPOL }
+    if (device.mode & 0x01) != 0 { cs_reg = cs_reg | BCM_SPI_CS_CPHA }
+    if device.cs_polarity == SPI_CS_ACTIVE_HIGH {
+        if device.cs == 0 { cs_reg = cs_reg | BCM_SPI_CS_CSPOL0 }
+        else if device.cs == 1 { cs_reg = cs_reg | BCM_SPI_CS_CSPOL1 }
+        else if device.cs == 2 { cs_reg = cs_reg | BCM_SPI_CS_CSPOL2 }
+        cs_reg = cs_reg | BCM_SPI_CS_CSPOL
     }
 
-    // Read phase
-    return spi_transfer(handle, 0, rx_data, rx_len)
+    // Assert CS (TA=1) once across BOTH TX and RX phases
+    spi_write_reg32(base + BCM_SPI_CS, cs_reg | BCM_SPI_CS_CLEAR)
+    spi_write_reg32(base + BCM_SPI_CS, cs_reg | BCM_SPI_CS_TA)
+
+    let total: u32 = tx_len + rx_len
+    var sent: u32 = 0
+    var received: u32 = 0
+    let start: u64 = foundation.timer_get_ticks()
+    while sent < total or received < total {
+        if foundation.timer_get_ticks() - start > SPI_TIMEOUT_MS {
+            spi_stats.timeouts = spi_stats.timeouts + 1
+            spi_write_reg32(base + BCM_SPI_CS, cs_reg)
+            spi_ctrl_lock_release(ctrl_idx, irq_flags)
+            return 0
+        }
+        var status: u32 = spi_read_reg32(base + BCM_SPI_CS)
+        while ((status & BCM_SPI_CS_TXD) != 0) and (sent < total) {
+            let tx_byte: u8 = if sent < tx_len {
+                unsafe { @as(*u8, @ptrFromInt(tx_data + @as(u64, sent))).* }
+            } else { 0xFF }
+            spi_write_reg32(base + BCM_SPI_FIFO, tx_byte)
+            sent = sent + 1
+            status = spi_read_reg32(base + BCM_SPI_CS)
+        }
+        while ((status & BCM_SPI_CS_RXD) != 0) and (received < total) {
+            let rx_byte: u8 = @truncate(spi_read_reg32(base + BCM_SPI_FIFO) & 0xFF, u8)
+            if received >= tx_len {
+                @as(*u8, @ptrFromInt(rx_data + @as(u64, received - tx_len))).* = rx_byte
+            }
+            received = received + 1
+            status = spi_read_reg32(base + BCM_SPI_CS)
+        }
+    }
+
+    // Deassert CS only after both phases complete
+    spi_write_reg32(base + BCM_SPI_CS, cs_reg)
+    spi_ctrl_lock_release(ctrl_idx, irq_flags)
+    return rx_len
 }
 
 // Write byte
@@ -534,17 +608,28 @@ export fn spi_read_reg(handle: u32, reg: u8): u8 {
     return 0xFF
 }
 
-// Multi-transfer (for complex transactions)
+// Multi-transfer applying per-transfer speed_hz, bits_per_word, and cs_change (W8-248)
 export fn spi_multi_transfer(handle: u32, transfers: u64, num_transfers: u32): u32 {
     if handle >= MAX_SPI_DEVICES or handle >= spi_devices.len { return 0 }
     if spi_devices[handle].active == 0 { return 0 }
     if transfers == 0 and num_transfers > 0 { return 0 }
 
+    let saved_speed: u32 = spi_devices[handle].speed_hz
+    let saved_bits: u8 = spi_devices[handle].bits_per_word
+
     var i: u32 = 0
     while i < num_transfers {
         let xfer: *SpiTransfer = @ptrFromInt(transfers + @as(u64, i) * 32)
+        if xfer.len == 0 {
+            i = i + 1
+            continue
+        }
+        if xfer.speed_hz > 0 { spi_devices[handle].speed_hz = xfer.speed_hz }
+        if xfer.bits_per_word > 0 { spi_devices[handle].bits_per_word = xfer.bits_per_word }
 
         var result: u32 = spi_transfer(handle, xfer.tx_buf, xfer.rx_buf, xfer.len)
+        spi_devices[handle].speed_hz = saved_speed
+        spi_devices[handle].bits_per_word = saved_bits
         if result == 0 {
             return i
         }

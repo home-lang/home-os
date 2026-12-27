@@ -149,6 +149,19 @@ const AUDIO_TYPE_HDA: u32 = 2
 var audio_type: u32 = AUDIO_TYPE_NONE
 var audio_initialized: u32 = 0
 var audio_playing: u32 = 0
+var audio_lock_flag: u32 = 0
+
+fn audio_lock() {
+  while foundation.atomic_cas_u32(@intFromPtr(&audio_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  foundation.memory_barrier_acquire()
+}
+
+fn audio_unlock() {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&audio_lock_flag), 0)
+}
 
 // AC97 state
 var ac97_nambar: u16 = 0
@@ -312,13 +325,27 @@ fn ac97_reset_codec() {
 }
 
 fn ac97_set_sample_rate(rate: u32) {
-  // Enable Variable Rate Audio
-  var ext_ctrl: u16 = ac97_mixer_read(AC97_EXT_AUDIO_CTRL)
-  ext_ctrl = ext_ctrl | 0x0001
-  ac97_mixer_write(AC97_EXT_AUDIO_CTRL, ext_ctrl)
+  // Check VRA (Variable Rate Audio, bit 0) capability in EXT_AUDIO_ID before
+  // programming non-48 kHz rates.
+  if rate != SAMPLE_RATE_48000 {
+    let ext_id: u16 = ac97_mixer_read(AC97_EXT_AUDIO_ID)
+    if (ext_id & 0x0001) == 0 {
+      // Codec does not support VRA; stay at fixed 48 kHz.
+      current_sample_rate = SAMPLE_RATE_48000
+      return
+    }
+    var ext_ctrl: u16 = ac97_mixer_read(AC97_EXT_AUDIO_CTRL)
+    ext_ctrl = ext_ctrl | 0x0001
+    ac97_mixer_write(AC97_EXT_AUDIO_CTRL, ext_ctrl)
+    // Verify VRA bit latched
+    if (ac97_mixer_read(AC97_EXT_AUDIO_CTRL) & 0x0001) == 0 {
+      current_sample_rate = SAMPLE_RATE_48000
+      return
+    }
+  }
 
   // Set PCM output rate
-  ac97_mixer_write(AC97_PCM_FRONT_RATE, rate)
+  ac97_mixer_write(AC97_PCM_FRONT_RATE, @truncate(rate, u16))
   current_sample_rate = rate
 }
 
@@ -427,6 +454,7 @@ fn ac97_stop_playback() {
 }
 
 fn ac97_init(nambar: u16, nabmbar: u16): u32 {
+  if nambar == 0 or nabmbar == 0 { return 1 }
   ac97_nambar = nambar
   ac97_nabmbar = nabmbar
 
@@ -529,16 +557,40 @@ fn hda_init_corb_rirb(): u32 {
   corbsize = (corbsize & 0xFC) | 0x02  // 256 entries
   mmio_write8(hda_base + HDA_CORBSIZE, corbsize)
 
-  // Reset CORB read pointer
+  // Reset CORB read pointer (Intel HDA Spec §3.3.21: set bit 15, wait for 1,
+  // clear bit 15, and wait for 0 with timeout).
   hda_write16(HDA_CORBRP, 0x8000)
-  var timeout: u32 = 1000
+  var timeout: u32 = 10000
   while timeout > 0 {
     if (hda_read16(HDA_CORBRP) & 0x8000) != 0 {
       break
     }
+    foundation.cpu_pause()
     timeout = timeout - 1
   }
+  if timeout == 0 {
+    memory.pmm_free_pages(hda_corb, 1)
+    memory.pmm_free_pages(hda_rirb, 1)
+    hda_corb = 0
+    hda_rirb = 0
+    return 1
+  }
   hda_write16(HDA_CORBRP, 0)
+  timeout = 10000
+  while timeout > 0 {
+    if (hda_read16(HDA_CORBRP) & 0x8000) == 0 {
+      break
+    }
+    foundation.cpu_pause()
+    timeout = timeout - 1
+  }
+  if timeout == 0 {
+    memory.pmm_free_pages(hda_corb, 1)
+    memory.pmm_free_pages(hda_rirb, 1)
+    hda_corb = 0
+    hda_rirb = 0
+    return 1
+  }
 
   // Setup RIRB
   hda_write32(HDA_RIRBLBASE, hda_rirb & 0xFFFFFFFF)
@@ -745,11 +797,25 @@ fn hda_init(base_addr: u64): u32 {
   }
   if codec_found == 0 {
     foundation.serial_write_string("[HDA] No codec detected\n")
+    mmio_write8(hda_base + HDA_CORBCTL, 0)
+    mmio_write8(hda_base + HDA_RIRBCTL, 0)
+    if hda_corb != 0 { memory.pmm_free_pages(hda_corb, 1); hda_corb = 0 }
+    if hda_rirb != 0 { memory.pmm_free_pages(hda_rirb, 1); hda_rirb = 0 }
     return 1
   }
 
   // Initialize stream
-  if hda_init_stream() != 0 { return 1 }
+  if hda_init_stream() != 0 {
+    mmio_write8(hda_base + HDA_CORBCTL, 0)
+    mmio_write8(hda_base + HDA_RIRBCTL, 0)
+    if hda_corb != 0 { memory.pmm_free_pages(hda_corb, 1); hda_corb = 0 }
+    if hda_rirb != 0 { memory.pmm_free_pages(hda_rirb, 1); hda_rirb = 0 }
+    return 1
+  }
+
+  // Enable HDA Global Interrupt Enable (GIE = bit 31), Controller Interrupt Enable
+  // (CIE = bit 30), and Stream Interrupt Enable (SIE = bits 29:0).
+  hda_write32(HDA_INTCTL, 0xC0000000 | 0x3FFFFFFF)
 
   audio_type = AUDIO_TYPE_HDA
   return 0
@@ -799,10 +865,21 @@ export fn audio_play(samples: u64, count: u32): u32 {
   if audio_initialized == 0 or samples == 0 or count == 0 { return 1 }
 
   let flags: u64 = foundation.irq_save()
+  audio_lock()
+
+  // Check available free space in ring buffer so we never overwrite unread audio.
+  let used: u32 = audio_get_buffer_status_locked()
+  let free_space: u32 = if ring_buffer_size > used + 1 { ring_buffer_size - 1 - used } else { 0 }
+  if free_space == 0 {
+    audio_unlock()
+    foundation.irq_restore(flags)
+    return 1
+  }
+  let to_copy: u32 = if count > free_space { free_space } else { count }
 
   // Copy samples to ring buffer
   var i: u32 = 0
-  while i < count {
+  while i < to_copy {
     let sample: u16 = unsafe { @as(*u16, @ptrFromInt(samples + (@as(u64, i) * 2))).* }
     let wpos: u32 = ring_write_pos & RING_BUFFER_MASK
     if wpos < audio_ring_buffer.len {
@@ -820,8 +897,10 @@ export fn audio_play(samples: u64, count: u32): u32 {
     if buf_idx < ac97_buffers.len {
       var buf_ptr: u64 = ac97_buffers[buf_idx]
       if buf_ptr != 0 {
+        let avail: u32 = audio_get_buffer_status_locked()
+        let copy_n: u32 = if avail < max_samples { avail } else { max_samples }
         i = 0
-        while i < count and i < max_samples {
+        while i < copy_n {
           let rpos: u32 = (ring_read_pos + i) & RING_BUFFER_MASK
           if rpos < audio_ring_buffer.len {
             @as(*u16, @ptrFromInt(buf_ptr + (@as(u64, i) * 2))).* = audio_ring_buffer[rpos]
@@ -834,6 +913,8 @@ export fn audio_play(samples: u64, count: u32): u32 {
           i = i + 1
         }
         foundation.memory_barrier()
+        // Advance AC97 Last Valid Index so hardware plays the newly filled descriptor.
+        ac97_bus_write8(AC97_PO_LVI, @truncate(buf_idx, u8))
         ac97_current_buffer = (buf_idx + 1) & (MAX_BUFFERS - 1)
       }
     }
@@ -842,8 +923,10 @@ export fn audio_play(samples: u64, count: u32): u32 {
     if buf_idx < hda_buffers.len {
       var buf_ptr: u64 = hda_buffers[buf_idx]
       if buf_ptr != 0 {
+        let avail: u32 = audio_get_buffer_status_locked()
+        let copy_n: u32 = if avail < max_samples { avail } else { max_samples }
         i = 0
-        while i < count and i < max_samples {
+        while i < copy_n {
           let rpos: u32 = (ring_read_pos + i) & RING_BUFFER_MASK
           if rpos < audio_ring_buffer.len {
             @as(*u16, @ptrFromInt(buf_ptr + (@as(u64, i) * 2))).* = audio_ring_buffer[rpos]
@@ -861,6 +944,7 @@ export fn audio_play(samples: u64, count: u32): u32 {
     }
   }
 
+  audio_unlock()
   foundation.irq_restore(flags)
   return 0
 }
@@ -930,8 +1014,7 @@ export fn audio_get_sample_rate(): u32 {
   return current_sample_rate
 }
 
-export fn audio_get_buffer_status(): u32 {
-  // Return number of samples in ring buffer
+fn audio_get_buffer_status_locked(): u32 {
   if ring_write_pos >= ring_read_pos {
     return ring_write_pos - ring_read_pos
   } else {
@@ -939,15 +1022,24 @@ export fn audio_get_buffer_status(): u32 {
   }
 }
 
+export fn audio_get_buffer_status(): u32 {
+  let flags: u64 = foundation.irq_save()
+  audio_lock()
+  let used: u32 = audio_get_buffer_status_locked()
+  audio_unlock()
+  foundation.irq_restore(flags)
+  return used
+}
+
 export fn audio_is_playing(): u32 {
   return audio_playing
 }
 
-// Refill a completed DMA buffer from audio_ring_buffer (zero-padding on underrun).
+// Refill a completed DMA buffer from audio_ring_buffer (caller holds audio_lock).
 fn audio_refill_dma_slot(buf_ptr: u64) {
   if buf_ptr == 0 { return }
   let max_samples: u32 = BUFFER_SIZE / 2
-  var avail: u32 = audio_get_buffer_status()
+  var avail: u32 = audio_get_buffer_status_locked()
   var i: u32 = 0
   while i < avail and i < max_samples {
     let rpos: u32 = (ring_read_pos + i) & RING_BUFFER_MASK
@@ -966,6 +1058,9 @@ fn audio_refill_dma_slot(buf_ptr: u64) {
 
 // Interrupt handler for audio DMA completion
 export fn audio_irq_handler() {
+  let flags: u64 = foundation.irq_save()
+  audio_lock()
+
   if audio_type == AUDIO_TYPE_AC97 {
     // Check status
     var status: u16 = ac97_bus_read16(AC97_PO_SR)
@@ -984,18 +1079,33 @@ export fn audio_irq_handler() {
       ac97_bus_write16(AC97_PO_SR, status & (AC97_SR_BCIS | AC97_SR_LVBCI | AC97_SR_FIFOE))
     }
   } else if audio_type == AUDIO_TYPE_HDA {
-    // Check stream status via MMIO
-    var status: u8 = mmio_read8(hda_stream_base + HDA_SD_STS)
-
-    if (status & 0x04) != 0 {
-      // Refill next HDA DMA buffer from ring buffer before clearing BCIS
-      let slot_idx: u32 = hda_current_buffer & (MAX_BUFFERS - 1)
-      if slot_idx < hda_buffers.len {
-        audio_refill_dma_slot(hda_buffers[slot_idx])
-        hda_current_buffer = (slot_idx + 1) & (MAX_BUFFERS - 1)
+    // Read global interrupt status; clear controller (RIRB) and stream status bits
+    // so HDA never storms IRQs.
+    let intsts: u32 = hda_read32(HDA_INTSTS)
+    if (intsts & 0x40000000) != 0 {
+      let rirbsts: u8 = mmio_read8(hda_base + HDA_RIRBSTS)
+      if (rirbsts & 0x05) != 0 {
+        mmio_write8(hda_base + HDA_RIRBSTS, rirbsts & 0x05)
       }
-      // Buffer completed: clear RW1C BCIS bit via MMIO
-      mmio_write8(hda_stream_base + HDA_SD_STS, 0x04)
+    }
+
+    if hda_stream_base != 0 {
+      var status: u8 = mmio_read8(hda_stream_base + HDA_SD_STS)
+      if (status & 0x04) != 0 {
+        // Refill next HDA DMA buffer from ring buffer before clearing BCIS
+        let slot_idx: u32 = hda_current_buffer & (MAX_BUFFERS - 1)
+        if slot_idx < hda_buffers.len {
+          audio_refill_dma_slot(hda_buffers[slot_idx])
+          hda_current_buffer = (slot_idx + 1) & (MAX_BUFFERS - 1)
+        }
+      }
+      // Clear all RW1C stream interrupt status bits (BCIS | FIFOE | DESE = 0x1C)
+      if (status & 0x1C) != 0 {
+        mmio_write8(hda_stream_base + HDA_SD_STS, status & 0x1C)
+      }
     }
   }
+
+  audio_unlock()
+  foundation.irq_restore(flags)
 }
