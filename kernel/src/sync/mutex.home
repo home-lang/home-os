@@ -375,11 +375,13 @@ export fn mutex_lock(mutex: *Mutex) {
     }
 
     // Priority inheritance: serialize owner read and single original_priority capture
-    // under waiters.lock so multiple priority boosts never clobber original_priority.
+    // under waiters.lock so multiple priority boosts never clobber original_priority,
+    // and re-verify owner is still active (non-zero and mutex still locked).
     if (mutex.flags & MUTEX_FLAG_PI) != 0 {
         spinlock.spinlock_acquire(&mutex.waiters.lock)
-        let cur_owner: u32 = mutex.owner
-        if cur_owner != 0 {
+        let cur_owner: u32 = foundation.atomic_load_u32(@intFromPtr(&mutex.owner))
+        let cur_state: u32 = foundation.atomic_load_u32(@intFromPtr(&mutex.state))
+        if cur_owner != 0 and cur_owner != current_pid and cur_state != MUTEX_UNLOCKED {
             var waiter_prio: u32 = 0
             var w: *WaitQueueEntry = mutex.waiters.head
             while w != null {
@@ -399,13 +401,15 @@ export fn mutex_lock(mutex: *Mutex) {
 
     // Block until woken
     while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+        foundation.memory_barrier_acquire()
         scheduler.block_current()
     }
+    foundation.memory_barrier_acquire()
 
     free_wait_entry(entry)
 
     // We now own the mutex
-    mutex.owner = current_pid
+    foundation.atomic_store_u32(@intFromPtr(&mutex.owner), current_pid)
     mutex.acquired_at = foundation.get_ticks()
 }
 
@@ -414,7 +418,7 @@ export fn mutex_unlock(mutex: *Mutex) {
     var current_pid: u32 = get_current_pid()
 
     // Verify ownership
-    if mutex.owner != current_pid {
+    if foundation.atomic_load_u32(@intFromPtr(&mutex.owner)) != current_pid {
         if (mutex.flags & MUTEX_FLAG_ERRORCHECK) != 0 {
             foundation.serial_write_string("[MUTEX] Unlock by non-owner\n")
         }
@@ -429,20 +433,21 @@ export fn mutex_unlock(mutex: *Mutex) {
         }
     }
 
-    // Restore priority if PI was used — read/clear original_priority under waiters.lock
-    // so concurrent priority boosts in mutex_lock cannot race with unlock restore.
+    // Restore priority if PI was used — clear owner and read/clear original_priority
+    // atomically under waiters.lock so mutex_lock PI cannot boost an exiting owner.
     if (mutex.flags & MUTEX_FLAG_PI) != 0 {
         spinlock.spinlock_acquire(&mutex.waiters.lock)
         let orig_prio: u32 = mutex.original_priority
         mutex.original_priority = 0
+        foundation.atomic_store_u32(@intFromPtr(&mutex.owner), 0)
         spinlock.spinlock_release(&mutex.waiters.lock)
         if orig_prio != 0 {
             process.process_set_priority(current_pid, orig_prio)
         }
+    } else {
+        // Clear owner with release ordering before dropping lock state
+        foundation.atomic_store_u32(@intFromPtr(&mutex.owner), 0)
     }
-
-    // Clear owner with release ordering before dropping lock state
-    mutex.owner = 0
     foundation.memory_barrier_release()
 
     // Atomic fast path: transition LOCKED -> UNLOCKED only if no waiter transitioned us to CONTENDED
@@ -536,14 +541,15 @@ export fn mutex_lock_timeout(mutex: *Mutex, timeout_ms: u32): u32 {
     // Wait with timeout
     var deadline: u64 = foundation.get_ticks() + @intCast(timeout_ms, u64) * 1000
 
-    while entry.woken == 0 {
+    while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+        foundation.memory_barrier_acquire()
         if foundation.get_ticks() >= deadline {
             // Check under waiters.lock whether unlock already transferred ownership to us
             spinlock.spinlock_acquire(&mutex.waiters.lock)
-            if entry.woken != 0 {
+            if foundation.atomic_load_u32(@intFromPtr(&entry.woken)) != 0 {
                 spinlock.spinlock_release(&mutex.waiters.lock)
                 free_wait_entry(entry)
-                mutex.owner = current_pid
+                foundation.atomic_store_u32(@intFromPtr(&mutex.owner), current_pid)
                 mutex.acquired_at = foundation.get_ticks()
                 return 1
             }
@@ -559,16 +565,17 @@ export fn mutex_lock_timeout(mutex: *Mutex, timeout_ms: u32): u32 {
         }
         scheduler.block_current_timeout(1)  // 1ms sleep
     }
+    foundation.memory_barrier_acquire()
 
     free_wait_entry(entry)
-    mutex.owner = current_pid
+    foundation.atomic_store_u32(@intFromPtr(&mutex.owner), current_pid)
     mutex.acquired_at = foundation.get_ticks()
     return 1
 }
 
 // Check if mutex is locked
 export fn mutex_is_locked(mutex: *Mutex): u32 {
-    if mutex.state != MUTEX_UNLOCKED {
+    if foundation.atomic_load_u32(@intFromPtr(&mutex.state)) != MUTEX_UNLOCKED {
         return 1
     }
     return 0
@@ -606,20 +613,47 @@ export fn rwmutex_init(rw: *RWMutex) {
 // Acquire read lock (shared)
 export fn rwmutex_read_lock(rw: *RWMutex) {
     loop {
-        var state: i32 = rw.state
+        var state: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&rw.state)))
 
         // If writer is holding or waiting writers, wait
-        if state < 0 or rw.writer_queue.count > 0 {
+        if state < 0 or foundation.atomic_load_u32(@intFromPtr(&rw.writer_queue.count)) > 0 {
             var entry: *WaitQueueEntry = alloc_wait_entry()
             if entry == null {
-                foundation.hlt()
+                scheduler.block_current_timeout(1)
                 continue
             }
 
             entry.pid = get_current_pid()
-            entry.woken = 0
+            foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
-            waitqueue_add(&rw.reader_queue, entry)
+            // Enqueue and re-check state under reader_queue.lock to prevent lost wakeup
+            spinlock.spinlock_acquire(&rw.reader_queue.lock)
+            entry.next = null
+            entry.prev = rw.reader_queue.tail
+            if rw.reader_queue.tail != null {
+                rw.reader_queue.tail.next = entry
+            } else {
+                rw.reader_queue.head = entry
+            }
+            rw.reader_queue.tail = entry
+            rw.reader_queue.count = rw.reader_queue.count + 1
+            foundation.memory_barrier_seq_cst()
+
+            let recheck_state: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&rw.state)))
+            let recheck_writers: u32 = foundation.atomic_load_u32(@intFromPtr(&rw.writer_queue.count))
+            if recheck_state >= 0 and recheck_writers == 0 {
+                if foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+                    if entry.prev != null { entry.prev.next = entry.next } else if rw.reader_queue.head == entry { rw.reader_queue.head = entry.next }
+                    if entry.next != null { entry.next.prev = entry.prev } else if rw.reader_queue.tail == entry { rw.reader_queue.tail = entry.prev }
+                    entry.next = null
+                    entry.prev = null
+                    if rw.reader_queue.count > 0 { rw.reader_queue.count = rw.reader_queue.count - 1 }
+                }
+                spinlock.spinlock_release(&rw.reader_queue.lock)
+                free_wait_entry(entry)
+                continue
+            }
+            spinlock.spinlock_release(&rw.reader_queue.lock)
 
             // Wait until woken (do not test rw.state < 0, which causes 100% CPU livelock
             // when readers are blocked behind waiting writers while rw.state >= 0).
@@ -650,14 +684,14 @@ export fn rwmutex_read_unlock(rw: *RWMutex) {
     foundation.memory_barrier_seq_cst()
 
     // If we were last reader and writers waiting, wake one
-    if old == 1 and rw.writer_queue.count > 0 {
+    if old == 1 and foundation.atomic_load_u32(@intFromPtr(&rw.writer_queue.count)) > 0 {
         waitqueue_wake_one(&rw.writer_queue)
     }
 }
 
 // Try read lock
 export fn rwmutex_try_read_lock(rw: *RWMutex): u32 {
-    var state: i32 = rw.state
+    var state: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&rw.state)))
 
     if state < 0 {
         return 0
@@ -672,14 +706,6 @@ export fn rwmutex_try_read_lock(rw: *RWMutex): u32 {
 }
 
 // Acquire write lock (exclusive).
-//
-// and R3 #5: The previous implementation allocated a
-// WaitQueueEntry, added it to the queue, slept, and then looped
-// back WITHOUT removing/freeing the entry. That leaked an entry
-// per wait cycle (eventually exhausting the 64-entry pool) and
-// left dangling entries in the writer queue that caused spurious
-// wakeups for future writers. Now we always remove & free the
-// entry on every exit path — woken, state-cleared, or spurious.
 export fn rwmutex_write_lock(rw: *RWMutex) {
     var current_pid: u32 = get_current_pid()
 
@@ -694,18 +720,45 @@ export fn rwmutex_write_lock(rw: *RWMutex) {
         // Add to writer queue
         var entry: *WaitQueueEntry = alloc_wait_entry()
         if entry == null {
-            foundation.hlt()
+            scheduler.block_current_timeout(1)
             continue
         }
 
         entry.pid = current_pid
-        entry.woken = 0
+        foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
-        waitqueue_add(&rw.writer_queue, entry)
+        // Enqueue and re-check state under writer_queue.lock to prevent lost wakeup
+        spinlock.spinlock_acquire(&rw.writer_queue.lock)
+        entry.next = null
+        entry.prev = rw.writer_queue.tail
+        if rw.writer_queue.tail != null {
+            rw.writer_queue.tail.next = entry
+        } else {
+            rw.writer_queue.head = entry
+        }
+        rw.writer_queue.tail = entry
+        rw.writer_queue.count = rw.writer_queue.count + 1
+        foundation.memory_barrier_seq_cst()
 
-        while entry.woken == 0 and rw.state != 0 {
+        if @as(i32, foundation.atomic_load_u32(@intFromPtr(&rw.state))) == 0 {
+            if foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+                if entry.prev != null { entry.prev.next = entry.next } else if rw.writer_queue.head == entry { rw.writer_queue.head = entry.next }
+                if entry.next != null { entry.next.prev = entry.prev } else if rw.writer_queue.tail == entry { rw.writer_queue.tail = entry.prev }
+                entry.next = null
+                entry.prev = null
+                if rw.writer_queue.count > 0 { rw.writer_queue.count = rw.writer_queue.count - 1 }
+            }
+            spinlock.spinlock_release(&rw.writer_queue.lock)
+            free_wait_entry(entry)
+            continue
+        }
+        spinlock.spinlock_release(&rw.writer_queue.lock)
+
+        while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 and @as(i32, foundation.atomic_load_u32(@intFromPtr(&rw.state))) != 0 {
+            foundation.memory_barrier_acquire()
             scheduler.block_current()
         }
+        foundation.memory_barrier_acquire()
 
         // ALWAYS detach and free the wait entry before looping back.
         // Both the "woken by signal" and "state became 0" paths reach here.
@@ -781,25 +834,26 @@ export fn condvar_init(cv: *CondVar) {
 export fn condvar_wait(cv: *CondVar, mutex: *Mutex) {
     var current_pid: u32 = get_current_pid()
 
-    // Add to wait queue
+    // Add to wait queue BEFORE releasing mutex so no signal can be lost
     var entry: *WaitQueueEntry = alloc_wait_entry()
     if entry == null {
         return
     }
 
     entry.pid = current_pid
-    entry.woken = 0
-    var current_signal: u32 = cv.signal_count
+    foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
     waitqueue_add(&cv.waiters, entry)
 
     // Release mutex before sleeping
     mutex_unlock(mutex)
 
-    // Wait for signal
-    while entry.woken == 0 and cv.signal_count == current_signal {
+    // Wait specifically for THIS entry to be woken (prevents thundering herd on condvar_signal)
+    while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+        foundation.memory_barrier_acquire()
         scheduler.block_current()
     }
+    foundation.memory_barrier_acquire()
 
     // Clean up BEFORE reacquiring the mutex so we never hold the
     // mutex across a potentially slow free call.
@@ -820,15 +874,15 @@ export fn condvar_wait_timeout(cv: *CondVar, mutex: *Mutex, timeout_ms: u32): u3
     }
 
     entry.pid = current_pid
-    entry.woken = 0
-    var current_signal: u32 = cv.signal_count
+    foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
     waitqueue_add(&cv.waiters, entry)
     mutex_unlock(mutex)
 
     var deadline: u64 = foundation.get_ticks() + @intCast(timeout_ms, u64) * 1000
 
-    while entry.woken == 0 and cv.signal_count == current_signal {
+    while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+        foundation.memory_barrier_acquire()
         if foundation.get_ticks() >= deadline {
             waitqueue_remove(&cv.waiters, entry)
             free_wait_entry(entry)
@@ -837,10 +891,9 @@ export fn condvar_wait_timeout(cv: *CondVar, mutex: *Mutex, timeout_ms: u32): u3
         }
         scheduler.block_current_timeout(1)
     }
+    foundation.memory_barrier_acquire()
 
-    // Signal-based exit also needs cleanup. The old code
-    // only freed on the timeout branch, leaking the entry on the
-    // common success path.
+    // Signal-based exit also needs cleanup.
     waitqueue_remove(&cv.waiters, entry)
     free_wait_entry(entry)
 
@@ -848,16 +901,16 @@ export fn condvar_wait_timeout(cv: *CondVar, mutex: *Mutex, timeout_ms: u32): u3
     return 1
 }
 
-// Signal one waiter
+// Signal one waiter (head only; does not wake other waiters)
 export fn condvar_signal(cv: *CondVar) {
-    cv.signal_count = cv.signal_count + 1
-    waitqueue_wake_one(&cv.waiters)
+    _ = spinlock.atomic_fetch_add_u32(&cv.signal_count, 1)
+    _ = waitqueue_wake_one(&cv.waiters)
 }
 
 // Signal all waiters
 export fn condvar_broadcast(cv: *CondVar) {
-    cv.signal_count = cv.signal_count + 1
-    waitqueue_wake_all(&cv.waiters)
+    _ = spinlock.atomic_fetch_add_u32(&cv.signal_count, 1)
+    _ = waitqueue_wake_all(&cv.waiters)
 }
 
 // ============= Once =============

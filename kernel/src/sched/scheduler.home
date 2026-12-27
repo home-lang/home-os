@@ -7,6 +7,11 @@ import "../core/memory.home" as memory
 import "../drivers/timer.home" as timer
 import "../sys/signal.home" as signal
 import "../sync/spinlock.home" as spinlock
+import "./rt_classes.home" as rt_classes
+import "../arch/x86_64/apic.home" as apic
+
+const RESCHED_IPI_VECTOR: u32 = 0xFD
+const PRIO_UNSET: u32 = 0xFFFFFFFF
 
 // ============================================================================
 // CONSTANTS
@@ -309,8 +314,9 @@ export fn scheduler_enqueue(pid: u32, cpu_arg: u32) {
 
   // Fetch process priority OUTSIDE the run-queue lock since
   // process.process_get_priority may itself take locks.
+  // Use PRIO_UNSET (0xFFFFFFFF) sentinel so priority 0 (nice -20) remains reachable.
   var prio_v: u32 = process.process_get_priority(pid)
-  if prio_v == 0 { prio_v = DEFAULT_PRIO }
+  if prio_v == PRIO_UNSET { prio_v = DEFAULT_PRIO }
   if prio_v >= 40 { prio_v = 39 }
   let prio: u32 = prio_v
 
@@ -395,11 +401,23 @@ export fn scheduler_dequeue(pid: u32, cpu_arg: u32) {
 // CFS SCHEDULER
 // ============================================================================
 
-// Pick next task using CFS algorithm. Early-outs once we've examined
-// nr_running tasks so an almost-empty runqueue doesn't scan all 256
-// slots every tick.
+// Pick next task: real-time classes (DEADLINE > FIFO/RR) always take precedence over CFS.
 fn pick_next_task_cfs(cpu: u32): u32 {
   if cpu >= cpu_rq.len { return 0 }
+
+  // 1. Check dedicated RT classes module (SCHED_DEADLINE / SCHED_FIFO / SCHED_RR)
+  let rt_class_pid: u32 = rt_classes.rt_pick_next_task()
+  if rt_class_pid != 0xFFFFFFFF and rt_class_pid != 0 {
+    let rt_state: u32 = process.process_get_state(rt_class_pid)
+    if rt_state == 1 or (rt_state == 2 and rt_class_pid == cpu_rq[cpu].current) {
+      return rt_class_pid
+    }
+  }
+
+  var best_rt_pid: u32 = 0
+  var best_rt_class: u32 = 0
+  var best_rt_prio: u32 = 0xFFFFFFFF
+
   var best_pid: u32 = 0
   var best_vruntime: u64 = 0xFFFFFFFFFFFFFFFF
 
@@ -411,13 +429,20 @@ fn pick_next_task_cfs(cpu: u32): u32 {
   while i < MAX_PROCESSES and seen < target {
     if cpu_rq[cpu].rq[i].on_rq == 1 and cpu_rq[cpu].rq[i].pid != 0 {
       seen = seen + 1
-      // Consider both READY (1) tasks and the currently RUNNING (2) task on
-      // this CPU so a sole runnable task is never orphaned into idle when
-      // schedule() runs before transitioning prev back to READY.
       let cand_pid: u32 = cpu_rq[cpu].rq[i].pid
       var state: u32 = process.process_get_state(cand_pid)
       if state == 1 or (state == 2 and cand_pid == cpu_rq[cpu].current) {
-        if cpu_rq[cpu].rq[i].vruntime < best_vruntime {
+        let cls: u32 = cpu_rq[cpu].rq[i].sched_class
+        if cls == SCHED_DEADLINE or cls == SCHED_FIFO or cls == SCHED_RR {
+          // DEADLINE > FIFO/RR; within class, lower priority number wins
+          let better_cls: bool = (cls == SCHED_DEADLINE and best_rt_class != SCHED_DEADLINE)
+          let same_tier: bool = (cls == best_rt_class) or (cls != SCHED_DEADLINE and best_rt_class != SCHED_DEADLINE and best_rt_pid != 0)
+          if best_rt_pid == 0 or better_cls or (same_tier and cpu_rq[cpu].rq[i].priority < best_rt_prio) {
+            best_rt_pid = cand_pid
+            best_rt_class = cls
+            best_rt_prio = cpu_rq[cpu].rq[i].priority
+          }
+        } else if cpu_rq[cpu].rq[i].vruntime < best_vruntime {
           best_vruntime = cpu_rq[cpu].rq[i].vruntime
           best_pid = cand_pid
         }
@@ -426,6 +451,7 @@ fn pick_next_task_cfs(cpu: u32): u32 {
     i = i + 1
   }
 
+  if best_rt_pid != 0 { return best_rt_pid }
   return best_pid
 }
 
@@ -447,16 +473,32 @@ fn update_curr_vruntime(cpu: u32, delta_ns: u64) {
   if weight == 0 { return }
 
   // vruntime increases inversely proportional to weight
-  // Higher priority (lower nice) = lower weight = slower vruntime increase
   var vruntime_delta: u64 = (delta_ns * 1024) / weight
 
   cpu_rq[cpu].rq[slot].vruntime = cpu_rq[cpu].rq[slot].vruntime + vruntime_delta
 
-  // min_vruntime is a monotonically-increasing floor used to seed new
-  // tasks. It must track the running task's vruntime upward; moving it
-  // down would let newly-forked tasks repeatedly "cut the line".
-  if cpu_rq[cpu].rq[slot].vruntime > cpu_rq[cpu].min_vruntime {
-    cpu_rq[cpu].min_vruntime = cpu_rq[cpu].rq[slot].vruntime
+  // Track the TRUE monotonic minimum vruntime across runnable tasks on this CPU
+  // (never the maximum, which would starve newly created or waking tasks).
+  var min_vr: u64 = cpu_rq[cpu].rq[slot].vruntime
+  var seen: u32 = 0
+  let target: u32 = cpu_rq[cpu].nr_running
+  var i: u32 = 0
+  while i < MAX_PROCESSES and seen < target {
+    if cpu_rq[cpu].rq[i].on_rq == 1 and cpu_rq[cpu].rq[i].pid != 0 {
+      seen = seen + 1
+      let cand_pid: u32 = cpu_rq[cpu].rq[i].pid
+      let st: u32 = process.process_get_state(cand_pid)
+      if st == 1 or (st == 2 and cand_pid == cpu_rq[cpu].current) {
+        if cpu_rq[cpu].rq[i].vruntime < min_vr {
+          min_vr = cpu_rq[cpu].rq[i].vruntime
+        }
+      }
+    }
+    i = i + 1
+  }
+
+  if min_vr > cpu_rq[cpu].min_vruntime {
+    cpu_rq[cpu].min_vruntime = min_vr
   }
 }
 
@@ -650,14 +692,27 @@ export fn scheduler_wake(pid: u32) {
     scheduler_enqueue(pid, cpu_v)
   }
 
-  // Set as ready
-  process.process_set_state(pid, 1)  // READY
-
-  // Check if we should preempt current
+  // Set as ready and request reschedule under the target CPU's runqueue lock
   let cpu: u32 = cpu_v
+  var send_ipi: u32 = 0
   if cpu < cpu_rq.len and cpu < need_resched.len {
+    spinlock.spinlock_acquire_irq(&cpu_rq[cpu].lock)
+    process.process_set_state(pid, 1)  // READY
     if cpu_rq[cpu].current != 0 {
       need_resched[cpu] = 1
+      if cpu != get_current_cpu() {
+        send_ipi = 1
+      }
+    }
+    spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
+  } else {
+    process.process_set_state(pid, 1)  // READY
+  }
+
+  // Send reschedule IPI to remote CPU if waking a task there
+  if send_ipi != 0 {
+    if @targetIs("x86_64") {
+      apic.apic_send_ipi(cpu, RESCHED_IPI_VECTOR)
     }
   }
 }

@@ -174,9 +174,11 @@ fn semqueue_remove(wq: *SemWaitQueue, entry: *SemWaitEntry) {
 
 // Wake waiters that can be satisfied (never frees entry; the woken waiter frees it)
 fn semqueue_wake_eligible(wq: *SemWaitQueue, sem: *Semaphore): u32 {
+    var wake_pids: [MAX_SEM_WAITERS]u32 = [0; MAX_SEM_WAITERS]
+    var woken: u32 = 0
+
     spinlock.spinlock_acquire(&wq.lock)
 
-    var woken: u32 = 0
     var entry: *SemWaitEntry = wq.head
 
     while entry != null {
@@ -186,7 +188,7 @@ fn semqueue_wake_eligible(wq: *SemWaitQueue, sem: *Semaphore): u32 {
         // Atomically claim permits via CAS so concurrent waiters/posters cannot race
         var claimed: u32 = 0
         loop {
-            let cur: i32 = sem.count
+            let cur: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&sem.count)))
             if cur < req { break }
             if spinlock.atomic_cmpxchg_i32(&sem.count, cur, cur - req) == cur {
                 claimed = 1
@@ -216,15 +218,21 @@ fn semqueue_wake_eligible(wq: *SemWaitQueue, sem: *Semaphore): u32 {
             let wake_pid: u32 = entry.pid
             foundation.memory_barrier_release()
             foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
-            spinlock.spinlock_release(&wq.lock)
-            scheduler.wake_process(wake_pid)
-            spinlock.spinlock_acquire(&wq.lock)
-            woken = woken + 1
+            if woken < MAX_SEM_WAITERS {
+                wake_pids[woken] = wake_pid
+                woken = woken + 1
+            }
         }
         entry = next
     }
 
     spinlock.spinlock_release(&wq.lock)
+
+    var i: u32 = 0
+    while i < woken {
+        scheduler.wake_process(wake_pids[i])
+        i = i + 1
+    }
     return woken
 }
 
@@ -570,18 +578,45 @@ export fn binary_semaphore_wait(sem: *BinarySemaphore) {
 
         var entry: *SemWaitEntry = alloc_sem_entry()
         if entry == null {
-            foundation.hlt()
+            scheduler.block_current_timeout(1)
             continue
         }
 
         entry.pid = get_current_pid()
-        entry.woken = 0
+        foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
-        semqueue_add(&sem.waiters, entry)
+        // Enqueue and re-check locked state under waiters.lock to prevent lost wakeup
+        spinlock.spinlock_acquire(&sem.waiters.lock)
+        entry.next = null
+        entry.prev = sem.waiters.tail
+        if sem.waiters.tail != null {
+            sem.waiters.tail.next = entry
+        } else {
+            sem.waiters.head = entry
+        }
+        sem.waiters.tail = entry
+        sem.waiters.count = sem.waiters.count + 1
+        foundation.memory_barrier_seq_cst()
 
-        while entry.woken == 0 and sem.locked != 0 {
+        if foundation.atomic_load_u32(@intFromPtr(&sem.locked)) == 0 {
+            if foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+                if entry.prev != null { entry.prev.next = entry.next } else if sem.waiters.head == entry { sem.waiters.head = entry.next }
+                if entry.next != null { entry.next.prev = entry.prev } else if sem.waiters.tail == entry { sem.waiters.tail = entry.prev }
+                entry.next = null
+                entry.prev = null
+                if sem.waiters.count > 0 { sem.waiters.count = sem.waiters.count - 1 }
+            }
+            spinlock.spinlock_release(&sem.waiters.lock)
+            free_sem_entry(entry)
+            continue
+        }
+        spinlock.spinlock_release(&sem.waiters.lock)
+
+        while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 and foundation.atomic_load_u32(@intFromPtr(&sem.locked)) != 0 {
+            foundation.memory_barrier_acquire()
             scheduler.block_current()
         }
+        foundation.memory_barrier_acquire()
 
         semqueue_remove(&sem.waiters, entry)
         free_sem_entry(entry)
@@ -651,20 +686,48 @@ export fn rwsemaphore_init(sem: *RWSemaphore) {
 // before looping back.
 export fn rwsemaphore_read_lock(sem: *RWSemaphore) {
     loop {
-        var current: i32 = sem.count
+        var current: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&sem.count)))
 
         // If writer active or writers waiting with readers active, wait
-        if current < 0 or (sem.writer_queue.count > 0 and sem.active_readers > 0) {
+        if current < 0 or (foundation.atomic_load_u32(@intFromPtr(&sem.writer_queue.count)) > 0 and foundation.atomic_load_u32(@intFromPtr(&sem.active_readers)) > 0) {
             var entry: *SemWaitEntry = alloc_sem_entry()
             if entry == null {
-                foundation.hlt()
+                scheduler.block_current_timeout(1)
                 continue
             }
 
             entry.pid = get_current_pid()
-            entry.woken = 0
+            foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
-            semqueue_add(&sem.reader_queue, entry)
+            // Enqueue and re-check lock state under reader_queue.lock to prevent lost wakeup
+            spinlock.spinlock_acquire(&sem.reader_queue.lock)
+            entry.next = null
+            entry.prev = sem.reader_queue.tail
+            if sem.reader_queue.tail != null {
+                sem.reader_queue.tail.next = entry
+            } else {
+                sem.reader_queue.head = entry
+            }
+            sem.reader_queue.tail = entry
+            sem.reader_queue.count = sem.reader_queue.count + 1
+            foundation.memory_barrier_seq_cst()
+
+            let recheck_count: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&sem.count)))
+            let recheck_writers: u32 = foundation.atomic_load_u32(@intFromPtr(&sem.writer_queue.count))
+            let recheck_readers: u32 = foundation.atomic_load_u32(@intFromPtr(&sem.active_readers))
+            if recheck_count >= 0 and (recheck_writers == 0 or recheck_readers == 0) {
+                if foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+                    if entry.prev != null { entry.prev.next = entry.next } else if sem.reader_queue.head == entry { sem.reader_queue.head = entry.next }
+                    if entry.next != null { entry.next.prev = entry.prev } else if sem.reader_queue.tail == entry { sem.reader_queue.tail = entry.prev }
+                    entry.next = null
+                    entry.prev = null
+                    if sem.reader_queue.count > 0 { sem.reader_queue.count = sem.reader_queue.count - 1 }
+                }
+                spinlock.spinlock_release(&sem.reader_queue.lock)
+                free_sem_entry(entry)
+                continue
+            }
+            spinlock.spinlock_release(&sem.reader_queue.lock)
 
             // Wait until woken (do not test sem.count < 0, which livelocks when
             // readers wait behind queued writers while sem.count >= 0).
@@ -755,18 +818,45 @@ export fn rwsemaphore_write_lock(sem: *RWSemaphore) {
 
         var entry: *SemWaitEntry = alloc_sem_entry()
         if entry == null {
-            foundation.hlt()
+            scheduler.block_current_timeout(1)
             continue
         }
 
         entry.pid = current_pid
-        entry.woken = 0
+        foundation.atomic_store_u32(@intFromPtr(&entry.woken), 0)
 
-        semqueue_add(&sem.writer_queue, entry)
+        // Enqueue and re-check count under writer_queue.lock to prevent lost wakeup
+        spinlock.spinlock_acquire(&sem.writer_queue.lock)
+        entry.next = null
+        entry.prev = sem.writer_queue.tail
+        if sem.writer_queue.tail != null {
+            sem.writer_queue.tail.next = entry
+        } else {
+            sem.writer_queue.head = entry
+        }
+        sem.writer_queue.tail = entry
+        sem.writer_queue.count = sem.writer_queue.count + 1
+        foundation.memory_barrier_seq_cst()
 
-        while entry.woken == 0 and sem.count != 0 {
+        if @as(i32, foundation.atomic_load_u32(@intFromPtr(&sem.count))) == 0 {
+            if foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+                if entry.prev != null { entry.prev.next = entry.next } else if sem.writer_queue.head == entry { sem.writer_queue.head = entry.next }
+                if entry.next != null { entry.next.prev = entry.prev } else if sem.writer_queue.tail == entry { sem.writer_queue.tail = entry.prev }
+                entry.next = null
+                entry.prev = null
+                if sem.writer_queue.count > 0 { sem.writer_queue.count = sem.writer_queue.count - 1 }
+            }
+            spinlock.spinlock_release(&sem.writer_queue.lock)
+            free_sem_entry(entry)
+            continue
+        }
+        spinlock.spinlock_release(&sem.writer_queue.lock)
+
+        while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 and @as(i32, foundation.atomic_load_u32(@intFromPtr(&sem.count))) != 0 {
+            foundation.memory_barrier_acquire()
             scheduler.block_current()
         }
+        foundation.memory_barrier_acquire()
 
         semqueue_remove(&sem.writer_queue, entry)
         free_sem_entry(entry)
@@ -781,7 +871,10 @@ export fn rwsemaphore_write_unlock(sem: *RWSemaphore) {
     foundation.memory_barrier_seq_cst()
 
     // Wake waiting readers first, then writers (waiters free their own entries)
-    if sem.reader_queue.count > 0 {
+    if foundation.atomic_load_u32(@intFromPtr(&sem.reader_queue.count)) > 0 {
+        var wake_pids: [MAX_SEM_WAITERS]u32 = [0; MAX_SEM_WAITERS]
+        var wake_count: u32 = 0
+
         spinlock.spinlock_acquire(&sem.reader_queue.lock)
 
         while sem.reader_queue.head != null {
@@ -796,12 +889,23 @@ export fn rwsemaphore_write_unlock(sem: *RWSemaphore) {
             entry.prev = null
             if sem.reader_queue.count > 0 { sem.reader_queue.count = sem.reader_queue.count - 1 }
 
-            entry.woken = 1
-            scheduler.wake_process(entry.pid)
+            let wake_pid: u32 = entry.pid
+            foundation.memory_barrier_release()
+            foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
+            if wake_count < MAX_SEM_WAITERS {
+                wake_pids[wake_count] = wake_pid
+                wake_count = wake_count + 1
+            }
         }
 
         spinlock.spinlock_release(&sem.reader_queue.lock)
-    } else if sem.writer_queue.count > 0 {
+
+        var i: u32 = 0
+        while i < wake_count {
+            scheduler.wake_process(wake_pids[i])
+            i = i + 1
+        }
+    } else if foundation.atomic_load_u32(@intFromPtr(&sem.writer_queue.count)) > 0 {
         spinlock.spinlock_acquire(&sem.writer_queue.lock)
 
         if sem.writer_queue.head != null {
@@ -846,7 +950,10 @@ export fn rwsemaphore_downgrade(sem: *RWSemaphore) {
     foundation.memory_barrier_seq_cst()
 
     // Wake waiting readers (waiters free their own entries)
-    if sem.reader_queue.count > 0 {
+    if foundation.atomic_load_u32(@intFromPtr(&sem.reader_queue.count)) > 0 {
+        var wake_pids: [MAX_SEM_WAITERS]u32 = [0; MAX_SEM_WAITERS]
+        var wake_count: u32 = 0
+
         spinlock.spinlock_acquire(&sem.reader_queue.lock)
 
         while sem.reader_queue.head != null {
@@ -861,11 +968,22 @@ export fn rwsemaphore_downgrade(sem: *RWSemaphore) {
             entry.prev = null
             if sem.reader_queue.count > 0 { sem.reader_queue.count = sem.reader_queue.count - 1 }
 
-            entry.woken = 1
-            scheduler.wake_process(entry.pid)
+            let wake_pid: u32 = entry.pid
+            foundation.memory_barrier_release()
+            foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
+            if wake_count < MAX_SEM_WAITERS {
+                wake_pids[wake_count] = wake_pid
+                wake_count = wake_count + 1
+            }
         }
 
         spinlock.spinlock_release(&sem.reader_queue.lock)
+
+        var i: u32 = 0
+        while i < wake_count {
+            scheduler.wake_process(wake_pids[i])
+            i = i + 1
+        }
     }
 }
 
@@ -897,10 +1015,14 @@ export fn barrier_wait(barrier: *Barrier): u32 {
 
     if barrier.waiting >= barrier.count {
         // Last thread - release all
+        var wake_pids: [MAX_SEM_WAITERS]u32 = [0; MAX_SEM_WAITERS]
+        var wake_count: u32 = 0
+
         barrier.waiting = 0
+        foundation.memory_barrier_release()
         foundation.atomic_store_u32(@intFromPtr(&barrier.generation), gen + 1)
 
-        // Wake all waiters; each woken waiter owns and frees its own entry (prevents UAF)
+        // Wake all waiters; snapshot pid BEFORE publishing woken = 1 (prevents UAF)
         while barrier.waiters.head != null {
             var entry: *SemWaitEntry = barrier.waiters.head
             barrier.waiters.head = entry.next
@@ -908,13 +1030,23 @@ export fn barrier_wait(barrier: *Barrier): u32 {
             entry.prev = null
             if barrier.waiters.count > 0 { barrier.waiters.count = barrier.waiters.count - 1 }
 
+            let wake_pid: u32 = entry.pid
             foundation.memory_barrier_release()
             foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
-            scheduler.wake_process(entry.pid)
+            if wake_count < MAX_SEM_WAITERS {
+                wake_pids[wake_count] = wake_pid
+                wake_count = wake_count + 1
+            }
         }
         barrier.waiters.tail = null
 
         spinlock.spinlock_release(&barrier.lock)
+
+        var i: u32 = 0
+        while i < wake_count {
+            scheduler.wake_process(wake_pids[i])
+            i = i + 1
+        }
         return 1  // This thread is the "serial" thread
     }
 
@@ -939,11 +1071,19 @@ export fn barrier_wait(barrier: *Barrier): u32 {
 
         // Wait until explicitly woken by the releasing thread so freeing entry is always safe
         while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
+            foundation.memory_barrier_acquire()
             scheduler.block_current()
         }
+        foundation.memory_barrier_acquire()
         free_sem_entry(entry)
     } else {
+        // Pool exhausted: still wait until barrier generation advances instead of returning early
         spinlock.spinlock_release(&barrier.lock)
+        while foundation.atomic_load_u32(@intFromPtr(&barrier.generation)) == gen {
+            foundation.memory_barrier_acquire()
+            scheduler.block_current_timeout(1)
+        }
+        foundation.memory_barrier_acquire()
     }
 
     return 0
@@ -977,7 +1117,10 @@ export fn latch_count_down(latch: *Latch) {
     var old: i32 = spinlock.atomic_fetch_sub_i32(&latch.count, 1)
 
     if old == 1 {
-        // We reached zero - wake all (each woken waiter frees its own entry; no UAF)
+        // We reached zero - wake all (snapshot pid BEFORE publishing woken = 1; no UAF)
+        var wake_pids: [MAX_SEM_WAITERS]u32 = [0; MAX_SEM_WAITERS]
+        var wake_count: u32 = 0
+
         spinlock.spinlock_acquire(&latch.lock)
 
         while latch.waiters.head != null {
@@ -987,13 +1130,23 @@ export fn latch_count_down(latch: *Latch) {
             entry.prev = null
             if latch.waiters.count > 0 { latch.waiters.count = latch.waiters.count - 1 }
 
+            let wake_pid: u32 = entry.pid
             foundation.memory_barrier_release()
             foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
-            scheduler.wake_process(entry.pid)
+            if wake_count < MAX_SEM_WAITERS {
+                wake_pids[wake_count] = wake_pid
+                wake_count = wake_count + 1
+            }
         }
         latch.waiters.tail = null
 
         spinlock.spinlock_release(&latch.lock)
+
+        var i: u32 = 0
+        while i < wake_count {
+            scheduler.wake_process(wake_pids[i])
+            i = i + 1
+        }
     }
 }
 
