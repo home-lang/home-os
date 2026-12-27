@@ -3,6 +3,10 @@
 
 import "../../core/foundation.home" as foundation
 import "arm64.home" as arm64
+import "devicetree.home" as devicetree
+
+// 2048-byte-aligned assembly exception vector table in arch/arm64/boot.s
+extern fn arm64_exception_vectors()
 
 // Exception levels
 const EL0: u32 = 0  // User mode
@@ -101,6 +105,9 @@ fn arm64_get_current_el(): u32 {
 fn arm64_drop_to_el1() {
   foundation.serial_write_string("[ARM64] Dropping to EL1\n")
 
+  // Un-trap FP/SIMD at EL2 before dropping to EL1
+  unsafe { asm!("msr cptr_el2, xzr") }
+
   // Allow EL1 access to physical counter and timer (EL1PCTEN | EL1PCEN = 0x3)
   // and zero the virtual counter offset before leaving EL2.
   var cnthctl: u64 = 3
@@ -133,6 +140,9 @@ fn arm64_drop_to_el1() {
 
 fn arm64_drop_to_el2() {
   foundation.serial_write_string("[ARM64] Dropping to EL2\n")
+
+  // Un-trap FP/SIMD at EL3 before dropping to EL2
+  unsafe { asm!("msr cptr_el3, xzr") }
 
   // Configure SCR_EL3 (Secure Configuration Register)
   var scr: u64 = (1 << 10) | (1 << 0)  // RW + NS bits
@@ -200,45 +210,51 @@ fn arm64_setup_vectors() {
   foundation.serial_write_string("\n")
 }
 
-// Default unexpected-exception handler reached from the 2048-byte vector table
-export fn arm64_unhandled_exception() {
-  foundation.serial_write_string("[ARM64] Unhandled exception in EL1\n")
-  loop {
-    unsafe { asm!("wfi") }
-  }
-}
-
-// 2048-byte-aligned exception vector table (16 entries * 128 bytes each)
-export fn arm64_vector_table() callconv(.Naked) void {
-  unsafe {
-    asm!(
-      ".balign 2048",
-      // Current EL with SP0
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      // Current EL with SPx
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      // Lower EL using AArch64
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      // Lower EL using AArch32
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128",
-      "b arm64_unhandled_exception", ".balign 128"
-    )
-  }
-}
-
+// Return the 2048-byte-aligned assembly exception vector table defined in boot.s
 export fn arm64_get_vector_table(): u64 {
-  return @intFromPtr(&arm64_vector_table)
+  return @intFromPtr(&arm64_exception_vectors)
+}
+
+// Invalidate L1/L2 D-cache by set/way before enabling SCTLR_EL1.C
+fn arm64_invalidate_dcache_all() {
+  if !@targetIs("aarch64") { return }
+  var clidr: u64 = 0
+  unsafe { asm!("mrs {}, clidr_el1", out(reg) clidr) }
+  let loc: u32 = @truncate((clidr >> 24) & 0x7, u32)
+  var level: u32 = 0
+  while level < loc {
+    let ctype: u64 = (clidr >> (level * 3)) & 0x7
+    if ctype >= 2 and ctype <= 4 {
+      let csselr: u64 = @as(u64, level << 1)
+      unsafe { asm!("msr csselr_el1, {}", in(reg) csselr) }
+      unsafe { asm!("isb") }
+      var ccsidr: u64 = 0
+      unsafe { asm!("mrs {}, ccsidr_el1", out(reg) ccsidr) }
+      let line_shift: u32 = @truncate((ccsidr & 0x7) + 4, u32)
+      let num_ways: u32 = @truncate(((ccsidr >> 3) & 0x3FF) + 1, u32)
+      let num_sets: u32 = @truncate(((ccsidr >> 13) & 0x7FFF) + 1, u32)
+      // Compute leading-zero shift for way index
+      var way_shift: u32 = 32
+      var wtmp: u32 = num_ways - 1
+      while wtmp > 0 {
+        wtmp = wtmp >> 1
+        way_shift = way_shift - 1
+      }
+      var way: u32 = 0
+      while way < num_ways {
+        var set: u32 = 0
+        while set < num_sets {
+          let sw: u64 = (@as(u64, way) << way_shift) | (@as(u64, set) << line_shift) | (@as(u64, level) << 1)
+          unsafe { asm!("dc isw, {}", in(reg) sw) }
+          set = set + 1
+        }
+        way = way + 1
+      }
+    }
+    level = level + 1
+  }
+  unsafe { asm!("dsb sy") }
+  unsafe { asm!("isb") }
 }
 
 export fn arm64_enable_mmu(ttbr0: u64, ttbr1: u64) {
@@ -247,13 +263,18 @@ export fn arm64_enable_mmu(ttbr0: u64, ttbr1: u64) {
     return
   }
 
+  // Invalidate D-cache by set/way and I-cache before enabling SCTLR_EL1.C/I
+  arm64_invalidate_dcache_all()
+  unsafe { asm!("ic iallu") }
+  arm64.barrier()
+
   // Install translation table base registers BEFORE setting SCTLR_EL1.M
   unsafe { asm!("msr ttbr0_el1, {}", in(reg) ttbr0) }
   unsafe { asm!("msr ttbr1_el1, {}", in(reg) ttbr1) }
 
-  // Synchronize table writes and invalidate stale TLB entries
+  // Synchronize table writes and broadcast TLB invalidation across Inner Shareable domain
   arm64.barrier()
-  unsafe { asm!("tlbi vmalle1") }
+  unsafe { asm!("tlbi vmalle1is") }
   arm64.barrier()
   unsafe { asm!("isb") }
 
@@ -267,11 +288,13 @@ export fn arm64_enable_mmu(ttbr0: u64, ttbr1: u64) {
 }
 
 export fn arm64_enable_caches() {
+  arm64_invalidate_dcache_all()
   // Enable instruction and data caches
   var sctlr: u64 = read_sctlr_el1()
   sctlr = sctlr | SCTLR_EL1_CACHE_ENABLE | SCTLR_EL1_ICACHE_ENABLE
   write_sctlr_el1(sctlr)
-  
+  unsafe { asm!("isb") }
+
   foundation.serial_write_string("[ARM64] Caches enabled\n")
 }
 
@@ -285,6 +308,7 @@ export fn arm64_get_cpu_id(): u32 {
 }
 
 export fn arm64_get_cpu_count(): u32 {
-  // Read from device tree or hardcode for now
-  return 4  // Raspberry Pi 4 has 4 cores
+  let dt_cpus: u32 = devicetree.devicetree_get_cpu_count()
+  if dt_cpus > 0 { return dt_cpus }
+  return 1
 }

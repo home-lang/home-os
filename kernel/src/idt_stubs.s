@@ -123,6 +123,12 @@ isr_stub_addr:
 isr_common_stub:
     /* Clear DF per System V ABI so ring-3 DF=1 cannot reverse kernel string ops */
     cld
+    /* If interrupted from Ring 3 (saved CS & 3 != 0), swap to kernel GS base.
+     * Stack at entry: 0(%rsp)=vector, 8(%rsp)=err, 16(%rsp)=RIP, 24(%rsp)=CS. */
+    testq $3, 24(%rsp)
+    jz .Lisr_no_swapgs_in
+    swapgs
+.Lisr_no_swapgs_in:
     /* Save all registers */
     push %rax
     push %rbx
@@ -198,6 +204,14 @@ isr_common_stub:
     pop %rbx
     pop %rax
 
+    /* If returning to Ring 3 (saved CS & 3 != 0), swap back to user GS base
+     * before iretq. Stack still has vector at 0(%rsp), err at 8(%rsp),
+     * RIP at 16(%rsp), CS at 24(%rsp). */
+    testq $3, 24(%rsp)
+    jz .Lisr_no_swapgs_out
+    swapgs
+.Lisr_no_swapgs_out:
+
     /* Remove error code and interrupt number from stack */
     add $16, %rsp
 
@@ -222,26 +236,26 @@ isr_common_stub:
 .set PERCPU_SAVED_DEPTH, 32
 .set PERCPU_SAVED_RSP,   40
 
-/* Ensure IA32_GS_BASE points to this CPU's per-CPU storage (using
- * IA32_KERNEL_GS_BASE if configured, or boot_percpu_gs on early single-CPU boot).
+/* Ensure Ring-0 IA32_GS_BASE points to this CPU's kernel per-CPU storage.
+ * Because every Ring-3 <-> Ring-0 transition unconditionally executes swapgs
+ * (checked via saved CS & 3), IA32_GS_BASE in Ring 0 is always kernel-owned;
+ * IA32_KERNEL_GS_BASE holds user GS while in Ring 0 and must NEVER be loaded
+ * into IA32_GS_BASE here. On early boot before setup_cpu_gs_base runs,
+ * IA32_GS_BASE is 0 and we initialize it to boot_percpu_gs (and user GS to 0).
  * Clobbers %rax, %rcx, %rdx only. */
 .Lensure_kernel_gs:
     movl $0xC0000101, %ecx      /* IA32_GS_BASE */
     rdmsr
     orl %edx, %eax
     jnz .Lgs_base_ready
-    movl $0xC0000102, %ecx      /* IA32_KERNEL_GS_BASE */
-    rdmsr
-    movl %eax, %ecx
-    orl %edx, %ecx
-    jnz .Lgs_load_from_kgs
     lea boot_percpu_gs(%rip), %rax
     movq %rax, %rdx
     shrq $32, %rdx
-    movl $0xC0000102, %ecx
+    movl $0xC0000101, %ecx      /* IA32_GS_BASE = &boot_percpu_gs */
     wrmsr
-.Lgs_load_from_kgs:
-    movl $0xC0000101, %ecx
+    xorl %eax, %eax
+    xorl %edx, %edx
+    movl $0xC0000102, %ecx      /* IA32_KERNEL_GS_BASE = 0 (user GS) */
     wrmsr
 .Lgs_base_ready:
     ret
@@ -255,6 +269,11 @@ syscall_entry_addr:
 syscall_entry:
     /* Clear DF per System V ABI so ring-3 DF=1 cannot reverse kernel string ops */
     cld
+    /* If invoked from Ring 3 (saved CS & 3 != 0 at 8(%rsp)), swap to kernel GS */
+    testq $3, 8(%rsp)
+    jz .Lsyscall_no_swapgs_in
+    swapgs
+.Lsyscall_no_swapgs_in:
     /* Save all SysV callee-saved registers so fork() captures the complete
      * user register file and child tasks resume with intact rbx/r12-r15. */
     push %r15
@@ -314,6 +333,11 @@ syscall_entry:
     pop %r13
     pop %r14
     pop %r15
+    /* Swap back to user GS base before returning to Ring 3 */
+    testq $3, 8(%rsp)
+    jz .Lsyscall_no_swapgs_out
+    swapgs
+.Lsyscall_no_swapgs_out:
     iretq
 
 /* ---------------------------------------------------------------------------
@@ -372,7 +396,8 @@ enter_usermode:
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %fs
-    mov %ax, %gs
+    /* Do NOT execute `mov %ax, %gs` — that zeroes IA32_GS_BASE instead of
+     * preserving kernel GS in IA32_KERNEL_GS_BASE via swapgs. */
 
     push $0x23              /* ss */
     push %r9                /* rsp */
@@ -399,6 +424,8 @@ enter_usermode:
     xor %r13, %r13
     xor %r14, %r14
     xor %r15, %r15
+    /* Swap kernel GS into IA32_KERNEL_GS_BASE and load user GS before iretq */
+    swapgs
     iretq
 
 /* process_switch(save_slot, next_rsp, next_cr3) — swap kernel stacks.
@@ -467,7 +494,6 @@ process_first_run:
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %fs
-    mov %ax, %gs
     /* Pop the full 15-register user frame (including rbx, r12-r15). For a
      * forked child these hold the parent's callee-saved registers; for a fresh
      * spawn_background frame usermode.home zeroes them beforehand. */
@@ -486,6 +512,7 @@ process_first_run:
     pop %r13
     pop %r14
     pop %r15
+    swapgs
     iretq
 
 /* enter_usermode_resume(frame, cr3) — continue a user context that was saved
@@ -530,7 +557,6 @@ enter_usermode_resume:
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %fs
-    mov %ax, %gs
 
     /* The frame's lowest slot is the %rax pushed last by syscall_entry, so
      * that comes off first. The order below is the push order reversed, and
@@ -568,6 +594,7 @@ enter_usermode_resume:
     pop %r13
     pop %r14
     pop %r15
+    swapgs
     iretq
 
 enter_usermode_too_deep:

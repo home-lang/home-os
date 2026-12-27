@@ -17,7 +17,7 @@
  */
 
 .set S3_TRAMPOLINE, 0x8000
-.set S3_SAVE,       0x9000
+.set S3_SAVE,       0xA000
 
 /* Save-area layout, shared with drivers/acpi.home. */
 .set SAVE_CR3,  S3_SAVE + 0
@@ -44,6 +44,12 @@
 .set SAVE_CR0, S3_SAVE + 184
 .set SAVE_BOOT_CR3, S3_SAVE + 192
 .set SAVE_RFLAGS, S3_SAVE + 200
+.set SAVE_PAT, S3_SAVE + 208
+.set SAVE_APIC_BASE, S3_SAVE + 216
+.set SAVE_MXCSR, S3_SAVE + 224
+.set SAVE_CS, S3_SAVE + 232
+.set SAVE_DS, S3_SAVE + 240
+.set SAVE_SS, S3_SAVE + 248
 
 .section .text
 .code64
@@ -115,6 +121,27 @@ asm_s3_suspend:
     xorl %eax, %eax
     strw %ax
     movq %rax, SAVE_TR
+    xorl %eax, %eax
+    movw %cs, %ax
+    movq %rax, SAVE_CS
+    xorl %eax, %eax
+    movw %ds, %ax
+    movq %rax, SAVE_DS
+    xorl %eax, %eax
+    movw %ss, %ax
+    movq %rax, SAVE_SS
+    stmxcsr SAVE_MXCSR
+
+    /* Save IA32_PAT and IA32_APIC_BASE MSRs */
+    movl $0x00000277, %ecx   /* IA32_PAT */
+    rdmsr
+    movl %eax, SAVE_PAT
+    movl %edx, SAVE_PAT + 4
+
+    movl $0x0000001B, %ecx   /* IA32_APIC_BASE */
+    rdmsr
+    movl %eax, SAVE_APIC_BASE
+    movl %edx, SAVE_APIC_BASE + 4
 
     /* Save EFER (including NXE/SCE) and SYSCALL/GS MSRs. */
     movl $0xC0000080, %ecx   /* IA32_EFER */
@@ -201,6 +228,22 @@ asm_s3_suspend:
     lgdt SAVE_GDTR
     lidt SAVE_IDTR
 
+    /* Reload CS via far return and reload DS/ES/FS/GS/SS from the restored GDT
+     * before restoring FS_BASE/GS_BASE MSRs (mov to %fs/%gs clears base). */
+    movq SAVE_CS, %rax
+    pushq %rax
+    leaq .Ls3_cs_reloaded(%rip), %rax
+    pushq %rax
+    lretq
+.Ls3_cs_reloaded:
+    movq SAVE_DS, %rax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    movq SAVE_SS, %rax
+    movw %ax, %ss
+
     /* Reload Task Register (TSS) after clearing the busy bit (bit 1 of type)
      * in the GDT TSS descriptor; ltr faults (#GP) if busy bit is still set. */
     movq SAVE_TR, %rcx
@@ -216,6 +259,19 @@ asm_s3_suspend:
     /* Restore CR0 (including CR0.WP and FPU/SSE MP/NE/EM bits) after TSS reload. */
     movq SAVE_CR0, %rax
     movq %rax, %cr0
+
+    /* Restore IA32_PAT, IA32_APIC_BASE, and MXCSR. */
+    movl $0x00000277, %ecx   /* IA32_PAT */
+    movl SAVE_PAT, %eax
+    movl SAVE_PAT + 4, %edx
+    wrmsr
+
+    movl $0x0000001B, %ecx   /* IA32_APIC_BASE */
+    movl SAVE_APIC_BASE, %eax
+    movl SAVE_APIC_BASE + 4, %edx
+    wrmsr
+
+    ldmxcsr SAVE_MXCSR
 
     /* Restore SYSCALL and FS/GS base MSRs. */
     movl $0xC0000081, %ecx

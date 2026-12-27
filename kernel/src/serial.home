@@ -1,6 +1,8 @@
 // Serial port driver for home-os
 // COM1 serial port at 0x3F8 with interrupt-driven receive
 
+import "./sync/spinlock.home" as spinlock
+
 // COM1 port base address
 let PORT: u16 = 0x3F8
 let IRQ_COM1: u8 = 4   // IRQ4 for COM1
@@ -47,6 +49,12 @@ var rx_count: usize = 0
 var rx_overflow_count: u32 = 0
 var rx_interrupts_enabled: bool = false
 
+// IRQ-safe spinlocks for RX ring buffer and TX UART access
+var serial_rx_lock: spinlock.Spinlock = undefined
+var serial_tx_lock: spinlock.Spinlock = undefined
+var serial_locks_ready: bool = false
+let SERIAL_TX_TIMEOUT: u32 = 100000
+
 // I/O port operations
 inline fn outb(port: u16, value: u8) {
     if @targetIs("x86_64") {
@@ -85,6 +93,10 @@ fn port_io_unavailable() {
 
 // Initialize serial port
 export fn init() {
+    spinlock.spinlock_init(&serial_rx_lock)
+    spinlock.spinlock_init(&serial_tx_lock)
+    serial_locks_ready = true
+
     // Disable interrupts
     outb(PORT + IER, 0x00)
 
@@ -109,15 +121,12 @@ export fn init() {
 
     // Test serial chip (send byte 0xAE and check if serial returns same byte)
     outb(PORT + DATA, 0xAE)
+    let loopback_ok: bool = (inb(PORT + DATA) == 0xAE)
 
-    // Check if serial is faulty (i.e. not same byte as sent)
-    if inb(PORT + DATA) != 0xAE {
-        // Serial is faulty, but we continue anyway
-        return
-    }
-
-    // Set in normal operation mode
+    // Always restore normal operation mode (MCR = 0x0F) even if loopback failed
+    // so the UART is never left stuck in loopback mode.
     outb(PORT + MCR, 0x0F)
+    _ = loopback_ok
 }
 
 // Check if transmit buffer is empty
@@ -125,17 +134,21 @@ fn isTransmitEmpty(): bool {
     return (inb(PORT + LSR) & LSR_TRANSMIT_EMPTY) != 0
 }
 
-// Write a single character
+// Write a single character (IRQ-safe TX lock + bounded wait timeout)
 export fn writeChar(c: u8) {
-    // Wait for transmit buffer to be empty
-    loop {
+    if serial_locks_ready { spinlock.spinlock_acquire_irq(&serial_tx_lock) }
+    var spins: u32 = 0
+    while spins < SERIAL_TX_TIMEOUT {
         if isTransmitEmpty() {
             break
         }
+        arch_spin_hint()
+        spins = spins + 1
     }
 
     // Write character
     outb(PORT + DATA, c)
+    if serial_locks_ready { spinlock.spinlock_release_irq(&serial_tx_lock) }
 }
 
 // Write a string
@@ -231,7 +244,7 @@ fn isDataReady(): bool {
 }
 
 // IRQ4 handler - called from interrupt handler
-// This reads all available bytes from the serial port
+// This reads all available bytes from the serial port under IRQ-safe RX lock
 export fn handleInterrupt() {
     // Read IIR to check interrupt type
     let iir = inb(PORT + IIR)
@@ -241,6 +254,7 @@ export fn handleInterrupt() {
         return
     }
 
+    if serial_locks_ready { spinlock.spinlock_acquire_irq(&serial_rx_lock) }
     // Process all available data
     loop {
         if !isDataReady() {
@@ -262,12 +276,15 @@ export fn handleInterrupt() {
             rx_overflow_count = rx_overflow_count + 1
         }
     }
+    if serial_locks_ready { spinlock.spinlock_release_irq(&serial_rx_lock) }
 }
 
 // Read a single byte from receive buffer (non-blocking)
 // Returns -1 if no data available
 export fn readByte(): i32 {
+    if serial_locks_ready { spinlock.spinlock_acquire_irq(&serial_rx_lock) }
     if rx_count == 0 {
+        if serial_locks_ready { spinlock.spinlock_release_irq(&serial_rx_lock) }
         return -1
     }
 
@@ -278,34 +295,25 @@ export fn readByte(): i32 {
     }
     rx_tail = (rx_tail + 1) & (RX_BUFFER_SIZE - 1)
     rx_count = rx_count - 1
+    if serial_locks_ready { spinlock.spinlock_release_irq(&serial_rx_lock) }
 
     return @as(i32, byte)
 }
 
 // Read a single byte (blocking - waits until data available)
 export fn readByteBlocking(): u8 {
-    // Wait for data
     loop {
-        if rx_count > 0 {
-            break
+        let ch: i32 = readByte()
+        if ch >= 0 {
+            return @as(u8, @truncate(@as(u32, @bitCast(ch))))
         }
-        // Could add a timeout here
-        arch_spin_hint()  // CPU hint for spin-wait
+        arch_spin_hint()
     }
-
-    let tpos: usize = rx_tail & (RX_BUFFER_SIZE - 1)
-    var byte: u8 = 0
-    if tpos < rx_buffer.len {
-        byte = rx_buffer[tpos]
-    }
-    rx_tail = (rx_tail + 1) & (RX_BUFFER_SIZE - 1)
-    rx_count = rx_count - 1
-
-    return byte
 }
 
 // Read up to n bytes into buffer, returns actual bytes read
 export fn readBytes(buf: []u8, n: usize): usize {
+    if serial_locks_ready { spinlock.spinlock_acquire_irq(&serial_rx_lock) }
     var bytes_read: usize = 0
     var to_read: usize = if n < rx_count { n } else { rx_count }
     if to_read > buf.len { to_read = buf.len }
@@ -321,6 +329,7 @@ export fn readBytes(buf: []u8, n: usize): usize {
     }
 
     rx_count = rx_count - bytes_read
+    if serial_locks_ready { spinlock.spinlock_release_irq(&serial_rx_lock) }
     return bytes_read
 }
 
@@ -331,22 +340,7 @@ export fn readLine(buf: []u8, max_len: usize): usize {
     let limit: usize = if max_len < buf.len { max_len } else { buf.len }
 
     while bytes_read < limit {
-        // Wait for a byte
-        loop {
-            if rx_count > 0 {
-                break
-            }
-            arch_spin_hint()
-        }
-
-        let tpos: usize = rx_tail & (RX_BUFFER_SIZE - 1)
-        var byte: u8 = 0
-        if tpos < rx_buffer.len {
-            byte = rx_buffer[tpos]
-        }
-        rx_tail = (rx_tail + 1) & (RX_BUFFER_SIZE - 1)
-        rx_count = rx_count - 1
-
+        let byte: u8 = readByteBlocking()
         let bpos: usize = bytes_read
         if bpos < buf.len {
             buf[bpos] = byte
@@ -364,34 +358,44 @@ export fn readLine(buf: []u8, max_len: usize): usize {
 
 // Check how many bytes are available to read
 export fn available(): usize {
-    return rx_count
+    if serial_locks_ready { spinlock.spinlock_acquire_irq(&serial_rx_lock) }
+    let c: usize = rx_count
+    if serial_locks_ready { spinlock.spinlock_release_irq(&serial_rx_lock) }
+    return c
 }
 
 // Check if receive buffer is empty
 export fn isEmpty(): bool {
-    return rx_count == 0
+    return available() == 0
 }
 
 // Check if receive buffer is full
 export fn isFull(): bool {
-    return rx_count >= RX_BUFFER_SIZE
+    return available() >= RX_BUFFER_SIZE
 }
 
 // Clear receive buffer
 export fn clearBuffer() {
+    if serial_locks_ready { spinlock.spinlock_acquire_irq(&serial_rx_lock) }
     rx_head = 0
     rx_tail = 0
     rx_count = 0
+    if serial_locks_ready { spinlock.spinlock_release_irq(&serial_rx_lock) }
 }
 
 // Get overflow count (number of dropped bytes)
 export fn getOverflowCount(): u32 {
-    return rx_overflow_count
+    if serial_locks_ready { spinlock.spinlock_acquire_irq(&serial_rx_lock) }
+    let c: u32 = rx_overflow_count
+    if serial_locks_ready { spinlock.spinlock_release_irq(&serial_rx_lock) }
+    return c
 }
 
 // Reset overflow counter
 export fn resetOverflowCount() {
+    if serial_locks_ready { spinlock.spinlock_acquire_irq(&serial_rx_lock) }
     rx_overflow_count = 0
+    if serial_locks_ready { spinlock.spinlock_release_irq(&serial_rx_lock) }
 }
 
 // Check if receive interrupts are enabled

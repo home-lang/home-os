@@ -167,67 +167,163 @@ fn parse_hex(data: *u8, len: u32, valid_out: *u32): u64 {
   return result
 }
 
-// Gzip decompression.
-//
-// The previous "decompress" was a byte-copy that produced
-// garbage when called on actually-compressed data. DEFLATE is a
-// substantial algorithm; rather than ship a broken stub that
-// silently corrupts initramfs data, refuse and return 0 so the
-// caller surfaces the failure. A minimal stored-block fast-path is
-// included for the case where the payload uses DEFLATE with only
-// stored (type=00) blocks (as some mkinitramfs configurations do).
-fn decompress_gzip(src: u64, src_len: u64, dst: u64, dst_capacity: u64): u64 {
-  // Need at least 10-byte gzip header + 2-byte DEFLATE block header.
-  if src_len < 12 { return 0 }
+// IEEE 802.3 CRC32 for gzip trailer verification
+fn crc32_compute(addr: u64, len: u64): u32 {
+  var crc: u32 = 0xFFFFFFFF
+  var i: u64 = 0
+  while i < len {
+    let b: u8 = unsafe { @as(*u8, @ptrFromInt(addr + i)).* }
+    crc = crc ^ @as(u32, b)
+    var bit: u32 = 0
+    while bit < 8 {
+      if (crc & 1) != 0 {
+        crc = (crc >> 1) ^ 0xEDB88320
+      } else {
+        crc = crc >> 1
+      }
+      bit = bit + 1
+    }
+    i = i + 1
+  }
+  return crc ^ 0xFFFFFFFF
+}
 
-  // Verify gzip magic 0x1f 0x8b.
+// Gzip decompression supporting optional header fields (FEXTRA, FNAME, FCOMMENT,
+// FHCRC), multi-block DEFLATE stored streams (> 64 KB), and CRC32/ISIZE trailer
+// verification. Fails loudly with a clear diagnostic if Huffman-compressed
+// DEFLATE blocks (BTYPE=1/2) are encountered.
+fn decompress_gzip(src: u64, src_len: u64, dst: u64, dst_capacity: u64): u64 {
+  // Need at least 10-byte gzip header + 8-byte gzip trailer.
+  if src_len < 18 { return 0 }
+
+  // Verify gzip magic 0x1f 0x8b and CM == 8 (DEFLATE).
   let m0: u8 = unsafe { @as(*u8, @ptrFromInt(src)).* }
   let m1: u8 = unsafe { @as(*u8, @ptrFromInt(src + 1)).* }
-  if m0 != 0x1F or m1 != 0x8B { return 0 }
+  let cm: u8 = unsafe { @as(*u8, @ptrFromInt(src + 2)).* }
+  if m0 != 0x1F or m1 != 0x8B or cm != 8 { return 0 }
 
-  // Skip fixed 10-byte header; a full decoder would also consume
-  // optional fields FNAME / FCOMMENT / FHCRC / FEXTRA based on FLG byte.
   let flg: u8 = unsafe { @as(*u8, @ptrFromInt(src + 3)).* }
   var src_offset: u64 = 10
-  // Reject FEXTRA (0x04) / FNAME (0x08) / FCOMMENT (0x10) / FHCRC (0x02)
-  // because we don't skip them. A real implementation would parse them.
-  if (flg & 0x1E) != 0 { return 0 }
+  let payload_limit: u64 = src_len - 8
 
-  // DEFLATE stored-block fast path: block header BFINAL=1, BTYPE=00.
-  // Layout: [1 byte block header] [2 byte LEN] [2 byte NLEN] [LEN bytes raw]
-  // We only accept a single final stored block (the format mkinitramfs
-  // --format=cpio --compressor=stored produces).
-  let block_header: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset)).* }
-  if (block_header & 0x07) != 0x01 {
-    // Not BFINAL=1, BTYPE=00 — we cannot decode this.
+  // FEXTRA (0x04): 2-byte XLEN followed by XLEN bytes
+  if (flg & 0x04) != 0 {
+    if src_offset + 2 > payload_limit { return 0 }
+    let xlen_lo: u64 = @as(u64, unsafe { @as(*u8, @ptrFromInt(src + src_offset)).* })
+    let xlen_hi: u64 = @as(u64, unsafe { @as(*u8, @ptrFromInt(src + src_offset + 1)).* })
+    let xlen: u64 = xlen_lo | (xlen_hi << 8)
+    src_offset = src_offset + 2
+    if xlen > payload_limit - src_offset { return 0 }
+    src_offset = src_offset + xlen
+  }
+
+  // FNAME (0x08): NUL-terminated original filename
+  if (flg & 0x08) != 0 {
+    while src_offset < payload_limit {
+      let ch: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset)).* }
+      src_offset = src_offset + 1
+      if ch == 0 { break }
+    }
+    if src_offset >= payload_limit { return 0 }
+  }
+
+  // FCOMMENT (0x10): NUL-terminated file comment
+  if (flg & 0x10) != 0 {
+    while src_offset < payload_limit {
+      let ch: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset)).* }
+      src_offset = src_offset + 1
+      if ch == 0 { break }
+    }
+    if src_offset >= payload_limit { return 0 }
+  }
+
+  // FHCRC (0x02): 2-byte header CRC16
+  if (flg & 0x02) != 0 {
+    if src_offset + 2 > payload_limit { return 0 }
+    src_offset = src_offset + 2
+  }
+
+  // Decode one or more DEFLATE stored blocks (BTYPE == 00) until BFINAL == 1.
+  var total_out: u64 = 0
+  loop {
+    if src_offset >= payload_limit { return 0 }
+    let block_header: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset)).* }
+    let bfinal: u8 = block_header & 0x01
+    let btype: u8 = (block_header >> 1) & 0x03
+    if btype != 0 {
+      foundation.serial_write_string("[InitramFS] ERROR: Huffman-compressed gzip (BTYPE=")
+      foundation.serial_write_u64(@as(u64, btype))
+      foundation.serial_write_string(") is not supported; use uncompressed or stored-block CPIO\n")
+      return 0
+    }
+    src_offset = src_offset + 1
+
+    if src_offset + 4 > payload_limit { return 0 }
+    let len_lo: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset)).* }
+    let len_hi: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset + 1)).* }
+    let nlen_lo: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset + 2)).* }
+    let nlen_hi: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset + 3)).* }
+    src_offset = src_offset + 4
+
+    let block_len: u32 = (@as(u32, len_hi) << 8) | @as(u32, len_lo)
+    let block_nlen: u32 = (@as(u32, nlen_hi) << 8) | @as(u32, nlen_lo)
+    if (block_len ^ 0xFFFF) != block_nlen { return 0 }
+
+    let blen: u64 = @as(u64, block_len)
+    if blen > payload_limit - src_offset { return 0 }
+    if blen > dst_capacity - total_out { return 0 }
+
+    var copied: u64 = 0
+    while copied < blen {
+      let s: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset + copied)).* }
+      unsafe { @as(*u8, @ptrFromInt(dst + total_out + copied)).* = s }
+      copied = copied + 1
+    }
+    src_offset = src_offset + blen
+    total_out = total_out + blen
+
+    if bfinal != 0 { break }
+  }
+
+  // Verify 8-byte gzip trailer: CRC32 (4 bytes LE) and ISIZE (4 bytes LE)
+  if payload_limit + 8 > src_len { return 0 }
+  let trailer_crc: u32 =
+    @as(u32, unsafe { @as(*u8, @ptrFromInt(payload_limit)).* }) |
+    (@as(u32, unsafe { @as(*u8, @ptrFromInt(payload_limit + 1)).* }) << 8) |
+    (@as(u32, unsafe { @as(*u8, @ptrFromInt(payload_limit + 2)).* }) << 16) |
+    (@as(u32, unsafe { @as(*u8, @ptrFromInt(payload_limit + 3)).* }) << 24)
+  let trailer_isize: u32 =
+    @as(u32, unsafe { @as(*u8, @ptrFromInt(payload_limit + 4)).* }) |
+    (@as(u32, unsafe { @as(*u8, @ptrFromInt(payload_limit + 5)).* }) << 8) |
+    (@as(u32, unsafe { @as(*u8, @ptrFromInt(payload_limit + 6)).* }) << 16) |
+    (@as(u32, unsafe { @as(*u8, @ptrFromInt(payload_limit + 7)).* }) << 24)
+
+  if trailer_isize != @as(u32, @truncate(total_out)) {
+    foundation.serial_write_string("[InitramFS] ERROR: Gzip ISIZE trailer mismatch\n")
     return 0
   }
-  src_offset = src_offset + 1
-
-  if src_offset + 4 > src_len { return 0 }
-  let len_lo: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset)).* }
-  let len_hi: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset + 1)).* }
-  let nlen_lo: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset + 2)).* }
-  let nlen_hi: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset + 3)).* }
-  src_offset = src_offset + 4
-
-  var block_len: u32 = (@as(u32, len_hi) << 8) | @as(u32, len_lo)
-  var block_nlen: u32 = (@as(u32, nlen_hi) << 8) | @as(u32, nlen_lo)
-  // DEFLATE invariant: NLEN is the one's complement of LEN.
-  if (block_len ^ 0xFFFF) != block_nlen { return 0 }
-
-  if src_offset + @as(u64, block_len) > src_len { return 0 }
-  if @as(u64, block_len) > dst_capacity { return 0 }
-
-  // Copy stored block bytes verbatim.
-  var copied: u64 = 0
-  while copied < @as(u64, block_len) {
-    let s: u8 = unsafe { @as(*u8, @ptrFromInt(src + src_offset + copied)).* }
-    @as(*u8, @ptrFromInt(dst + copied)).* = s
-    copied = copied + 1
+  if crc32_compute(dst, total_out) != trailer_crc {
+    foundation.serial_write_string("[InitramFS] ERROR: Gzip CRC32 trailer mismatch\n")
+    return 0
   }
 
-  return copied
+  return total_out
+}
+
+// Create parent directories for a relative path if needed
+fn ensure_parent_dirs(path_addr: u64, path_len: u64) {
+  var tmp: [256]u8 = [0; 256]
+  if path_len == 0 or path_len >= 256 { return }
+  var i: u64 = 0
+  while i < path_len {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(path_addr + i)).* }
+    if ch == '/' and i > 0 {
+      tmp[i] = 0
+      _ = filesystem.vfs_mkdir(@intFromPtr(&tmp[0]), 0o755)
+    }
+    tmp[i] = ch
+    i = i + 1
+  }
 }
 
 // Align offset to 4-byte boundary
@@ -276,7 +372,15 @@ export fn initramfs_extract(): u32 {
     data_base = decomp_buffer
     data_size = actual_size
 
-    compression_ratio = (initramfs_size * 100) / actual_size
+    // Divide before multiplying to avoid u64 overflow and clamp to u32
+    var ratio_u64: u64 = 100
+    if actual_size >= 100 {
+      ratio_u64 = initramfs_size / (actual_size / 100)
+    } else if actual_size > 0 {
+      let scaled: u64 = if initramfs_size > 0xFFFFFFFFFFFFFFFF / 100 { 0xFFFFFFFF } else { (initramfs_size * 100) / actual_size }
+      ratio_u64 = scaled
+    }
+    compression_ratio = if ratio_u64 > 0xFFFFFFFF { 0xFFFFFFFF } else { @as(u32, @truncate(ratio_u64)) }
 
     foundation.serial_write_string("[InitramFS] Decompressed ")
     foundation.serial_write_u64(initramfs_size / 1024)
@@ -384,15 +488,22 @@ export fn initramfs_extract(): u32 {
       break
     }
 
-    // Reject path traversal components ("..") in archive entries.
-    var path_unsafe: u32 = 0
+    // Strip leading '/' to prevent absolute-path escapes, then reject ".." traversal.
+    var path_ptr: u64 = @intFromPtr(filename_ptr)
+    var rel_len: u64 = namesize - 1
+    while rel_len > 0 and unsafe { @as(*u8, @ptrFromInt(path_ptr)).* } == '/' {
+      path_ptr = path_ptr + 1
+      rel_len = rel_len - 1
+    }
+
+    var path_unsafe: u32 = if rel_len == 0 { 1 } else { 0 }
     var pi: u64 = 0
-    while pi < namesize - 1 {
-      let c0: u8 = unsafe { @as(*u8, @ptrFromInt(@intFromPtr(filename_ptr) + pi)).* }
-      if c0 == '.' and pi + 1 < namesize - 1 {
-        let c1: u8 = unsafe { @as(*u8, @ptrFromInt(@intFromPtr(filename_ptr) + pi + 1)).* }
-        let prev_sep: u32 = if pi == 0 { 1 } else if unsafe { @as(*u8, @ptrFromInt(@intFromPtr(filename_ptr) + pi - 1)).* } == '/' { 1 } else { 0 }
-        let next_sep: u32 = if pi + 2 >= namesize - 1 { 1 } else if unsafe { @as(*u8, @ptrFromInt(@intFromPtr(filename_ptr) + pi + 2)).* } == '/' { 1 } else { 0 }
+    while path_unsafe == 0 and pi < rel_len {
+      let c0: u8 = unsafe { @as(*u8, @ptrFromInt(path_ptr + pi)).* }
+      if c0 == '.' and pi + 1 < rel_len {
+        let c1: u8 = unsafe { @as(*u8, @ptrFromInt(path_ptr + pi + 1)).* }
+        let prev_sep: u32 = if pi == 0 { 1 } else if unsafe { @as(*u8, @ptrFromInt(path_ptr + pi - 1)).* } == '/' { 1 } else { 0 }
+        let next_sep: u32 = if pi + 2 >= rel_len { 1 } else if unsafe { @as(*u8, @ptrFromInt(path_ptr + pi + 2)).* } == '/' { 1 } else { 0 }
         if c1 == '.' and prev_sep == 1 and next_sep == 1 {
           path_unsafe = 1
           break
@@ -409,30 +520,31 @@ export fn initramfs_extract(): u32 {
     }
 
     // Create the entry in the filesystem.
-    //
-    // This used to parse the header, count the entry, and skip its data —
-    // "would write to tmpfs here" — so an initramfs was read in full and
-    // produced no files. The names are already NUL-terminated in the archive,
-    // so the path pointer is handed straight to the VFS.
-    var path_ptr: u64 = @intFromPtr(filename_ptr)
     let file_type: u64 = mode & S_IFMT
 
     if file_type == S_IFDIR {
       // Directory. Exclude "." and "./" (archive root already exists), while
-      // still creating 1-char directories such as "a" (namesize == 2 with NUL).
+      // still creating 1-char directories such as "a" (rel_len == 1).
       let c0: u8 = unsafe { @as(*u8, @ptrFromInt(path_ptr)).* }
-      let is_dot: u32 = if namesize == 2 and c0 == '.' { 1 } else { 0 }
-      let is_dot_slash: u32 = if namesize == 3 and c0 == '.' and unsafe { @as(*u8, @ptrFromInt(path_ptr + 1)).* } == '/' { 1 } else { 0 }
-      if namesize > 1 and is_dot == 0 and is_dot_slash == 0 {
-        var mk: u32 = filesystem.vfs_mkdir(path_ptr, mode & 0o7777)
+      let is_dot: u32 = if rel_len == 1 and c0 == '.' { 1 } else { 0 }
+      let is_dot_slash: u32 = if rel_len == 2 and c0 == '.' and unsafe { @as(*u8, @ptrFromInt(path_ptr + 1)).* } == '/' { 1 } else { 0 }
+      if rel_len > 0 and is_dot == 0 and is_dot_slash == 0 {
+        ensure_parent_dirs(path_ptr, rel_len)
+        let mk: u32 = filesystem.vfs_mkdir(path_ptr, mode & 0o7777)
+        if mk == 0 {
+          dirs_created = dirs_created + 1
+        } else {
+          foundation.serial_write_string("[InitramFS] Warning: vfs_mkdir failed during extraction\n")
+        }
       }
-      dirs_created = dirs_created + 1
     } else if file_type == S_IFREG {
       if offset > data_size { break }
       if filesize > data_size - offset { break }
 
-      var fd: u32 = filesystem.vfs_open_create(path_ptr, mode & 0o7777)
-      if fd == 0 or fd == 0xFFFFFFFF {
+      ensure_parent_dirs(path_ptr, rel_len)
+      let fd: u32 = filesystem.vfs_open_create(path_ptr, mode & 0o7777)
+      // FD 0 is a valid file descriptor; only 0xFFFFFFFF indicates open failure.
+      if fd == 0xFFFFFFFF {
         foundation.serial_write_string("[InitramFS] Failed to create file during extraction\n")
         saw_trailer = 0
         break
@@ -518,18 +630,42 @@ export fn initramfs_get_stats() {
   }
 }
 
-// Build minimal initramfs in memory (for testing)
+// Build minimal valid CPIO newc initramfs in memory (for testing)
 export fn initramfs_build_minimal(): u64 {
-  // Allocate 1MB for minimal initramfs
-  let size: u64 = 1024 * 1024
+  // 110-byte CPIO newc header + 11-byte "TRAILER!!!\0" + 3-byte 4B alignment = 124 bytes
+  let size: u64 = 124
   let buffer: u64 = memory.kmalloc(size)
 
   if buffer == 0 {
     return 0
   }
 
-  // Would build CPIO archive with essential files
-  // For now, just return empty buffer
+  // Zero-initialize entire buffer
+  var i: u64 = 0
+  while i < size {
+    unsafe { @as(*u8, @ptrFromInt(buffer + i)).* = 0 }
+    i = i + 1
+  }
+
+  // Write valid CPIO newc header with namesize = 0000000B ("TRAILER!!!\0")
+  let hdr_magic: [u8; 6] = ['0', '7', '0', '7', '0', '1']
+  var k: u64 = 0
+  while k < 6 {
+    unsafe { @as(*u8, @ptrFromInt(buffer + k)).* = hdr_magic[k] }
+    k = k + 1
+  }
+  while k < 110 {
+    unsafe { @as(*u8, @ptrFromInt(buffer + k)).* = '0' }
+    k = k + 1
+  }
+  // namesize field is at offset 94..102 ("0000000B")
+  unsafe { @as(*u8, @ptrFromInt(buffer + 101)).* = 'B' }
+  let trailer: [u8; 11] = ['T', 'R', 'A', 'I', 'L', 'E', 'R', '!', '!', '!', 0]
+  var t: u64 = 0
+  while t < 11 {
+    unsafe { @as(*u8, @ptrFromInt(buffer + 110 + t)).* = trailer[t] }
+    t = t + 1
+  }
 
   foundation.serial_write_string("[InitramFS] Built minimal initramfs in memory\n")
 

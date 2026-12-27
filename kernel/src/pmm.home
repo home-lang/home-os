@@ -9,6 +9,9 @@ import "sync/spinlock.home" as spinlock
 // IRQ-safe spinlock protecting the PMM bitmap and counters
 var pmm_lock: spinlock.Spinlock = undefined
 
+// Linker-provided end of kernel .bss so PMM never hands out live kernel frames
+extern var __bss_end: u8
+
 // Page size constants
 const PAGE_SIZE: u64 = 4096
 const PAGE_SHIFT: u32 = 12
@@ -173,9 +176,12 @@ export fn init(mboot_info_addr: u32) {
         apply_memory_regions()
     }
 
-    // Reserve kernel memory (first 2MB) and static kernel heap [0x400000, 0x500000)
-    reserve_region(0, 0x200000, "Kernel & Boot")
-    reserve_region(0x400000, 0x100000, "Kernel Heap")
+    // Reserve [0, __bss_end) using linker symbol (minimum 8MB to cover kernel +
+    // VMM 4MB page_table_pool in .bss even if __bss_end is unavailable).
+    let bss_end_raw: u64 = @intFromPtr(&__bss_end)
+    let bss_end_aligned: u64 = (bss_end_raw + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    let kernel_reserve_end: u64 = if bss_end_aligned > 0x800000 { bss_end_aligned } else { 0x800000 }
+    reserve_region(0, kernel_reserve_end, "Kernel & BSS")
 
     // Apply reserved regions
     apply_reserved_regions()
@@ -188,16 +194,23 @@ export fn init(mboot_info_addr: u32) {
 
 /// Parse Multiboot2 information structure
 fn parse_multiboot2(addr: u32) {
-    let info: *Multiboot2Info = @ptrFromInt(addr)
-    let total_size = info.total_size
+    let base_u64: u64 = @as(u64, addr)
+    let info: *Multiboot2Info = @ptrFromInt(base_u64)
+    let total_size: u64 = @as(u64, info.total_size)
 
     serial.write("[PMM] Multiboot2 info size: ")
     serial.write_hex(total_size)
     serial.write(" bytes\n")
 
-    // Start parsing tags (after the header)
-    var tag_addr: u64 = addr + 8  // Skip header
-    let end_addr: u64 = addr + total_size
+    if total_size < 8 {
+        return
+    }
+
+    // Widen to u64 before adding total_size to prevent 32-bit wraparound.
+    var tag_addr: u64 = base_u64 + 8  // Skip header
+    let end_addr: u64 = base_u64 + total_size
+    var saw_mmap: bool = false
+    var basic_meminfo_addr: u64 = 0
 
     loop {
         if tag_addr >= end_addr {
@@ -219,11 +232,14 @@ fn parse_multiboot2(addr: u32) {
             break
         }
 
-        // Process tag based on type
+        // Process tag based on type; defer BASIC_MEMINFO fallback until after
+        // scanning all tags so GRUB2's BASIC_MEMINFO (which precedes MMAP) never
+        // double-counts RAM or exposes BIOS/MMIO holes.
         if tag.type == MULTIBOOT2_TAG_MMAP {
+            saw_mmap = true
             parse_mmap_tag(tag_addr)
         } else if tag.type == MULTIBOOT2_TAG_BASIC_MEMINFO {
-            parse_basic_meminfo_tag(tag_addr)
+            basic_meminfo_addr = tag_addr
         } else if tag.type == MULTIBOOT2_TAG_MODULE {
             parse_module_tag(tag_addr)
         } else if tag.type == MULTIBOOT2_TAG_FRAMEBUFFER {
@@ -231,7 +247,11 @@ fn parse_multiboot2(addr: u32) {
         }
 
         // Move to next tag (aligned to 8 bytes)
-        tag_addr = tag_addr + tag.size
+        tag_addr = tag_addr + @as(u64, tag.size)
+    }
+
+    if !saw_mmap and basic_meminfo_addr != 0 {
+        parse_basic_meminfo_tag(basic_meminfo_addr)
     }
 
     // Apply memory regions to bitmap
@@ -850,7 +870,22 @@ export fn free_page(phys_addr: u64) {
 
 /// Free contiguous physical pages
 export fn free_pages(phys_addr: u64, count: u64) {
+    if count == 0 {
+        return
+    }
+    if (phys_addr & (PAGE_SIZE - 1)) != 0 {
+        serial.write("[PMM] ERROR: Unaligned free_pages address: 0x")
+        serial.write_hex(phys_addr)
+        serial.write("\n")
+        return
+    }
     let page = phys_addr >> PAGE_SHIFT
+    if page >= MAX_PAGES or count > MAX_PAGES - page {
+        serial.write("[PMM] ERROR: Out-of-bounds free_pages range: 0x")
+        serial.write_hex(phys_addr)
+        serial.write("\n")
+        return
+    }
 
     spinlock.spinlock_acquire_irq(&pmm_lock)
 
@@ -861,7 +896,7 @@ export fn free_pages(phys_addr: u64, count: u64) {
         }
 
         let p = page + i
-        if p < MAX_PAGES and is_bit_set(p) {
+        if is_bit_set(p) {
             clear_bit(p)
             free_page_count = free_page_count + 1
             if used_pages > 0 {
@@ -1020,7 +1055,7 @@ export fn dump_bitmap(start_page: u64, count: u64) {
     serial.write_hex(start_page + count)
     serial.write("):\n")
 
-    let i: u64 = 0
+    var i: u64 = 0
     loop {
         if i >= count {
             break

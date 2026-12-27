@@ -101,13 +101,17 @@ load_stage2_lba:
 
 /* Load Stage 2 using CHS (legacy read with proper LBA->CHS geometry conversion) */
 load_stage2_chs:
-    /* Query drive geometry via BIOS int 13h AH=08h (fallback: 18 SPT, 2 heads) */
+    /* Query drive geometry via BIOS int 13h AH=08h (fallback: 18 SPT, 2 heads).
+     * INT 13h AH=08h clobbers ES:DI (diskette parameter table), so save/restore
+     * both ES and DI and only replace the fallback on success (CF == 0). */
     mov $18, %si                /* Default sectors per track */
     mov $2, %di                 /* Default head count */
     push %es
+    push %di
     mov $0x08, %ah
     mov boot_drive, %dl
     int $0x13
+    pop %di
     pop %es
     jc .chs_geom_done
     and $0x3F, %cx              /* CL[5:0] = sectors per track */
@@ -115,8 +119,13 @@ load_stage2_chs:
     jz .chs_geom_done
     mov %cx, %si                /* SI = sectors per track */
     movzx %dh, %di
-    inc %di                     /* DI = number of heads (DH + 1) */
+    inc %di                     /* DI = number of heads (DH + 1, 1..256) */
 .chs_geom_done:
+    /* Defensive guard against divide-by-zero if geometry was invalid */
+    test %di, %di
+    jnz .chs_geom_ok
+    mov $2, %di
+.chs_geom_ok:
 
     mov $STAGE2_SECTORS, %cx    /* Remaining sectors to read */
     mov $STAGE2_SECTOR, %ax     /* Current LBA */
@@ -141,9 +150,21 @@ load_stage2_chs:
     or %ah, %cl                 /* CL[7:6] = high 2 bits of cylinder */
     mov %dl, %dh                /* DH = head */
     mov boot_drive, %dl
+
+    /* Retry transient BIOS CHS read errors up to 3 times with AH=00h reset */
+    mov $3, %bp
+.chs_retry:
     mov $0x0201, %ax            /* AH=02 read, AL=1 sector */
     int $0x13
-    jc disk_error
+    jnc .chs_read_ok
+    dec %bp
+    jz disk_error
+    push %ax
+    xor %ah, %ah                /* AH=00 reset disk controller */
+    int $0x13
+    pop %ax
+    jmp .chs_retry
+.chs_read_ok:
 
     pop %bx
     pop %ax

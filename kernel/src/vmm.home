@@ -7,6 +7,21 @@ import "./os/cpu.home" as cpu
 import "./serial.home" as serial
 import "./pmm.home" as pmm
 import "./security/ptr_safety.home" as ptr_safety
+import "./sync/spinlock.home" as spinlock
+import "./arch/x86_64/apic.home" as apic
+
+// IRQ-safe spinlock protecting page_table_pool, page_table_bitmap, vmm_stats,
+// and all 4-level page-table walks/mutations.
+var vmm_lock: spinlock.Spinlock = undefined
+var vmm_lock_ready: bool = false
+const TLB_SHOOTDOWN_VECTOR: u8 = 0xFD
+
+// Broadcast SMP TLB shootdown IPI after page-table invalidations
+fn shootdownTLB() {
+    if @targetIs("x86_64") {
+        apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
+    }
+}
 
 // Constants
 let PAGE_SIZE: usize = 4096
@@ -394,7 +409,10 @@ fn splitHugePage1G(pdpt: *PageTable, pdpt_idx: u9): *PageTable {
         k = k + 1
     }
     pdpt.entries[pdpt_idx].flags = createPageEntry(@intFromPtr(new_pd), true, old_flags.user, false)
-    flushTLB()
+    let cr3 = cpu.read_cr3()
+    cpu.write_cr3(cr3)
+    vmm_stats.tlb_flushes = vmm_stats.tlb_flushes + 1
+    shootdownTLB()
     return new_pd
 }
 
@@ -430,7 +448,10 @@ fn splitHugePage2M(pd: *PageTable, pd_idx: u9): *PageTable {
         k = k + 1
     }
     pd.entries[pd_idx].flags = createPageEntry(@intFromPtr(new_pt), true, old_flags.user, false)
-    flushTLB()
+    let cr3 = cpu.read_cr3()
+    cpu.write_cr3(cr3)
+    vmm_stats.tlb_flushes = vmm_stats.tlb_flushes + 1
+    shootdownTLB()
     return new_pt
 }
 
@@ -574,7 +595,11 @@ fn walkPageTables(virt_addr: u64, create: bool, user: bool): *PageTableEntry {
 
 // Initialize virtual memory manager
 export fn init() {
+    spinlock.spinlock_init(&vmm_lock)
+    vmm_lock_ready = true
     serial.writeString("Initializing Virtual Memory Manager...\n")
+
+    spinlock.spinlock_acquire_irq(&vmm_lock)
 
     // Initialize statistics
     vmm_stats.pages_mapped = 0
@@ -612,7 +637,7 @@ export fn init() {
     // Detect huge page support
     detectHugePageSupport()
 
-    // Set up identity mapping for first 16MB directly into &pml4 (NOT old boot CR3)
+    // Identity-map all detected physical RAM + MMIO regions into &pml4
     mapKernelSpace(&pml4)
 
     serial.writeString("VMM: Kernel space mapped\n")
@@ -624,40 +649,61 @@ export fn init() {
     serial.writeString("\n")
 
     cpu.write_cr3(pml4_addr)
+    spinlock.spinlock_release_irq(&vmm_lock)
 
     serial.writeString("VMM initialized successfully!\n")
     printStats()
 }
 
-// Map kernel space (identity mapping for first 16MB) into explicit root PML4
+// Map kernel space (all detected physical RAM + LAPIC/IOAPIC/ACPI MMIO) into explicit root PML4
 fn mapKernelSpace(root: *PageTable) {
-    // Map first 16MB with identity mapping
-    // Use 2MB huge pages if supported for efficiency
+    // Determine upper physical RAM limit from PMM regions (minimum 1GB so PMM
+    // frames above 16MB, ACPI tables, and boot modules never #PF on CR3 load).
+    var max_phys: u64 = 0x40000000  // 1GB floor
+    let rcount: u32 = pmm.get_region_count()
+    var r: u32 = 0
+    while r < rcount {
+        var rbase: u64 = 0
+        var rlen: u64 = 0
+        var rtype: u32 = 0
+        if pmm.get_region(r, &rbase, &rlen, &rtype) {
+            if rlen > 0 and rbase <= 0x1_0000_0000 - rlen {
+                let rend: u64 = rbase + rlen
+                if rend > max_phys {
+                    max_phys = rend
+                }
+            }
+        }
+        r = r + 1
+    }
+    if max_phys > 0x1_0000_0000 {
+        max_phys = 0x1_0000_0000
+    }
+    let aligned_max: u64 = (max_phys + PAGE_SIZE_2M - 1) & ~@as(u64, PAGE_SIZE_2M - 1)
 
     if huge_pages_2m_supported {
-        // Use 2MB huge pages (8 pages for 16MB)
+        let num_2m: u64 = aligned_max / PAGE_SIZE_2M
         var i: u64 = 0
-        loop {
-            if i >= 8 {
-                break
-            }
-            let addr = i * PAGE_SIZE_2M
-            mapHugePage2MIn(root, addr, addr, true, false)
+        while i < num_2m {
+            let addr: u64 = i * PAGE_SIZE_2M
+            let nx: bool = addr >= 0x1000000
+            mapHugePage2MWithFlagsIn(root, addr, addr, true, false, nx)
             i = i + 1
         }
-        serial.writeString("VMM: Mapped 16MB using 2MB huge pages\n")
+        // Map standard x86 MMIO window (IOAPIC 0xFEC00000, LAPIC 0xFEE00000) as NX
+        mapHugePage2MWithFlagsIn(root, 0xFEC00000, 0xFEC00000, true, false, true)
+        mapHugePage2MWithFlagsIn(root, 0xFEE00000, 0xFEE00000, true, false, true)
+        serial.writeString("VMM: Mapped physical RAM + MMIO using 2MB huge pages\n")
     } else {
-        // Use 4KB pages (4096 pages for 16MB)
         var i: u64 = 0
-        loop {
-            if i >= 4096 {
-                break
-            }
-            let addr = i * PAGE_SIZE
+        while i < 4096 {
+            let addr: u64 = i * PAGE_SIZE
             mapPageIn(root, addr, addr, true, false, false)
             i = i + 1
         }
-        serial.writeString("VMM: Mapped 16MB using 4KB pages\n")
+        mapPageIn(root, 0xFEC00000, 0xFEC00000, true, false, true)
+        mapPageIn(root, 0xFEE00000, 0xFEE00000, true, false, true)
+        serial.writeString("VMM: Mapped 16MB + MMIO using 4KB pages\n")
     }
 }
 
@@ -691,12 +737,15 @@ fn mapPageIn(root: *PageTable, virt_addr: u64, phys_addr: u64, writable: bool, u
 
 // Map a virtual address to a physical address
 export fn mapPage(virt_addr: u64, phys_addr: u64, writable: bool, user: bool): bool {
-    return mapPageIn(activePml4(), virt_addr, phys_addr, writable, user, false)
+    return mapPageWithFlags(virt_addr, phys_addr, writable, user, false)
 }
 
 // Map a page with explicit writable, user, and no-execute flags
 export fn mapPageWithFlags(virt_addr: u64, phys_addr: u64, writable: bool, user: bool, no_exec: bool): bool {
-    return mapPageIn(activePml4(), virt_addr, phys_addr, writable, user, no_exec)
+    if vmm_lock_ready { spinlock.spinlock_acquire_irq(&vmm_lock) }
+    let ok: bool = mapPageIn(activePml4(), virt_addr, phys_addr, writable, user, no_exec)
+    if vmm_lock_ready { spinlock.spinlock_release_irq(&vmm_lock) }
+    return ok
 }
 
 // Map a page with no-execute flag
@@ -706,20 +755,24 @@ export fn mapPageNX(virt_addr: u64, phys_addr: u64, writable: bool, user: bool):
 
 // Unmap a 4KB virtual address (splits enclosing 2MB/1GB huge pages so only the target 4KB page is cleared)
 export fn unmapPage(virt_addr: u64): bool {
+    if vmm_lock_ready { spinlock.spinlock_acquire_irq(&vmm_lock) }
     let pte = walkPageTables4KIn(activePml4(), virt_addr, false, false, true)
 
     if pte == null or !pte.flags.present or pte.flags.huge {
+        if vmm_lock_ready { spinlock.spinlock_release_irq(&vmm_lock) }
         return false  // Not mapped or huge-page split failed
     }
 
     // Clear the 4KB page table entry
     pte.flags = emptyPageFlags()
 
-    // Invalidate TLB for this address
+    // Invalidate local + remote SMP TLBs for this address
     cpu.invlpg(virt_addr)
     vmm_stats.tlb_flushes = vmm_stats.tlb_flushes + 1
     vmm_stats.pages_unmapped = vmm_stats.pages_unmapped + 1
+    shootdownTLB()
 
+    if vmm_lock_ready { spinlock.spinlock_release_irq(&vmm_lock) }
     return true
 }
 
@@ -789,12 +842,26 @@ export fn getPageFlags(virt_addr: u64): PageFlags {
     return pte.flags
 }
 
-// Modify page flags
+// Modify page flags on a 4KB page (splits enclosing huge pages and propagates
+// user=true to parent PML4/PDPT/PD entries under vmm_lock).
 export fn setPageFlags(virt_addr: u64, writable: bool, user: bool, no_exec: bool): bool {
-    let pte = walkPageTables(virt_addr, false, false)
+    if vmm_lock_ready { spinlock.spinlock_acquire_irq(&vmm_lock) }
+    let root = activePml4()
+    let pte = walkPageTables4KIn(root, virt_addr, false, user, true)
 
-    if pte == null or !pte.flags.present {
+    if pte == null or !pte.flags.present or pte.flags.huge {
+        if vmm_lock_ready { spinlock.spinlock_release_irq(&vmm_lock) }
         return false
+    }
+
+    // Propagate user=true to parent page-table levels when granting user access
+    if user {
+        let vaddr: VirtualAddress = @bitCast(virt_addr)
+        root.entries[vaddr.pml4_index].flags.user = true
+        let pdpt: *PageTable = @ptrFromInt(getPhysicalAddress(root.entries[vaddr.pml4_index].flags))
+        pdpt.entries[vaddr.pdpt_index].flags.user = true
+        let pd: *PageTable = @ptrFromInt(getPhysicalAddress(pdpt.entries[vaddr.pdpt_index].flags))
+        pd.entries[vaddr.pd_index].flags.user = true
     }
 
     let phys_addr = getPhysicalAddress(pte.flags)
@@ -806,7 +873,7 @@ export fn setPageFlags(virt_addr: u64, writable: bool, user: bool, no_exec: bool
         cache_disable: pte.flags.cache_disable,
         accessed: pte.flags.accessed,
         dirty: pte.flags.dirty,
-        huge: pte.flags.huge,
+        huge: false,
         global: pte.flags.global,
         available1: pte.flags.available1,
         address: @truncate(phys_addr >> 12),
@@ -816,6 +883,8 @@ export fn setPageFlags(virt_addr: u64, writable: bool, user: bool, no_exec: bool
 
     cpu.invlpg(virt_addr)
     vmm_stats.tlb_flushes = vmm_stats.tlb_flushes + 1
+    shootdownTLB()
+    if vmm_lock_ready { spinlock.spinlock_release_irq(&vmm_lock) }
 
     return true
 }
@@ -826,7 +895,7 @@ export fn setPageFlags(virt_addr: u64, writable: bool, user: bool, no_exec: bool
 
 // Map a contiguous range of pages
 export fn mapRange(virt_start: u64, phys_start: u64, num_pages: u64, writable: bool, user: bool): bool {
-    let i: u64 = 0
+    var i: u64 = 0
     loop {
         if i >= num_pages {
             break
@@ -837,7 +906,7 @@ export fn mapRange(virt_start: u64, phys_start: u64, num_pages: u64, writable: b
 
         if !mapPage(virt, phys, writable, user) {
             // Rollback on failure
-            let j: u64 = 0
+            var j: u64 = 0
             loop {
                 if j >= i {
                     break
@@ -856,7 +925,7 @@ export fn mapRange(virt_start: u64, phys_start: u64, num_pages: u64, writable: b
 
 // Unmap a contiguous range of pages
 export fn unmapRange(virt_start: u64, num_pages: u64) {
-    let i: u64 = 0
+    var i: u64 = 0
     loop {
         if i >= num_pages {
             break
@@ -872,10 +941,10 @@ export fn unmapRange(virt_start: u64, num_pages: u64) {
 
 // Detect huge page support via CPUID
 export fn detectHugePageSupport() {
-    let eax: u32 = undefined
-    let ebx: u32 = undefined
-    let ecx: u32 = undefined
-    let edx: u32 = undefined
+    var eax: u32 = 0
+    var ebx: u32 = 0
+    var ecx: u32 = 0
+    var edx: u32 = 0
 
     cpu.cpuid(0x01, &eax, &ebx, &ecx, &edx)
     huge_pages_2m_supported = (edx & (1 << 3)) != 0  // PSE bit
@@ -889,8 +958,8 @@ export fn detectHugePageSupport() {
     serial.writeString(if huge_pages_1g_supported { "supported\n" } else { "not supported\n" })
 }
 
-// Map a 2MB huge page in an explicit PML4 root
-fn mapHugePage2MIn(root: *PageTable, virt_addr: u64, phys_addr: u64, writable: bool, user: bool): bool {
+// Map a 2MB huge page with explicit NX flag in an explicit PML4 root
+fn mapHugePage2MWithFlagsIn(root: *PageTable, virt_addr: u64, phys_addr: u64, writable: bool, user: bool, no_exec: bool): bool {
     if !huge_pages_2m_supported {
         serial.writeString("VMM: 2MB huge pages not supported\n")
         return false
@@ -917,7 +986,7 @@ fn mapHugePage2MIn(root: *PageTable, virt_addr: u64, phys_addr: u64, writable: b
     }
 
     // Set PD entry as huge page (PS bit = 1)
-    pd.entries[vaddr.pd_index].flags = createHugePageEntry(phys_addr, writable, user, false)
+    pd.entries[vaddr.pd_index].flags = createHugePageEntry(phys_addr, writable, user, no_exec)
 
     cpu.invlpg(virt_addr)
     vmm_stats.tlb_flushes = vmm_stats.tlb_flushes + 1
@@ -926,9 +995,17 @@ fn mapHugePage2MIn(root: *PageTable, virt_addr: u64, phys_addr: u64, writable: b
     return true
 }
 
+// Map a 2MB huge page in an explicit PML4 root
+fn mapHugePage2MIn(root: *PageTable, virt_addr: u64, phys_addr: u64, writable: bool, user: bool): bool {
+    return mapHugePage2MWithFlagsIn(root, virt_addr, phys_addr, writable, user, false)
+}
+
 // Map a 2MB huge page
 export fn mapHugePage2M(virt_addr: u64, phys_addr: u64, writable: bool, user: bool): bool {
-    return mapHugePage2MIn(activePml4(), virt_addr, phys_addr, writable, user)
+    if vmm_lock_ready { spinlock.spinlock_acquire_irq(&vmm_lock) }
+    let ok: bool = mapHugePage2MIn(activePml4(), virt_addr, phys_addr, writable, user)
+    if vmm_lock_ready { spinlock.spinlock_release_irq(&vmm_lock) }
+    return ok
 }
 
 // Map a 1GB huge page
@@ -1083,7 +1160,7 @@ export fn destroyAddressSpace(pml4_addr: u64) {
             }
             let pdpt: *PageTable = @ptrFromInt(entry_phys)
 
-            let j: usize = 0
+            var j: usize = 0
             loop {
                 if j >= 512 {
                     break
@@ -1092,7 +1169,7 @@ export fn destroyAddressSpace(pml4_addr: u64) {
                 if pdpt.entries[j].flags.present and !pdpt.entries[j].flags.huge {
                     let pd: *PageTable = @ptrFromInt(getPhysicalAddress(pdpt.entries[j].flags))
 
-                    let k: usize = 0
+                    var k: usize = 0
                     loop {
                         if k >= 512 {
                             break
@@ -1139,7 +1216,7 @@ export fn flushTLBRange(virt_start: u64, num_pages: u64) {
         // More efficient to flush entire TLB
         flushTLB()
     } else {
-        let i: u64 = 0
+        var i: u64 = 0
         loop {
             if i >= num_pages {
                 break

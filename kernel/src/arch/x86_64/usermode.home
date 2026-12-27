@@ -12,6 +12,8 @@ import "../../sys/syscall.home" as syscall
 import "../../loader/elf.home" as elf
 import "../../drivers/timer.home" as timer
 import "../../security/seccomp.home" as seccomp
+import "syscall_fast.home" as syscall_fast
+import "smp.home" as smp
 
 // Where a user program is mapped. Well clear of the identity-mapped kernel,
 // and inside the first PML4 slot so the existing tables are reused.
@@ -158,8 +160,8 @@ const SYS_IO_URING_REGISTER: u64 = 427
 // them would mean whichever ran last decided where both of them read and
 // wrote. They were a single pair while only one program ran at a time, and
 // that stopped being true when a pipeline became concurrent.
-var task_stdin: [4]u32 = undefined
-var task_stdout: [4]u32 = undefined
+var task_stdin: [5]u32 = undefined
+var task_stdout: [5]u32 = undefined
 
 // Set before running a program, cleared after. Returning the previous value
 // lets a caller nest them without keeping its own stack of what to restore.
@@ -233,29 +235,43 @@ const MAX_CHILDREN: u32 = 4
 // sitting on that stack.
 // ============================================================================
 
-const MAX_TASKS: u32 = 4
+const MAX_TASKS: u32 = MAX_CHILDREN + 1  // 1 foreground (slot 0) + 4 children (slots 1..4)
 const TASK_UNUSED: u32 = 0
 const TASK_RUNNABLE: u32 = 1
 const TASK_RUNNING: u32 = 2
 const TASK_DONE: u32 = 3
 
-var task_kernel_rsp: [4]u64 = undefined
-var task_cr3: [4]u64 = undefined
-var task_kstack_top: [4]u64 = undefined
-var task_frame: [4]u64 = undefined
-var task_state: [4]u32 = undefined
+// Map internal task slot (0..MAX_TASKS-1) to POSIX user PID (>= 1) so ring-3
+// task 0 never runs as kernel/root PID 0 or returns invalid PID 0 from getpid().
+fn task_to_pid(task: u32): u32 {
+  return task + 1
+}
+
+// Update both TSS RSP0 and fast-SYSCALL per-CPU %gs:0 kernel_stack on switch
+// so preempted SYSCALL frames are never clobbered by another task on this CPU.
+fn update_active_kstack(kstack_top: u64) {
+  if kstack_top == 0 { return }
+  foundation.tss_set_rsp0(kstack_top)
+  syscall_fast.set_kernel_stack(smp.smp_get_current_cpu(), kstack_top)
+}
+
+var task_kernel_rsp: [5]u64 = undefined
+var task_cr3: [5]u64 = undefined
+var task_kstack_top: [5]u64 = undefined
+var task_frame: [5]u64 = undefined
+var task_state: [5]u32 = undefined
 // Which task forked each one. Task 0 is the shell, which nothing forked, so
 // it is its own parent — the same answer init gives, and the reason getppid
 // never has to say "none".
-var task_parent: [4]u32 = undefined
-var task_exit: [4]u64 = undefined
+var task_parent: [5]u32 = undefined
+var task_exit: [5]u64 = undefined
 var current_task: u32 = 0
 var task_count: u32 = 0
 
 fn next_runnable(from: u32): u32 {
   var i: u32 = 1
   while i <= MAX_TASKS {
-    let candidate: u32 = (from + i) & 3
+    let candidate: u32 = (from + i) % MAX_TASKS
     if candidate < task_state.len {
       if task_state[candidate] == TASK_RUNNABLE { return candidate }
     }
@@ -289,16 +305,16 @@ const MAX_SIGNALS: u32 = 32
 const SIGKILL: u32 = 9
 const SIGTERM: u32 = 15
 
-var task_pending: [4]u32 = undefined
-var task_sig_handler: [128]u64 = undefined       // task * MAX_SIGNALS + signal
-var task_trampoline: [4]u64 = undefined
-var task_sigframe: [80]u64 = undefined           // task * FORK_FRAME_WORDS (4 * 20)
-var task_in_handler: [4]u32 = undefined
+var task_pending: [5]u32 = undefined
+var task_sig_handler: [160]u64 = undefined       // task * MAX_SIGNALS + signal (5 * 32)
+var task_trampoline: [5]u64 = undefined
+var task_sigframe: [100]u64 = undefined          // task * FORK_FRAME_WORDS (5 * 20)
+var task_in_handler: [5]u32 = undefined
 
-// Per-task 512-byte FXSAVE/FXRSTOR state (16-byte aligned; 4 tasks * 512 = 2048 bytes)
+// Per-task 512-byte FXSAVE/FXRSTOR state (16-byte aligned; 5 tasks * 512 = 2560 bytes)
 const FPU_STATE_BYTES: u32 = 512
-var task_fpu_state: [2048]u8 align(16) = undefined
-var task_fpu_valid: [4]u32 = undefined
+var task_fpu_state: [2560]u8 align(16) = undefined
+var task_fpu_valid: [5]u32 = undefined
 
 fn fpu_save_task(task: u32) {
   if task >= MAX_TASKS or task >= task_fpu_valid.len { return }
@@ -348,7 +364,7 @@ fn fpu_copy_task(from_task: u32, to_task: u32) {
   task_fpu_valid[to_task] = 1
 }
 
-// Restore kernel CR3, current_task=0, syscall PID=0, and task 0 RSP0 before
+// Restore kernel CR3, current_task=0, syscall PID=0, and task 0 RSP0/%gs:0 before
 // unwinding via return_to_kernel(), preventing job_reap(cur) from freeing an active CR3.
 fn restore_kernel_context_before_unwind() {
   foundation.cli()
@@ -360,8 +376,22 @@ fn restore_kernel_context_before_unwind() {
     memory.vmm_switch_user_space(kspace)
   }
   if task_kstack_top.len > 0 and task_kstack_top[0] != 0 {
-    foundation.tss_set_rsp0(task_kstack_top[0])
+    update_active_kstack(task_kstack_top[0])
   }
+}
+
+// Verify a user instruction pointer (signal handler or trampoline) is mapped,
+// user-accessible, and executable (NX clear).
+fn user_code_addr_valid(addr: u64): u32 {
+  if addr < USER_ADDR_MIN or addr >= USER_ADDR_MAX { return 0 }
+  let page: u64 = addr & 0xFFFF_FFFF_FFFF_F000
+  if user_page_mapped(page) == 0 { return 0 }
+  let space: u64 = if current_space != 0 { current_space } else { memory.vmm_kernel_space() }
+  if space == 0 { return 0 }
+  let pte: u64 = memory.vmm_space_pte(space, page)
+  if (pte & PAGE_PRESENT) == 0 or (pte & PAGE_USER) == 0 { return 0 }
+  if (pte & PAGE_NX) != 0 { return 0 }
+  return 1
 }
 
 fn signals_reset(task: u32) {
@@ -387,11 +417,11 @@ fn do_signal(sig: u64, handler: u64, trampoline: u64): u64 {
   // SIGKILL cannot be caught. A program that could catch it could refuse to
   // die, and then nothing could stop it.
   if sig == @as(u64, SIGKILL) { return 0xFFFFFFFFFFFFFFFF }
-  // Reject non-user handler or trampoline addresses so deliver_signals can
-  // never iretq into kernel space or push a bogus return address.
+  // Reject non-user, unmapped, or NX handler/trampoline addresses so deliver_signals
+  // can never iretq into kernel space or non-executable pages.
   if handler != 0 {
-    if handler < USER_ADDR_MIN or handler >= USER_ADDR_MAX { return USER_EFAULT }
-    if trampoline < USER_ADDR_MIN or trampoline >= USER_ADDR_MAX { return USER_EFAULT }
+    if user_code_addr_valid(handler) == 0 { return USER_EFAULT }
+    if user_code_addr_valid(trampoline) == 0 { return USER_EFAULT }
   }
   let task: u32 = current_task
   if task >= MAX_TASKS or task >= task_trampoline.len { return 0xFFFFFFFFFFFFFFFF }
@@ -404,12 +434,12 @@ fn do_signal(sig: u64, handler: u64, trampoline: u64): u64 {
   return 0
 }
 
-// Mark a signal pending on a task. It is delivered when that task next returns
-// from a syscall. Forbids killing task 0 (shell/init) and requires self/parent/task-0 authority.
-fn do_kill(target: u64, sig: u64): u64 {
-  if target == 0 or target >= @as(u64, MAX_TASKS) { return USER_EPERM }
+// Mark a signal pending on a task (addressed by user PID >= 1). Forbids killing
+// PID 1 (task 0, shell/init) and requires self/parent/task-0 authority.
+fn do_kill(target_pid: u64, sig: u64): u64 {
+  if target_pid <= 1 or target_pid > @as(u64, MAX_TASKS) { return USER_EPERM }
   if sig == 0 or sig >= @as(u64, MAX_SIGNALS) { return USER_EINVAL }
-  let task: u32 = @as(u32, target)
+  let task: u32 = @as(u32, target_pid - 1)
   let caller: u32 = current_task
   if task >= task_state.len or task >= task_pending.len { return USER_EINVAL }
   if task_state[task] == TASK_UNUSED or task_state[task] == TASK_DONE {
@@ -499,8 +529,8 @@ fn deliver_signals(frame: u64, result: u64): u32 {
   var user_rsp: u64 = unsafe { @as(*u64, @ptrFromInt(frame + 18 * 8)).* }
   let tramp: u64 = task_trampoline[task]
   if user_rsp < USER_ADDR_MIN + 144 or user_rsp > USER_ADDR_MAX or
-     handler < USER_ADDR_MIN or handler >= USER_ADDR_MAX or
-     tramp < USER_ADDR_MIN or tramp >= USER_ADDR_MAX {
+     user_code_addr_valid(handler) == 0 or
+     user_code_addr_valid(tramp) == 0 {
     task_state[task] = TASK_DONE
     task_exit[task] = 128 + 11
     return 1
@@ -622,11 +652,11 @@ fn scheduler_yield() {
   if task_state[me] == TASK_RUNNING { task_state[me] = TASK_RUNNABLE }
   task_state[next] = TASK_RUNNING
   current_task = next
-  syscall.syscall_set_current_pid(next)
+  syscall.syscall_set_current_pid(task_to_pid(next))
 
-  // The incoming task's syscalls must land on its own kernel stack, not on
-  // whichever stack happened to be current when it was created.
-  foundation.tss_set_rsp0(task_kstack_top[next])
+  // The incoming task's syscalls (INT 0x80 and SYSCALL) must land on its own
+  // kernel stack, not on whichever stack happened to be current when it was created.
+  update_active_kstack(task_kstack_top[next])
   current_space = task_cr3[next]
   fpu_restore_task(next)
 
@@ -1073,18 +1103,14 @@ fn do_fork(frame: u64): u64 {
   seccomp.seccomp_inherit(parent, task)
   if task_count <= task { task_count = task + 1 }
 
-  return @as(u64, slot + 1)
+  return @as(u64, task_to_pid(task))
 }
 
-// wait(pid). Yields until the child has finished, then returns its status.
-//
-// Yielding rather than running the child inline. Running it inline meant a
-// child could only ever run inside its parent's wait, so a parent that never
-// waited never ran its child at all. The child is runnable from the moment it
-// is forked; wait is what a parent does when it has nothing else to do.
+// wait(pid). Yields until the child (addressed by user PID >= 2) has finished,
+// then returns its status.
 fn do_wait(pid: u64): u64 {
-  if pid == 0 or pid > @as(u64, MAX_CHILDREN) { return 0xFFFFFFFFFFFFFFFF }
-  let task: u32 = @as(u32, pid)
+  if pid <= 1 or pid > @as(u64, MAX_TASKS) { return 0xFFFFFFFFFFFFFFFF }
+  let task: u32 = @as(u32, pid - 1)
   if task == 0 or task >= MAX_TASKS or task >= task_state.len or task >= task_exit.len or task >= task_parent.len { return 0xFFFFFFFFFFFFFFFF }
   if task_state[task] == TASK_UNUSED { return 0xFFFFFFFFFFFFFFFF }
   if task_parent[task] != current_task { return 0xFFFFFFFFFFFFFFFF }
@@ -1140,9 +1166,9 @@ fn seccomp_permits_call(nr: u64): u32 {
 }
 
 export fn syscall_entry_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
-  // Synchronize sys/syscall.home's active PID with the ring-3 caller before any
-  // fallthrough dispatch so ring-3 tasks never run syscalls as root PID 0.
-  syscall.syscall_set_current_pid(current_task)
+  // Synchronize sys/syscall.home's active PID with the ring-3 caller using
+  // 1-based user PIDs (task 0 -> PID 1) so ring-3 tasks never run as root PID 0.
+  syscall.syscall_set_current_pid(task_to_pid(current_task))
 
   // A refused call still leaves through the rest of this function: a signal
   // that arrived while the task was inside a denied call is still pending,
@@ -1162,8 +1188,8 @@ export fn syscall_entry_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64)
     if next != me and next < task_state.len and next < task_kstack_top.len and next < task_cr3.len and next < task_kernel_rsp.len {
       task_state[next] = TASK_RUNNING
       current_task = next
-      syscall.syscall_set_current_pid(next)
-      foundation.tss_set_rsp0(task_kstack_top[next])
+      syscall.syscall_set_current_pid(task_to_pid(next))
+      update_active_kstack(task_kstack_top[next])
       current_space = task_cr3[next]
       fpu_restore_task(next)
       unsafe { process_switch(@intFromPtr(&task_kernel_rsp) + @as(u64, me * 8),
@@ -1193,32 +1219,26 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     foundation.serial_write_u64(a1)
     foundation.serial_write_string(")\n")
 
-    // A task that is not the one the kernel entered hands the CPU on rather
-    // than unwinding: return_to_kernel would return through the *entering*
-    // task's kernel stack, which is not this task's, and the program that is
-    // still running would be abandoned mid-syscall.
     let cur: u32 = current_task
     if cur < task_state.len and cur < task_exit.len {
       task_state[cur] = TASK_DONE
       task_exit[cur] = a1
     }
     release_task_pipe_ends(cur)
-    if cur != 0 {
-      let next: u32 = next_runnable(cur)
-      if next != cur and next < task_state.len and next < task_kstack_top.len and next < task_cr3.len and next < task_kernel_rsp.len {
-        task_state[next] = TASK_RUNNING
-        current_task = next
-        syscall.syscall_set_current_pid(next)
-        foundation.tss_set_rsp0(task_kstack_top[next])
-        current_space = task_cr3[next]
-        fpu_restore_task(next)
-        unsafe { process_switch(@intFromPtr(&task_kernel_rsp) + @as(u64, cur * 8),
-                                task_kernel_rsp[next], task_cr3[next]) }
-      }
-      // Nothing else to run: restore kernel CR3, current_task=0, and kernel RSP0
-      // before unwinding so subsequent job_reap(cur) never frees the active CR3.
-      restore_kernel_context_before_unwind()
+    // Switch to any other runnable task (including when task 0 exits with live
+    // background tasks), otherwise restore kernel CR3/RSP0 before unwinding.
+    let next: u32 = next_runnable(cur)
+    if next != cur and next < task_state.len and next < task_kstack_top.len and next < task_cr3.len and next < task_kernel_rsp.len {
+      task_state[next] = TASK_RUNNING
+      current_task = next
+      syscall.syscall_set_current_pid(task_to_pid(next))
+      update_active_kstack(task_kstack_top[next])
+      current_space = task_cr3[next]
+      fpu_restore_task(next)
+      unsafe { process_switch(@intFromPtr(&task_kernel_rsp) + @as(u64, cur * 8),
+                              task_kernel_rsp[next], task_cr3[next]) }
     }
+    restore_kernel_context_before_unwind()
     unsafe { return_to_kernel() }
   }
 
@@ -1358,17 +1378,14 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     }
   }
 
-  // A pid here is a task index, which is what fork returns and what wait and
-  // kill take. sys/syscall.home answers these from `current_pid`, which
-  // nothing sets for a ring-3 program — so getpid() was 0 for every process
-  // and getppid() was 1 for every process, whoever asked.
-  if nr == SYS_GETPID { return @as(u64, current_task) }
+  // Return POSIX 1-based PIDs (task slot + 1) so task 0 never reports PID 0.
+  if nr == SYS_GETPID { return @as(u64, task_to_pid(current_task)) }
   if nr == SYS_GETPPID {
     let cur_p: u32 = current_task
     if cur_p < task_parent.len {
-      return @as(u64, task_parent[cur_p])
+      return @as(u64, task_to_pid(task_parent[cur_p]))
     }
-    return 0
+    return 1
   }
 
   // Sleeping needs a clock that runs while the sleeper does not.
@@ -1608,12 +1625,11 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     }
   }
 
-  // Everything else goes to the kernel's own table, forwarding all 6 arguments
-  // with SMAP access bracketed tightly around the validated user buffers.
-  syscall.syscall_set_current_pid(current_task)
-  foundation.asm_stac()
+  // Everything else goes to the kernel's own table, forwarding all 6 arguments.
+  // Keep SMAP active across the VFS/net/driver stack (STAC/CLAC belong strictly
+  // inside leaf user-memory copy helpers).
+  syscall.syscall_set_current_pid(task_to_pid(current_task))
   var rc: i64 = syscall.syscall_dispatch(@as(u32, nr), a1, a2, a3, a4, a5, a6)
-  foundation.asm_clac()
   return @as(u64, rc)
 }
 

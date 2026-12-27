@@ -4,6 +4,8 @@
 
 import "../../../core/foundation.home" as foundation
 import "../arm64.home" as arm64
+import "../mmu.home" as mmu
+import "../devicetree.home" as devicetree
 import "../../../sync/spinlock.home" as spinlock
 
 // =============================================================================
@@ -129,6 +131,23 @@ var bcm2711_state: BCM2711State = undefined
 var bcm2711_initialized: u32 = 0
 var bcm2711_mbox_lock: spinlock.Spinlock = undefined
 var bcm2711_mbox_lock_inited: u32 = 0
+var bcm2711_mmio_lock: spinlock.Spinlock = undefined
+var bcm2711_mmio_lock_inited: u32 = 0
+
+fn mmio_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  if bcm2711_mmio_lock_inited == 0 {
+    spinlock.spinlock_init(&bcm2711_mmio_lock)
+    bcm2711_mmio_lock_inited = 1
+  }
+  spinlock.spinlock_acquire(&bcm2711_mmio_lock)
+  return flags
+}
+
+fn mmio_lock_release(flags: u64) {
+  spinlock.spinlock_release(&bcm2711_mmio_lock)
+  foundation.irq_restore(flags)
+}
 
 fn mbox_lock_acquire(): u64 {
   let flags: u64 = foundation.irq_save()
@@ -229,15 +248,19 @@ export fn bcm2711_write32_local(offset: u64, value: u32) {
   arm64.mmio_write32(addr, value)
 }
 
-// Set/clear bits atomically
+// Set/clear bits atomically under IRQ-safe MMIO spinlock
 export fn bcm2711_set_bits(offset: u64, bits: u32) {
+  let flags: u64 = mmio_lock_acquire()
   var val: u32 = bcm2711_read32(offset)
   bcm2711_write32(offset, val | bits)
+  mmio_lock_release(flags)
 }
 
 export fn bcm2711_clear_bits(offset: u64, bits: u32) {
+  let flags: u64 = mmio_lock_acquire()
   var val: u32 = bcm2711_read32(offset)
   bcm2711_write32(offset, val & ~bits)
+  mmio_lock_release(flags)
 }
 
 // =============================================================================
@@ -312,39 +335,63 @@ fn mbox_cache_flush() {
   unsafe { asm!("dsb sy") }
 }
 
+const MBOX_WAIT_TIMEOUT: u32 = 1000000
+
 fn mailbox_call(channel: u32): u32 {
   // Clean & invalidate D-cache before handing mbox_buffer to VideoCore DMA
   mbox_cache_flush()
 
-  var addr: u64 = (@intFromPtr(&mbox_buffer) & ~@as(u64, 0xF)) | (@zext(channel, u64) & 0xF)
+  // Translate VA -> PA and verify physical address lies within < 1 GB DMA-safe window
+  let buf_va: u64 = @intFromPtr(&mbox_buffer)
+  var buf_phys: u64 = mmu.arm64_virt_to_phys(buf_va)
+  if buf_phys == 0 { buf_phys = buf_va }
+  if buf_phys >= 0x40000000 or (buf_phys & 0xF) != 0 {
+    return 0
+  }
 
-  // Convert to GPU bus address (uncached)
-  var gpu_addr: u32 = @truncate(addr, u32) | 0xC0000000
+  // Convert physical DMA address (< 1 GB) to VideoCore uncached bus alias
+  let chan_bits: u32 = channel & 0xF
+  let gpu_addr: u32 = (@truncate(buf_phys, u32) & ~@as(u32, 0xF)) | 0xC0000000 | chan_bits
 
-  // Wait for mailbox to be ready
+  // Wait for mailbox write FIFO to have space (bounded timeout so IRQs-off cannot hang)
+  var wtimeout: u32 = MBOX_WAIT_TIMEOUT
   while (bcm2711_read32(MAILBOX_OFFSET + MBOX_STATUS) & MBOX_FULL) != 0 {
+    if wtimeout == 0 { return 0 }
+    wtimeout = wtimeout - 1
     arm64.nop()
   }
 
   // Write address to mailbox
   bcm2711_write32(MAILBOX_OFFSET + MBOX_WRITE, gpu_addr)
 
-  // Wait for response
-  loop {
+  // Wait for matching response (verify both channel AND buffer address to skip stale FIFO entries)
+  var rtimeout: u32 = MBOX_WAIT_TIMEOUT
+  while rtimeout > 0 {
+    var etimeout: u32 = MBOX_WAIT_TIMEOUT
     while (bcm2711_read32(MAILBOX_OFFSET + MBOX_STATUS) & MBOX_EMPTY) != 0 {
+      if etimeout == 0 { return 0 }
+      etimeout = etimeout - 1
       arm64.nop()
     }
 
-    var response: u32 = bcm2711_read32(MAILBOX_OFFSET + MBOX_READ)
-    if (response & 0xF) == channel {
+    let response: u32 = bcm2711_read32(MAILBOX_OFFSET + MBOX_READ)
+    if (response & 0xF) == chan_bits and (response & ~@as(u32, 0xF)) == (gpu_addr & ~@as(u32, 0xF)) {
       // Invalidate D-cache before reading VideoCore DMA response
       mbox_cache_flush()
       return mbox_get(1)  // Return code is at index 1
     }
+    rtimeout = rtimeout - 1
   }
+  return 0
 }
 
 fn query_arm_memory(): u64 {
+  // Prefer FDT total RAM (handles full 2/4/8 GB Pi 4 memory without 32-bit mailbox truncation)
+  let dt_mem: u64 = devicetree.devicetree_get_memory_size()
+  if dt_mem > 0 {
+    return dt_mem
+  }
+
   let flags: u64 = mbox_lock_acquire()
   mbox_set(0, 8 * 4)                    // Buffer size
   mbox_set(1, 0)                         // Request code

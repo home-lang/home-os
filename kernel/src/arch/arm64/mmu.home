@@ -3,8 +3,14 @@
 
 import "../../core/foundation.home" as foundation
 import "../../core/memory.home" as memory
+import "../../sync/spinlock.home" as spinlock
 import "arm64.home" as arm64
 import "devicetree.home" as devicetree
+
+// Linker-provided section boundaries so W^X permissions match actual image layout
+extern var __kernel_start: u8
+extern var __text_end: u8
+extern var __bss_end: u8
 
 // Page table entry bits
 const PTE_VALID: u64 = 1 << 0
@@ -41,11 +47,31 @@ const PT_LEVEL_3: u32 = 3  // PTE
 const PAGE_TABLE_ENTRIES: u32 = 512
 
 var mmu_initialized: u32 = 0
-var kernel_pgd: u64 = 0  // TTBR1_EL1 (higher-half kernel space)
+var mmu_lock: spinlock.Spinlock = undefined
+var mmu_lock_ready: u32 = 0
+var kernel_pgd: u64 = 0  // TTBR1_EL1 (higher-half kernel space + linear physmap)
 var boot_pgd: u64 = 0    // TTBR0_EL1 (low identity-mapped boot RAM + peripherals)
+var mmu_physmap_active: u32 = 0
 
 const PTE_ATTR_DEVICE: u64 = 1 << 2  // MAIR AttrIndx 1 (Device-nGnRnE)
 const KERNEL_VA_BASE: u64 = 0xFFFF_0000_0000_0000
+const PHYSMAP_VA_BASE: u64 = 0xFFFF_8000_0000_0000
+
+// Translate physical page-table address to accessible kernel virtual address
+// (uses linear TTBR1 physmap once MMU is active so PMM frames outside boot map never Data-Abort).
+fn pt_phys_to_va(phys: u64): u64 {
+  if mmu_physmap_active != 0 and phys < 0x0000_8000_0000_0000 {
+    return PHYSMAP_VA_BASE + phys
+  }
+  return phys
+}
+
+fn arm64_mmu_is_enabled(): bool {
+  if !@targetIs("aarch64") { return false }
+  var sctlr: u64 = 0
+  unsafe { asm!("mrs {}, sctlr_el1", out(reg) sctlr) }
+  return (sctlr & 1) != 0
+}
 
 var configured_periph_base: u64 = 0
 var configured_periph_size: u64 = 0
@@ -76,6 +102,9 @@ export fn arm64_tlbi_vae1_asid(virt: u64, asid: u16) {
 export fn arm64_mmu_init() {
   if mmu_initialized == 1 { return }
 
+  spinlock.spinlock_init(&mmu_lock)
+  mmu_lock_ready = 1
+
   // Allocate separate TTBR1 (higher-half kernel) and TTBR0 (boot identity) PGDs
   kernel_pgd = memory.pmm_alloc_page()
   if kernel_pgd == 0 { return }
@@ -90,57 +119,95 @@ export fn arm64_mmu_init() {
   arm64_clear_page_table(kernel_pgd)
   arm64_clear_page_table(boot_pgd)
 
-  // Map kernel in TTBR1 and identity-map boot RAM in TTBR0
+  // Map kernel + linear physmap in TTBR1 and identity-map boot RAM in TTBR0
   arm64_map_kernel()
 
-  // Map peripherals in TTBR0 (identity) and TTBR1 (higher-half) with PXN|UXN
+  // Map peripherals (UART + GIC + SoC apertures) in TTBR0 and TTBR1 with PXN|UXN
   arm64_map_peripherals()
 
   mmu_initialized = 1
   foundation.serial_write_string("[ARM64-MMU] Initialized\n")
 }
 
-fn arm64_clear_page_table(table: u64) {
-  if table == 0 { return }
+fn arm64_clear_page_table(table_phys: u64) {
+  if table_phys == 0 { return }
+  let table_va: u64 = pt_phys_to_va(table_phys)
   var i: u32 = 0
   while i < PAGE_TABLE_ENTRIES {
-    unsafe { @as(*volatile u64, @ptrFromInt(table + @as(u64, i) * 8)).* = 0 }
+    unsafe { @as(*volatile u64, @ptrFromInt(table_va + @as(u64, i) * 8)).* = 0 }
     i = i + 1
   }
   // Ensure zeroed entries are visible to hardware page-table walkers before linking
   unsafe { asm!("dsb ishst") }
 }
 
-fn arm64_map_kernel() {
-  // Map kernel in TTBR1 (higher half) AND identity-map boot RAM (0x80000+)
-  // in TTBR0 so enabling SCTLR_EL1.M while executing at low physical PC
-  // does not immediately Instruction-Abort. Both enforce PTE_UXN.
-  var kernel_size: u64 = 16 * 1024 * 1024  // 16MB
-  var phys: u64 = 0x80000                  // Kernel physical load address
-  var virt: u64 = KERNEL_VA_BASE
-  var end: u64 = KERNEL_VA_BASE + kernel_size
+// Check if all 512 entries in a page table are invalid (0)
+fn arm64_table_is_empty(table_phys: u64): bool {
+  if table_phys == 0 { return false }
+  let table_va: u64 = pt_phys_to_va(table_phys)
+  var i: u32 = 0
+  while i < PAGE_TABLE_ENTRIES {
+    if (unsafe { @as(*volatile u64, @ptrFromInt(table_va + @as(u64, i) * 8)).* } & PTE_VALID) != 0 {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
 
-  // Enforce strict W^X: initial 2MB code region is RX (PTE_READONLY | PTE_UXN),
-  // remaining 14MB data/heap/stack region is RW+NX (PTE_PXN | PTE_UXN).
-  var code_limit: u64 = KERNEL_VA_BASE + (2 * 1024 * 1024)
-  while virt < end {
-    let kflags: u64 = if virt < code_limit {
+fn arm64_map_kernel() {
+  // Determine kernel physical base and section boundaries from linker symbols
+  // and FDT /memory base (supports both RPi 0x80000 and QEMU virt 0x40000000).
+  let dt_mem_base: u64 = devicetree.devicetree_get_memory_base()
+  let dt_mem_size: u64 = devicetree.devicetree_get_memory_size()
+  let sym_start: u64 = @intFromPtr(&__kernel_start) & ~@as(u64, PAGE_SIZE_4K - 1)
+  let sym_text_end: u64 = (@intFromPtr(&__text_end) + PAGE_SIZE_4K - 1) & ~@as(u64, PAGE_SIZE_4K - 1)
+  let sym_bss_end: u64 = (@intFromPtr(&__bss_end) + PAGE_SIZE_4K - 1) & ~@as(u64, PAGE_SIZE_4K - 1)
+
+  let phys_base: u64 = if sym_start != 0 {
+    sym_start
+  } else if dt_mem_base != 0 {
+    dt_mem_base
+  } else {
+    0x80000
+  }
+  let text_end: u64 = if sym_text_end > phys_base { sym_text_end } else { phys_base + (2 * 1024 * 1024) }
+  var kernel_end: u64 = if sym_bss_end > text_end { sym_bss_end + (4 * 1024 * 1024) } else { phys_base + (16 * 1024 * 1024) }
+  if kernel_end - phys_base < 16 * 1024 * 1024 {
+    kernel_end = phys_base + (16 * 1024 * 1024)
+  }
+
+  var phys: u64 = phys_base
+  var virt: u64 = KERNEL_VA_BASE
+  while phys < kernel_end {
+    let kflags: u64 = if phys < text_end {
       PAGE_KERNEL_EXEC
     } else {
       PAGE_KERNEL_DATA
     }
-    _ = arm64_map_page(kernel_pgd, virt, phys, kflags)
-    _ = arm64_map_page(boot_pgd, phys, phys, kflags)
+    _ = arm64_map_page_unlocked(kernel_pgd, virt, phys, kflags)
+    _ = arm64_map_page_unlocked(boot_pgd, phys, phys, kflags)
     virt = virt + PAGE_SIZE_4K
     phys = phys + PAGE_SIZE_4K
   }
 
-  foundation.serial_write_string("[ARM64-MMU] Kernel mapped (W^X: RX text, RW+NX data)\n")
+  // Map a linear physmap in TTBR1 (PHYSMAP_VA_BASE + phys) covering boot/PMM RAM
+  // so post-MMU page-table allocations outside the initial 16MB never Data-Abort.
+  let map_ram_base: u64 = if dt_mem_base != 0 { dt_mem_base & ~@as(u64, PAGE_SIZE_4K - 1) } else { phys_base }
+  var map_ram_size: u64 = if dt_mem_size > 0 { dt_mem_size } else { 64 * 1024 * 1024 }
+  if map_ram_size > 256 * 1024 * 1024 { map_ram_size = 256 * 1024 * 1024 }
+  var pm_off: u64 = 0
+  while pm_off < map_ram_size {
+    let paddr: u64 = map_ram_base + pm_off
+    _ = arm64_map_page_unlocked(kernel_pgd, PHYSMAP_VA_BASE + paddr, paddr, PAGE_KERNEL_DATA)
+    pm_off = pm_off + PAGE_SIZE_4K
+  }
+
+  foundation.serial_write_string("[ARM64-MMU] Kernel + linear physmap mapped (W^X: linker RX text, RW+NX data)\n")
 }
 
 fn arm64_map_peripherals() {
   // Resolve peripheral MMIO region from explicit override or FDT compatible nodes
-  // (falling back to BCM2711 0xFE000000 only when FDT has no peripheral entry).
   var periph_base: u64 = configured_periph_base
   var periph_size: u64 = configured_periph_size
 
@@ -170,6 +237,22 @@ fn arm64_map_peripherals() {
   _ = arm64_map_region(boot_pgd, periph_base, periph_base, periph_size, dev_flags)
   _ = arm64_map_region(kernel_pgd, KERNEL_VA_BASE + periph_base, periph_base, periph_size, dev_flags)
 
+  // Map GIC distributor/redistributor/CPU-interface regions discovered from FDT
+  // (e.g. QEMU virt GIC at 0x08000000, separate from PL011 UART at 0x09000000).
+  var gic_base: u64 = 0
+  var gic_size: u64 = 0
+  if devicetree.devicetree_get_device_reg(@intFromPtr("arm,gic-v3"), @intFromPtr(&gic_base), @intFromPtr(&gic_size)) != 0 or
+     devicetree.devicetree_get_device_reg(@intFromPtr("arm,gic-600"), @intFromPtr(&gic_base), @intFromPtr(&gic_size)) != 0 or
+     devicetree.devicetree_get_device_reg(@intFromPtr("arm,gic-400"), @intFromPtr(&gic_base), @intFromPtr(&gic_size)) != 0 or
+     devicetree.devicetree_get_device_reg(@intFromPtr("arm,cortex-a15-gic"), @intFromPtr(&gic_base), @intFromPtr(&gic_size)) != 0 {
+    if gic_base != 0 {
+      let g_aligned: u64 = gic_base & ~@as(u64, PAGE_SIZE_4K - 1)
+      let g_len: u64 = if gic_size >= 0x100000 { (gic_size + PAGE_SIZE_4K - 1) & ~@as(u64, PAGE_SIZE_4K - 1) } else { 0x200000 }
+      _ = arm64_map_region(boot_pgd, g_aligned, g_aligned, g_len, dev_flags)
+      _ = arm64_map_region(kernel_pgd, KERNEL_VA_BASE + g_aligned, g_aligned, g_len, dev_flags)
+    }
+  }
+
   // On RPi5 (BCM2712), also map the SoC GIC/interrupt/peripheral aperture at 0x107C000000 (64MB)
   if periph_base == 0x1F00000000 {
     let soc_base: u64 = 0x107C000000
@@ -183,52 +266,56 @@ fn arm64_map_peripherals() {
   foundation.serial_write_string("\n")
 }
 
-export fn arm64_map_page(pgd: u64, virt: u64, phys: u64, flags: u64): u32 {
+fn arm64_map_page_unlocked(pgd: u64, virt: u64, phys: u64, flags: u64): u32 {
   if pgd == 0 { return 0 }
+  if arm64_mmu_is_enabled() { mmu_physmap_active = 1 }
 
-  // 4-level page table walk
-  var pgd_idx: u32 = @truncate((virt >> 39) & 0x1FF, u32)
-  var pud_idx: u32 = @truncate((virt >> 30) & 0x1FF, u32)
-  var pmd_idx: u32 = @truncate((virt >> 21) & 0x1FF, u32)
-  var pte_idx: u32 = @truncate((virt >> 12) & 0x1FF, u32)
+  // 4-level page table walk (always dereferencing via pt_phys_to_va)
+  let pgd_idx: u32 = @truncate((virt >> 39) & 0x1FF, u32)
+  let pud_idx: u32 = @truncate((virt >> 30) & 0x1FF, u32)
+  let pmd_idx: u32 = @truncate((virt >> 21) & 0x1FF, u32)
+  let pte_idx: u32 = @truncate((virt >> 12) & 0x1FF, u32)
 
   // Get or create PUD
-  var pgd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pgd + @as(u64, pgd_idx) * 8)).* }
+  let pgd_slot: u64 = pt_phys_to_va(pgd) + @as(u64, pgd_idx) * 8
+  let pgd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pgd_slot)).* }
   var pud: u64 = 0
 
   if (pgd_entry & PTE_VALID) == 0 {
     pud = memory.pmm_alloc_page()
     if pud == 0 { return 0 }
     arm64_clear_page_table(pud)
-    unsafe { @as(*volatile u64, @ptrFromInt(pgd + @as(u64, pgd_idx) * 8)).* = (pud & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE }
+    unsafe { @as(*volatile u64, @ptrFromInt(pgd_slot)).* = (pud & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE }
   } else {
     if (pgd_entry & PTE_TABLE) == 0 { return 0 }
     pud = pgd_entry & PTE_ADDR_MASK
   }
 
   // Get or create PMD
-  var pud_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pud + @as(u64, pud_idx) * 8)).* }
+  let pud_slot: u64 = pt_phys_to_va(pud) + @as(u64, pud_idx) * 8
+  let pud_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pud_slot)).* }
   var pmd: u64 = 0
 
   if (pud_entry & PTE_VALID) == 0 {
     pmd = memory.pmm_alloc_page()
     if pmd == 0 { return 0 }
     arm64_clear_page_table(pmd)
-    unsafe { @as(*volatile u64, @ptrFromInt(pud + @as(u64, pud_idx) * 8)).* = (pmd & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE }
+    unsafe { @as(*volatile u64, @ptrFromInt(pud_slot)).* = (pmd & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE }
   } else {
     if (pud_entry & PTE_TABLE) == 0 { return 0 }
     pmd = pud_entry & PTE_ADDR_MASK
   }
 
   // Get or create PTE
-  var pmd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pmd + @as(u64, pmd_idx) * 8)).* }
+  let pmd_slot: u64 = pt_phys_to_va(pmd) + @as(u64, pmd_idx) * 8
+  let pmd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pmd_slot)).* }
   var pte: u64 = 0
 
   if (pmd_entry & PTE_VALID) == 0 {
     pte = memory.pmm_alloc_page()
     if pte == 0 { return 0 }
     arm64_clear_page_table(pte)
-    unsafe { @as(*volatile u64, @ptrFromInt(pmd + @as(u64, pmd_idx) * 8)).* = (pte & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE }
+    unsafe { @as(*volatile u64, @ptrFromInt(pmd_slot)).* = (pte & PTE_ADDR_MASK) | PTE_VALID | PTE_TABLE }
   } else {
     if (pmd_entry & PTE_TABLE) == 0 { return 0 }
     pte = pmd_entry & PTE_ADDR_MASK
@@ -236,7 +323,7 @@ export fn arm64_map_page(pgd: u64, virt: u64, phys: u64, flags: u64): u32 {
 
   // ARMv8 Break-Before-Make: if overwriting an already-valid PTE, invalidate
   // and flush TLB before installing the replacement descriptor.
-  let slot_addr: u64 = pte + @as(u64, pte_idx) * 8
+  let slot_addr: u64 = pt_phys_to_va(pte) + @as(u64, pte_idx) * 8
   let old_pte: u64 = unsafe { @as(*volatile u64, @ptrFromInt(slot_addr)).* }
   if (old_pte & PTE_VALID) != 0 {
     unsafe { @as(*volatile u64, @ptrFromInt(slot_addr)).* = 0 }
@@ -252,51 +339,89 @@ export fn arm64_map_page(pgd: u64, virt: u64, phys: u64, flags: u64): u32 {
   return 1
 }
 
-// Map a contiguous region with overflow checks and rollback on partial failure
+export fn arm64_map_page(pgd: u64, virt: u64, phys: u64, flags: u64): u32 {
+  if mmu_lock_ready != 0 { spinlock.spinlock_acquire_irq(&mmu_lock) }
+  let rc: u32 = arm64_map_page_unlocked(pgd, virt, phys, flags)
+  if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
+  return rc
+}
+
+// Map a contiguous region with overflow checks and full table-freeing rollback on failure
 export fn arm64_map_region(pgd: u64, virt: u64, phys: u64, size: u64, flags: u64): u32 {
   if pgd == 0 or size == 0 { return 0 }
   if virt > 0xFFFFFFFFFFFFFFFF - size or phys > 0xFFFFFFFFFFFFFFFF - size { return 0 }
+  if mmu_lock_ready != 0 { spinlock.spinlock_acquire_irq(&mmu_lock) }
   var off: u64 = 0
   while off < size {
-    if arm64_map_page(pgd, virt + off, phys + off, flags) == 0 {
+    if arm64_map_page_unlocked(pgd, virt + off, phys + off, flags) == 0 {
       var rb: u64 = 0
       while rb < off {
-        _ = arm64_unmap_page(pgd, virt + rb)
+        _ = arm64_unmap_page_unlocked(pgd, virt + rb, true)
         rb = rb + PAGE_SIZE_4K
       }
+      if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
       return 0
     }
     off = off + PAGE_SIZE_4K
   }
+  if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
+  return 1
+}
+
+fn arm64_unmap_page_unlocked(pgd: u64, virt: u64, prune_empty: bool): u32 {
+  if pgd == 0 { return 0 }
+  if arm64_mmu_is_enabled() { mmu_physmap_active = 1 }
+
+  let pgd_idx: u32 = @truncate((virt >> 39) & 0x1FF, u32)
+  let pud_idx: u32 = @truncate((virt >> 30) & 0x1FF, u32)
+  let pmd_idx: u32 = @truncate((virt >> 21) & 0x1FF, u32)
+  let pte_idx: u32 = @truncate((virt >> 12) & 0x1FF, u32)
+
+  let pgd_slot: u64 = pt_phys_to_va(pgd) + @as(u64, pgd_idx) * 8
+  let pgd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pgd_slot)).* }
+  if (pgd_entry & PTE_VALID) == 0 or (pgd_entry & PTE_TABLE) == 0 { return 0 }
+
+  let pud: u64 = pgd_entry & PTE_ADDR_MASK
+  let pud_slot: u64 = pt_phys_to_va(pud) + @as(u64, pud_idx) * 8
+  let pud_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pud_slot)).* }
+  if (pud_entry & PTE_VALID) == 0 or (pud_entry & PTE_TABLE) == 0 { return 0 }
+
+  let pmd: u64 = pud_entry & PTE_ADDR_MASK
+  let pmd_slot: u64 = pt_phys_to_va(pmd) + @as(u64, pmd_idx) * 8
+  let pmd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pmd_slot)).* }
+  if (pmd_entry & PTE_VALID) == 0 or (pmd_entry & PTE_TABLE) == 0 { return 0 }
+
+  let pte: u64 = pmd_entry & PTE_ADDR_MASK
+  unsafe { @as(*volatile u64, @ptrFromInt(pt_phys_to_va(pte) + @as(u64, pte_idx) * 8)).* = 0 }
+
+  // Invalidate TLB across Inner Shareable domain
+  arm64_tlbi_vae1(virt)
+
+  // Reclaim empty intermediate tables so partial-map rollbacks never leak pages
+  if prune_empty and arm64_table_is_empty(pte) {
+    unsafe { @as(*volatile u64, @ptrFromInt(pmd_slot)).* = 0 }
+    unsafe { asm!("dsb ish") }
+    memory.pmm_free_page(pte)
+    if arm64_table_is_empty(pmd) {
+      unsafe { @as(*volatile u64, @ptrFromInt(pud_slot)).* = 0 }
+      unsafe { asm!("dsb ish") }
+      memory.pmm_free_page(pmd)
+      if arm64_table_is_empty(pud) {
+        unsafe { @as(*volatile u64, @ptrFromInt(pgd_slot)).* = 0 }
+        unsafe { asm!("dsb ish") }
+        memory.pmm_free_page(pud)
+      }
+    }
+  }
+
   return 1
 }
 
 export fn arm64_unmap_page(pgd: u64, virt: u64): u32 {
-  if pgd == 0 { return 0 }
-
-  var pgd_idx: u32 = @truncate((virt >> 39) & 0x1FF, u32)
-  var pud_idx: u32 = @truncate((virt >> 30) & 0x1FF, u32)
-  var pmd_idx: u32 = @truncate((virt >> 21) & 0x1FF, u32)
-  var pte_idx: u32 = @truncate((virt >> 12) & 0x1FF, u32)
-
-  var pgd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pgd + @as(u64, pgd_idx) * 8)).* }
-  if (pgd_entry & PTE_VALID) == 0 or (pgd_entry & PTE_TABLE) == 0 { return 0 }
-
-  var pud: u64 = pgd_entry & PTE_ADDR_MASK
-  var pud_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pud + @as(u64, pud_idx) * 8)).* }
-  if (pud_entry & PTE_VALID) == 0 or (pud_entry & PTE_TABLE) == 0 { return 0 }
-
-  var pmd: u64 = pud_entry & PTE_ADDR_MASK
-  var pmd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pmd + @as(u64, pmd_idx) * 8)).* }
-  if (pmd_entry & PTE_VALID) == 0 or (pmd_entry & PTE_TABLE) == 0 { return 0 }
-
-  var pte: u64 = pmd_entry & PTE_ADDR_MASK
-  unsafe { @as(*volatile u64, @ptrFromInt(pte + @as(u64, pte_idx) * 8)).* = 0 }
-  
-  // Invalidate TLB across Inner Shareable domain
-  arm64_tlbi_vae1(virt)
-  
-  return 1
+  if mmu_lock_ready != 0 { spinlock.spinlock_acquire_irq(&mmu_lock) }
+  let rc: u32 = arm64_unmap_page_unlocked(pgd, virt, true)
+  if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
+  return rc
 }
 
 export fn arm64_get_pgd(): u64 {
@@ -313,6 +438,9 @@ export fn arm64_get_boot_pgd(): u64 {
 
 // Translate virtual address to physical address by walking TTBR1 (kernel_pgd) or TTBR0 (boot_pgd)
 export fn arm64_virt_to_phys(virt: u64): u64 {
+  if virt >= PHYSMAP_VA_BASE {
+    return virt - PHYSMAP_VA_BASE
+  }
   let pgd: u64 = if virt >= KERNEL_VA_BASE { kernel_pgd } else { boot_pgd }
   if pgd == 0 {
     if virt >= KERNEL_VA_BASE {
@@ -321,30 +449,43 @@ export fn arm64_virt_to_phys(virt: u64): u64 {
     return virt
   }
 
+  if mmu_lock_ready != 0 { spinlock.spinlock_acquire_irq(&mmu_lock) }
   let pgd_idx: u32 = @truncate((virt >> 39) & 0x1FF, u32)
   let pud_idx: u32 = @truncate((virt >> 30) & 0x1FF, u32)
   let pmd_idx: u32 = @truncate((virt >> 21) & 0x1FF, u32)
   let pte_idx: u32 = @truncate((virt >> 12) & 0x1FF, u32)
 
-  let pgd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pgd + @as(u64, pgd_idx) * 8)).* }
-  if (pgd_entry & PTE_VALID) == 0 or (pgd_entry & PTE_TABLE) == 0 { return 0 }
+  let pgd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pt_phys_to_va(pgd) + @as(u64, pgd_idx) * 8)).* }
+  if (pgd_entry & PTE_VALID) == 0 or (pgd_entry & PTE_TABLE) == 0 {
+    if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
+    return 0
+  }
 
   let pud: u64 = pgd_entry & PTE_ADDR_MASK
-  let pud_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pud + @as(u64, pud_idx) * 8)).* }
-  if (pud_entry & PTE_VALID) == 0 { return 0 }
+  let pud_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pt_phys_to_va(pud) + @as(u64, pud_idx) * 8)).* }
+  if (pud_entry & PTE_VALID) == 0 {
+    if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
+    return 0
+  }
   if (pud_entry & PTE_TABLE) == 0 {
+    if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
     return (pud_entry & 0x0000_FFFF_C000_0000) | (virt & 0x3FFF_FFFF)
   }
 
   let pmd: u64 = pud_entry & PTE_ADDR_MASK
-  let pmd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pmd + @as(u64, pmd_idx) * 8)).* }
-  if (pmd_entry & PTE_VALID) == 0 { return 0 }
+  let pmd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pt_phys_to_va(pmd) + @as(u64, pmd_idx) * 8)).* }
+  if (pmd_entry & PTE_VALID) == 0 {
+    if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
+    return 0
+  }
   if (pmd_entry & PTE_TABLE) == 0 {
+    if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
     return (pmd_entry & 0x0000_FFFF_FFE0_0000) | (virt & 0x1F_FFFF)
   }
 
   let pte: u64 = pmd_entry & PTE_ADDR_MASK
-  let pte_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pte + @as(u64, pte_idx) * 8)).* }
+  let pte_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pt_phys_to_va(pte) + @as(u64, pte_idx) * 8)).* }
+  if mmu_lock_ready != 0 { spinlock.spinlock_release_irq(&mmu_lock) }
   if (pte_entry & PTE_VALID) == 0 { return 0 }
   return (pte_entry & PTE_ADDR_MASK) | (virt & 0xFFF)
 }

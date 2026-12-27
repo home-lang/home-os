@@ -2,6 +2,7 @@
 // Symmetric Multi-Processing
 
 import "../../core/foundation.home" as foundation
+import "../../sync/spinlock.home" as spinlock
 import "apic.home" as apic
 
 const MAX_CPUS: u32 = 64
@@ -39,34 +40,54 @@ const INVALID_CPU_INDEX: u32 = 0xFFFFFFFF
 var cpus: [CpuInfo; 64] = undefined
 var apic_to_logical: [u32; 256] = [0xFFFFFFFF; 256]
 var cpu_count: u32 = 0
+var bsp_apic_id: u32 = 0xFFFFFFFF
 var smp_initialized: u32 = 0
+var smp_lock: spinlock.Spinlock = undefined
+var smp_lock_ready: u32 = 0
+
+fn smp_ensure_lock() {
+  if smp_lock_ready == 0 {
+    spinlock.spinlock_init(&smp_lock)
+    smp_lock_ready = 1
+  }
+}
 
 // Register a CPU discovered from ACPI MADT, deduplicating by APIC ID and
 // assigning dense logical indices 0..cpu_count-1.
 export fn smp_register_cpu(apic_id: u32): u32 {
+  smp_ensure_lock()
+  spinlock.spinlock_acquire_irq(&smp_lock)
   if apic_id < APIC_ID_MAP_SIZE and apic_id < apic_to_logical.len {
     let existing: u32 = apic_to_logical[apic_id]
     if existing != INVALID_CPU_INDEX {
+      spinlock.spinlock_release_irq(&smp_lock)
       return existing
     }
   } else {
     var k: u32 = 0
     while k < cpu_count and k < cpus.len {
-      if cpus[k].apic_id == apic_id { return k }
+      if cpus[k].apic_id == apic_id {
+        spinlock.spinlock_release_irq(&smp_lock)
+        return k
+      }
       k = k + 1
     }
   }
 
   let slot: u32 = cpu_count
-  if slot >= MAX_CPUS or slot >= cpus.len { return INVALID_CPU_INDEX }
+  if slot >= MAX_CPUS or slot >= cpus.len {
+    spinlock.spinlock_release_irq(&smp_lock)
+    return INVALID_CPU_INDEX
+  }
   cpus[slot].id = slot
   cpus[slot].apic_id = apic_id
-  cpus[slot].online = if slot == 0 { 1 } else { 0 }
+  cpus[slot].online = if bsp_apic_id != 0xFFFFFFFF and apic_id == bsp_apic_id { 1 } else { 0 }
   cpus[slot].idle = 0
   if apic_id < APIC_ID_MAP_SIZE and apic_id < apic_to_logical.len {
     apic_to_logical[apic_id] = slot
   }
   cpu_count = slot + 1
+  spinlock.spinlock_release_irq(&smp_lock)
   return slot
 }
 
@@ -105,11 +126,15 @@ export fn smp_parse_madt(madt_addr: u64): u32 {
   return cpu_count
 }
 
-// Busy-wait microsecond delay using legacy port 0x80 (~1 us per I/O cycle)
+// Busy-wait microsecond delay using legacy port 0x80 (~1 us per I/O cycle on x86_64)
 fn smp_delay_us(us: u32) {
   var i: u32 = 0
   while i < us {
-    foundation.outb(0x80, 0)
+    if @targetIs("x86_64") {
+      foundation.outb(0x80, 0)
+    } else {
+      arch_spin_hint()
+    }
     i = i + 1
   }
 }
@@ -126,12 +151,14 @@ export fn smp_ap_mark_online(cpu_id: u32) {
 
 export fn smp_init() {
   if smp_initialized == 1 { return }
+  smp_ensure_lock()
 
   apic.apic_init()
 
-  // Ensure BSP is registered (at logical CPU 0 if MADT has not populated cpus yet)
-  let bsp_apic: u32 = apic.apic_get_id()
-  let bsp_idx: u32 = smp_register_cpu(bsp_apic)
+  // Record BSP hardware APIC ID so smp_boot_cpu skips the actual BSP even if
+  // MADT lists a non-BSP LAPIC entry in slot 0.
+  bsp_apic_id = apic.apic_get_id()
+  let bsp_idx: u32 = smp_register_cpu(bsp_apic_id)
   if bsp_idx < cpus.len {
     cpus[bsp_idx].online = 1
     cpus[bsp_idx].idle = 0
@@ -144,8 +171,20 @@ export fn smp_init() {
 }
 
 export fn smp_boot_cpu(cpu_id: u32): u32 {
-  if cpu_id == 0 or cpu_id >= MAX_CPUS or cpu_id >= cpus.len { return 1 }
-  if cpu_id >= cpu_count { return 1 }
+  if cpu_id >= MAX_CPUS or cpu_id >= cpus.len { return 1 }
+  smp_ensure_lock()
+  spinlock.spinlock_acquire_irq(&smp_lock)
+  if cpu_id >= cpu_count {
+    spinlock.spinlock_release_irq(&smp_lock)
+    return 1
+  }
+  let target_apic: u32 = cpus[cpu_id].apic_id
+  spinlock.spinlock_release_irq(&smp_lock)
+
+  // Skip the BSP by hardware APIC ID (never assume slot 0 is BSP).
+  if target_apic == bsp_apic_id {
+    return 0
+  }
   if ap_trampoline_installed == 0 {
     foundation.serial_write_string("[SMP] Refusing SIPI: AP trampoline not installed\n")
     return 1
@@ -157,8 +196,6 @@ export fn smp_boot_cpu(cpu_id: u32): u32 {
 
   // Clear online handshake flag before sending INIT/SIPI
   unsafe { @as(*volatile u32, @ptrFromInt(@intFromPtr(&cpus[cpu_id].online))).* = 0 }
-
-  let target_apic: u32 = cpus[cpu_id].apic_id
 
   // Intel SDM MP initialization protocol:
   // 1. Send INIT assert, then INIT level de-assert, and wait 10 ms

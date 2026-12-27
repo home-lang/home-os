@@ -59,6 +59,15 @@ multiboot_header_start:
     .long HEADER_LENGTH
     .long CHECKSUM
 
+    /* Framebuffer request tag (type 5, optional flag 1 so headless GRUB2 still boots) */
+    .align 8
+    .short 5    # type: framebuffer
+    .short 1    # flags: optional
+    .long 20    # size
+    .long 0     # width (0 = loader chooses)
+    .long 0     # height (0 = loader chooses)
+    .long 0     # depth (0 = loader chooses)
+
     /* End tag */
     .align 8
     .short 0    # type
@@ -213,11 +222,7 @@ long_mode_start:
     or $0x0000000000010000, %rax
     mov %rax, %cr0
 
-    /* Zero out .bss section */
-    /* Note: We can't use external symbols here as they may not be accessible yet */
-    /* So we'll skip .bss zeroing and rely on Zig's undefined initialization */
-
-    /* Restore the bootloader handoff values.
+    /* Restore the bootloader handoff values before zeroing .bss.
      *
      * They were pushed in 32-bit protected mode, so they occupy four bytes
      * each and share a single eight-byte slot: magic at the lower address,
@@ -229,9 +234,41 @@ long_mode_start:
      * One 64-bit pop takes both: magic in the low half, info in the high.
      */
     pop %rax
-    mov %eax, %edi         # First argument: magic (low 32 bits)
+    mov %eax, %r12d        # Preserve magic across .bss zeroing
     shr $32, %rax
-    mov %eax, %esi         # Second argument: info address (high 32 bits)
+    mov %eax, %r13d        # Preserve info address across .bss zeroing
+
+    /* Zero .bss ([__bss_start, pml4) and [stack_top, __bss_end)), skipping
+     * our active boot page tables (already zeroed above) and active stack. */
+    cld
+    xor %eax, %eax
+    lea __bss_start(%rip), %rdi
+    lea pml4(%rip), %rcx
+    cmp %rdi, %rcx
+    jbe .bss_after_boot
+    sub %rdi, %rcx
+    mov %rcx, %rdx
+    shr $3, %rcx
+    rep stosq
+    mov %rdx, %rcx
+    and $7, %rcx
+    rep stosb
+.bss_after_boot:
+    lea stack_top(%rip), %rdi
+    lea __bss_end(%rip), %rcx
+    cmp %rdi, %rcx
+    jbe .bss_done
+    sub %rdi, %rcx
+    mov %rcx, %rdx
+    shr $3, %rcx
+    rep stosq
+    mov %rdx, %rcx
+    and $7, %rcx
+    rep stosb
+.bss_done:
+
+    mov %r12d, %edi        # First argument: magic (low 32 bits)
+    mov %r13d, %esi        # Second argument: info address (high 32 bits)
 
     /* Call kernel main */
     call kernel_main

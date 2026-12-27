@@ -4,6 +4,7 @@
 
 import "../../core/foundation.home" as foundation
 import "../../core/memory.home" as memory
+import "../../sync/spinlock.home" as spinlock
 import "devicetree.home" as devicetree
 
 // Default GIC-600/GICv3 Base Addresses (overridden from FDT "arm,gic-v3" / "arm,gic-600" or gic600_set_bases)
@@ -35,6 +36,9 @@ const GICR_WAKER: u64 = 0x0014
 const GICR_PWRR: u64 = 0x0024
 const GICR_PWRR_RDPD: u32 = 1 << 0
 const GICR_PWRR_RDAG: u32 = 1 << 1
+const GICR_PWRR_RDGPO: u32 = 1 << 3
+const GICR_TYPER_VLPIS: u64 = 1 << 1
+const GICR_TYPER_LAST: u64 = 1 << 4
 const GICR_IGROUPR0: u64 = 0x10080
 const GICR_ISENABLER0: u64 = 0x10100
 const GICR_ICENABLER0: u64 = 0x10180
@@ -103,6 +107,9 @@ struct GIC600Controller {
 var gic600: GIC600Controller = undefined
 var gic600_custom_gicd: u64 = 0
 var gic600_custom_gicr: u64 = 0
+var gic600_lock: spinlock.Spinlock = undefined
+var gic600_lock_ready: u32 = 0
+var cpu_gicr_bases: [u64; 4] = [0; 4]
 var interrupt_descriptors: [GIC_MAX_INTERRUPTS]InterruptDescriptor = undefined
 
 export fn gic600_set_bases(gicd: u64, gicr: u64) {
@@ -138,8 +145,8 @@ fn gic600_current_cpu(): u32 {
   return cpu
 }
 
-// 4-byte-aligned read-modify-write for byte-strided GIC registers (GICD/GICR_IPRIORITYR)
-fn gic_write_byte_reg(base: u64, index: u32, value: u32) {
+// 4-byte-aligned read-modify-write for byte-strided GIC registers (caller holds gic600_lock or early init)
+fn gic_write_byte_reg_unlocked(base: u64, index: u32, value: u32) {
   let aligned_off: u64 = @as(u64, index & ~@as(u32, 3))
   let shift: u32 = (index & 3) * 8
   let reg_addr: u64 = base + aligned_off
@@ -148,9 +155,44 @@ fn gic_write_byte_reg(base: u64, index: u32, value: u32) {
   gic_write_reg(reg_addr, cur)
 }
 
-// Get redistributor base for CPU
+fn gic_write_byte_reg(base: u64, index: u32, value: u32) {
+  if gic600_lock_ready != 0 { spinlock.spinlock_acquire_irq(&gic600_lock) }
+  gic_write_byte_reg_unlocked(base, index, value)
+  if gic600_lock_ready != 0 { spinlock.spinlock_release_irq(&gic600_lock) }
+}
+
+// Extract 32-bit GICv3 affinity (Aff3[31:24]:Aff2[23:16]:Aff1[15:8]:Aff0[7:0]) from MPIDR_EL1
+fn gic600_current_affinity(): u32 {
+  var mpidr: u64 = 0
+  if @targetIs("aarch64") {
+    unsafe { asm!("mrs {}, mpidr_el1", out(reg) mpidr) }
+  }
+  return @truncate((mpidr & 0x00FFFFFF) | ((mpidr >> 8) & 0xFF000000), u32)
+}
+
+// Discover redistributor base for current CPU by walking GICR_TYPER (supports GICv3 0x20000 and GICv4 0x40000 strides)
 fn gic_get_redistributor(cpu_id: u32): u64 {
-  return gic600.gicr_base + (cpu_id * GIC600_REDISTRIBUTOR_STRIDE)
+  if cpu_id < GIC600_MAX_CPUS and cpu_gicr_bases[cpu_id] != 0 {
+    return cpu_gicr_bases[cpu_id]
+  }
+  let target_aff: u32 = gic600_current_affinity()
+  var base: u64 = gic600.gicr_base
+  var steps: u32 = 0
+  while steps < 64 {
+    let typer_lo: u64 = @as(u64, gic_read_reg(base + GICR_TYPER))
+    let typer_hi: u64 = @as(u64, gic_read_reg(base + GICR_TYPER + 4))
+    let typer: u64 = typer_lo | (typer_hi << 32)
+    let r_aff: u32 = @truncate(typer >> 32, u32)
+    if r_aff == target_aff {
+      if cpu_id < GIC600_MAX_CPUS { cpu_gicr_bases[cpu_id] = base }
+      return base
+    }
+    if (typer & GICR_TYPER_LAST) != 0 { break }
+    let stride: u64 = if (typer & GICR_TYPER_VLPIS) != 0 { 0x40000 } else { GIC600_REDISTRIBUTOR_STRIDE }
+    base = base + stride
+    steps = steps + 1
+  }
+  return gic600.gicr_base + (@as(u64, cpu_id) * GIC600_REDISTRIBUTOR_STRIDE)
 }
 
 // Wait for register write pending to clear
@@ -263,14 +305,19 @@ fn gic600_init_redistributor(cpu_id: u32): u32 {
 
   let gicr_base: u64 = gic_get_redistributor(cpu_id)
 
-  // GIC-600 extension: power on redistributor before waking ProcessorSleep
+  // GIC-600 extension: power on redistributor and verify RDGPO clears before waking ProcessorSleep
   var pwrr: u32 = gic_read_reg(gicr_base + GICR_PWRR)
-  if (pwrr & GICR_PWRR_RDPD) != 0 {
+  if (pwrr & GICR_PWRR_RDPD) != 0 or (pwrr & GICR_PWRR_RDGPO) != 0 {
     gic_write_reg(gicr_base + GICR_PWRR, pwrr & ~GICR_PWRR_RDPD)
     var pwait: u32 = 100000
     while pwait > 0 {
-      if (gic_read_reg(gicr_base + GICR_PWRR) & GICR_PWRR_RDPD) == 0 { break }
+      let cur_pwrr: u32 = gic_read_reg(gicr_base + GICR_PWRR)
+      if (cur_pwrr & GICR_PWRR_RDPD) == 0 and (cur_pwrr & GICR_PWRR_RDGPO) == 0 { break }
       pwait = pwait - 1
+    }
+    if pwait == 0 {
+      foundation.serial_write_string("[GIC-600] ERROR: Redistributor power-on (PWRR/RDGPO) timeout\n")
+      return 1
     }
   }
 
@@ -278,7 +325,7 @@ fn gic600_init_redistributor(cpu_id: u32): u32 {
   let waker: u32 = gic_read_reg(gicr_base + GICR_WAKER)
   gic_write_reg(gicr_base + GICR_WAKER, waker & ~GICR_WAKER_PROCESSOR_SLEEP)
 
-  // Wait for children to wake up
+  // Wait for children to wake up; abort on timeout to prevent SError on GICR_I* writes
   var timeout: u32 = 100000
   loop {
     if timeout == 0 { break }
@@ -289,6 +336,10 @@ fn gic600_init_redistributor(cpu_id: u32): u32 {
     }
 
     timeout = timeout - 1
+  }
+  if timeout == 0 {
+    foundation.serial_write_string("[GIC-600] ERROR: Redistributor WAKER timeout\n")
+    return 1
   }
 
   // Disable all SGIs and PPIs
@@ -366,19 +417,35 @@ export fn gic600_init(): u32 {
   }
 
   foundation.serial_write_string("[GIC-600] Initializing Generic Interrupt Controller v3/4\n")
+  spinlock.spinlock_init(&gic600_lock)
+  gic600_lock_ready = 1
 
-  // Probe GICv3/GIC-600 base addresses from FDT before falling back to defaults
+  // Probe BOTH (GICD, GICR) reg tuples from FDT before falling back to defaults
   var probed_gicd: u64 = gic600_custom_gicd
   var probed_gicr: u64 = gic600_custom_gicr
   if probed_gicd == 0 {
     var dt_base: u64 = 0
     var dt_size: u64 = 0
+    var dt_gicr_base: u64 = 0
+    var dt_gicr_size: u64 = 0
     if devicetree.devicetree_get_device_reg(@intFromPtr("arm,gic-v3"), @intFromPtr(&dt_base), @intFromPtr(&dt_size)) != 0 and dt_base != 0 {
       probed_gicd = dt_base
-      if probed_gicr == 0 { probed_gicr = dt_base + (if dt_size >= 0x40000 { 0x40000 } else { 0x40000 }) }
+      if probed_gicr == 0 {
+        if devicetree.devicetree_get_device_reg_at(@intFromPtr("arm,gic-v3"), 1, @intFromPtr(&dt_gicr_base), @intFromPtr(&dt_gicr_size)) != 0 and dt_gicr_base != 0 {
+          probed_gicr = dt_gicr_base
+        } else if dt_size > 0 {
+          probed_gicr = dt_base + dt_size
+        }
+      }
     } else if devicetree.devicetree_get_device_reg(@intFromPtr("arm,gic-600"), @intFromPtr(&dt_base), @intFromPtr(&dt_size)) != 0 and dt_base != 0 {
       probed_gicd = dt_base
-      if probed_gicr == 0 { probed_gicr = dt_base + 0x40000 }
+      if probed_gicr == 0 {
+        if devicetree.devicetree_get_device_reg_at(@intFromPtr("arm,gic-600"), 1, @intFromPtr(&dt_gicr_base), @intFromPtr(&dt_gicr_size)) != 0 and dt_gicr_base != 0 {
+          probed_gicr = dt_gicr_base
+        } else if dt_size > 0 {
+          probed_gicr = dt_base + dt_size
+        }
+      }
     }
   }
   if probed_gicd == 0 { probed_gicd = GIC600_DEFAULT_GICD_BASE }
@@ -430,23 +497,25 @@ export fn gic600_init(): u32 {
   return 0
 }
 
-// Register interrupt handler
+// Register interrupt handler (guarded by IRQ-safe gic600_lock)
 export fn gic600_register_handler(irq: u32, handler: InterruptHandler, context: u64, priority: u32): u32 {
   if gic600.initialized == 0 { return 1 }
   if irq >= GIC_MAX_INTERRUPTS or irq >= interrupt_descriptors.len { return 1 }
   if handler == 0 { return 1 }
 
+  spinlock.spinlock_acquire_irq(&gic600_lock)
   interrupt_descriptors[irq].handler = handler
   interrupt_descriptors[irq].context = context
   interrupt_descriptors[irq].priority = priority
 
-  // Set priority in hardware (4-byte aligned RMW)
+  // Set priority in hardware (4-byte aligned RMW under lock)
   if irq >= GIC_SPI_BASE {
-    gic_write_byte_reg(gic600.gicd_base + GICD_IPRIORITYR_OFF, irq, priority)
+    gic_write_byte_reg_unlocked(gic600.gicd_base + GICD_IPRIORITYR_OFF, irq, priority)
   } else {
     let gicr_base: u64 = gic_get_redistributor(gic600_current_cpu())
-    gic_write_byte_reg(gicr_base + GICR_IPRIORITYR, irq, priority)
+    gic_write_byte_reg_unlocked(gicr_base + GICR_IPRIORITYR, irq, priority)
   }
+  spinlock.spinlock_release_irq(&gic600_lock)
 
   foundation.serial_write_string("[GIC-600] Registered handler for IRQ ")
   foundation.serial_write_u64(irq)
@@ -499,11 +568,12 @@ export fn gic600_disable_interrupt(irq: u32): u32 {
   return 0
 }
 
-// Set interrupt trigger type
+// Set interrupt trigger type (guarded by IRQ-safe gic600_lock)
 export fn gic600_set_trigger_type(irq: u32, trigger_type: u32): u32 {
   if gic600.initialized == 0 { return 1 }
   if irq >= GIC_MAX_INTERRUPTS or irq >= interrupt_descriptors.len { return 1 }
 
+  spinlock.spinlock_acquire_irq(&gic600_lock)
   interrupt_descriptors[irq].trigger_type = trigger_type & 0x3
 
   if irq >= GIC_SPI_BASE {
@@ -515,6 +585,7 @@ export fn gic600_set_trigger_type(irq: u32, trigger_type: u32): u32 {
     cfg = cfg | ((trigger_type & 0x3) << shift)
     gic_write_reg(gic600.gicd_base + GICD_ICFGR_OFF + reg_offset, cfg)
   }
+  spinlock.spinlock_release_irq(&gic600_lock)
 
   return 0
 }

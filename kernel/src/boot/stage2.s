@@ -186,12 +186,17 @@ enable_a20:
     pop %cx
     ret
 
-/* Check if A20 is enabled by comparing memory wrap-around */
+/* Check if A20 is enabled by comparing memory wrap-around.
+ * Runs with IF=0 so no interrupt handler observes the temporarily modified
+ * bytes at 0x0500 / 0x100500. */
 check_a20:
+    pushf
+    cli
     push %ds
     push %es
     push %di
     push %si
+    push %bx
 
     xor %ax, %ax
     mov %ax, %es
@@ -212,7 +217,11 @@ check_a20:
     movb $0xFF, %ds:(%si)
 
     /* Check if they're the same (A20 disabled = wrap-around) */
+    xor %bx, %bx
     cmpb $0xFF, %es:(%di)
+    jne .a20_not_wrapped
+    mov $1, %bx
+.a20_not_wrapped:
 
     /* Restore original values */
     pop %ax
@@ -220,13 +229,16 @@ check_a20:
     pop %ax
     mov %al, %es:(%di)
 
+    test %bx, %bx
+    pop %bx
     pop %si
     pop %di
     pop %es
     pop %ds
+    popf
 
-    /* If equal, A20 is disabled (carry set) */
-    je .a20_disabled
+    /* If wrapped (ZF=0), A20 is disabled (carry set) */
+    jnz .a20_disabled
     clc                 /* A20 enabled */
     ret
 .a20_disabled:
@@ -253,6 +265,9 @@ get_memory_map:
     xor %bp, %bp                /* Entry counter */
 
 .e820_loop:
+    /* Pre-initialize ACPI 3.0 extended attributes dword (bit 0 = 1 = valid)
+     * so 20-byte BIOS responses never leave uninitialized garbage at +20. */
+    movl $1, %es:20(%di)
     mov $0x0000E820, %eax
     mov $24, %ecx               /* Buffer size */
     mov $0x534D4150, %edx       /* 'SMAP' signature */
@@ -263,10 +278,25 @@ get_memory_map:
     cmp $0x534D4150, %eax       /* Check signature */
     jne .e820_done
 
+    /* Validate returned byte count (must be >= 20) */
+    cmp $20, %ecx
+    jb .e820_skip
+    /* For 24-byte ACPI 3.0 entries, skip if ignore bit (bit 0) is clear */
+    cmp $20, %ecx
+    jbe .e820_check_len
+    testl $1, %es:20(%di)
+    jz .e820_skip
+.e820_check_len:
+    /* Skip zero-length entries */
+    movl %es:8(%di), %eax
+    orl %es:12(%di), %eax
+    jz .e820_skip
+
     /* Valid entry */
     inc %bp
     add $24, %di
 
+.e820_skip:
     /* Check for more entries */
     test %ebx, %ebx
     jz .e820_done
@@ -292,37 +322,87 @@ get_memory_map:
 /* ============================================================================
  * Load Kernel from Disk
  * Probes sector KERNEL_SECTOR into 0x6000 to derive exact kernel size from
- * ELF64 section headers or Multiboot1 a.out header, then loads the full image
- * in <= 64-sector BIOS LBA chunks into physical 0x10000+.
+ * ELF64 program/section headers or Multiboot1 a.out header, then loads the full
+ * image in <= 64-sector BIOS LBA chunks (with CHS fallback) into 0x10000+.
+ * Refuses to silently truncate images larger than KERNEL_SECTORS_MAX.
  * ============================================================================
  */
 load_kernel:
-    /* Read first sector into scratch buffer 0x6000 to inspect ELF/MB1 metadata */
-    movw $1, kernel_dap_count
-    movw $0, kernel_dap_off
-    movw $KERNEL_HDR_SEG, kernel_dap_seg
-    movl $KERNEL_SECTOR, kernel_dap_lba
-    movl $0, kernel_dap_lba_hi
-
-    mov $kernel_dap, %si
-    mov $0x42, %ah
+    /* Check if BIOS LBA extensions (INT 13h AH=41h) are available */
+    movb $0, use_lba
+    mov $0x41, %ah
+    mov $0x55AA, %bx
     mov boot_drive, %dl
     int $0x13
+    jc .probe_read
+    cmp $0xAA55, %bx
+    jne .probe_read
+    movb $1, use_lba
+
+.probe_read:
+    /* Read first sector into scratch buffer 0x6000 to inspect ELF/MB1 metadata */
+    movw $1, %dx
+    movw $KERNEL_HDR_SEG, %bx
+    movl $KERNEL_SECTOR, %eax
+    call read_disk_sectors
     jc .load_error
 
-    /* Default sector count if no recognizable header provides a size */
+    /* Default sector count and entry/BSS metadata */
     movw $KERNEL_SECTORS_DEFAULT, %cx
+    movl $KERNEL_LOAD_ADDR, kernel_entry_addr
+    movl $0, kernel_entry_addr + 4
+    movl $0, mb1_load_end
+    movl $0, mb1_bss_end
 
     /* Check ELF64 header at 0x6000: magic 0x464C457F and EI_CLASS == 2 */
     cmpl $0x464C457F, (KERNEL_HDR_ADDR)
     jne .probe_mb1
     cmpb $2, (KERNEL_HDR_ADDR + 4)
     jne .probe_mb1
+
+    /* Derive ELF64 file size from PT_LOAD program headers (works on stripped
+     * ELFs where e_shnum == 0), and take max with section header table end. */
+    xorl %ebx, %ebx                         /* EBX = max file end */
+    movl (KERNEL_HDR_ADDR + 32), %esi       /* e_phoff (low 32) */
+    movzwl (KERNEL_HDR_ADDR + 54), %edi     /* e_phentsize */
+    movzwl (KERNEL_HDR_ADDR + 56), %edx     /* e_phnum */
+    testl %edx, %edx
+    jz .elf_check_shdr
+    testl %edi, %edi
+    jz .elf_check_shdr
+    cmpl $512, %esi
+    jae .elf_check_shdr
+.elf_ph_loop:
+    movl %esi, %eax
+    addl %edi, %eax
+    cmpl $512, %eax
+    ja .elf_check_shdr
+    /* p_type == PT_LOAD (1) */
+    cmpl $1, KERNEL_HDR_ADDR(%esi)
+    jne .elf_ph_next
+    movl KERNEL_HDR_ADDR + 8(%esi), %eax    /* p_offset (low 32) */
+    addl KERNEL_HDR_ADDR + 32(%esi), %eax   /* + p_filesz (low 32) */
+    cmpl %ebx, %eax
+    jbe .elf_ph_next
+    movl %eax, %ebx
+.elf_ph_next:
+    addl %edi, %esi
+    decl %edx
+    jnz .elf_ph_loop
+
+.elf_check_shdr:
     movzwl (KERNEL_HDR_ADDR + 58), %eax     /* e_shentsize */
     movzwl (KERNEL_HDR_ADDR + 60), %edx     /* e_shnum */
     imul %edx, %eax
+    testl %eax, %eax
+    jz .elf_size_done
     addl (KERNEL_HDR_ADDR + 40), %eax       /* e_shoff (low 32) */
-    test %eax, %eax
+    cmpl %ebx, %eax
+    jbe .elf_size_done
+    movl %eax, %ebx
+.elf_size_done:
+    movl %ebx, %eax
+    testl %eax, %eax
     jz .sectors_ready
     addl $511, %eax
     shrl $9, %eax
@@ -342,8 +422,17 @@ load_kernel:
     addl (%si), %eax
     addl 8(%si), %eax
     jnz .probe_mb1_next
+    /* Record load_end, bss_end, and entry_addr for flat-binary load + BSS zeroing */
+    movl 24(%si), %eax                      /* load_end_addr */
+    movl %eax, mb1_load_end
+    movl 28(%si), %edx                      /* bss_end_addr */
+    movl %edx, mb1_bss_end
+    movl 32(%si), %edx                      /* entry_addr */
+    testl %edx, %edx
+    jz .mb1_calc_size
+    movl %edx, kernel_entry_addr
+.mb1_calc_size:
     /* Kernel size = load_end_addr (+24) - load_addr (+16) */
-    movl 24(%si), %eax
     subl 16(%si), %eax
     jbe .sectors_ready
     addl $511, %eax
@@ -357,13 +446,12 @@ load_kernel:
 
 .clamp_sectors:
     cmpl $1, %eax
-    jae .clamp_max
+    jae .check_max_sectors
     movl $1, %eax
-.clamp_max:
+.check_max_sectors:
+    /* Refuse to silently truncate kernels exceeding the 512 KB low-RAM buffer */
     cmpl $KERNEL_SECTORS_MAX, %eax
-    jbe .store_clamped
-    movl $KERNEL_SECTORS_MAX, %eax
-.store_clamped:
+    ja .load_error
     movw %ax, %cx
 
 .sectors_ready:
@@ -385,21 +473,12 @@ load_kernel:
     movw %cx, %dx                   /* Final partial chunk */
 
 .chunk_ready:
-    movw %dx, kernel_dap_count
-    movw $0, kernel_dap_off
-    movw %bx, kernel_dap_seg
-    movl %eax, kernel_dap_lba
-    movl $0, kernel_dap_lba_hi
-
     push %cx
     push %bx
     push %eax
     push %dx
 
-    mov $kernel_dap, %si
-    mov $0x42, %ah
-    mov boot_drive, %dl
-    int $0x13
+    call read_disk_sectors
     jc .load_error
 
     pop %dx
@@ -414,6 +493,90 @@ load_kernel:
     jmp .load_chunk_loop
 
 .load_done:
+    ret
+
+/* Read DX sectors starting at LBA EAX into segment BX:0000 (LBA with CHS fallback) */
+read_disk_sectors:
+    cmpb $0, use_lba
+    je .read_chs_fallback
+    movw %dx, kernel_dap_count
+    movw $0, kernel_dap_off
+    movw %bx, kernel_dap_seg
+    movl %eax, kernel_dap_lba
+    movl $0, kernel_dap_lba_hi
+    mov $kernel_dap, %si
+    mov $0x42, %ah
+    mov boot_drive, %dl
+    int $0x13
+    ret
+
+.read_chs_fallback:
+    /* Query CHS geometry with ES and DI preserved */
+    push %es
+    push %bp
+    push %si
+    push %di
+    movw %dx, %cx                   /* sector count */
+    movw %bx, %es                   /* destination segment */
+    xorw %bx, %bx                   /* destination offset */
+    movl %eax, %esi                 /* current LBA */
+    push %cx
+    push %es
+    push %bx
+    mov $18, %bp                    /* fallback SPT */
+    mov $2, %di                     /* fallback heads */
+    push %es
+    push %di
+    mov $0x08, %ah
+    mov boot_drive, %dl
+    int $0x13
+    pop %di
+    pop %es
+    jc .s2_chs_geom_done
+    and $0x3F, %cx
+    test %cx, %cx
+    jz .s2_chs_geom_done
+    mov %cx, %bp                    /* SPT */
+    movzx %dh, %di
+    inc %di                         /* heads */
+.s2_chs_geom_done:
+    test %di, %di
+    jnz .s2_chs_geom_ok
+    mov $2, %di
+.s2_chs_geom_ok:
+    pop %bx
+    pop %es
+    pop %cx
+.s2_chs_loop:
+    push %cx
+    mov %si, %ax
+    xor %dx, %dx
+    div %bp                         /* AX = temp, DX = LBA % SPT */
+    inc %dx
+    mov %dl, %cl                    /* sector */
+    xor %dx, %dx
+    div %di                         /* AX = cyl, DX = head */
+    mov %al, %ch
+    shl $6, %ah
+    or %ah, %cl
+    mov %dl, %dh
+    mov boot_drive, %dl
+    mov $0x0201, %ax
+    int $0x13
+    pop %cx
+    jc .s2_chs_err
+    inc %si
+    add $512, %bx
+    loop .s2_chs_loop
+    clc
+    jmp .s2_chs_ret
+.s2_chs_err:
+    stc
+.s2_chs_ret:
+    pop %di
+    pop %si
+    pop %bp
+    pop %es
     ret
 
 .load_error:
@@ -458,12 +621,76 @@ protected_mode_entry:
     /* Print 'P' to show we're in protected mode (direct VGA write) */
     movl $0x0F500F50, 0xB8000   /* 'PP' in white on black */
 
-    /* Copy loaded kernel from low memory to high memory (1MB) */
+    /* If the loaded image is an ELF64 executable, load its PT_LOAD segments
+     * to their p_paddr, zero [p_filesz, p_memsz) (.bss), and record e_entry.
+     * Otherwise copy the flat binary to KERNEL_LOAD_ADDR and zero any MB1 BSS. */
+    cmpl $0x464C457F, (KERNEL_LOW_ADDR)
+    jne .copy_flat_kernel
+    cmpb $2, (KERNEL_LOW_ADDR + 4)
+    jne .copy_flat_kernel
+
+    /* Record 64-bit e_entry (+24) */
+    movl (KERNEL_LOW_ADDR + 24), %eax
+    movl %eax, kernel_entry_addr
+    movl (KERNEL_LOW_ADDR + 28), %eax
+    movl %eax, kernel_entry_addr + 4
+
+    /* Walk ELF64 program headers: e_phoff (+32), e_phentsize (+54), e_phnum (+56) */
+    movl (KERNEL_LOW_ADDR + 32), %ebx
+    addl $KERNEL_LOW_ADDR, %ebx      /* EBX = current Elf64_Phdr* */
+    movzwl (KERNEL_LOW_ADDR + 54), %ebp /* EBP = phentsize */
+    movzwl (KERNEL_LOW_ADDR + 56), %edx /* EDX = phnum */
+.elf64_load_phdr:
+    testl %edx, %edx
+    jz .kernel_reloc_done
+    /* Check p_type == PT_LOAD (1) */
+    cmpl $1, (%ebx)
+    jne .elf64_next_phdr
+
+    /* Destination = p_paddr (+24), falling back to p_vaddr (+16) if 0 */
+    movl 24(%ebx), %edi
+    testl %edi, %edi
+    jnz .elf64_have_dst
+    movl 16(%ebx), %edi
+.elf64_have_dst:
+    /* Source = KERNEL_LOW_ADDR + p_offset (+8) */
+    movl 8(%ebx), %esi
+    addl $KERNEL_LOW_ADDR, %esi
+    /* Copy p_filesz (+32) bytes */
+    movl 32(%ebx), %ecx
+    rep movsb
+    /* Zero [p_filesz, p_memsz) (+40 - +32) bytes (.bss) */
+    movl 40(%ebx), %ecx
+    subl 32(%ebx), %ecx
+    jbe .elf64_next_phdr
+    xorl %eax, %eax
+    rep stosb
+
+.elf64_next_phdr:
+    addl %ebp, %ebx
+    decl %edx
+    jmp .elf64_load_phdr
+
+.copy_flat_kernel:
+    /* Copy loaded flat kernel from low memory to high memory (1MB) */
     mov $KERNEL_LOW_ADDR, %esi
     mov $KERNEL_LOAD_ADDR, %edi
     movzwl loaded_kernel_sectors, %ecx
     shll $7, %ecx                   /* sectors * (512 / 4) = sectors * 128 dwords */
     rep movsl
+
+    /* Zero Multiboot1 [load_end_addr, bss_end_addr) if present */
+    movl mb1_load_end, %edi
+    movl mb1_bss_end, %ecx
+    testl %edi, %edi
+    jz .kernel_reloc_done
+    cmpl %edi, %ecx
+    jbe .kernel_reloc_done
+    subl %edi, %ecx
+    xorl %eax, %eax
+    rep stosb
+
+.kernel_reloc_done:
 
     /* Now set up for long mode */
     /* Check for long mode support */
@@ -583,8 +810,9 @@ long_mode_entry:
     mov $BOOT_MAGIC_STAGE2, %edi
     mov $boot_info, %rsi
 
-    /* Call kernel entry so SysV ABI stack alignment (RSP % 16 == 8) holds */
-    mov $KERNEL_LOAD_ADDR, %rax
+    /* Call parsed ELF64 e_entry (or flat KERNEL_LOAD_ADDR) so SysV ABI stack
+     * alignment (RSP % 16 == 8) holds */
+    mov kernel_entry_addr(%rip), %rax
     call *%rax
     jmp .halt64
 
@@ -629,9 +857,19 @@ halt:
 
 boot_drive:
     .byte 0
+use_lba:
+    .byte 0
 .align 2
 loaded_kernel_sectors:
     .word KERNEL_SECTORS_DEFAULT
+.align 4
+mb1_load_end:
+    .long 0
+mb1_bss_end:
+    .long 0
+.align 8
+kernel_entry_addr:
+    .quad KERNEL_LOAD_ADDR
 
 /* Messages */
 msg_stage2:

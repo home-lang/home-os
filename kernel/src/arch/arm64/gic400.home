@@ -4,6 +4,7 @@
 
 import "../../core/foundation.home" as foundation
 import "../../core/memory.home" as memory
+import "../../sync/spinlock.home" as spinlock
 
 // GIC-400 Base Addresses for BCM2711 (Raspberry Pi 4)
 const GIC400_GICD_BASE: u64 = 0xFF841000  // Distributor
@@ -89,6 +90,8 @@ struct GIC400Controller {
 }
 
 var gic400: GIC400Controller = undefined
+var gic400_lock: spinlock.Spinlock = undefined
+var gic400_lock_ready: u32 = 0
 var interrupt_descriptors: [GIC_MAX_INTERRUPTS]InterruptDescriptor = undefined
 
 // Statistics
@@ -106,15 +109,20 @@ fn gic_write_reg(addr: u64, value: u32) {
   unsafe { @as(*volatile u32, @ptrFromInt(addr)).* = value }
 }
 
-// 4-byte-aligned read-modify-write for byte-strided GIC registers (IPRIORITYR/ITARGETSR)
-// Prevents Alignment Faults on ARMv8 Device-nGnRnE memory and avoids clobbering adjacent IRQs.
-fn gic_write_byte_reg(base: u64, index: u32, value: u32) {
+// 4-byte-aligned read-modify-write for byte-strided GIC registers (caller holds gic400_lock or early init)
+fn gic_write_byte_reg_unlocked(base: u64, index: u32, value: u32) {
   let aligned_off: u64 = @as(u64, index & ~@as(u32, 3))
   let shift: u32 = (index & 3) * 8
   let reg_addr: u64 = base + aligned_off
   var cur: u32 = gic_read_reg(reg_addr)
   cur = (cur & ~(@as(u32, 0xFF) << shift)) | ((value & 0xFF) << shift)
   gic_write_reg(reg_addr, cur)
+}
+
+fn gic_write_byte_reg(base: u64, index: u32, value: u32) {
+  if gic400_lock_ready != 0 { spinlock.spinlock_acquire_irq(&gic400_lock) }
+  gic_write_byte_reg_unlocked(base, index, value)
+  if gic400_lock_ready != 0 { spinlock.spinlock_release_irq(&gic400_lock) }
 }
 
 // Initialize GIC-400 distributor
@@ -246,6 +254,8 @@ export fn gic400_init(): u32 {
   }
 
   foundation.serial_write_string("[GIC-400] Initializing Generic Interrupt Controller v2\n")
+  spinlock.spinlock_init(&gic400_lock)
+  gic400_lock_ready = 1
 
   gic400.gicd_base = GIC400_GICD_BASE
   gic400.gicc_base = GIC400_GICC_BASE
@@ -288,18 +298,20 @@ export fn gic400_init(): u32 {
   return 0
 }
 
-// Register interrupt handler
+// Register interrupt handler (guarded by IRQ-safe gic400_lock)
 export fn gic400_register_handler(irq: u32, handler: InterruptHandler, context: u64, priority: u32): u32 {
   if gic400.initialized == 0 { return 1 }
   if irq >= GIC_MAX_INTERRUPTS or irq >= interrupt_descriptors.len { return 1 }
   if handler == 0 { return 1 }
 
+  spinlock.spinlock_acquire_irq(&gic400_lock)
   interrupt_descriptors[irq].handler = handler
   interrupt_descriptors[irq].context = context
   interrupt_descriptors[irq].priority = priority
 
-  // Set priority in hardware (4-byte aligned RMW)
-  gic_write_byte_reg(GICD_IPRIORITYR, irq, priority)
+  // Set priority in hardware (4-byte aligned RMW under lock)
+  gic_write_byte_reg_unlocked(GICD_IPRIORITYR, irq, priority)
+  spinlock.spinlock_release_irq(&gic400_lock)
 
   foundation.serial_write_string("[GIC-400] Registered handler for IRQ ")
   foundation.serial_write_u64(irq)
@@ -313,11 +325,13 @@ export fn gic400_enable_interrupt(irq: u32): u32 {
   if gic400.initialized == 0 { return 1 }
   if irq >= GIC_MAX_INTERRUPTS or irq >= interrupt_descriptors.len { return 1 }
 
+  spinlock.spinlock_acquire_irq(&gic400_lock)
   interrupt_descriptors[irq].enabled = 1
 
   let reg_offset: u32 = (irq / 32) * 4
   let bit: u32 = 1 << (irq % 32)
   gic_write_reg(GICD_ISENABLER + reg_offset, bit)
+  spinlock.spinlock_release_irq(&gic400_lock)
 
   return 0
 }
@@ -327,19 +341,29 @@ export fn gic400_disable_interrupt(irq: u32): u32 {
   if gic400.initialized == 0 { return 1 }
   if irq >= GIC_MAX_INTERRUPTS or irq >= interrupt_descriptors.len { return 1 }
 
+  spinlock.spinlock_acquire_irq(&gic400_lock)
   interrupt_descriptors[irq].enabled = 0
 
   let reg_offset: u32 = (irq / 32) * 4
   let bit: u32 = 1 << (irq % 32)
   gic_write_reg(GICD_ICENABLER + reg_offset, bit)
+  spinlock.spinlock_release_irq(&gic400_lock)
 
   return 0
 }
 
-// Set interrupt trigger type
+// Set interrupt trigger type (per GICv2 spec §4.3.13, disable SPI before modifying GICD_ICFGR)
 export fn gic400_set_trigger_type(irq: u32, trigger_type: u32): u32 {
   if gic400.initialized == 0 { return 1 }
   if irq >= GIC_MAX_INTERRUPTS or irq >= interrupt_descriptors.len { return 1 }
+
+  spinlock.spinlock_acquire_irq(&gic400_lock)
+  let was_enabled: u32 = interrupt_descriptors[irq].enabled
+  let en_off: u32 = (irq / 32) * 4
+  let en_bit: u32 = 1 << (irq % 32)
+  if irq >= GIC_SPI_BASE and was_enabled != 0 {
+    gic_write_reg(GICD_ICENABLER + en_off, en_bit)
+  }
 
   interrupt_descriptors[irq].trigger_type = trigger_type & 0x3
 
@@ -351,6 +375,11 @@ export fn gic400_set_trigger_type(irq: u32, trigger_type: u32): u32 {
   cfg = cfg | ((trigger_type & 0x3) << shift)
   gic_write_reg(GICD_ICFGR + reg_offset, cfg)
 
+  if irq >= GIC_SPI_BASE and was_enabled != 0 {
+    gic_write_reg(GICD_ISENABLER + en_off, en_bit)
+  }
+  spinlock.spinlock_release_irq(&gic400_lock)
+
   return 0
 }
 
@@ -360,9 +389,10 @@ export fn gic400_set_target_cpu(irq: u32, cpu_mask: u32): u32 {
   if irq < GIC_SPI_BASE { return 1 }  // Can't set target for SGI/PPI
   if irq >= GIC_MAX_INTERRUPTS or irq >= interrupt_descriptors.len { return 1 }
 
+  spinlock.spinlock_acquire_irq(&gic400_lock)
   interrupt_descriptors[irq].target_cpu = cpu_mask
-
-  gic_write_byte_reg(GICD_ITARGETSR, irq, cpu_mask)
+  gic_write_byte_reg_unlocked(GICD_ITARGETSR, irq, cpu_mask)
+  spinlock.spinlock_release_irq(&gic400_lock)
 
   return 0
 }
@@ -413,28 +443,14 @@ export fn gic400_handle_interrupt() {
   gic400_end_of_interrupt(iar)
 }
 
-// Send SGI (Software Generated Interrupt)
+// Send SGI (Software Generated Interrupt) — lock-free MMIO write, zero serial logging
 export fn gic400_send_sgi(target_cpu_mask: u32, sgi_id: u32): u32 {
   if gic400.initialized == 0 { return 1 }
   if sgi_id >= 16 { return 1 }
 
-  // Build SGIR value
-  // [31:26] = reserved
-  // [25:24] = target list filter (0 = use target list)
-  // [23:16] = target CPU mask
-  // [15] = NSATT
-  // [3:0] = SGI ID
   // Mask target_cpu_mask to [7:0] so upper bits cannot corrupt TargetListFilter [25:24]
   let sgir: u32 = ((target_cpu_mask & 0xFF) << 16) | (sgi_id & 0xF)
-
   gic_write_reg(GICD_SGIR, sgir)
-
-  foundation.serial_write_string("[GIC-400] Sent SGI ")
-  foundation.serial_write_u64(sgi_id)
-  foundation.serial_write_string(" to CPUs ")
-  foundation.serial_write_hex(target_cpu_mask)
-  foundation.serial_write_string("\n")
-
   return 0
 }
 
