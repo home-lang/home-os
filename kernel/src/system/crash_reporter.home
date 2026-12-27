@@ -4,9 +4,13 @@
 import "../core/foundation.home" as foundation
 import "../core/filesystem.home" as filesystem
 import "../core/memory.home" as memory
+import "../core/process.home" as process
 
 const MAX_CRASH_REPORTS: u32 = 100
 const CRASH_LOG_PATH: u64 = @intFromPtr("/var/log/crashes")
+const CRASH_HHDM_OFFSET: u64 = 0xFFFF888000000000
+const CRASH_IDENTITY_LIMIT: u64 = 0x40000000
+const O_RDWR_CREAT_EXCL_NOFOLLOW: u32 = 0x000200C2  // O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW
 
 struct CrashReport {
   timestamp: u64,
@@ -23,8 +27,17 @@ struct CrashReport {
 var crash_reports: [CrashReport; 100] = undefined
 var crash_count: u32 = 0
 var crash_lock_flag: u32 = 0
-var crash_filename_buf: [u8; 256] = [0; 256]
-var crash_report_buf: [u8; 4096] = [0; 4096]
+
+fn crash_phys_to_virt(phys: u64): u64 {
+  if phys == 0 { return 0 }
+  if phys < CRASH_IDENTITY_LIMIT {
+    if memory.vmm_get_kernel_physical(phys) != 0 { return phys }
+  }
+  let hhdm: u64 = phys +% CRASH_HHDM_OFFSET
+  if memory.vmm_get_kernel_physical(hhdm) != 0 { return hhdm }
+  if phys < CRASH_IDENTITY_LIMIT { return phys }
+  return 0
+}
 
 fn crash_lock() {
   while foundation.atomic_cas_u32(@intFromPtr(&crash_lock_flag), 0, 1) == 0 {}
@@ -45,6 +58,9 @@ export fn crash_reporter_init() {
 }
 
 export fn crash_reporter_report(process_name: u64, pid: u32, signal: u32, rip: u64, rsp: u64, rbp: u64): u32 {
+  // Restrict exported crash reporting strictly to kernel context.
+  if process.process_get_current() != 0 { return 0xFFFFFFFF }
+
   let irq_flags: u64 = foundation.irq_save()
   crash_lock()
   let report_id: u32 = crash_count
@@ -55,7 +71,7 @@ export fn crash_reporter_report(process_name: u64, pid: u32, signal: u32, rip: u
   }
 
   foundation.serial_write_string("[CrashReporter] Process crashed: ")
-  if process_name != 0 {
+  if process_name != 0 and memory.vmm_get_kernel_physical(process_name) != 0 {
     foundation.serial_write_string(process_name)
   } else {
     foundation.serial_write_string("<unknown>")
@@ -71,12 +87,14 @@ export fn crash_reporter_report(process_name: u64, pid: u32, signal: u32, rip: u
   crash_reports[report_id].rsp = rsp
   crash_reports[report_id].rbp = rbp
 
-  // Copy process name (always NUL-terminated)
+  // Copy process name safely (verify kernel mapping before dereferencing)
   var i: u32 = 0
   if process_name != 0 {
     while i < 127 {
       let idx: u32 = i
-      var ch: u8 = unsafe { @as(*u8, @ptrFromInt(process_name + @as(u64, idx))).* }
+      let src_byte_addr: u64 = process_name + @as(u64, idx)
+      if memory.vmm_get_kernel_physical(src_byte_addr) == 0 { break }
+      var ch: u8 = unsafe { @as(*u8, @ptrFromInt(src_byte_addr)).* }
       if idx < crash_reports[report_id].process_name.len {
         crash_reports[report_id].process_name[idx] = ch
       }
@@ -106,11 +124,25 @@ export fn crash_reporter_report(process_name: u64, pid: u32, signal: u32, rip: u
   return report_id
 }
 
+fn crash_user_page_accessible(pid: u32, addr: u64): u32 {
+  let phys: u64 = memory.vmm_get_physical(pid, addr)
+  if phys == 0 { return 0 }
+  if @targetIs("x86_64") {
+    let pte: u64 = memory.memory_get_pte(addr)
+    // Require PAGE_PRESENT (bit 0) and PAGE_USER (bit 2)
+    if (pte & 0x5) != 0x5 { return 0 }
+  } else if @targetIs("aarch64") {
+    let pte: u64 = memory.memory_get_pte(addr)
+    // Require Valid (bit 0) and AP[1]=1 (bit 6, EL0 accessible)
+    if (pte & 0x41) != 0x41 { return 0 }
+  }
+  return 1
+}
+
 fn crash_collect_backtrace(pid: u32, rbp: u64, backtrace: u64, max_depth: u32): u32 {
   if backtrace == 0 { return 0 }
   var depth: u32 = 0
   var current_rbp: u64 = rbp
-  let cr3: u64 = foundation.read_cr3() & @as(u64, 0x000FFFFFFFFFF000)
 
   while depth < max_depth and current_rbp != 0 {
     // Strictly restrict user backtraces to aligned canonical user-space addresses;
@@ -118,30 +150,27 @@ fn crash_collect_backtrace(pid: u32, rbp: u64, backtrace: u64, max_depth: u32): 
     if (current_rbp & 7) != 0 { break }
     if current_rbp < 0x1000 or current_rbp > 0x00007FFFFFFFEFF0 { break }
 
-    // Require PAGE_PRESENT | PAGE_USER on both the saved RBP and saved RIP words
-    // so a crashing user task pointing %rbp at lower-half identity-mapped kernel
-    // RAM cannot leak kernel memory into /var/log/crashes/crash_*.log.
-    if @targetIs("x86_64") {
-      if cr3 == 0 { break }
-      if memory.vmm_space_check_page(cr3, current_rbp, 0) == 0 or
-         memory.vmm_space_check_page(cr3, current_rbp + 7, 0) == 0 or
-         memory.vmm_space_check_page(cr3, current_rbp + 8, 0) == 0 or
-         memory.vmm_space_check_page(cr3, current_rbp + 15, 0) == 0 {
-        break
-      }
+    // Require user-accessible mappings on both x86_64 and ARM64 for both words
+    if crash_user_page_accessible(pid, current_rbp) == 0 or
+       crash_user_page_accessible(pid, current_rbp + 7) == 0 or
+       crash_user_page_accessible(pid, current_rbp + 8) == 0 or
+       crash_user_page_accessible(pid, current_rbp + 15) == 0 {
+      break
     }
 
-    // Translate through the crashing process's page tables before reading so an unmapped
-    // user frame pointer cannot trigger an unhandled kernel #PF.
+    // Translate through the crashing process's page tables and convert phys -> virt
     let phys_rbp: u64 = memory.vmm_get_physical(pid, current_rbp)
     let phys_ret: u64 = memory.vmm_get_physical(pid, current_rbp + 8)
     if phys_rbp == 0 or phys_ret == 0 { break }
+    let virt_rbp: u64 = crash_phys_to_virt(phys_rbp)
+    let virt_ret: u64 = crash_phys_to_virt(phys_ret)
+    if virt_rbp == 0 or virt_ret == 0 { break }
 
-    var ret_addr: u64 = unsafe { @as(*u64, @ptrFromInt(phys_ret)).* }
+    var ret_addr: u64 = unsafe { @as(*u64, @ptrFromInt(virt_ret)).* }
     if ret_addr == 0 { break }
     @as(*u64, @ptrFromInt(backtrace + (@as(u64, depth) * 8))).* = ret_addr
     
-    var next_rbp: u64 = unsafe { @as(*u64, @ptrFromInt(phys_rbp)).* }
+    var next_rbp: u64 = unsafe { @as(*u64, @ptrFromInt(virt_rbp)).* }
     // Require strictly ascending frames within 64KB to prevent cycles or runaway walks
     if next_rbp <= current_rbp or next_rbp - current_rbp > 65536 { break }
     current_rbp = next_rbp
@@ -155,14 +184,17 @@ const REPORT_BUF_SIZE: u32 = 4096
 
 fn crash_write_report(report_id: u32) {
   if report_id >= crash_reports.len { return }
-  var fname_addr: u64 = @intFromPtr(&crash_filename_buf[0])
+  // Use per-call stack buffers so concurrent crashing processes never corrupt each other's logs.
+  var local_fname: [u8; 256] = [0; 256]
+  var local_report: [u8; 4096] = [0; 4096]
+  var fname_addr: u64 = @intFromPtr(&local_fname[0])
   crash_build_filename(fname_addr, 256, report_id)
 
-  // Restrict crash logs to owner read/write (0600) so stack/register dumps aren't world-readable.
-  var fd: u32 = filesystem.vfs_open(fname_addr, 0x0242, 0x180)
-  if fd == 0 or fd == 0xFFFFFFFF { return }
+  // Restrict crash logs to owner read/write (0600) with O_CREAT | O_EXCL | O_NOFOLLOW.
+  var fd: u32 = filesystem.vfs_open(fname_addr, O_RDWR_CREAT_EXCL_NOFOLLOW, 0x180)
+  if fd == 0xFFFFFFFF { return }
 
-  var report_addr: u64 = @intFromPtr(&crash_report_buf[0])
+  var report_addr: u64 = @intFromPtr(&local_report[0])
   var pos: u32 = 0
 
   // Write header
@@ -182,10 +214,16 @@ fn crash_write_report(report_id: u32) {
   pos = crash_append_hex(report_addr, pos, REPORT_BUF_SIZE, crash_reports[report_id].signal)
   pos = crash_append_string(report_addr, pos, REPORT_BUF_SIZE, @intFromPtr("\n\n"))
 
-  // Registers (full 64-bit)
+  // Registers (full 64-bit: RIP, RSP, RBP)
   pos = crash_append_string(report_addr, pos, REPORT_BUF_SIZE, @intFromPtr("Registers:\n"))
   pos = crash_append_string(report_addr, pos, REPORT_BUF_SIZE, @intFromPtr("RIP: 0x"))
   pos = crash_append_hex64(report_addr, pos, REPORT_BUF_SIZE, crash_reports[report_id].rip)
+  pos = crash_append_string(report_addr, pos, REPORT_BUF_SIZE, @intFromPtr("\n"))
+  pos = crash_append_string(report_addr, pos, REPORT_BUF_SIZE, @intFromPtr("RSP: 0x"))
+  pos = crash_append_hex64(report_addr, pos, REPORT_BUF_SIZE, crash_reports[report_id].rsp)
+  pos = crash_append_string(report_addr, pos, REPORT_BUF_SIZE, @intFromPtr("\n"))
+  pos = crash_append_string(report_addr, pos, REPORT_BUF_SIZE, @intFromPtr("RBP: 0x"))
+  pos = crash_append_hex64(report_addr, pos, REPORT_BUF_SIZE, crash_reports[report_id].rbp)
   pos = crash_append_string(report_addr, pos, REPORT_BUF_SIZE, @intFromPtr("\n"))
 
   // Backtrace (full 64-bit)

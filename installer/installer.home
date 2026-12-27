@@ -7,15 +7,50 @@ import "../kernel/src/core/process.home" as process
 import "../kernel/src/video/compositor.home" as compositor
 import "../kernel/src/crypto/sha256.home" as sha256
 import "../kernel/src/security/capabilities.home" as capabilities
+import "../kernel/src/security/hardened_usercopy.home" as hardened_usercopy
 import "../kernel/src/security/random.home" as random
 
 const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
+
+var installer_lock_flag: u32 = 0
+
+fn installer_lock_acquire() {
+  while foundation.atomic_cas_u32(@intFromPtr(&installer_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+}
+
+fn installer_lock_release() {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&installer_lock_flag), 0)
+}
 
 fn installer_caller_authorized(): u32 {
   let caller: u32 = process.process_get_current()
   if caller == 0 { return 1 }
   if process.process_get_uid(caller) == 0 { return 1 }
   return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT)
+}
+
+// Safely copy a NUL-terminated string from caller (userspace or kernel) into a bounded
+// kernel stack buffer. Returns string length (>= 0) on success, or -1 if null, invalid,
+// or unterminated within max_len bytes.
+fn installer_copy_in_cstr(dst: u64, src: u64, max_len: u32): i32 {
+  if dst == 0 or src == 0 or max_len < 2 { return -1 }
+  if process.process_get_current() != 0 {
+    let n: i64 = hardened_usercopy.strncpy_from_user(dst, src, @as(u64, max_len))
+    if n < 0 or @as(u64, n) >= @as(u64, max_len) { return -1 }
+    return @truncate(n, i32)
+  }
+  var i: u32 = 0
+  while i < max_len {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = ch }
+    if ch == 0 { return @as(i32, i) }
+    i = i + 1
+  }
+  unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, max_len - 1))).* = 0 }
+  return -1
 }
 
 // ============================================================================
@@ -277,14 +312,24 @@ fn read_mbr_partitions(disk_index: u32): u32 {
 }
 
 export fn installer_create_partition_plan(disk_index: u32, scheme: u32): u32 {
-  if disk_index >= disk_count or disk_index >= available_disks.len { return 0 }
+  if installer_caller_authorized() == 0 { return 0 }
+  installer_lock_acquire()
+  if disk_index >= disk_count or disk_index >= available_disks.len {
+    installer_lock_release()
+    return 0
+  }
 
   var disk_size_mb: u64 = available_disks[disk_index].size_bytes / (1024 * 1024)
 
   if disk_size_mb < MIN_DISK_SIZE_MB {
+    installer_lock_release()
     foundation.serial_write_string("[Installer] Disk too small\n")
     return 0
   }
+
+  // Record selected target disk and bootloader device path
+  copy_string_bounded(@intFromPtr(&installer_config.target_disk[0]), @intFromPtr(&available_disks[disk_index].device_path[0]), 64)
+  copy_string_bounded(@intFromPtr(&installer_config.bootloader_device[0]), @intFromPtr(&available_disks[disk_index].device_path[0]), 64)
 
   // Reset partition plan
   installer_config.partition_plan.partition_count = 0
@@ -295,9 +340,11 @@ export fn installer_create_partition_plan(disk_index: u32, scheme: u32): u32 {
   } else if scheme == 1 {
     // Manual partitioning (caller must populate partitions before applying)
   } else {
+    installer_lock_release()
     return 0
   }
 
+  installer_lock_release()
   return 1
 }
 
@@ -368,48 +415,68 @@ fn create_auto_partitions(disk_size_mb: u64) {
 var destructive_ops_confirmed: u32 = 0
 
 // Explicit confirmation gate required before any destructive partition/format call.
-// Uses constant-time byte comparison against "CONFIRM-WIPE\0" and requires root/CAP_SYS_ADMIN.
+// Copies token into a bounded kernel buffer before constant-time comparison against "CONFIRM-WIPE".
 export fn installer_confirm_disk_wipe(token: u64): u32 {
   if installer_caller_authorized() == 0 {
+    installer_lock_acquire()
     destructive_ops_confirmed = 0
+    installer_lock_release()
     return 0
   }
-  if token == 0 {
+  var local_tok: [u8; 32] = [0; 32]
+  let tok_len: i32 = installer_copy_in_cstr(@intFromPtr(&local_tok[0]), token, 32)
+  if tok_len != 12 {
+    installer_lock_acquire()
     destructive_ops_confirmed = 0
+    installer_lock_release()
     return 0
   }
   let want: u64 = @intFromPtr("CONFIRM-WIPE")
   var diff: u8 = 0
   var i: u32 = 0
   while i < 13 {
-    let tc: u8 = unsafe { @as(*u8, @ptrFromInt(token + @as(u64, i))).* }
-    let wc: u8 = if i < 12 { unsafe { @as(*u8, @ptrFromInt(want + @as(u64, i))).* } } else { 0 }
+    let tc: u8 = local_tok[i]
+    var wc: u8 = 0
+    if i < 12 {
+      wc = unsafe { @as(*u8, @ptrFromInt(want + @as(u64, i))).* }
+    }
     diff = diff | (tc ^ wc)
     i = i + 1
   }
+  installer_lock_acquire()
   if diff != 0 {
     destructive_ops_confirmed = 0
+    installer_lock_release()
     return 0
   }
   destructive_ops_confirmed = 1
+  installer_lock_release()
   return 1
 }
 
 export fn installer_apply_partition_plan(disk_index: u32): u32 {
   if installer_caller_authorized() == 0 { return 0 }
+  installer_lock_acquire()
   if destructive_ops_confirmed == 0 {
+    installer_lock_release()
     foundation.serial_write_string("[Installer] REFUSED: destructive disk wipe requires installer_confirm_disk_wipe(\"CONFIRM-WIPE\")\n")
     return 0
   }
   // Consume one-shot confirmation immediately so it never stays armed across calls
   destructive_ops_confirmed = 0
-  if disk_index >= disk_count or disk_index >= available_disks.len { return 0 }
+  if disk_index >= disk_count or disk_index >= available_disks.len {
+    installer_lock_release()
+    return 0
+  }
 
   var plan: *PartitionPlan = &installer_config.partition_plan
   if plan.partition_count == 0 or plan.partition_count > 8 {
+    installer_lock_release()
     foundation.serial_write_string("[Installer] REFUSED: partition plan is empty\n")
     return 0
   }
+  let pcount: u32 = plan.partition_count
+  installer_lock_release()
 
   foundation.serial_write_string("[Installer] Creating partition table...\n")
 
@@ -420,7 +487,7 @@ export fn installer_apply_partition_plan(disk_index: u32): u32 {
 
   // Create each partition
   var i: u32 = 0
-  while i < plan.partition_count {
+  while i < pcount {
     foundation.serial_write_string("[Installer] Creating partition ")
     foundation.serial_write_hex(i + 1)
     foundation.serial_write_string("\n")
@@ -433,7 +500,7 @@ export fn installer_apply_partition_plan(disk_index: u32): u32 {
 
   // Format partitions
   i = 0
-  while i < plan.partition_count {
+  while i < pcount {
     foundation.serial_write_string("[Installer] Formatting partition ")
     foundation.serial_write_hex(i + 1)
     foundation.serial_write_string("\n")
@@ -449,7 +516,7 @@ export fn installer_apply_partition_plan(disk_index: u32): u32 {
 
 fn create_gpt_table(disk_index: u32): u32 {
   let _ = disk_index
-  // STUB(S22): raw block-device GPT writer not yet wired; fail closed
+  // Raw block-device GPT writer not yet wired; fail closed
   foundation.serial_write_string("[Installer] create_gpt_table not implemented; failing closed\n")
   return 0
 }
@@ -457,7 +524,7 @@ fn create_gpt_table(disk_index: u32): u32 {
 fn create_partition(disk_index: u32, part_index: u32): u32 {
   let _ = disk_index
   let _ = part_index
-  // STUB(S22): GPT partition entry writer not yet wired; fail closed
+  // GPT partition entry writer not yet wired; fail closed
   return 0
 }
 
@@ -482,28 +549,28 @@ fn format_partition(disk_index: u32, part_index: u32): u32 {
 fn format_fat32(disk_index: u32, part_index: u32): u32 {
   let _ = disk_index
   let _ = part_index
-  // STUB(S22): FAT32 formatter not yet wired; fail closed
+  // FAT32 formatter not yet wired; fail closed
   return 0
 }
 
 fn format_ext4(disk_index: u32, part_index: u32): u32 {
   let _ = disk_index
   let _ = part_index
-  // STUB(S22): ext4 formatter not yet wired; fail closed
+  // ext4 formatter not yet wired; fail closed
   return 0
 }
 
 fn format_homefs(disk_index: u32, part_index: u32): u32 {
   let _ = disk_index
   let _ = part_index
-  // STUB(S22): HomeFS partition formatter not yet wired; fail closed
+  // HomeFS partition formatter not yet wired; fail closed
   return 0
 }
 
 fn format_swap(disk_index: u32, part_index: u32): u32 {
   let _ = disk_index
   let _ = part_index
-  // STUB(S22): swap signature formatter not yet wired; fail closed
+  // Swap signature formatter not yet wired; fail closed
   return 0
 }
 
@@ -566,14 +633,26 @@ fn add_language(lang: u64) {
 }
 
 export fn installer_set_timezone(tz_index: u32): u32 {
-  if tz_index >= timezone_count { return 0 }
+  if installer_caller_authorized() == 0 { return 0 }
+  installer_lock_acquire()
+  if tz_index >= timezone_count {
+    installer_lock_release()
+    return 0
+  }
   copy_string_bounded(@intFromPtr(&installer_config.timezone[0]), @intFromPtr(&timezones[tz_index][0]), 64)
+  installer_lock_release()
   return 1
 }
 
 export fn installer_set_language(lang_index: u32): u32 {
-  if lang_index >= language_count { return 0 }
+  if installer_caller_authorized() == 0 { return 0 }
+  installer_lock_acquire()
+  if lang_index >= language_count {
+    installer_lock_release()
+    return 0
+  }
   copy_string_bounded(@intFromPtr(&installer_config.language[0]), @intFromPtr(&languages[lang_index][0]), 16)
+  installer_lock_release()
   return 1
 }
 
@@ -583,24 +662,25 @@ export fn installer_set_language(lang_index: u32): u32 {
 
 export fn installer_set_hostname(hostname: u64): u32 {
   if installer_caller_authorized() == 0 { return 0 }
-  // Validate hostname. Null pointer must be rejected before we call
-  // string_length, which would otherwise deref @ptrFromInt(0).
-  if hostname == 0 { return 0 }
-  var len: u32 = string_length(hostname)
-  if len == 0 || len > 63 { return 0 }
+  var local_host: [u8; 64] = [0; 64]
+  let hlen_i: i32 = installer_copy_in_cstr(@intFromPtr(&local_host[0]), hostname, 64)
+  if hlen_i <= 0 or hlen_i > 63 { return 0 }
+  let len: u32 = @as(u32, hlen_i)
 
   // Check valid characters and RFC 1123 boundary rule (no leading or trailing '-')
-  let first_ch: u8 = unsafe { @as(*u8, @ptrFromInt(hostname)).* }
-  let last_ch: u8 = unsafe { @as(*u8, @ptrFromInt(hostname + @as(u64, len - 1))).* }
+  let first_ch: u8 = local_host[0]
+  let last_ch: u8 = local_host[len - 1]
   if first_ch == '-' or last_ch == '-' { return 0 }
   var i: u32 = 0
   while i < len {
-    var ch: u8 = unsafe { @as(*u8, @ptrFromInt(hostname + @as(u64, i))).* }
+    var ch: u8 = local_host[i]
     if is_valid_hostname_char(ch) == 0 { return 0 }
     i = i + 1
   }
 
-  copy_string_bounded(@intFromPtr(&installer_config.hostname[0]), hostname, 64)
+  installer_lock_acquire()
+  copy_string_bounded(@intFromPtr(&installer_config.hostname[0]), @intFromPtr(&local_host[0]), 64)
+  installer_lock_release()
   return 1
 }
 
@@ -635,61 +715,86 @@ fn is_reserved_root_name(username: u64, ulen: u32): u32 {
 
 export fn installer_create_user(username: u64, password: u64, fullname: u64): u32 {
   if installer_caller_authorized() == 0 { return 0 }
-  // Null-check the three string pointers before any use; string_length
-  // would otherwise deref address 0.
-  if username == 0 or password == 0 or fullname == 0 { return 0 }
-  // Enforce POSIX username grammar ^[a-z_][a-z0-9_-]{2,30}$ and reject "root"
-  var ulen: u32 = string_length(username)
-  if ulen < 3 or ulen > 31 { return 0 }
-  if is_reserved_root_name(username, ulen) == 1 { return 0 }
-  if is_valid_username_start(unsafe { @as(*u8, @ptrFromInt(username)).* }) == 0 { return 0 }
+  var local_user: [u8; 32] = [0; 32]
+  var local_full: [u8; 128] = [0; 128]
+  var local_pass: [u8; 256] = [0; 256]
+
+  let ulen_i: i32 = installer_copy_in_cstr(@intFromPtr(&local_user[0]), username, 32)
+  if ulen_i < 3 or ulen_i > 31 { return 0 }
+  let ulen: u32 = @as(u32, ulen_i)
+  if is_reserved_root_name(@intFromPtr(&local_user[0]), ulen) == 1 { return 0 }
+  if is_valid_username_start(local_user[0]) == 0 { return 0 }
   var ui: u32 = 1
   while ui < ulen {
-    var uch: u8 = unsafe { @as(*u8, @ptrFromInt(username + @as(u64, ui))).* }
-    if is_valid_username_char(uch) == 0 { return 0 }
+    if is_valid_username_char(local_user[ui]) == 0 { return 0 }
     ui = ui + 1
   }
 
-  // Reject ':' and control characters in GECOS fullname to prevent /etc/passwd injection
-  var flen: u32 = string_length(fullname)
-  if flen > 127 { return 0 }
+  let flen_i: i32 = installer_copy_in_cstr(@intFromPtr(&local_full[0]), fullname, 128)
+  if flen_i < 0 or flen_i > 127 { return 0 }
+  let flen: u32 = @as(u32, flen_i)
   var fi: u32 = 0
   while fi < flen {
-    var fch: u8 = unsafe { @as(*u8, @ptrFromInt(fullname + @as(u64, fi))).* }
+    let fch: u8 = local_full[fi]
     if fch == ':' or fch < 0x20 or fch == 0x7F { return 0 }
     fi = fi + 1
   }
 
-  // Validate password strength
-  var plen: u32 = string_length(password)
-  if plen < 8 {
-    installer_secure_zero(password, plen)
+  // Copy password into kernel stack buffer; never write back to caller's pointer
+  let plen_i: i32 = installer_copy_in_cstr(@intFromPtr(&local_pass[0]), password, 256)
+  if plen_i < 8 {
+    installer_secure_zero(@intFromPtr(&local_pass[0]), 256)
     return 0
   }
 
-  // Hash password, verify success, and immediately volatile-zero caller's plaintext password
-  let hashed: u32 = hash_password(password, &installer_config.password_hash)
-  installer_secure_zero(password, plen)
-  if hashed == 0 { return 0 }
+  var tmp_hash: [u8; 64] = [0; 64]
+  let hashed: u32 = hash_password(@intFromPtr(&local_pass[0]), &tmp_hash)
+  installer_secure_zero(@intFromPtr(&local_pass[0]), 256)
+  if hashed == 0 {
+    installer_secure_zero(@intFromPtr(&tmp_hash[0]), 64)
+    return 0
+  }
 
-  copy_string_bounded(@intFromPtr(&installer_config.username[0]), username, 32)
-  copy_string_bounded(@intFromPtr(&installer_config.user_fullname[0]), fullname, 128)
+  installer_lock_acquire()
+  var hi: u32 = 0
+  while hi < 64 {
+    installer_config.password_hash[hi] = tmp_hash[hi]
+    hi = hi + 1
+  }
+  copy_string_bounded(@intFromPtr(&installer_config.username[0]), @intFromPtr(&local_user[0]), 32)
+  copy_string_bounded(@intFromPtr(&installer_config.user_fullname[0]), @intFromPtr(&local_full[0]), 128)
+  installer_lock_release()
+  installer_secure_zero(@intFromPtr(&tmp_hash[0]), 64)
 
   return 1
 }
 
 export fn installer_set_root_password(password: u64): u32 {
   if installer_caller_authorized() == 0 { return 0 }
-  if password == 0 { return 0 }
-  var plen: u32 = string_length(password)
-  if plen < 8 {
-    installer_secure_zero(password, plen)
+  var local_pass: [u8; 256] = [0; 256]
+  let plen_i: i32 = installer_copy_in_cstr(@intFromPtr(&local_pass[0]), password, 256)
+  if plen_i < 8 {
+    installer_secure_zero(@intFromPtr(&local_pass[0]), 256)
     return 0
   }
 
-  let hashed: u32 = hash_password(password, &installer_config.root_password_hash)
-  installer_secure_zero(password, plen)
-  return hashed
+  var tmp_hash: [u8; 64] = [0; 64]
+  let hashed: u32 = hash_password(@intFromPtr(&local_pass[0]), &tmp_hash)
+  installer_secure_zero(@intFromPtr(&local_pass[0]), 256)
+  if hashed == 0 {
+    installer_secure_zero(@intFromPtr(&tmp_hash[0]), 64)
+    return 0
+  }
+
+  installer_lock_acquire()
+  var hi: u32 = 0
+  while hi < 64 {
+    installer_config.root_password_hash[hi] = tmp_hash[hi]
+    hi = hi + 1
+  }
+  installer_lock_release()
+  installer_secure_zero(@intFromPtr(&tmp_hash[0]), 64)
+  return 1
 }
 
 fn installer_secure_zero(buf: u64, len: u32) {
@@ -810,6 +915,9 @@ fn hash_password(password: u64, hash_out: *[u8; 64]): u32 {
       }
       i = i + 1
     }
+    if (round & 1023) == 0 {
+      foundation.cpu_pause()
+    }
     round = round + 1
   }
 
@@ -850,10 +958,13 @@ fn hash_password(password: u64, hash_out: *[u8; 64]): u32 {
 // ============================================================================
 
 export fn installer_select_packages(desktop: u32, dev: u32, server: u32, multimedia: u32) {
+  if installer_caller_authorized() == 0 { return }
+  installer_lock_acquire()
   installer_config.install_desktop = desktop
   installer_config.install_development = dev
   installer_config.install_server = server
   installer_config.install_multimedia = multimedia
+  installer_lock_release()
 }
 
 fn get_package_list(): u64 {
@@ -881,10 +992,13 @@ fn get_package_list(): u64 {
 // ============================================================================
 
 export fn installer_start_installation(): u32 {
+  if installer_caller_authorized() == 0 { return 0 }
+  installer_lock_acquire()
   install_progress.current_stage = STAGE_INSTALL
   install_progress.stage_progress = 0
   install_progress.total_progress = 0
   install_progress.error_count = 0
+  installer_lock_release()
 
   foundation.serial_write_string("\n")
   foundation.serial_write_string("========================================\n")
@@ -993,43 +1107,46 @@ fn log_error(error: u64) {
 }
 
 fn mount_target_filesystems(): u32 {
-  // STUB(S22): target filesystem mount into /mnt/target not yet wired; fail closed
+  // Target filesystem mount into /mnt/target not yet wired; fail closed
   foundation.serial_write_string("[Installer] mount_target_filesystems not implemented; failing closed\n")
   return 0
 }
 
 fn install_base_system(): u32 {
-  // STUB(S22): base system image unpack not yet wired; fail closed
+  // Base system image unpack not yet wired; fail closed
   foundation.serial_write_string("[Installer] install_base_system not implemented; failing closed\n")
   return 0
 }
 
 fn install_kernel(): u32 {
-  // STUB(S22): kernel/initramfs copy not yet wired; fail closed
+  // Kernel/initramfs copy not yet wired; fail closed
   foundation.serial_write_string("[Installer] install_kernel not implemented; failing closed\n")
   return 0
 }
 
 fn install_packages(): u32 {
-  // STUB(S22): offline package installation not yet wired; fail closed
+  // Offline package installation not yet wired; fail closed
   foundation.serial_write_string("[Installer] install_packages not implemented; failing closed\n")
   return 0
 }
 
 export fn installer_wipe_secrets() {
+  if installer_caller_authorized() == 0 { return }
+  installer_lock_acquire()
   installer_secure_zero(@intFromPtr(&installer_config.password_hash[0]), 64)
   installer_secure_zero(@intFromPtr(&installer_config.root_password_hash[0]), 64)
   installer_secure_zero(@intFromPtr(&installer_config.partition_plan.encryption_password[0]), 128)
+  installer_lock_release()
 }
 
 fn configure_system(): u32 {
-  // STUB(S22): writing /etc/hostname, timezone, locale, network, and fstab to target rootfs not yet wired; fail closed
+  // Writing /etc/hostname, timezone, locale, network, and fstab to target rootfs not yet wired; fail closed
   foundation.serial_write_string("[Installer] configure_system not implemented; failing closed\n")
   return 0
 }
 
 fn create_user_accounts(): u32 {
-  // STUB(S22): writing /etc/passwd, /etc/shadow, and home directory to target rootfs not yet wired; fail closed
+  // Writing /etc/passwd, /etc/shadow, and home directory to target rootfs not yet wired; fail closed
   foundation.serial_write_string("[Installer] create_user_accounts not implemented; failing closed\n")
   return 0
 }
@@ -1055,13 +1172,13 @@ fn is_uefi_boot(): u32 {
 }
 
 fn install_uefi_bootloader(): u32 {
-  // STUB(S22): UEFI ESP bootloader installation not yet wired; fail closed
+  // UEFI ESP bootloader installation not yet wired; fail closed
   foundation.serial_write_string("[Installer] install_uefi_bootloader not implemented; failing closed\n")
   return 0
 }
 
 fn install_bios_bootloader(): u32 {
-  // STUB(S22): BIOS MBR bootloader installation not yet wired; fail closed
+  // BIOS MBR bootloader installation not yet wired; fail closed
   foundation.serial_write_string("[Installer] install_bios_bootloader not implemented; failing closed\n")
   return 0
 }
@@ -1069,7 +1186,7 @@ fn install_bios_bootloader(): u32 {
 fn finalize_installation(): u32 {
   // Always wipe in-memory credential buffers before exiting installation
   installer_wipe_secrets()
-  // STUB(S22): machine-id generation, package DB finalize, and target unmount not yet wired; fail closed
+  // Machine-id generation, package DB finalize, and target unmount not yet wired; fail closed
   foundation.serial_write_string("[Installer] finalize_installation not implemented; failing closed\n")
   return 0
 }

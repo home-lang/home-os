@@ -21,10 +21,10 @@ fn shell_effective_pid(req_pid: u32): u32 {
 }
 
 // Copy a NUL-terminated string into kernel buffer `dst[0..cap)` using SMAP-safe usercopy
-// when `src` is a userspace address. Returns 1 on success, 0 on fault/invalid pointer.
+// whenever caller is userspace (never branch on attacker-controlled pointer value).
 fn shell_copy_in_cstr(dst: u64, src: u64, cap: u32): u32 {
   if dst == 0 or src == 0 or cap == 0 { return 0 }
-  if src < 0x0000800000000000 {
+  if process.process_get_current() != 0 {
     let rc: i64 = usercopy.strncpy_from_user(dst, src, @as(u64, cap))
     if rc < 0 {
       unsafe { @as(*u8, @ptrFromInt(dst)).* = 0 }
@@ -107,13 +107,44 @@ var shell_states: [u64; 256] = undefined
 var jobs: [Job; 64] = undefined
 var next_job_id: u32 = 1
 var shell_initialized: u32 = 0
+var shell_lock_flag: u32 = 0
+var shell_exec_lock_flag: u32 = 0
+
+fn shell_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&shell_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  return flags
+}
+
+fn shell_lock_release(flags: u64) {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&shell_lock_flag), 0)
+  foundation.irq_restore(flags)
+}
+
+fn shell_exec_lock_acquire() {
+  while foundation.atomic_cas_u32(@intFromPtr(&shell_exec_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+}
+
+fn shell_exec_lock_release() {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&shell_exec_lock_flag), 0)
+}
 
 // ============================================================================
 // INITIALIZATION
 // ============================================================================
 
 export fn shell_syscall_init() {
-  if shell_initialized == 1 { return }
+  let lf: u64 = shell_lock_acquire()
+  if shell_initialized == 1 {
+    shell_lock_release(lf)
+    return
+  }
 
   var i: u32 = 0
   while i < 256 {
@@ -135,49 +166,73 @@ export fn shell_syscall_init() {
     i = i + 1
   }
 
+  shell_initialized = 1
+  shell_lock_release(lf)
+
   // Initialize Den library
   den.den_init()
 
-  shell_initialized = 1
   foundation.serial_write_string("[Shell] Shell syscall integration initialized\n")
 }
 
 export fn shell_syscall_free_process(pid: u32) {
   let eff_pid: u32 = shell_effective_pid(pid)
   if eff_pid >= 256 or eff_pid >= shell_states.len { return }
-  if shell_states[eff_pid] != 0 {
-    memory.kfree(shell_states[eff_pid])
-    shell_states[eff_pid] = 0
+  let lf: u64 = shell_lock_acquire()
+  if shell_initialized == 0 {
+    shell_lock_release(lf)
+    return
+  }
+  let raw: u64 = shell_states[eff_pid]
+  shell_states[eff_pid] = 0
+  shell_lock_release(lf)
+  if raw != 0 {
+    memory.kfree(raw)
   }
 }
 
 fn get_shell_state(pid: u32): *ShellState {
   if pid >= 256 or pid >= shell_states.len { return null }
+  if shell_initialized == 0 { return null }
 
-  if shell_states[pid] == 0 {
-    let raw: u64 = memory.kmalloc(@sizeOf(ShellState))
-    if raw == 0 { return null }
-    memory.memset(raw, 0, @sizeOf(ShellState))
-    shell_states[pid] = raw
-
-    let st: *ShellState = @ptrFromInt(raw)
-    st.pid = pid
-    st.cwd[0] = '/'
-    st.cwd[1] = 0
-    st.cwd_len = 1
-    st.env_count = 0
-    st.last_exit_code = 0
-    st.last_pid = 0
-    st.interactive = 0
-
-    // Set default environment variables
-    set_env_var(pid, "PATH", "/bin:/usr/bin:/sbin:/usr/sbin")
-    set_env_var(pid, "HOME", "/root")
-    set_env_var(pid, "SHELL", "/bin/hsh")
-    set_env_var(pid, "USER", "root")
+  let lf: u64 = shell_lock_acquire()
+  let existing: u64 = shell_states[pid]
+  shell_lock_release(lf)
+  if existing != 0 {
+    return @ptrFromInt(existing)
   }
 
-  return @ptrFromInt(shell_states[pid])
+  let raw: u64 = memory.kmalloc(@sizeOf(ShellState))
+  if raw == 0 { return null }
+  memory.memset(raw, 0, @sizeOf(ShellState))
+
+  let st: *ShellState = @ptrFromInt(raw)
+  st.pid = pid
+  st.cwd[0] = '/'
+  st.cwd[1] = 0
+  st.cwd_len = 1
+  st.env_count = 0
+  st.last_exit_code = 0
+  st.last_pid = 0
+  st.interactive = 0
+
+  let lf2: u64 = shell_lock_acquire()
+  if shell_states[pid] != 0 {
+    let raced: u64 = shell_states[pid]
+    shell_lock_release(lf2)
+    memory.kfree(raw)
+    return @ptrFromInt(raced)
+  }
+  shell_states[pid] = raw
+  shell_lock_release(lf2)
+
+  // Set default environment variables
+  set_env_var(pid, "PATH", "/bin:/usr/bin:/sbin:/usr/sbin")
+  set_env_var(pid, "HOME", "/root")
+  set_env_var(pid, "SHELL", "/bin/hsh")
+  set_env_var(pid, "USER", "root")
+
+  return st
 }
 
 // ============================================================================
@@ -390,8 +445,12 @@ export fn shell_builtin_cd(pid: u32, path: u64): u32 {
     return 1
   }
 
-  // Synchronize kernel VFS cwd with shell state
-  _ = vfs_path.vfs_chdir(path_addr, 0, 0)
+  // Synchronize kernel VFS cwd with caller's real UID/GID (never hardcoded root 0,0)
+  let caller_uid: u32 = process.process_get_uid(eff_pid)
+  let caller_gid: u32 = process.process_get_gid(eff_pid)
+  if vfs_path.vfs_chdir(path_addr, caller_uid, caller_gid) != 0 {
+    return 1
+  }
 
   // Update OLDPWD
   var old_len: u32 = st.cwd_len
@@ -433,7 +492,7 @@ export fn shell_builtin_pwd(pid: u32, buffer: u64, size: u32): u32 {
   }
   kbuf[copy_n] = 0
 
-  if buffer < 0x0000800000000000 {
+  if process.process_get_current() != 0 {
     if usercopy.copy_to_user(buffer, @intFromPtr(&kbuf[0]), @as(u64, copy_n) + 1) < 0 {
       return 1
     }
@@ -541,19 +600,19 @@ export fn shell_execute(pid: u32, cmdline: u64): u32 {
 }
 
 fn check_builtin(cmd: *u8): u32 {
-  if str_match(cmd, "cd") { return BUILTIN_CD }
-  if str_match(cmd, "pwd") { return BUILTIN_PWD }
-  if str_match(cmd, "export") { return BUILTIN_EXPORT }
-  if str_match(cmd, "unset") { return BUILTIN_UNSET }
-  if str_match(cmd, "exit") { return BUILTIN_EXIT }
-  if str_match(cmd, "exec") { return BUILTIN_EXEC }
-  if str_match(cmd, "source") { return BUILTIN_SOURCE }
-  if str_match(cmd, ".") { return BUILTIN_SOURCE }
-  if str_match(cmd, "alias") { return BUILTIN_ALIAS }
-  if str_match(cmd, "jobs") { return BUILTIN_JOBS }
-  if str_match(cmd, "fg") { return BUILTIN_FG }
-  if str_match(cmd, "bg") { return BUILTIN_BG }
-  if str_match(cmd, "wait") { return BUILTIN_WAIT }
+  if cmd_match(cmd, "cd") { return BUILTIN_CD }
+  if cmd_match(cmd, "pwd") { return BUILTIN_PWD }
+  if cmd_match(cmd, "export") { return BUILTIN_EXPORT }
+  if cmd_match(cmd, "unset") { return BUILTIN_UNSET }
+  if cmd_match(cmd, "exit") { return BUILTIN_EXIT }
+  if cmd_match(cmd, "exec") { return BUILTIN_EXEC }
+  if cmd_match(cmd, "source") { return BUILTIN_SOURCE }
+  if cmd_match(cmd, ".") { return BUILTIN_SOURCE }
+  if cmd_match(cmd, "alias") { return BUILTIN_ALIAS }
+  if cmd_match(cmd, "jobs") { return BUILTIN_JOBS }
+  if cmd_match(cmd, "fg") { return BUILTIN_FG }
+  if cmd_match(cmd, "bg") { return BUILTIN_BG }
+  if cmd_match(cmd, "wait") { return BUILTIN_WAIT }
   return 0
 }
 
@@ -693,13 +752,21 @@ fn fork_and_exec(parent_pid: u32, path: *[256]u8, argv: *[*u8; 16], argc: u32): 
     return 0  // Fork failed
   }
 
-  // Set up child for exec using kernel process_exec directly (never pass kernel stack
-  // pointers into userspace SYS_EXEC syscall handler)
+  // Serialize global current-PID switch and terminate child cleanly if exec fails
+  shell_exec_lock_acquire()
   scheduler.scheduler_fork(parent_pid, child_pid)
   syscall.syscall_set_current_pid(child_pid)
   let _ = argc
-  _ = process.process_exec(path_base, @intFromPtr(argv), 0)
+  let exec_rc: u32 = process.process_exec(path_base, @intFromPtr(argv), 0)
   syscall.syscall_set_current_pid(parent_pid)
+  shell_exec_lock_release()
+
+  if exec_rc != 0 {
+    _ = process.process_kill(child_pid, 9)
+    var dummy_status: u32 = 0
+    process.sys_waitpid(child_pid, &dummy_status, 0)
+    return 0
+  }
 
   return child_pid
 }
@@ -770,6 +837,24 @@ fn cstr_len(p: *u8, max: u32): u32 {
   return max
 }
 
+fn cmd_match(a: *u8, b: []const u8): bool {
+  let base: u64 = @intFromPtr(a)
+  if base == 0 { return false }
+  if b.len > MAX_ENV_NAME { return false }
+  var i: u32 = 0
+  while i < b.len and i < MAX_ENV_NAME {
+    let idx: u32 = i
+    if idx < b.len {
+      let ac: u8 = unsafe { @as(*u8, @ptrFromInt(base + @as(u64, idx))).* }
+      if ac != b[idx] { return false }
+    }
+    i = i + 1
+  }
+  if i >= MAX_ENV_NAME { return true }
+  let end_c: u8 = unsafe { @as(*u8, @ptrFromInt(base + @as(u64, i))).* }
+  return end_c == 0 or end_c == ' '
+}
+
 fn str_match(a: *u8, b: []const u8): bool {
   let base: u64 = @intFromPtr(a)
   if base == 0 { return false }
@@ -783,10 +868,10 @@ fn str_match(a: *u8, b: []const u8): bool {
     }
     i = i + 1
   }
-  // Never read index 64 past 64-byte env_names slots
+  // Never read index 64 past 64-byte env_names slots; require exact NUL termination
   if i >= MAX_ENV_NAME { return true }
   let end_c: u8 = unsafe { @as(*u8, @ptrFromInt(base + @as(u64, i))).* }
-  return end_c == 0 or end_c == ' '
+  return end_c == 0
 }
 
 fn copy_str(dest: *[256]u8, src: []const u8, max: u32) {
@@ -876,7 +961,11 @@ fn parse_int(s: *u8): u32 {
   while i < 16 {
     let ch: u8 = unsafe { @as(*u8, @ptrFromInt(base + @as(u64, i))).* }
     if ch < '0' or ch > '9' { break }
-    result = result * 10 + @as(u32, ch - '0')
+    let digit: u32 = @as(u32, ch - '0')
+    if result > (0xFFFFFFFF - digit) / 10 {
+      return 0xFFFFFFFF
+    }
+    result = result * 10 + digit
     i = i + 1
   }
   return result
@@ -954,11 +1043,15 @@ export fn shell_execute_pipeline(pid: u32, cmdline: u64): u32 {
     var pipe_fds: [2]u32 = [0xFFFFFFFF, 0xFFFFFFFF]
     let has_next: u32 = if ci < cmd_count - 1 { 1 } else { 0 }
     if has_next != 0 {
-      let prc: u64 = syscall.syscall_handler(95, @intFromPtr(&pipe_fds[0]), 0, 0, 0)  // SYS_PIPE
+      var pr_fd: u32 = 0xFFFFFFFF
+      var pw_fd: u32 = 0xFFFFFFFF
+      let prc: u32 = filesystem.vfs_pipe(&pr_fd, &pw_fd)
+      pipe_fds[0] = pr_fd
+      pipe_fds[1] = pw_fd
       if prc != 0 or pipe_fds[0] <= 2 or pipe_fds[0] == 0xFFFFFFFF or
          pipe_fds[1] <= 2 or pipe_fds[1] == 0xFFFFFFFF {
         if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
-          _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)
+          _ = filesystem.vfs_close(prev_read_fd)
         }
         break
       }
@@ -967,11 +1060,11 @@ export fn shell_execute_pipeline(pid: u32, cmdline: u64): u32 {
     var child_pid: u32 = @intCast(syscall.syscall_handler(1, 0, 0, 0, 0))
     if child_pid == 0 or child_pid == 0xFFFFFFFF {
       if has_next != 0 {
-        _ = syscall.syscall_handler(5, pipe_fds[0], 0, 0, 0)
-        _ = syscall.syscall_handler(5, pipe_fds[1], 0, 0, 0)
+        _ = filesystem.vfs_close(pipe_fds[0])
+        _ = filesystem.vfs_close(pipe_fds[1])
       }
       if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
-        _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)
+        _ = filesystem.vfs_close(prev_read_fd)
       }
       return 1
     }
@@ -980,29 +1073,42 @@ export fn shell_execute_pipeline(pid: u32, cmdline: u64): u32 {
       spawned_count = spawned_count + 1
     }
 
-    // Wire pipeline stage stdin/stdout via SYS_DUP2 in child before executing stage
+    // Wire pipeline stage stdin/stdout and launch stage asynchronously (no synchronous wait deadlock)
+    shell_exec_lock_acquire()
     scheduler.scheduler_fork(eff_pid, child_pid)
     syscall.syscall_set_current_pid(child_pid)
     if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
       _ = syscall.syscall_handler(93, prev_read_fd, 0, 0, 0)  // SYS_DUP2 -> stdin
-      _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)   // close original read FD
+      _ = filesystem.vfs_close(prev_read_fd)
     }
     if has_next != 0 {
       _ = syscall.syscall_handler(93, pipe_fds[1], 1, 0, 0)   // SYS_DUP2 -> stdout
-      _ = syscall.syscall_handler(5, pipe_fds[0], 0, 0, 0)    // close unused read end in stage
-      _ = syscall.syscall_handler(5, pipe_fds[1], 0, 0, 0)    // close original write FD
+      _ = filesystem.vfs_close(pipe_fds[0])
+      _ = filesystem.vfs_close(pipe_fds[1])
     }
     if ci < commands.len {
-      _ = shell_execute(child_pid, @intFromPtr(&commands[ci][0]))
+      var cmd_buf: [1024]u8 = [0; 1024]
+      var argv: [*u8; 16] = [null; 16]
+      var argc: u32 = 0
+      parse_args(@intFromPtr(&commands[ci][0]), &cmd_buf, &argv, &argc)
+      var full_path: [256]u8 = [0; 256]
+      if argc > 0 and resolve_command(child_pid, argv[0], &full_path) == 0 {
+        if process.process_exec(@intFromPtr(&full_path[0]), @intFromPtr(&argv), 0) != 0 {
+          _ = process.process_kill(child_pid, 9)
+        }
+      } else {
+        _ = process.process_kill(child_pid, 9)
+      }
     }
     syscall.syscall_set_current_pid(eff_pid)
+    shell_exec_lock_release()
 
     // Close write end and previous read end in parent (never close stdin FD 0)
     if has_next != 0 and pipe_fds[1] > 2 and pipe_fds[1] != 0xFFFFFFFF {
-      _ = syscall.syscall_handler(5, pipe_fds[1], 0, 0, 0)
+      _ = filesystem.vfs_close(pipe_fds[1])
     }
     if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
-      _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)
+      _ = filesystem.vfs_close(prev_read_fd)
     }
 
     prev_read_fd = if has_next != 0 { pipe_fds[0] } else { 0xFFFFFFFF }
@@ -1010,7 +1116,7 @@ export fn shell_execute_pipeline(pid: u32, cmdline: u64): u32 {
   }
 
   if prev_read_fd > 2 and prev_read_fd != 0xFFFFFFFF {
-    _ = syscall.syscall_handler(5, prev_read_fd, 0, 0, 0)
+    _ = filesystem.vfs_close(prev_read_fd)
   }
 
   // Wait for all spawned children
@@ -1048,6 +1154,7 @@ export fn shell_execute_with_redirect(pid: u32, cmdline: u64, in_file: u64, out_
     return 1
   }
 
+  shell_exec_lock_acquire()
   scheduler.scheduler_fork(eff_pid, child_pid)
   syscall.syscall_set_current_pid(child_pid)
 
@@ -1055,12 +1162,12 @@ export fn shell_execute_with_redirect(pid: u32, cmdline: u64, in_file: u64, out_
   var redir_ok: u32 = 1
   if in_file != 0 {
     var in_fd: u32 = filesystem.vfs_open(@intFromPtr(&kin_file[0]), 0, 0)  // O_RDONLY
-    if in_fd == 0 or in_fd == 0xFFFFFFFF {
+    if in_fd == 0xFFFFFFFF {
       redir_ok = 0
     } else {
       _ = syscall.syscall_handler(93, in_fd, 0, 0, 0)  // SYS_DUP2 to stdin
       if in_fd > 2 {
-        _ = syscall.syscall_handler(5, in_fd, 0, 0, 0) // close temp FD
+        _ = filesystem.vfs_close(in_fd)
       }
     }
   }
@@ -1073,12 +1180,12 @@ export fn shell_execute_with_redirect(pid: u32, cmdline: u64, in_file: u64, out_
       flags = flags | 0x200  // O_TRUNC
     }
     var out_fd: u32 = filesystem.vfs_open(@intFromPtr(&kout_file[0]), flags, 0o644)
-    if out_fd == 0 or out_fd == 0xFFFFFFFF {
+    if out_fd == 0xFFFFFFFF {
       redir_ok = 0
     } else {
       _ = syscall.syscall_handler(93, out_fd, 1, 0, 0)  // SYS_DUP2 to stdout
       if out_fd > 2 {
-        _ = syscall.syscall_handler(5, out_fd, 0, 0, 0) // close temp FD
+        _ = filesystem.vfs_close(out_fd)
       }
     }
   }
@@ -1086,8 +1193,12 @@ export fn shell_execute_with_redirect(pid: u32, cmdline: u64, in_file: u64, out_
   var result: u32 = 1
   if redir_ok != 0 {
     result = shell_execute(child_pid, @intFromPtr(&kcmdline[0]))
+  } else {
+    // Terminate child cleanly on redirection setup failure so sys_waitpid never hangs
+    _ = process.process_kill(child_pid, 9)
   }
   syscall.syscall_set_current_pid(eff_pid)
+  shell_exec_lock_release()
 
   // Wait for child
   var status: u32 = result

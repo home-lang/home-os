@@ -3,12 +3,17 @@
 
 import "../core/foundation.home" as foundation
 import "../core/filesystem.home" as filesystem
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
+import "../security/hardened_usercopy.home" as hardened_usercopy
+import "../sync/spinlock.home" as spinlock
 
 const BACKUP_FULL: u32 = 1
 const BACKUP_INCREMENTAL: u32 = 2
 const BACKUP_DIFFERENTIAL: u32 = 3
 
 const MAX_BACKUPS: u32 = 100
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
 
 struct Backup {
   id: u32,
@@ -22,19 +27,73 @@ struct Backup {
 var backups: [Backup; 100] = undefined
 var backup_dir_entries: [filesystem.DirEntryInfo; 64] = undefined
 var backup_count: u32 = 0
+var backup_initialized: u32 = 0
+var backup_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+fn backup_caller_authorized(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, CAP_SYS_ADMIN_BIT)
+}
+
+fn backup_copy_in_path(dst: u64, src: u64, max_len: u32): u32 {
+  if dst == 0 or src == 0 or max_len < 2 { return 0 }
+  if process.process_get_current() != 0 {
+    let n: i64 = hardened_usercopy.strncpy_from_user(dst, src, @as(u64, max_len))
+    if n <= 0 or @as(u64, n) >= @as(u64, max_len) { return 0 }
+    return 1
+  }
+  var i: u32 = 0
+  while i < max_len - 1 {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+    @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = ch
+    if ch == 0 { return if i > 0 { 1 } else { 0 } }
+    i = i + 1
+  }
+  @as(*u8, @ptrFromInt(dst + @as(u64, max_len - 1))).* = 0
+  return 0
+}
 
 export fn backup_init() {
+  if backup_caller_authorized() == 0 { return }
+  spinlock.spinlock_acquire(&backup_lock)
+  if backup_initialized == 1 {
+    spinlock.spinlock_release(&backup_lock)
+    return
+  }
   backup_count = 0
+  backup_initialized = 1
+  spinlock.spinlock_release(&backup_lock)
   foundation.serial_write_string("[Backup] Initialized\n")
 }
 
 export fn backup_create_full(destination: u64): u32 {
+  if backup_caller_authorized() == 0 { return 0xFFFFFFFF }
   if destination == 0 { return 0xFFFFFFFF }
+
+  var local_dest: [u8; 256] = [0; 256]
+  if backup_copy_in_path(@intFromPtr(&local_dest[0]), destination, 256) == 0 {
+    return 0xFFFFFFFF
+  }
+
   foundation.serial_write_string("[Backup] Creating full backup...\n")
 
-  if backup_count >= MAX_BACKUPS { return 0xFFFFFFFF }
+  spinlock.spinlock_acquire(&backup_lock)
+  if backup_initialized == 0 or backup_count >= MAX_BACKUPS {
+    spinlock.spinlock_release(&backup_lock)
+    return 0xFFFFFFFF
+  }
   let backup_id: u32 = backup_count
-  if backup_id >= backups.len { return 0xFFFFFFFF }
+  if backup_id >= backups.len {
+    spinlock.spinlock_release(&backup_lock)
+    return 0xFFFFFFFF
+  }
 
   backups[backup_id].id = backup_id
   backups[backup_id].type = BACKUP_FULL
@@ -42,26 +101,22 @@ export fn backup_create_full(destination: u64): u32 {
   backups[backup_id].size = 0
   backups[backup_id].parent_id = 0xFFFFFFFF
 
-  // Copy destination path (always NUL-terminated)
   var i: u32 = 0
-  while i < 255 and i < backups[backup_id].path.len {
-    var ch: u8 = unsafe { @as(*u8, @ptrFromInt(destination + @as(u64, i))).* }
-    backups[backup_id].path[i] = ch
-    if ch == 0 { break }
+  while i < 256 and i < backups[backup_id].path.len {
+    backups[backup_id].path[i] = local_dest[i]
     i = i + 1
-  }
-  if i < backups[backup_id].path.len {
-    backups[backup_id].path[i] = 0
   }
 
   // Backup system files — fail closed if copy reports 0 files copied
-  var copied: u32 = backup_copy_directory(@intFromPtr("/"), destination)
+  var copied: u32 = backup_copy_directory(@intFromPtr("/"), @intFromPtr(&local_dest[0]))
   if copied == 0 {
+    spinlock.spinlock_release(&backup_lock)
     foundation.serial_write_string("[Backup] Full backup failed: no files archived\n")
     return 0xFFFFFFFF
   }
 
   backup_count = backup_id + 1
+  spinlock.spinlock_release(&backup_lock)
 
   foundation.serial_write_string("[Backup] Full backup complete\n")
 
@@ -69,7 +124,9 @@ export fn backup_create_full(destination: u64): u32 {
 }
 
 export fn backup_create_incremental(parent_id: u32, destination: u64): u32 {
+  if backup_caller_authorized() == 0 { return 0xFFFFFFFF }
   if destination == 0 { return 0xFFFFFFFF }
+  let _ = parent_id
   foundation.serial_write_string("[Backup] Incremental backup backend not configured (fail-closed)\n")
   return 0xFFFFFFFF
 }
@@ -78,13 +135,20 @@ fn backup_copy_directory(source: u64, dest: u64): u32 {
   if source == 0 or dest == 0 { return 0 }
   var count: u32 = filesystem.vfs_readdir(source, @intFromPtr(&backup_dir_entries[0]), 64)
   // No file archiver wired yet: return 0 so callers do not record an empty backup as success
-  _ = count
+  let _ = count
   return 0
 }
 
 export fn backup_restore(backup_id: u32): u32 {
-  if backup_id >= backup_count or backup_id >= backups.len { return 0 }
-  if backups[backup_id].size == 0 {
+  if backup_caller_authorized() == 0 { return 0 }
+  spinlock.spinlock_acquire(&backup_lock)
+  if backup_initialized == 0 or backup_id >= backup_count or backup_id >= backups.len {
+    spinlock.spinlock_release(&backup_lock)
+    return 0
+  }
+  let sz: u64 = backups[backup_id].size
+  spinlock.spinlock_release(&backup_lock)
+  if sz == 0 {
     foundation.serial_write_string("[Backup] Cannot restore empty/unwritten backup\n")
     return 0
   }
@@ -93,10 +157,16 @@ export fn backup_restore(backup_id: u32): u32 {
 }
 
 export fn backup_list() {
+  if backup_caller_authorized() == 0 { return }
   foundation.serial_write_string("\n[Backup] Available backups:\n")
   foundation.serial_write_string("ID   Type          Timestamp    Size\n")
   foundation.serial_write_string("-------------------------------------\n")
 
+  spinlock.spinlock_acquire(&backup_lock)
+  if backup_initialized == 0 {
+    spinlock.spinlock_release(&backup_lock)
+    return
+  }
   var i: u32 = 0
   while i < backup_count and i < backups.len {
     let idx: u32 = i
@@ -118,12 +188,19 @@ export fn backup_list() {
 
     i = i + 1
   }
+  spinlock.spinlock_release(&backup_lock)
 }
 
 export fn backup_delete(backup_id: u32): u32 {
-  if backup_id >= backup_count or backup_id >= backups.len { return 0 }
+  if backup_caller_authorized() == 0 { return 0 }
+  spinlock.spinlock_acquire(&backup_lock)
+  if backup_initialized == 0 or backup_id >= backup_count or backup_id >= backups.len {
+    spinlock.spinlock_release(&backup_lock)
+    return 0
+  }
+  spinlock.spinlock_release(&backup_lock)
 
-  // Delete backup files
-
-  return 1
+  // Fail closed until real archive deletion and slot compaction are wired
+  foundation.serial_write_string("[Backup] Delete backend not configured (fail-closed)\n")
+  return 0
 }

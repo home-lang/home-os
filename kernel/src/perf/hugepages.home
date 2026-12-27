@@ -3,8 +3,32 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
+import "../core/process.home" as process
 import "../arch/x86_64/apic.home" as apic
 import "../sync/spinlock.home" as spinlock
+
+const HP_HHDM_OFFSET: u64 = 0xFFFF888000000000
+const HP_IDENTITY_LIMIT: u64 = 0x40000000
+
+fn hugepage_phys_to_virt(phys: u64): u64 {
+  if phys == 0 { return 0 }
+  if phys < HP_IDENTITY_LIMIT {
+    if memory.vmm_get_kernel_physical(phys) != 0 { return phys }
+  }
+  let hhdm: u64 = phys +% HP_HHDM_OFFSET
+  if memory.vmm_get_kernel_physical(hhdm) != 0 { return hhdm }
+  if phys < HP_IDENTITY_LIMIT { return phys }
+  return 0
+}
+
+fn hugepage_tlb_shootdown_sync() {
+  if @targetIs("x86_64") {
+    apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
+  } else if @targetIs("aarch64") {
+    asm volatile ("dsb ishst\ntlbi vmalle1is\ndsb ish\nisb" : : : "memory")
+  }
+  foundation.memory_barrier()
+}
 
 var hugepage_lock: spinlock.Spinlock = spinlock.Spinlock {
   locked: 0,
@@ -193,13 +217,14 @@ fn hugepage_set_pte_2m_locked(addr: u64, explicit_phys: u64): u32 {
 
   unsafe { @as(*u64, @ptrFromInt(pde_addr)).* = phys_2m | flags | PTE_PS | PTE_PRESENT }
   foundation.memory_barrier()
-  // Flush ALL 512 collapsed 4 KiB TLB entries locally + remote shootdown
-  var off: u64 = 0
-  while off < @as(u64, PAGE_SIZE_2M) {
-    foundation.invlpg(addr + off)
-    off = off + @as(u64, PAGE_SIZE_4K)
+  if @targetIs("x86_64") {
+    var off: u64 = 0
+    while off < @as(u64, PAGE_SIZE_2M) {
+      foundation.invlpg(addr + off)
+      off = off + @as(u64, PAGE_SIZE_4K)
+    }
   }
-  apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
+  hugepage_tlb_shootdown_sync()
 
   // Free the replaced 4 KiB page table after TLB shootdown so it is not leaked
   if old_pt_phys != 0 {
@@ -233,22 +258,26 @@ fn hugepage_set_pte_1g_locked(addr: u64, explicit_phys: u64): u32 {
 
   unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* = phys_1g | flags | PTE_PS | PTE_PRESENT }
   foundation.memory_barrier()
-  // Full CR3 reload flushes all non-global 4K/2M entries covered by the 1 GiB range
-  foundation.write_cr3(foundation.read_cr3())
-  apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
+  if @targetIs("x86_64") {
+    foundation.write_cr3(foundation.read_cr3())
+  }
+  hugepage_tlb_shootdown_sync()
 
   // Reclaim replaced PD and all child 4 KiB PTs after shootdown
   if old_pd_phys != 0 {
-    var i: u64 = 0
-    while i < 512 {
-      let pde: u64 = unsafe { @as(*u64, @ptrFromInt(old_pd_phys + i * 8)).* }
-      if (pde & PTE_PRESENT) != 0 and (pde & PTE_PS) == 0 {
-        let pt_phys: u64 = pde & PTE_ADDR_MASK
-        if pt_phys != 0 {
-          memory.pmm_free_page(pt_phys)
+    let old_pd_virt: u64 = hugepage_phys_to_virt(old_pd_phys)
+    if old_pd_virt != 0 {
+      var i: u64 = 0
+      while i < 512 {
+        let pde: u64 = unsafe { @as(*u64, @ptrFromInt(old_pd_virt + i * 8)).* }
+        if (pde & PTE_PRESENT) != 0 and (pde & PTE_PS) == 0 {
+          let pt_phys: u64 = pde & PTE_ADDR_MASK
+          if pt_phys != 0 {
+            memory.pmm_free_page(pt_phys)
+          }
         }
+        i = i + 1
       }
-      i = i + 1
     }
     memory.pmm_free_page(old_pd_phys)
   }
@@ -256,9 +285,10 @@ fn hugepage_set_pte_1g_locked(addr: u64, explicit_phys: u64): u32 {
 }
 
 export fn hugepage_free_2m(addr: u64) {
+  if process.process_get_current() != 0 { return }
   if addr == 0 or (addr & @as(u64, PAGE_SIZE_2M - 1)) != 0 { return }
   let pages_2m: u64 = @as(u64, PAGE_SIZE_2M) / @as(u64, PAGE_SIZE_4K)
-  var phys_to_free: u64 = addr
+  var phys_to_free: u64 = 0
 
   spinlock.spinlock_acquire(&hugepage_lock)
   let pde_addr: u64 = walk_to_pde_addr(addr)
@@ -268,22 +298,24 @@ export fn hugepage_free_2m(addr: u64) {
       phys_to_free = pde & 0x000FFFFFFFE00000
       unsafe { @as(*u64, @ptrFromInt(pde_addr)).* = 0 }
       foundation.memory_barrier()
-      foundation.invlpg(addr)
-      apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
+      if @targetIs("x86_64") { foundation.invlpg(addr) }
+      hugepage_tlb_shootdown_sync()
+      if hugepage_2m_count > 0 { hugepage_2m_count = hugepage_2m_count - 1 }
     }
   }
-  if hugepage_2m_count > 0 { hugepage_2m_count = hugepage_2m_count - 1 }
   spinlock.spinlock_release(&hugepage_lock)
 
+  // Only free physical frames if a valid 2M hugepage PDE was actually cleared
   if phys_to_free != 0 {
     memory.pmm_free_pages(phys_to_free, pages_2m)
   }
 }
 
 export fn hugepage_free_1g(addr: u64) {
+  if process.process_get_current() != 0 { return }
   if addr == 0 or (addr & @as(u64, PAGE_SIZE_1G - 1)) != 0 { return }
   let pages_1g: u64 = @as(u64, PAGE_SIZE_1G) / @as(u64, PAGE_SIZE_4K)
-  var phys_to_free: u64 = addr
+  var phys_to_free: u64 = 0
 
   spinlock.spinlock_acquire(&hugepage_lock)
   let pdpe_addr: u64 = walk_to_pdpe_addr(addr)
@@ -293,11 +325,11 @@ export fn hugepage_free_1g(addr: u64) {
       phys_to_free = pdpe & 0x000FFFFFC0000000
       unsafe { @as(*u64, @ptrFromInt(pdpe_addr)).* = 0 }
       foundation.memory_barrier()
-      foundation.write_cr3(foundation.read_cr3())
-      apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
+      if @targetIs("x86_64") { foundation.write_cr3(foundation.read_cr3()) }
+      hugepage_tlb_shootdown_sync()
+      if hugepage_1g_count > 0 { hugepage_1g_count = hugepage_1g_count - 1 }
     }
   }
-  if hugepage_1g_count > 0 { hugepage_1g_count = hugepage_1g_count - 1 }
   spinlock.spinlock_release(&hugepage_lock)
 
   if phys_to_free != 0 {
@@ -306,6 +338,7 @@ export fn hugepage_free_1g(addr: u64) {
 }
 
 export fn hugepage_try_collapse(addr: u64, size: u64): u32 {
+  if process.process_get_current() != 0 { return 0 }
   if hugepage_enabled == 0 { return 0 }
   if (hugepage_mode & HP_TRANSPARENT) == 0 { return 0 }
   if size < @as(u64, PAGE_SIZE_2M) or (addr & @as(u64, PAGE_SIZE_2M - 1)) != 0 { return 0 }
@@ -359,18 +392,33 @@ fn hugepage_can_collapse(addr: u64, size: u64): u32 {
 }
 
 export fn hugepage_split_2m(addr: u64): u32 {
+  if process.process_get_current() != 0 { return 0 }
   if addr == 0 { return 0 }
   let aligned_addr: u64 = addr & ~@as(u64, PAGE_SIZE_2M - 1)
-  let pde_addr: u64 = walk_to_pde_addr(aligned_addr)
-  if pde_addr == 0 { return 0 }
 
-  let pde: u64 = unsafe { @as(*u64, @ptrFromInt(pde_addr)).* }
-  if (pde & PTE_PRESENT) == 0 or (pde & PTE_PS) == 0 { return 0 }
-
-  // Allocate a fresh 512-entry 4 KiB Page Table and populate all 512 entries
-  // covering [phys_base, phys_base + 2 MiB) BEFORE replacing the 2 MiB PDE.
+  // Allocate a fresh 512-entry 4 KiB Page Table outside hugepage_lock
   let pt_phys: u64 = memory.pmm_alloc_page()
   if pt_phys == 0 { return 0 }
+  let pt_virt: u64 = hugepage_phys_to_virt(pt_phys)
+  if pt_virt == 0 {
+    memory.pmm_free_page(pt_phys)
+    return 0
+  }
+
+  spinlock.spinlock_acquire(&hugepage_lock)
+  let pde_addr: u64 = walk_to_pde_addr(aligned_addr)
+  if pde_addr == 0 {
+    spinlock.spinlock_release(&hugepage_lock)
+    memory.pmm_free_page(pt_phys)
+    return 0
+  }
+
+  let pde: u64 = unsafe { @as(*u64, @ptrFromInt(pde_addr)).* }
+  if (pde & PTE_PRESENT) == 0 or (pde & PTE_PS) == 0 {
+    spinlock.spinlock_release(&hugepage_lock)
+    memory.pmm_free_page(pt_phys)
+    return 0
+  }
 
   let phys_base: u64 = pde & 0x000FFFFFFFE00000
   // Preserve bit 63 (PTE_NX) when splitting so W^X cannot be bypassed
@@ -378,7 +426,7 @@ export fn hugepage_split_2m(addr: u64): u32 {
   var idx: u64 = 0
   while idx < 512 {
     let entry_phys: u64 = phys_base + (idx * PAGE_SIZE_4K)
-    unsafe { @as(*u64, @ptrFromInt(pt_phys + idx * 8)).* = entry_phys | leaf_flags | PTE_PRESENT }
+    unsafe { @as(*u64, @ptrFromInt(pt_virt + idx * 8)).* = entry_phys | leaf_flags | PTE_PRESENT }
     idx = idx + 1
   }
   foundation.memory_barrier()
@@ -389,10 +437,11 @@ export fn hugepage_split_2m(addr: u64): u32 {
   foundation.memory_barrier()
 
   // Flush local TLB for the split 2 MiB range and shoot down remote CPUs
-  foundation.invlpg(aligned_addr)
-  apic.apic_broadcast_ipi(TLB_SHOOTDOWN_VECTOR)
+  if @targetIs("x86_64") { foundation.invlpg(aligned_addr) }
+  hugepage_tlb_shootdown_sync()
 
   if hugepage_2m_count > 0 { hugepage_2m_count = hugepage_2m_count - 1 }
+  spinlock.spinlock_release(&hugepage_lock)
   return 1
 }
 
@@ -409,7 +458,10 @@ export fn hugepage_get_1g_count(): u32 {
 }
 
 export fn hugepage_set_mode(mode: u32) {
+  if process.process_get_current() != 0 { return }
+  spinlock.spinlock_acquire(&hugepage_lock)
   hugepage_mode = mode
+  spinlock.spinlock_release(&hugepage_lock)
 }
 
 export fn hugepage_get_mode(): u32 {
