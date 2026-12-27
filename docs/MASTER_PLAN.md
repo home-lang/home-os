@@ -65,9 +65,9 @@ The repository contains a very large body of Home source: roughly **438 kernel `
 | `apps/utils/` | 80+ files | Coreutils: ls, cat, grep, sed, awk, tar, ps, mount… |
 | `installer/installer.home` | 1,026 | OS installer |
 
-**The frontier.** **410 of 410 kernel files parse (100%)** — milestone A1 is done. As of the Phase 0 gate, one Home-compiled kernel **executes**: `kernel/src/mvk_poc.home` compiles through the Home compiler, links via `kernel/linker.ld`, boots in QEMU, and prints `HomeOS v0.1: kernel_main reached` on the serial console. That is the entirety of what runs. The Home compiler is developed in [`home-lang/home`](https://github.com/home-lang/home); every HomeOS release pins a version of it (§6).
+**The frontier.** **438 of 438 kernel files parse (100%)** — milestone A1 is done. As of the Phase 0 gate, one Home-compiled kernel **executes**: `kernel/src/mvk_poc.home` compiles through the Home compiler, links via `kernel/linker.ld`, boots in QEMU, and prints `HomeOS v0.1: kernel_main reached` on the serial console. That is the entirety of what runs. The Home compiler is developed in [`home-lang/home`](https://github.com/home-lang/home); every HomeOS release pins a version of it (§6).
 
-Two facts keep that achievement in proportion. First, `mvk_poc.home` is written inside the *current* kernel-codegen subset — integer literals, local calls, and simple-form inline assembly — so the proof-of-life message is spelled out through `putc()` calls rather than printed from a string. Widening that subset to the Appendix A file-set is the bulk of Phase 1. Second, parsing is not compiling: 410/410 says the parser accepts these files, not that any of them typecheck or generate code.
+Two facts keep that achievement in proportion. First, `mvk_poc.home` is written inside the *current* kernel-codegen subset — integer literals, local calls, and simple-form inline assembly — so the proof-of-life message is spelled out through `putc()` calls rather than printed from a string. Widening that subset to the Appendix A file-set is the bulk of Phase 1. Second, parsing is not compiling: 438/438 says the parser accepts these files, not that any of them typecheck or generate code.
 
 **Load-bearing stubs** sit at exactly the seams where software meets hardware — see the Stub-Burndown Register in §7. Each now carries a `// STUB(Sn)` marker enforced by CI against that register.
 
@@ -279,6 +279,9 @@ Bring-up order (each stage proven over serial before the next): serial-first deb
 | S27 | TCG TPM 2.0 FIFO/CRB PCR extend, RNG, and seal/unseal return error/0 until wired | `kernel/src/drivers/tpm.home` | P2 | Phase 5 measured boot |
 | S28 | Userspace fsck phases 2-5 return ENOSYS until on-disk inode/bitmap/dir/link checks are wired | `apps/utils/fsck.home` | P3 | Phase 4 storage diagnostics |
 | S29 | Tools installer rootfs extraction, bootloader install, and target config return error until wired | `tools/installer/installer.home` | P3 | Phase 6 installer |
+| S30 | CYW43455 Wi-Fi 802.11 join/EAPOL handshake over SDIO F2 returns error until wired | `kernel/src/drivers/cyw43455.home` | P3 | Phase 5 Pi wireless |
+| S31 | Bluetooth HCI L2CAP/AVDTP signaling and A2DP SBC/RTP media streaming return error/0 until wired | `kernel/src/drivers/bluetooth_hci.home` | P3 | Phase 5 Bluetooth audio |
+| S32 | Z-Wave controller UART frame transport returns error until wired | `kernel/src/iot/zwave.home` | P3 | Phase 6 IoT protocols |
 
 **Register rules:**
 1. A stub may not be closed without a runtime test exercising it.
@@ -610,7 +613,7 @@ These were referenced by files already in the set and were not listed, which is 
 - `kernel/src/arch/x86_64/s3.s`
 - `kernel/linker.ld`
 
-Total: **92 unique `.home` files + assembly boot/trap/S3 stubs + 1 linker script.**
+Total: **93 unique `.home` files + assembly boot/trap/S3 stubs + 1 linker script.**
 
 **Deliberately excluded — libraries.** `kernel/src/integration.home`, which initializes the package manager (`lib/pantry_lib.home`), the den shell (`console/den.home`), and the Craft GUI toolkit (`lib/craft_lib.home`). Those are Phase 4+ integration concerns.
 

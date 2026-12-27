@@ -108,7 +108,8 @@ export function buildKernelReport(repoRoot: string): KernelReport {
         }
         seenInFile.add(fnName);
       }
-      if (trimmed.includes("unsafe {")) {
+      const codeOnly = trimmed.replace(/"(?:\\.|[^"\\])*"/g, "\"\"").replace(/\/\/.*$/, "");
+      if (/\bunsafe\s*\{/.test(codeOnly)) {
         bucket.unsafeBlocks += 1;
       }
     }

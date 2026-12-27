@@ -283,49 +283,49 @@ export function runAudit(repoRoot: string): AuditReport {
           message: `Indexes array before bound check in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
-      if (!trimmed.startsWith("//") && /:\s*\[\[[^\]]+;[^\]]+\];/.test(trimmed)) {
+      const codeOnly = trimmed.replace(/"(?:\\.|[^"\\])*"/g, "\"\"").replace(/\/\/.*$/, "");
+      if (!trimmed.startsWith("//") && /:\s*\[\[[^\]]+;[^\]]+\];/.test(codeOnly)) {
         issues.push({
           code: "NESTED_2D_ARRAY_SYNTAX",
           message: `Legacy '[[T; N]; M]' array syntax (use '[M][N]T') in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
-      if (!trimmed.startsWith("//") && /(?:==|!=)\s*undefined\b/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /(?:==|!=)\s*undefined\b/.test(codeOnly)) {
         issues.push({
           code: "UNDEFINED_COMPARISON",
           message: `Invalid comparison against 'undefined' (use null or @ptrFromInt(0)) in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
-      if (!trimmed.startsWith("//") && /@atomic(?:CmpXchg|FetchAdd|FetchSub)\b/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /@atomic(?:CmpXchg|FetchAdd|FetchSub)\b/.test(codeOnly)) {
         issues.push({
           code: "LEGACY_ATOMIC_BUILTIN",
           message: `Legacy '@atomic*' builtin (use spinlock.atomic_* / arch_atomic_*) in ${path.relative(repoRoot, kf)}:${idx + 1}`,
         });
       }
-      if (!trimmed.startsWith("//") && /(?<!&)(?:&=|&(?!&))\s*!(?:\(|(?:[A-Z][A-Z0-9_]+|0x[0-9a-fA-F]+|[0-9]+|mask|bit)\b)/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /(?<!&)(?:&=|&(?!&))\s*!(?:\(|(?:[A-Z][A-Z0-9_]+|0x[0-9a-fA-F]+|[0-9]+|mask|bit)\b)/.test(codeOnly)) {
         issues.push({
           code: "BITWISE_NOT_MASK",
           message: `Logical '!' used on bitmask (use bitwise '~') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
-      if (!trimmed.startsWith("//") && /\|=\s*!/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /\|=\s*!/.test(codeOnly)) {
         issues.push({
           code: "BITWISE_OR_NOT",
           message: `Logical '!' used in bitwise-OR assignment (use bitwise '~') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
-      if (!trimmed.startsWith("//") && /@intFromPtr\(\s*0\s*\)/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /@intFromPtr\(\s*0\s*\)/.test(codeOnly)) {
         issues.push({
           code: "INT_FROM_PTR_ZERO",
           message: `Invalid '@intFromPtr(0)' (use '@ptrFromInt(0)' or literal 0) in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
-      if (!trimmed.startsWith("//") && /@ptrFromInt\(\s*(?:"|&)/.test(trimmed)) {
+      if (!trimmed.startsWith("//") && /@ptrFromInt\(\s*(?:"|&)/.test(codeOnly)) {
         issues.push({
           code: "INVERTED_PTR_FROM_INT",
           message: `Inverted '@ptrFromInt(...)' on string literal or address-of (use '@intFromPtr(...)') in ${path.relative(repoRoot, kf)}:${idx + 1}: ${trimmed}`,
         });
       }
-      const codeOnly = trimmed.replace(/"(?:\\.|[^"\\])*"/g, "\"\"");
       if (!trimmed.startsWith("//") && /(?:<<|>>)\s*64\b/.test(codeOnly)) {
         issues.push({
           code: "SHIFT_BY_64",
@@ -368,8 +368,10 @@ export function runAudit(repoRoot: string): AuditReport {
   const userlandBinDir = path.join(repoRoot, "userland", "bin");
   if (fs.existsSync(userlandBinDir)) {
     for (const binFile of walkHomeFiles(userlandBinDir, ".home")) {
-      const binSrc = fs.readFileSync(binFile, "utf8");
-      if (!/export\s+fn\s+_start\s*\(/.test(binSrc)) {
+      const binSrc = fs.readFileSync(binFile, "utf8")
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/\/\/.*$/gm, "");
+      if (!/^\s*export\s+fn\s+_start\s*\(/m.test(binSrc)) {
         issues.push({
           code: "USERLAND_MISSING_START",
           message: `Userland binary missing 'export fn _start': ${path.relative(repoRoot, binFile)}`,
@@ -380,6 +382,12 @@ export function runAudit(repoRoot: string): AuditReport {
 
   for (const gateScript of [
     "scripts/lib/home-compiler.sh",
+    "scripts/build.sh",
+    "scripts/boot-gate.sh",
+    "scripts/boot-gate-aarch64.sh",
+    "scripts/boot-test.sh",
+    "scripts/crash-gate.sh",
+    "scripts/den-conform.sh",
     "scripts/parse-rate.sh",
     "scripts/typecheck.sh",
     "scripts/stub-check.sh",

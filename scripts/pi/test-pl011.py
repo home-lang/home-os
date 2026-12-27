@@ -62,7 +62,8 @@ class Polling(unittest.TestCase):
 
     def boot(self, control=0x301, hz=54000000, samples=(100, 101), dtb=0xdead0000, disable_after=None):
         cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
-        cpu.mem_map(0x80000, 0x20000)
+        map_size = max(0x20000, (len(self.image) + 4095) & ~4095)
+        cpu.mem_map(0x80000, map_size)
         cpu.mem_write(0x80000, self.image)
         cpu.mem_map(UART, 4096)
         cpu.mem_write(UART + 0x30, struct.pack("<I", control))

@@ -44,14 +44,14 @@ def run_bounded(cmd, *, timeout, cwd=None, env=None, text=True):
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError, OSError):
             pass
         stdout, stderr = proc.communicate()
         return SimpleNamespace(returncode=124, stdout=stdout, stderr=stderr)
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError, OSError):
             pass
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -62,11 +62,17 @@ SOURCE_DIRS = ["kernel", "userland", "apps", "libs", "installer", "tools"]
 
 
 def find_compiler():
-    for c in [
+    home_repo = os.environ.get("HOME_REPO", "")
+    candidates = [
         os.environ.get("HOME_COMPILER", ""),
+        os.path.join(home_repo, "zig-out", "bin", "home") if home_repo else "",
         os.path.join(REPO, "..", "home", "zig-out", "bin", "home"),
         os.path.join(REPO, "..", "lang", "zig-out", "bin", "home"),
-    ]:
+        os.path.join(REPO, "..", "lang-ecosystem", "home", "zig-out", "bin", "home"),
+        os.path.expanduser("~/.cache/home-eco/bc/home"),
+        shutil.which("home") or "",
+    ]
+    for c in candidates:
         if c and os.access(c, os.X_OK):
             return os.path.normpath(c)
     return None
@@ -397,7 +403,7 @@ def run_full_boot_gate(home, keep_kernel=None):
     return "FAIL", detail, out
 
 
-def run_den_conform(kernel_bin=None):
+def run_den_conform(kernel_bin=None, home=None):
     """Run the shell conformance gate. Returns (state, detail).
 
     Its own run rather than a reading of the boot gate's: den-conform is what
@@ -411,6 +417,9 @@ def run_den_conform(kernel_bin=None):
     fewer thing that can differ.
     """
     env = dict(os.environ)
+    compiler = home or find_compiler()
+    if compiler:
+        env["HOME_COMPILER"] = compiler
     if kernel_bin and os.path.exists(kernel_bin):
         env["KERNEL_BIN"] = kernel_bin
     r = run_bounded([os.path.join(REPO, "scripts", "den-conform.sh")],

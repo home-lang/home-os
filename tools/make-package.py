@@ -160,7 +160,8 @@ def genkey(dirpath):
     pub = ed25519_public_key(seed)
     os.makedirs(dirpath, exist_ok=True)
     key_path = os.path.join(dirpath, "signing.key")
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(key_path, flags, 0o600)
     os.fchmod(fd, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump({"alg": "ed25519", "seed": seed.hex(), "pub": pub.hex()}, f)
@@ -209,9 +210,13 @@ def build(keydir, out, members):
             raise SystemExit(f"duplicate member name: {name!r}")
         seen_names.add(name)
         with open(path, "rb") as f:
-            data = f.read()
+            data = f.read(PKG_MAX_BYTES + 1)
+        if len(data) > PKG_MAX_BYTES:
+            raise SystemExit(f"member {name!r} ({path}) exceeds {PKG_MAX_BYTES} bytes")
         entries += struct.pack("<I", len(nb)) + pad4(nb)
         entries += struct.pack("<I", len(data)) + pad4(data)
+        if 16 + len(entries) + 4 + ED25519_SIG_BYTES > PKG_MAX_BYTES:
+            raise SystemExit(f"package exceeds {PKG_MAX_BYTES} bytes while adding {name!r}")
 
     body = MAGIC + struct.pack("<II", len(members), len(entries)) + entries
     sig = ed25519_sign(seed, body)

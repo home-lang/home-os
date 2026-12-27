@@ -146,7 +146,7 @@ def main():
     except re.error as exc:
         parser.error(str(exc))
     if args.device is None:
-        devices = sorted(glob.glob("/dev/tty.usbmodem*"))
+        devices = sorted(glob.glob("/dev/tty.usbmodem*") + glob.glob("/dev/ttyACM*"))
         if len(devices) > 1:
             print("multiple probes, specify --device", file=sys.stderr)
             return 3

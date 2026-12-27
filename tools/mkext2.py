@@ -104,7 +104,8 @@ def dir_block(entries):
         out += struct.pack('<IHBB', ino, rec, len(nb), ftype)
         out += nb
         out += b'\x00' * (rec - 8 - len(nb))
-    assert len(out) == BLOCK_SIZE, f'directory block is {len(out)} bytes'
+    if len(out) != BLOCK_SIZE:
+        raise SystemExit(f'directory block is {len(out)} bytes (expected {BLOCK_SIZE})')
     return bytes(out)
 
 
@@ -143,7 +144,8 @@ def build(path, size_mb, files):
             raise SystemExit(f'too many files: exceeds {inodes_per_group} inodes')
         payload = content.encode() if isinstance(content, str) else content
         needed = (len(payload) + BLOCK_SIZE - 1) // BLOCK_SIZE
-        assert needed <= 12, f'{name} needs indirect blocks; keep test files small'
+        if needed > 12:
+            raise SystemExit(f'{name} needs {needed} blocks (>12 direct blocks); keep test files <= 12 KiB')
         if next_block + needed + 1 > blocks:
             raise SystemExit(f'filesystem image too small for {name}')
         ptrs = []
@@ -241,6 +243,9 @@ def check(path, expect):
     if first_data >= blocks:
         print(f'FAIL: invalid first_data_block {first_data} for {blocks}-block image')
         return 1
+    if blocks - first_data > BLOCK_SIZE * 8:
+        print(f'FAIL: image has {blocks - first_data} group blocks, exceeding single-group 1KB bitmap capacity ({BLOCK_SIZE * 8})')
+        return 1
     if inodes < ROOT_INO or inodes > BLOCK_SIZE * 8:
         print(f'FAIL: invalid inode count {inodes}')
         return 1
@@ -297,6 +302,8 @@ def check(path, expect):
             name = data[off + pos + 8:off + pos + 8 + nlen].decode('latin1')
             entries[name] = ino
         pos += rec
+    if pos != BLOCK_SIZE:
+        problems.append(f'directory block slack: traversal ended at +{pos}, expected {BLOCK_SIZE}')
 
     # Check inode bitmap consistency alongside block bitmap.
     ibitmap = data[ib * BLOCK_SIZE:(ib + 1) * BLOCK_SIZE]
@@ -317,7 +324,17 @@ def check(path, expect):
                         f'has {used_in_bitmap} of {group_blocks} blocks in use '
                         f'({expected_free} free)')
 
-    # Verify direct and singly-indirect blocks for every regular file in root dir.
+    # Verify direct and singly-indirect blocks for every regular file in root dir,
+    # and check for double-allocation overlaps across all claimed blocks.
+    claimed_blocks = {root_block: 'root directory'}
+
+    def claim_block(blk, owner):
+        prev = claimed_blocks.get(blk)
+        if prev is not None:
+            problems.append(f'double-allocated block {blk}: claimed by both {prev} and {owner}')
+        else:
+            claimed_blocks[blk] = owner
+
     for ename, eino in entries.items():
         if ename in ('.', '..'):
             continue
@@ -331,43 +348,34 @@ def check(path, expect):
         for dp in direct_ptrs:
             if dp != 0:
                 if dp < first_data or dp >= blocks:
-                    problems.append(f'inode {eino} direct block {dp} out of range')
+                    problems.append(f'{ename} (inode {eino}): direct block {dp} out of range')
                 elif not bit(dp - first_data):
-                    problems.append(f'inode {eino} direct block {dp} not marked in bitmap')
+                    problems.append(f'{ename} (inode {eino}): direct block {dp} not marked in bitmap')
+                else:
+                    claim_block(dp, f'{ename} (inode {eino})')
         ind_blk = struct.unpack_from('<I', raw_ino, 40 + 12 * 4)[0]
         if ind_blk != 0:
             if ind_blk < first_data or ind_blk >= blocks:
-                problems.append(f'inode {eino} indirect block {ind_blk} out of range')
+                problems.append(f'{ename} (inode {eino}): indirect block {ind_blk} out of range')
             else:
                 if not bit(ind_blk - first_data):
-                    problems.append(f'inode {eino} indirect block {ind_blk} not marked in bitmap')
+                    problems.append(f'{ename} (inode {eino}): indirect block {ind_blk} not marked in bitmap')
+                else:
+                    claim_block(ind_blk, f'{ename} (inode {eino} indirect)')
                 ind_off = ind_blk * BLOCK_SIZE
                 for idx in range(BLOCK_SIZE // 4):
                     bp = struct.unpack_from('<I', data, ind_off + idx * 4)[0]
                     if bp != 0:
                         if bp < first_data or bp >= blocks:
-                            problems.append(f'inode {eino} indirect entry {bp} out of range')
+                            problems.append(f'{ename} (inode {eino}): indirect entry {bp} out of range')
                         elif not bit(bp - first_data):
-                            problems.append(f'inode {eino} indirect entry {bp} not marked in bitmap')
-
-    for name, ino in entries.items():
-        if name in ('.', '..'):
-            continue
-        if ino < 1 or ino > inodes:
-            problems.append(f'{name}: inode {ino} out of range')
-            continue
-        raw = read_inode(data, it, ino)
-        size = struct.unpack_from('<I', raw, 4)[0]
-        for i in range(12):
-            b = struct.unpack_from('<I', raw, 40 + i * 4)[0]
-            if b == 0:
-                continue
-            if b < first_data or b >= blocks:
-                problems.append(f'{name}: block {b} past end of filesystem')
-            elif not bit(b - first_data):
-                problems.append(f'{name}: block {b} is in use but marked free')
+                            problems.append(f'{ename} (inode {eino}): indirect entry {bp} not marked in bitmap')
+                        else:
+                            claim_block(bp, f'{ename} (inode {eino})')
 
     for spec in expect:
+        if '=' not in spec:
+            raise SystemExit(f'invalid --expect spec (expected NAME=CONTENT): {spec!r}')
         name, _, want = spec.partition('=')
         if name not in entries:
             problems.append(f'{name}: not present in the root directory')
@@ -443,6 +451,8 @@ def main():
     if a.cmd == 'build':
         files = []
         for spec in a.files:
+            if '=' not in spec:
+                raise SystemExit(f'invalid --file spec (expected NAME=CONTENT): {spec!r}')
             name, _, content = spec.partition('=')
             files.append((name, content.replace('\\n', '\n')))
         build(a.image, a.size_mb, files)

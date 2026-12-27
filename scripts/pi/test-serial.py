@@ -2,6 +2,7 @@
 import os
 import pty
 import select
+import signal
 import subprocess
 import tempfile
 import termios
@@ -34,7 +35,8 @@ class Probe(unittest.TestCase):
 
     def run_capture(self, expected, *args, data=(), stop=False, diagnostic=None):
         with subprocess.Popen([CLI, "-v", "--timeout=.25", f"--out={self.log}", *args],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env) as proc:
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=self.env, start_new_session=True) as proc:
             try:
                 if data or stop:
                     self.assertTrue(select.select([proc.stderr], [], [], 3)[0])
@@ -54,8 +56,12 @@ class Probe(unittest.TestCase):
                 self.assertFalse(select.select([self.master], [], [], 0)[0], "unexpected UART output")
                 return stdout
             finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
                 if proc.poll() is None:
-                    proc.kill()
+                    proc.wait()
 
     def test_banner(self):
         chunks = [b"EEPROM\r\nHome", b"OS 5\r\n"]
@@ -128,15 +134,45 @@ class Probe(unittest.TestCase):
     def test_default_output(self):
         (self.root / ".config/homeos/pi.env").unlink()
         with subprocess.Popen([CLI, "-v", "--timeout=2", "--expect=^OK$"], cwd=self.root,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env) as proc:
-            self.assertTrue(select.select([proc.stderr], [], [], 3)[0])
-            self.assertIn(b"baud=115200 ", proc.stderr.readline())
-            self.assertEqual(termios.tcgetattr(self.slave)[5], termios.B115200)
-            os.write(self.master, b"OK\n")
-            self.assertEqual(proc.communicate(timeout=3)[0], b"OK\n")
-            self.assertEqual(proc.returncode, 0)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=self.env, start_new_session=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stderr], [], [], 3)[0])
+                self.assertIn(b"baud=115200 ", proc.stderr.readline())
+                self.assertEqual(termios.tcgetattr(self.slave)[5], termios.B115200)
+                os.write(self.master, b"OK\n")
+                self.assertEqual(proc.communicate(timeout=3)[0], b"OK\n")
+                self.assertEqual(proc.returncode, 0)
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                if proc.poll() is None:
+                    proc.wait()
         log, = (self.root / "artifacts/pi").glob("serial-*.log")
         self.assertTrue(log.read_bytes().endswith(b"] OK\n"))
+
+    def test_pi_env_expands_artifact_dir_home(self):
+        with subprocess.Popen([CLI, "-v", "--timeout=2", "--expect=^OK$"], cwd=self.root,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=self.env, start_new_session=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stderr], [], [], 3)[0])
+                proc.stderr.readline()
+                os.write(self.master, b"OK\n")
+                self.assertEqual(proc.communicate(timeout=3)[0], b"OK\n")
+                self.assertEqual(proc.returncode, 0)
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+                if proc.poll() is None:
+                    proc.wait()
+        log, = (self.root / "logs").glob("serial-*.log")
+        self.assertTrue(log.read_bytes().endswith(b"] OK\n"))
+        self.assertFalse((self.root / "$HOME").exists())
 
     def test_silent(self):
         self.run_capture(1)

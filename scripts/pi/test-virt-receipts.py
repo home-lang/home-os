@@ -97,5 +97,8 @@ class Receipts(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print(f"Usage: {sys.argv[0]} <kernel.elf> [unittest args...]", file=sys.stderr)
+        sys.exit(2)
     Receipts.elf = Path(sys.argv.pop(1))
     unittest.main()
