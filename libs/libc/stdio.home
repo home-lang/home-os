@@ -145,34 +145,65 @@ export fn init_streams(): void {
 
 var files: [FILE; 256] = undefined
 var files_used: [bool; 256] = [false; 256]
+var files_lock: u32 = 0
+
+fn files_lock_acquire(): void {
+    while basics.atomic_cmpxchg(&files_lock, 0, 1) != 0 {
+        basics.sched_yield()
+    }
+}
+
+fn files_lock_release(): void {
+    basics.atomic_store(&files_lock, 0)
+}
+
+fn file_lock(f: *FILE): void {
+    if f == null { return }
+    while basics.atomic_cmpxchg(&f.lock, 0, 1) != 0 {
+        basics.sched_yield()
+    }
+}
+
+fn file_unlock(f: *FILE): void {
+    if f == null { return }
+    basics.atomic_store(&f.lock, 0)
+}
 
 fn allocate_file(): *FILE {
+    files_lock_acquire()
     var i: u32 = 0
     while i < FOPEN_MAX {
         let idx: u32 = i
         if idx < files_used.len and idx < files.len {
             if not files_used[idx] {
                 files_used[idx] = true
-                return &files[idx]
+                files[idx].lock = 0
+                let res: *FILE = &files[idx]
+                files_lock_release()
+                return res
             }
         }
         i = i + 1
     }
+    files_lock_release()
     return null
 }
 
 fn free_file(f: *FILE): void {
+    files_lock_acquire()
     var i: u32 = 0
     while i < FOPEN_MAX {
         let idx: u32 = i
         if idx < files.len and idx < files_used.len {
             if &files[idx] == f {
                 files_used[idx] = false
+                files_lock_release()
                 return
             }
         }
         i = i + 1
     }
+    files_lock_release()
 }
 
 // ============================================
@@ -267,55 +298,7 @@ export fn fopen(filename: *const u8, mode: *const u8): *FILE {
     return f
 }
 
-export fn fclose(stream: *FILE): i32 {
-    if stream == null {
-        return EOF
-    }
-
-    // Flush pending write data only when the stream actually holds unwritten output
-    var flush_res: i32 = 0
-    if (stream.flags & FILE_LAST_WRITE) != 0 {
-        flush_res = fflush(stream)
-    }
-
-    // Free owned buffer and clear pointer to prevent double-free
-    if (stream.flags & FILE_OWNBUF) != 0 and stream.buffer != null {
-        basics.free(stream.buffer)
-        stream.buffer = null
-        stream.buf_size = 0
-        stream.flags = stream.flags & ~FILE_OWNBUF
-    }
-
-    let result: i32 = unistd.close(stream.fd)
-    stream.fd = -1
-
-    // Don't free standard streams
-    if stream != stdin and stream != stdout and stream != stderr {
-        free_file(stream)
-    }
-
-    return if result < 0 or flush_res == EOF { EOF } else { 0 }
-}
-
-export fn fflush(stream: *FILE): i32 {
-    if stream == null {
-        // POSIX: fflush(NULL) flushes all open output streams
-        var rc: i32 = 0
-        if fflush(stdout) == EOF { rc = EOF }
-        if fflush(stderr) == EOF { rc = EOF }
-        var i: u32 = 0
-        while i < FOPEN_MAX {
-            let idx: u32 = i
-            if idx < files_used.len and idx < files.len {
-                if files_used[idx] and (files[idx].flags & FILE_WRITE) != 0 {
-                    if fflush(&files[idx]) == EOF { rc = EOF }
-                }
-            }
-            i = i + 1
-        }
-        return rc
-    }
-
+fn fflush_locked(stream: *FILE): i32 {
     if (stream.flags & FILE_WRITE) == 0 or (stream.flags & FILE_LAST_WRITE) == 0 {
         return 0
     }
@@ -347,18 +330,85 @@ export fn fflush(stream: *FILE): i32 {
     return 0
 }
 
+export fn fclose(stream: *FILE): i32 {
+    if stream == null {
+        return EOF
+    }
+
+    file_lock(stream)
+
+    // Flush pending write data only when the stream actually holds unwritten output
+    var flush_res: i32 = 0
+    if (stream.flags & FILE_LAST_WRITE) != 0 {
+        flush_res = fflush_locked(stream)
+    }
+
+    // Free owned buffer and clear pointer to prevent double-free
+    if (stream.flags & FILE_OWNBUF) != 0 and stream.buffer != null {
+        basics.free(stream.buffer)
+        stream.buffer = null
+        stream.buf_size = 0
+        stream.flags = stream.flags & ~FILE_OWNBUF
+    }
+
+    let result: i32 = unistd.close(stream.fd)
+    stream.fd = -1
+    file_unlock(stream)
+
+    // Don't free standard streams
+    if stream != stdin and stream != stdout and stream != stderr {
+        free_file(stream)
+    }
+
+    return if result < 0 or flush_res == EOF { EOF } else { 0 }
+}
+
+export fn fflush(stream: *FILE): i32 {
+    if stream == null {
+        // POSIX: fflush(NULL) flushes all open output streams
+        var rc: i32 = 0
+        if fflush(stdout) == EOF { rc = EOF }
+        if fflush(stderr) == EOF { rc = EOF }
+        var i: u32 = 0
+        while i < FOPEN_MAX {
+            let idx: u32 = i
+            var should_flush: bool = false
+            files_lock_acquire()
+            if idx < files_used.len and idx < files.len {
+                if files_used[idx] and (files[idx].flags & FILE_WRITE) != 0 {
+                    should_flush = true
+                }
+            }
+            files_lock_release()
+            if should_flush and idx < files.len {
+                if fflush(&files[idx]) == EOF { rc = EOF }
+            }
+            i = i + 1
+        }
+        return rc
+    }
+
+    file_lock(stream)
+    let rc: i32 = fflush_locked(stream)
+    file_unlock(stream)
+    return rc
+}
+
 export fn fread(ptr: *void, size: u32, nmemb: u32, stream: *FILE): u32 {
     if ptr == null or stream == null or size == 0 or nmemb == 0 or (stream.flags & FILE_READ) == 0 {
         return 0
     }
+    file_lock(stream)
     if nmemb > (0xFFFFFFFF / size) {
         stream.error = true
+        file_unlock(stream)
         return 0
     }
 
     // Switching from write to read on an update stream ("r+"/"w+"/"a+") flushes pending output first
     if (stream.flags & FILE_LAST_WRITE) != 0 {
-        if fflush(stream) == EOF {
+        if fflush_locked(stream) == EOF {
+            file_unlock(stream)
             return 0
         }
         stream.buf_pos = 0
@@ -416,6 +466,7 @@ export fn fread(ptr: *void, size: u32, nmemb: u32, stream: *FILE): u32 {
         }
     }
 
+    file_unlock(stream)
     return read / size
 }
 
@@ -423,8 +474,10 @@ export fn fwrite(ptr: *const void, size: u32, nmemb: u32, stream: *FILE): u32 {
     if ptr == null or stream == null or size == 0 or nmemb == 0 or (stream.flags & FILE_WRITE) == 0 {
         return 0
     }
+    file_lock(stream)
     if nmemb > (0xFFFFFFFF / size) {
         stream.error = true
+        file_unlock(stream)
         return 0
     }
 
@@ -442,7 +495,8 @@ export fn fwrite(ptr: *const void, size: u32, nmemb: u32, stream: *FILE): u32 {
 
     // Unbuffered or zero-sized buffer: write directly to fd instead of spinning on fflush.
     if stream.buffer == null or stream.buf_size == 0 or stream.buf_mode == _IONBF {
-        if fflush(stream) == EOF {
+        if fflush_locked(stream) == EOF {
+            file_unlock(stream)
             return 0
         }
         while written < total {
@@ -453,6 +507,7 @@ export fn fwrite(ptr: *const void, size: u32, nmemb: u32, stream: *FILE): u32 {
             }
             written = written + (bytes as u32)
         }
+        file_unlock(stream)
         return written / size
     }
 
@@ -466,7 +521,7 @@ export fn fwrite(ptr: *const void, size: u32, nmemb: u32, stream: *FILE): u32 {
 
             // Line buffered: flush on newline and adjust committed count on flush error
             if stream.buf_mode == _IOLBF and ch == '\n' {
-                if fflush(stream) == EOF {
+                if fflush_locked(stream) == EOF {
                     if stream.buf_pos >= written {
                         written = 0
                     } else {
@@ -477,7 +532,7 @@ export fn fwrite(ptr: *const void, size: u32, nmemb: u32, stream: *FILE): u32 {
             }
         } else {
             // Buffer full - flush and subtract any unflushed bytes on error
-            if fflush(stream) == EOF {
+            if fflush_locked(stream) == EOF {
                 if stream.buf_pos >= written {
                     written = 0
                 } else {
@@ -488,6 +543,7 @@ export fn fwrite(ptr: *const void, size: u32, nmemb: u32, stream: *FILE): u32 {
         }
     }
 
+    file_unlock(stream)
     return written / size
 }
 
@@ -1025,10 +1081,80 @@ export fn vsnprintf(str: *u8, size: u32, format: *const u8, args: *VaList): i32 
                         while p < pad { fmt_emit_char(str_base, size, &total, ' '); p = p + 1 }
                     }
                 },
+                'f', 'F', 'e', 'E', 'g', 'G' => {
+                    let raw_bits: u64 = va_next_u64(args)
+                    let fval: f64 = @bitCast(raw_bits, f64)
+                    let neg_bit: bool = (raw_bits >> 63) != 0
+                    let exp_bits: u64 = (raw_bits >> 52) & 0x7FF
+                    let frac_bits: u64 = raw_bits & 0x000FFFFFFFFFFFFF
+                    if exp_bits == 0x7FF {
+                        if frac_bits != 0 {
+                            let nan_s: u64 = if spec == 'F' or spec == 'E' or spec == 'G' { @intFromPtr("NAN") } else { @intFromPtr("nan") }
+                            var ni: u32 = 0
+                            while ni < 3 { fmt_emit_char(str_base, size, &total, rd_u8(nan_s, ni)); ni = ni + 1 }
+                        } else {
+                            if neg_bit { fmt_emit_char(str_base, size, &total, '-') }
+                            else if force_plus { fmt_emit_char(str_base, size, &total, '+') }
+                            else if space_sign { fmt_emit_char(str_base, size, &total, ' ') }
+                            let inf_s: u64 = if spec == 'F' or spec == 'E' or spec == 'G' { @intFromPtr("INF") } else { @intFromPtr("inf") }
+                            var ii: u32 = 0
+                            while ii < 3 { fmt_emit_char(str_base, size, &total, rd_u8(inf_s, ii)); ii = ii + 1 }
+                        }
+                    } else {
+                        var sign_ch: u8 = 0
+                        var mag: f64 = fval
+                        if neg_bit {
+                            sign_ch = '-'
+                            mag = -fval
+                        } else if force_plus {
+                            sign_ch = '+'
+                        } else if space_sign {
+                            sign_ch = ' '
+                        }
+                        var fprec: u32 = 6
+                        if prec >= 0 {
+                            fprec = if prec > 18 { 18 as u32 } else { prec as u32 }
+                        }
+                        if sign_ch != 0 { fmt_emit_char(str_base, size, &total, sign_ch) }
+                        let int_part: u64 = if mag >= 18446744073709551615.0 { 18446744073709551615 } else { mag as u64 }
+                        fmt_emit_uint64(str_base, size, &total, int_part, 10, false, 0, 0, 0, -1, false, false)
+                        if fprec > 0 or alt_form {
+                            fmt_emit_char(str_base, size, &total, '.')
+                            var rem_f: f64 = mag - (int_part as f64)
+                            var fd: u32 = 0
+                            while fd < fprec {
+                                rem_f = rem_f * 10.0
+                                var dig: u32 = rem_f as u32
+                                if dig > 9 { dig = 9 }
+                                fmt_emit_char(str_base, size, &total, ('0' as u8) + (dig as u8))
+                                rem_f = rem_f - (dig as f64)
+                                fd = fd + 1
+                            }
+                        }
+                    }
+                },
+                'n' => {
+                    let out_ptr: u64 = va_next_u64(args)
+                    if out_ptr != 0 {
+                        if len_mod == 1 {
+                            unsafe { @as(*i64, @ptrFromInt(out_ptr)).* = total as i64 }
+                        } else if len_mod == -2 {
+                            unsafe { @as(*i8, @ptrFromInt(out_ptr)).* = total as i8 }
+                        } else if len_mod == -1 {
+                            unsafe { @as(*i16, @ptrFromInt(out_ptr)).* = total as i16 }
+                        } else {
+                            unsafe { @as(*i32, @ptrFromInt(out_ptr)).* = total as i32 }
+                        }
+                    }
+                },
                 '%' => {
                     fmt_emit_char(str_base, size, &total, '%')
                 },
-                else => {}
+                else => {
+                    // Emit unknown specifier literally without corrupting vararg alignment
+                    fmt_emit_char(str_base, size, &total, '%')
+                    fmt_emit_char(str_base, size, &total, spec)
+                }
             }
             i = i + 1
         } else {
@@ -1189,6 +1315,13 @@ export fn vfscanf(stream: *FILE, format: *const u8, args: *VaList): i32 {
             i = i + 1
             if rd_u8(fmt_base, i) == 0 { break }
 
+            // Parse optional '*' assignment suppression
+            var suppress: bool = false
+            if rd_u8(fmt_base, i) == '*' {
+                suppress = true
+                i = i + 1
+            }
+
             // Parse optional maximum field width (e.g. %63s)
             var field_width: u32 = 0
             while rd_u8(fmt_base, i) >= '0' and rd_u8(fmt_base, i) <= '9' {
@@ -1198,6 +1331,28 @@ export fn vfscanf(stream: *FILE, format: *const u8, args: *VaList): i32 {
                 }
                 i = i + 1
             }
+
+            // Parse optional length modifier (hh, h, l, ll, z, j, t)
+            var len_mod: i32 = 0
+            let lm: u8 = rd_u8(fmt_base, i)
+            if lm == 'l' {
+                len_mod = 1
+                i = i + 1
+                if rd_u8(fmt_base, i) == 'l' {
+                    i = i + 1
+                }
+            } else if lm == 'h' {
+                len_mod = -1
+                i = i + 1
+                if rd_u8(fmt_base, i) == 'h' {
+                    len_mod = -2
+                    i = i + 1
+                }
+            } else if lm == 'z' or lm == 'j' or lm == 't' {
+                len_mod = 1
+                i = i + 1
+            }
+
             let spec: u8 = rd_u8(fmt_base, i)
             if spec == 0 { break }
 
@@ -1215,15 +1370,14 @@ export fn vfscanf(stream: *FILE, format: *const u8, args: *VaList): i32 {
                         return matched
                     }
                 },
-                'd' => {
-                    let ptr: *i32 = @ptrFromInt(va_next_u64(args))
-                    var val: i64 = 0
+                'd', 'i' => {
+                    let out_addr: u64 = if suppress { 0 } else { va_next_u64(args) }
+                    var val: u64 = 0
                     var neg: bool = false
                     var sign_ch: i32 = 0
                     var chars_read: u32 = 0
                     var c = fgetc(stream)
 
-                    // Skip all POSIX whitespace
                     while is_scanf_space(c) {
                         c = fgetc(stream)
                     }
@@ -1235,31 +1389,36 @@ export fn vfscanf(stream: *FILE, format: *const u8, args: *VaList): i32 {
                         neg = true
                         sign_ch = c
                         chars_read = chars_read + 1
-                        if field_width == 0 or chars_read < field_width {
-                            c = fgetc(stream)
-                        } else {
-                            c = EOF
-                        }
+                        c = if field_width == 0 or chars_read < field_width { fgetc(stream) } else { EOF }
                     } else if (field_width == 0 or chars_read < field_width) and c == '+' as i32 {
                         sign_ch = c
                         chars_read = chars_read + 1
-                        if field_width == 0 or chars_read < field_width {
-                            c = fgetc(stream)
+                        c = if field_width == 0 or chars_read < field_width { fgetc(stream) } else { EOF }
+                    }
+
+                    var base: u64 = 10
+                    var any_digit: bool = false
+                    if spec == 'i' and c == '0' as i32 {
+                        any_digit = true
+                        chars_read = chars_read + 1
+                        c = if field_width == 0 or chars_read < field_width { fgetc(stream) } else { EOF }
+                        if (c == 'x' as i32 or c == 'X' as i32) and (field_width == 0 or chars_read < field_width) {
+                            base = 16
+                            chars_read = chars_read + 1
+                            c = if field_width == 0 or chars_read < field_width { fgetc(stream) } else { EOF }
                         } else {
-                            c = EOF
+                            base = 8
                         }
                     }
 
-                    if c < '0' as i32 or c > '9' as i32 {
-                        if c != EOF { ungetc(c, stream) }
-                        if sign_ch != 0 { ungetc(sign_ch, stream) }
-                        return if matched == 0 and c == EOF and sign_ch == 0 { EOF } else { matched }
-                    }
-
-                    while c >= '0' as i32 and c <= '9' as i32 {
-                        if val < 2147483648 {
-                            val = val * 10 + (c - '0' as i32) as i64
-                        }
+                    while c != EOF {
+                        var dig: u64 = 99
+                        if c >= '0' as i32 and c <= '9' as i32 { dig = (c - '0' as i32) as u64 }
+                        else if c >= 'a' as i32 and c <= 'f' as i32 { dig = (c - 'a' as i32 + 10) as u64 }
+                        else if c >= 'A' as i32 and c <= 'F' as i32 { dig = (c - 'A' as i32 + 10) as u64 }
+                        if dig >= base { break }
+                        any_digit = true
+                        val = val * base + dig
                         chars_read = chars_read + 1
                         if field_width > 0 and chars_read >= field_width {
                             c = EOF
@@ -1268,21 +1427,127 @@ export fn vfscanf(stream: *FILE, format: *const u8, args: *VaList): i32 {
                         c = fgetc(stream)
                     }
 
+                    if !any_digit {
+                        if c != EOF { ungetc(c, stream) }
+                        if sign_ch != 0 { ungetc(sign_ch, stream) }
+                        return if matched == 0 and c == EOF and sign_ch == 0 { EOF } else { matched }
+                    }
                     if c != EOF { ungetc(c, stream) }
-                    if ptr != null {
-                        let signed_val: i64 = if neg { -val } else { val }
-                        if signed_val > 2147483647 {
-                            unsafe { *ptr = 2147483647 }
-                        } else if signed_val < -2147483647 - 1 {
-                            unsafe { *ptr = -2147483647 - 1 }
-                        } else {
-                            unsafe { *ptr = signed_val as i32 }
+                    if !suppress {
+                        if out_addr != 0 {
+                            let signed_val: i64 = if neg { -(val as i64) } else { val as i64 }
+                            if len_mod == 1 {
+                                unsafe { @as(*i64, @ptrFromInt(out_addr)).* = signed_val }
+                            } else if len_mod == -2 {
+                                unsafe { @as(*i8, @ptrFromInt(out_addr)).* = signed_val as i8 }
+                            } else if len_mod == -1 {
+                                unsafe { @as(*i16, @ptrFromInt(out_addr)).* = signed_val as i16 }
+                            } else {
+                                unsafe { @as(*i32, @ptrFromInt(out_addr)).* = signed_val as i32 }
+                            }
+                        }
+                        matched = matched + 1
+                    }
+                },
+                'u', 'x', 'X', 'o' => {
+                    let out_addr: u64 = if suppress { 0 } else { va_next_u64(args) }
+                    let base: u64 = if spec == 'u' { 10 } else if spec == 'o' { 8 } else { 16 }
+                    var val: u64 = 0
+                    var neg: bool = false
+                    var sign_ch: i32 = 0
+                    var chars_read: u32 = 0
+                    var any_digit: bool = false
+                    var c = fgetc(stream)
+
+                    while is_scanf_space(c) {
+                        c = fgetc(stream)
+                    }
+                    if c == EOF {
+                        return if matched == 0 { EOF } else { matched }
+                    }
+
+                    if (field_width == 0 or chars_read < field_width) and c == '-' as i32 {
+                        neg = true
+                        sign_ch = c
+                        chars_read = chars_read + 1
+                        c = if field_width == 0 or chars_read < field_width { fgetc(stream) } else { EOF }
+                    } else if (field_width == 0 or chars_read < field_width) and c == '+' as i32 {
+                        sign_ch = c
+                        chars_read = chars_read + 1
+                        c = if field_width == 0 or chars_read < field_width { fgetc(stream) } else { EOF }
+                    }
+
+                    if base == 16 and c == '0' as i32 {
+                        any_digit = true
+                        chars_read = chars_read + 1
+                        c = if field_width == 0 or chars_read < field_width { fgetc(stream) } else { EOF }
+                        if (c == 'x' as i32 or c == 'X' as i32) and (field_width == 0 or chars_read < field_width) {
+                            chars_read = chars_read + 1
+                            c = if field_width == 0 or chars_read < field_width { fgetc(stream) } else { EOF }
                         }
                     }
-                    matched = matched + 1
+
+                    while c != EOF {
+                        var dig: u64 = 99
+                        if c >= '0' as i32 and c <= '9' as i32 { dig = (c - '0' as i32) as u64 }
+                        else if c >= 'a' as i32 and c <= 'f' as i32 { dig = (c - 'a' as i32 + 10) as u64 }
+                        else if c >= 'A' as i32 and c <= 'F' as i32 { dig = (c - 'A' as i32 + 10) as u64 }
+                        if dig >= base { break }
+                        any_digit = true
+                        val = val * base + dig
+                        chars_read = chars_read + 1
+                        if field_width > 0 and chars_read >= field_width {
+                            c = EOF
+                            break
+                        }
+                        c = fgetc(stream)
+                    }
+
+                    if !any_digit {
+                        if c != EOF { ungetc(c, stream) }
+                        if sign_ch != 0 { ungetc(sign_ch, stream) }
+                        return if matched == 0 and c == EOF and sign_ch == 0 { EOF } else { matched }
+                    }
+                    if c != EOF { ungetc(c, stream) }
+                    if !suppress {
+                        let final_u: u64 = if neg { (0 - (val as i64)) as u64 } else { val }
+                        if out_addr != 0 {
+                            if len_mod == 1 {
+                                unsafe { @as(*u64, @ptrFromInt(out_addr)).* = final_u }
+                            } else if len_mod == -2 {
+                                unsafe { @as(*u8, @ptrFromInt(out_addr)).* = final_u as u8 }
+                            } else if len_mod == -1 {
+                                unsafe { @as(*u16, @ptrFromInt(out_addr)).* = final_u as u16 }
+                            } else {
+                                unsafe { @as(*u32, @ptrFromInt(out_addr)).* = final_u as u32 }
+                            }
+                        }
+                        matched = matched + 1
+                    }
+                },
+                'c' => {
+                    let out_addr: u64 = if suppress { 0 } else { va_next_u64(args) }
+                    let count: u32 = if field_width > 0 { field_width } else { 1 }
+                    var pos: u32 = 0
+                    while pos < count {
+                        let c = fgetc(stream)
+                        if c == EOF {
+                            if pos == 0 {
+                                return if matched == 0 { EOF } else { matched }
+                            }
+                            return matched
+                        }
+                        if !suppress and out_addr != 0 {
+                            wr_u8(out_addr, pos, c as u8)
+                        }
+                        pos = pos + 1
+                    }
+                    if !suppress {
+                        matched = matched + 1
+                    }
                 },
                 's' => {
-                    let ptr: *u8 = @ptrFromInt(va_next_u64(args))
+                    let out_addr: u64 = if suppress { 0 } else { va_next_u64(args) }
                     let max_chars: u32 = if field_width > 0 { field_width } else { 4095 }
                     var pos: u32 = 0
                     var c = fgetc(stream)
@@ -1295,8 +1560,8 @@ export fn vfscanf(stream: *FILE, format: *const u8, args: *VaList): i32 {
                     }
 
                     while pos < max_chars and c != EOF and !is_scanf_space(c) {
-                        if ptr != null {
-                            wr_u8(@intFromPtr(ptr), pos, c as u8)
+                        if !suppress and out_addr != 0 {
+                            wr_u8(out_addr, pos, c as u8)
                         }
                         pos = pos + 1
                         if pos >= max_chars {
@@ -1310,10 +1575,12 @@ export fn vfscanf(stream: *FILE, format: *const u8, args: *VaList): i32 {
                     if pos == 0 {
                         return matched
                     }
-                    if ptr != null {
-                        wr_u8(@intFromPtr(ptr), pos, 0)
+                    if !suppress {
+                        if out_addr != 0 {
+                            wr_u8(out_addr, pos, 0)
+                        }
+                        matched = matched + 1
                     }
-                    matched = matched + 1
                 },
                 else => {}
             }
