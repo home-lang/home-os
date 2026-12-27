@@ -4,6 +4,7 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../drivers/ata.home" as ata
+import "../sync/spinlock.home" as spinlock
 
 // ============================================================================
 // CONSTANTS
@@ -137,6 +138,23 @@ var inode_size: u32 = 128
 var groups_count: u32 = 0
 var group_descriptors: [Ext2GroupDescriptor; 32] = undefined
 var ext2_stats: Ext2Stats = undefined
+var ext2_lock: spinlock.Spinlock = undefined
+var ext2_lock_init: u32 = 0
+
+fn ensure_ext2_lock() {
+  if foundation.atomic_load_u32(@intFromPtr(&ext2_lock_init)) == 2 {
+    foundation.memory_barrier_acquire()
+    return
+  }
+  if spinlock.atomic_cmpxchg_u32(&ext2_lock_init, 0, 1) == 0 {
+    spinlock.spinlock_init(&ext2_lock)
+    foundation.memory_barrier_release()
+    foundation.atomic_store_u32(@intFromPtr(&ext2_lock_init), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&ext2_lock_init)) != 2 {}
+    foundation.memory_barrier_acquire()
+  }
+}
 
 // Block cache — 256 entries × 4KB = 1 MB. LRU replacement, open-addressed
 // hash lookup keyed on block number. Lookups are O(1) average instead of
@@ -242,8 +260,10 @@ fn ext2_cache_rehash() {
 }
 
 fn ext2_read_block_cached(block_num: u32, buffer: u64): u32 {
+  if buffer == 0 { return 1 }
   let bsize: u32 = block_size
   if bsize == 0 or bsize > 4096 { return 1 }
+  if ext2_initialized == 1 and block_num >= superblock.blocks_count { return 1 }
   block_cache_clock = block_cache_clock + 1
 
   let slot: u32 = ext2_cache_lookup(block_num)
@@ -303,6 +323,8 @@ fn ext2_read_block_cached(block_num: u32, buffer: u64): u32 {
 // code issued one `ata_read_sector` per 512-byte sector, which stalled
 // the CPU waiting on each individual I/O completion.
 fn ext2_read_block_raw(block_num: u32, buffer: u64): u32 {
+  if buffer == 0 { return 1 }
+  if superblock.blocks_count > 0 and block_num >= superblock.blocks_count { return 1 }
   var sectors_per_block: u32 = block_size / 512
   var start_sector: u64 = @as(u64, block_num) * @as(u64, sectors_per_block)
 
@@ -331,6 +353,10 @@ var block_buffer: [4096]u8 = undefined
 var gd_buffer: [4096]u8 = undefined
 var ind_buffer: [4096]u8 = undefined
 var dind_buffer: [4096]u8 = undefined
+var tind_buffer: [4096]u8 = undefined
+var read_block_buffer: [4096]u8 = undefined
+
+const EXT2_BLOCK_ERR: u32 = 0xFFFFFFFF
 
 export fn ext2_init(): u32 {
   if ext2_initialized == 1 { return 0 }
@@ -482,8 +508,8 @@ export fn ext2_init(): u32 {
 // INODE OPERATIONS
 // ============================================================================
 
-export fn ext2_read_inode(ino: u32, inode_out: *Ext2Inode): u32 {
-  if ext2_initialized == 0 {
+fn ext2_read_inode_unlocked(ino: u32, inode_out: *Ext2Inode): u32 {
+  if ext2_initialized == 0 or @intFromPtr(inode_out) == 0 {
     return 1
   }
 
@@ -508,13 +534,15 @@ export fn ext2_read_inode(ino: u32, inode_out: *Ext2Inode): u32 {
   // Get inode table location
   var inode_table: u32 = group_descriptors[group].inode_table
 
-  // Calculate block and offset (validate inode_size before dividing)
+  // Calculate block and offset using overflow-checked u64 arithmetic
   let isize: u32 = inode_size
   let bsize: u32 = block_size
   if isize == 0 or isize > bsize or bsize > 4096 { return 1 }
   let inodes_per_block: u32 = bsize / isize
   if inodes_per_block == 0 { return 1 }
-  var block: u32 = inode_table + (index / inodes_per_block)
+  let block64: u64 = @as(u64, inode_table) + @as(u64, index / inodes_per_block)
+  if block64 >= @as(u64, superblock.blocks_count) or block64 > 0xFFFFFFFF { return 1 }
+  var block: u32 = @truncate(block64, u32)
   var offset: u32 = (index % inodes_per_block) * isize
   if offset + @sizeOf(Ext2Inode) > 4096 { return 1 }
 
@@ -536,6 +564,14 @@ export fn ext2_read_inode(ino: u32, inode_out: *Ext2Inode): u32 {
   ext2_stats.inodes_read = ext2_stats.inodes_read + 1
 
   return 0
+}
+
+export fn ext2_read_inode(ino: u32, inode_out: *Ext2Inode): u32 {
+  ensure_ext2_lock()
+  spinlock.spinlock_acquire(&ext2_lock)
+  let rc: u32 = ext2_read_inode_unlocked(ino, inode_out)
+  spinlock.spinlock_release(&ext2_lock)
+  return rc
 }
 
 export fn ext2_is_directory(mode: u16): u32 {
@@ -573,28 +609,30 @@ fn ext2_get_block_number(inode: *Ext2Inode, logical_block: u32): u32 {
     }
 
     if ext2_read_block_cached(ind_block, @intFromPtr(&ind_buffer)) != 0 {
-      return 0
+      return EXT2_BLOCK_ERR
     }
 
     var offset: u32 = logical_block - EXT2_NDIR_BLOCKS
-    if offset >= block_ptrs_per_block { return 0 }
+    if offset >= block_ptrs_per_block { return EXT2_BLOCK_ERR }
     return unsafe { @as(*u32, @ptrFromInt(@intFromPtr(&ind_buffer) + @as(u64, offset) * 4)).* }
   }
 
   // Double indirect (13)
-  var lb: u32 = logical_block - (EXT2_NDIR_BLOCKS + block_ptrs_per_block)
-  if lb < (block_ptrs_per_block * block_ptrs_per_block) {
+  let ptrs64: u64 = @as(u64, block_ptrs_per_block)
+  let dind_span: u64 = ptrs64 * ptrs64
+  var lb: u64 = @as(u64, logical_block) - @as(u64, EXT2_NDIR_BLOCKS + block_ptrs_per_block)
+  if lb < dind_span {
     var dind_block: u32 = inode.block[EXT2_DIND_BLOCK]
     if dind_block == 0 {
       return 0
     }
 
     if ext2_read_block_cached(dind_block, @intFromPtr(&dind_buffer)) != 0 {
-      return 0
+      return EXT2_BLOCK_ERR
     }
 
-    var ind_idx: u32 = lb / block_ptrs_per_block
-    if ind_idx >= block_ptrs_per_block { return 0 }
+    var ind_idx: u32 = @truncate(lb / ptrs64, u32)
+    if ind_idx >= block_ptrs_per_block { return EXT2_BLOCK_ERR }
     var ind_block: u32 = unsafe { @as(*u32, @ptrFromInt(@intFromPtr(&dind_buffer) + @as(u64, ind_idx) * 4)).* }
 
     if ind_block == 0 {
@@ -602,16 +640,46 @@ fn ext2_get_block_number(inode: *Ext2Inode, logical_block: u32): u32 {
     }
 
     if ext2_read_block_cached(ind_block, @intFromPtr(&ind_buffer)) != 0 {
-      return 0
+      return EXT2_BLOCK_ERR
     }
 
-    var offset: u32 = lb % block_ptrs_per_block
-    if offset >= block_ptrs_per_block { return 0 }
+    var offset: u32 = @truncate(lb % ptrs64, u32)
+    if offset >= block_ptrs_per_block { return EXT2_BLOCK_ERR }
     return unsafe { @as(*u32, @ptrFromInt(@intFromPtr(&ind_buffer) + @as(u64, offset) * 4)).* }
   }
 
-  // Triple indirect not implemented
-  return 0
+  // Triple indirect (14)
+  let tind_span: u64 = dind_span * ptrs64
+  let tlb: u64 = lb - dind_span
+  if tlb < tind_span {
+    var tind_block: u32 = inode.block[EXT2_TIND_BLOCK]
+    if tind_block == 0 {
+      return 0
+    }
+    if ext2_read_block_cached(tind_block, @intFromPtr(&tind_buffer)) != 0 {
+      return EXT2_BLOCK_ERR
+    }
+    let dind_idx: u32 = @truncate(tlb / dind_span, u32)
+    if dind_idx >= block_ptrs_per_block { return EXT2_BLOCK_ERR }
+    let dind_block: u32 = unsafe { @as(*u32, @ptrFromInt(@intFromPtr(&tind_buffer) + @as(u64, dind_idx) * 4)).* }
+    if dind_block == 0 { return 0 }
+    if ext2_read_block_cached(dind_block, @intFromPtr(&dind_buffer)) != 0 {
+      return EXT2_BLOCK_ERR
+    }
+    let rem: u64 = tlb % dind_span
+    let ind_idx: u32 = @truncate(rem / ptrs64, u32)
+    if ind_idx >= block_ptrs_per_block { return EXT2_BLOCK_ERR }
+    let ind_block: u32 = unsafe { @as(*u32, @ptrFromInt(@intFromPtr(&dind_buffer) + @as(u64, ind_idx) * 4)).* }
+    if ind_block == 0 { return 0 }
+    if ext2_read_block_cached(ind_block, @intFromPtr(&ind_buffer)) != 0 {
+      return EXT2_BLOCK_ERR
+    }
+    let offset: u32 = @truncate(rem % ptrs64, u32)
+    if offset >= block_ptrs_per_block { return EXT2_BLOCK_ERR }
+    return unsafe { @as(*u32, @ptrFromInt(@intFromPtr(&ind_buffer) + @as(u64, offset) * 4)).* }
+  }
+
+  return EXT2_BLOCK_ERR
 }
 
 // Read bytes from any inode, whatever its type.
@@ -621,14 +689,22 @@ fn ext2_get_block_number(inode: *Ext2Inode, logical_block: u32): u32 {
 // code that walks it, and routing that through the file path made every
 // listing report "Not a regular file" and return nothing.
 export fn ext2_read_inode_data(ino: u32, offset: u64, buffer: u64, size: u64): u64 {
-  return ext2_read_bytes(ino, offset, buffer, size, 0)
+  ensure_ext2_lock()
+  spinlock.spinlock_acquire(&ext2_lock)
+  let r: u64 = ext2_read_bytes_unlocked(ino, offset, buffer, size, 0)
+  spinlock.spinlock_release(&ext2_lock)
+  return r
 }
 
 export fn ext2_read_file(ino: u32, offset: u64, buffer: u64, size: u64): u64 {
-  return ext2_read_bytes(ino, offset, buffer, size, 1)
+  ensure_ext2_lock()
+  spinlock.spinlock_acquire(&ext2_lock)
+  let r: u64 = ext2_read_bytes_unlocked(ino, offset, buffer, size, 1)
+  spinlock.spinlock_release(&ext2_lock)
+  return r
 }
 
-fn ext2_read_bytes(ino: u32, offset: u64, buffer: u64, size: u64, require_regular: u32): u64 {
+fn ext2_read_bytes_unlocked(ino: u32, offset: u64, buffer: u64, size: u64, require_regular: u32): u64 {
   if ext2_initialized == 0 or buffer == 0 {
     return 0
   }
@@ -638,7 +714,7 @@ fn ext2_read_bytes(ino: u32, offset: u64, buffer: u64, size: u64, require_regula
 
   // Read inode
   var inode: Ext2Inode = undefined
-  if ext2_read_inode(ino, &inode) != 0 {
+  if ext2_read_inode_unlocked(ino, &inode) != 0 {
     return 0
   }
 
@@ -666,6 +742,10 @@ fn ext2_read_bytes(ino: u32, offset: u64, buffer: u64, size: u64, require_regula
     var block_offset: u32 = @as(u32, current_offset % @as(u64, bsize))
     var physical_block: u32 = ext2_get_block_number(&inode, block_num)
 
+    if physical_block == EXT2_BLOCK_ERR {
+      break
+    }
+
     if physical_block == 0 {
       // Sparse file - return zeros
       var chunk: u32 = bsize - block_offset
@@ -682,9 +762,8 @@ fn ext2_read_bytes(ino: u32, offset: u64, buffer: u64, size: u64, require_regula
       bytes_read = bytes_read + @as(u64, chunk)
       current_offset = current_offset + @as(u64, chunk)
     } else {
-      // Read actual block
-      var local_block: [u8; 4096] = undefined
-      if ext2_read_block_cached(physical_block, @intFromPtr(&local_block)) != 0 {
+      // Read actual block using locked module-scope scratch buffer (no 4 KiB stack alloc)
+      if ext2_read_block_cached(physical_block, @intFromPtr(&read_block_buffer)) != 0 {
         break
       }
 
@@ -693,7 +772,7 @@ fn ext2_read_bytes(ino: u32, offset: u64, buffer: u64, size: u64, require_regula
         chunk = @as(u32, to_read - bytes_read)
       }
 
-      memory.mem_copy(buffer + bytes_read, @intFromPtr(&local_block) + @as(u64, block_offset), chunk)
+      memory.mem_copy(buffer + bytes_read, @intFromPtr(&read_block_buffer) + @as(u64, block_offset), chunk)
 
       bytes_read = bytes_read + @as(u64, chunk)
       current_offset = current_offset + @as(u64, chunk)
@@ -707,7 +786,7 @@ fn ext2_read_bytes(ino: u32, offset: u64, buffer: u64, size: u64, require_regula
 // DIRECTORY OPERATIONS
 // ============================================================================
 
-export fn ext2_lookup_entry(dir_ino: u32, name: u64): u32 {
+fn ext2_lookup_entry_unlocked(dir_ino: u32, name: u64): u32 {
   if ext2_initialized == 0 or name == 0 {
     return 0
   }
@@ -717,7 +796,7 @@ export fn ext2_lookup_entry(dir_ino: u32, name: u64): u32 {
 
   // Read directory inode
   var dir_inode: Ext2Inode = undefined
-  if ext2_read_inode(dir_ino, &dir_inode) != 0 {
+  if ext2_read_inode_unlocked(dir_ino, &dir_inode) != 0 {
     return 0
   }
 
@@ -736,7 +815,7 @@ export fn ext2_lookup_entry(dir_ino: u32, name: u64): u32 {
   while dir_off < dir_total {
     var chunk_size: u64 = @as(u64, bsize)
     if dir_total - dir_off < chunk_size { chunk_size = dir_total - dir_off }
-    let bytes_read: u64 = ext2_read_inode_data(dir_ino, dir_off, dir_buf, chunk_size)
+    let bytes_read: u64 = ext2_read_bytes_unlocked(dir_ino, dir_off, dir_buf, chunk_size, 0)
     if bytes_read == 0 { break }
 
     // Parse directory entries with tight bounds checking on rec_len and
@@ -788,6 +867,14 @@ export fn ext2_lookup_entry(dir_ino: u32, name: u64): u32 {
 
   memory.kfree(dir_buf)
   return 0
+}
+
+export fn ext2_lookup_entry(dir_ino: u32, name: u64): u32 {
+  ensure_ext2_lock()
+  spinlock.spinlock_acquire(&ext2_lock)
+  let r: u32 = ext2_lookup_entry_unlocked(dir_ino, name)
+  spinlock.spinlock_release(&ext2_lock)
+  return r
 }
 
 export fn ext2_list_directory(dir_ino: u32): u32 {
@@ -949,6 +1036,8 @@ fn ext2_cache_invalidate() {
 }
 
 fn ext2_write_block_raw(block_num: u32, buffer: u64): u32 {
+  if buffer == 0 { return 1 }
+  if superblock.blocks_count > 0 and block_num >= superblock.blocks_count { return 1 }
   var sectors_per_block: u32 = block_size / 512
   var start_sector: u64 = @as(u64, block_num) * @as(u64, sectors_per_block)
   return ata.ata_write_sectors(0, start_sector, sectors_per_block, buffer)
@@ -1003,7 +1092,7 @@ fn ext2_bitmap_release(bitmap_block: u32, bit_index: u32) {
 // Both, always. Updating one and not the other leaves free counts that
 // disagree, which is exactly what an fsck reports and what a later mount
 // will act on.
-export fn ext2_sync(): u32 {
+fn ext2_sync_unlocked(): u32 {
   // Read the superblock back before modifying it.
   //
   // The Home struct covers only the fields this kernel reads, which is far
@@ -1054,9 +1143,17 @@ export fn ext2_sync(): u32 {
   return 0
 }
 
+export fn ext2_sync(): u32 {
+  ensure_ext2_lock()
+  spinlock.spinlock_acquire(&ext2_lock)
+  let rc: u32 = ext2_sync_unlocked()
+  spinlock.spinlock_release(&ext2_lock)
+  return rc
+}
+
 // Write an inode back into the inode table.
 fn ext2_write_inode(ino: u32, src: *Ext2Inode): u32 {
-  if ino == 0 { return 1 }
+  if ino == 0 or @intFromPtr(src) == 0 { return 1 }
   if ino > superblock.inodes_count { return 1 }
 
   let ipg: u32 = superblock.inodes_per_group
@@ -1070,7 +1167,9 @@ fn ext2_write_inode(ino: u32, src: *Ext2Inode): u32 {
 
   let inodes_per_block: u32 = bsize / isize
   if inodes_per_block == 0 { return 1 }
-  var block: u32 = group_descriptors[group].inode_table + (index / inodes_per_block)
+  let block64: u64 = @as(u64, group_descriptors[group].inode_table) + @as(u64, index / inodes_per_block)
+  if block64 >= @as(u64, superblock.blocks_count) or block64 > 0xFFFFFFFF { return 1 }
+  var block: u32 = @truncate(block64, u32)
   var offset: u32 = (index % inodes_per_block) * isize
 
   // Read, modify, write: an inode is smaller than a block and the rest of
@@ -1086,6 +1185,14 @@ fn ext2_write_inode(ino: u32, src: *Ext2Inode): u32 {
     }
     i = i + 1
   }
+  // Zero rev-1 extended inode bytes (128..inode_size) so stale fields/checksums do not persist
+  while i < isize {
+    let widx: u32 = offset + i
+    if widx < write_buffer.len {
+      write_buffer[widx] = 0
+    }
+    i = i + 1
+  }
 
   if ext2_write_block_raw(block, @intFromPtr(&write_buffer)) != 0 { return 1 }
   ext2_cache_invalidate()
@@ -1098,7 +1205,14 @@ fn ext2_write_inode(ino: u32, src: *Ext2Inode): u32 {
 // blocks; a larger file is refused rather than silently truncated.
 export fn ext2_create_file(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
   if ext2_initialized == 0 or name == 0 { return 0 }
+  ensure_ext2_lock()
+  spinlock.spinlock_acquire(&ext2_lock)
+  let res: u32 = ext2_create_file_unlocked(dir_ino, name, data, size)
+  spinlock.spinlock_release(&ext2_lock)
+  return res
+}
 
+fn ext2_create_file_unlocked(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
   let bsize: u32 = block_size
   if bsize == 0 or bsize > 4096 { return 0 }
 
@@ -1108,17 +1222,36 @@ export fn ext2_create_file(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
     return 0
   }
 
-  if group_descriptors.len == 0 { return 0 }
-  let group: u32 = 0
-  var bitmap_inode_block: u32 = group_descriptors[group].inode_bitmap
-  var bitmap_block_block: u32 = group_descriptors[group].block_bitmap
+  // Reject duplicate filenames in dir_ino
+  if ext2_lookup_entry_unlocked(dir_ino, name) != 0 {
+    return 0
+  }
 
-  var ino_bit: u32 = ext2_bitmap_take(bitmap_inode_block, superblock.inodes_per_group)
-  if ino_bit == 0xFFFFFFFF {
+  if groups_count == 0 or group_descriptors.len == 0 { return 0 }
+  var max_groups: u32 = groups_count
+  if max_groups > group_descriptors.len { max_groups = group_descriptors.len }
+
+  // Iterate all block groups to allocate a free inode
+  var ino_group: u32 = 0xFFFFFFFF
+  var ino_bit: u32 = 0xFFFFFFFF
+  var g: u32 = 0
+  while g < max_groups {
+    if group_descriptors[g].free_inodes_count > 0 {
+      let cand: u32 = ext2_bitmap_take(group_descriptors[g].inode_bitmap, superblock.inodes_per_group)
+      if cand != 0xFFFFFFFF {
+        ino_group = g
+        ino_bit = cand
+        break
+      }
+    }
+    g = g + 1
+  }
+  if ino_bit == 0xFFFFFFFF or ino_group == 0xFFFFFFFF {
     foundation.serial_write_string("[EXT2] no free inodes\n")
     return 0
   }
-  var new_ino: u32 = ino_bit + 1
+  var new_ino: u32 = ino_group * superblock.inodes_per_group + ino_bit + 1
+  let bitmap_inode_block: u32 = group_descriptors[ino_group].inode_bitmap
 
   // Data blocks.
   var needed: u32 = 0
@@ -1138,28 +1271,46 @@ export fn ext2_create_file(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
   new_inode.links_count = 1
   new_inode.blocks = needed * (bsize / 512)
 
-  var blk_limit: u32 = superblock.blocks_per_group
-  if blk_limit > superblock.blocks_count { blk_limit = superblock.blocks_count }
-
-  // Track allocated block bits so any partial failure rolls back cleanly.
+  // Track allocated block groups and bits so any partial failure rolls back cleanly.
   var alloc_bits: [u32; 12] = [0; 12]
+  var alloc_groups: [u32; 12] = [0; 12]
   var alloc_count: u32 = 0
   var failed: u32 = 0
 
   var written: u64 = 0
   var bi: u32 = 0
   while bi < needed and bi < EXT2_NDIR_BLOCKS {
-    var blk_bit: u32 = ext2_bitmap_take(bitmap_block_block, blk_limit)
-    if blk_bit == 0xFFFFFFFF {
+    var blk_bit: u32 = 0xFFFFFFFF
+    var blk_group: u32 = 0xFFFFFFFF
+    var bg: u32 = 0
+    while bg < max_groups {
+      if group_descriptors[bg].free_blocks_count > 0 {
+        let group_start: u64 = @as(u64, superblock.first_data_block) + @as(u64, bg) * @as(u64, superblock.blocks_per_group)
+        if group_start < @as(u64, superblock.blocks_count) {
+          var blk_limit: u32 = superblock.blocks_per_group
+          let rem_blocks: u64 = @as(u64, superblock.blocks_count) - group_start
+          if @as(u64, blk_limit) > rem_blocks { blk_limit = @truncate(rem_blocks, u32) }
+          let cand_b: u32 = ext2_bitmap_take(group_descriptors[bg].block_bitmap, blk_limit)
+          if cand_b != 0xFFFFFFFF {
+            blk_bit = cand_b
+            blk_group = bg
+            break
+          }
+        }
+      }
+      bg = bg + 1
+    }
+    if blk_bit == 0xFFFFFFFF or blk_group == 0xFFFFFFFF {
       foundation.serial_write_string("[EXT2] no free blocks\n")
       failed = 1
       break
     }
 
-    let phys_blk: u32 = superblock.first_data_block + blk_bit
+    let phys_blk: u32 = superblock.first_data_block + blk_group * superblock.blocks_per_group + blk_bit
     let aidx: u32 = alloc_count
     if aidx < alloc_bits.len {
       alloc_bits[aidx] = blk_bit
+      alloc_groups[aidx] = blk_group
       alloc_count = aidx + 1
     }
 
@@ -1204,7 +1355,10 @@ export fn ext2_create_file(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
     while rb < alloc_count {
       let ridx: u32 = rb
       if ridx < alloc_bits.len {
-        ext2_bitmap_release(bitmap_block_block, alloc_bits[ridx])
+        let rg: u32 = alloc_groups[ridx]
+        if rg < group_descriptors.len {
+          ext2_bitmap_release(group_descriptors[rg].block_bitmap, alloc_bits[ridx])
+        }
       }
       rb = rb + 1
     }
@@ -1212,11 +1366,10 @@ export fn ext2_create_file(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
     return 0
   }
 
-  // Save free counts before mutating so ext2_sync() failure rolls back cleanly
+  // Save free counts before mutating so ext2_sync_unlocked() failure rolls back cleanly
   let prev_sb_free_blocks: u32 = superblock.free_blocks_count
-  let prev_gd_free_blocks: u16 = group_descriptors[group].free_blocks_count
   let prev_sb_free_inodes: u32 = superblock.free_inodes_count
-  let prev_gd_free_inodes: u16 = group_descriptors[group].free_inodes_count
+  let prev_ino_gd_free_inodes: u16 = group_descriptors[ino_group].free_inodes_count
 
   // Commit free counts only after all allocations and links succeeded.
   if superblock.free_blocks_count >= alloc_count {
@@ -1224,37 +1377,42 @@ export fn ext2_create_file(dir_ino: u32, name: u64, data: u64, size: u64): u32 {
   } else {
     superblock.free_blocks_count = 0
   }
-  if group_descriptors[group].free_blocks_count >= @truncate(alloc_count, u16) {
-    group_descriptors[group].free_blocks_count =
-      group_descriptors[group].free_blocks_count - @truncate(alloc_count, u16)
-  } else {
-    group_descriptors[group].free_blocks_count = 0
+  var cg: u32 = 0
+  while cg < alloc_count {
+    let ag: u32 = alloc_groups[cg]
+    if ag < group_descriptors.len and group_descriptors[ag].free_blocks_count > 0 {
+      group_descriptors[ag].free_blocks_count = group_descriptors[ag].free_blocks_count - 1
+    }
+    cg = cg + 1
   }
 
   if superblock.free_inodes_count > 0 {
     superblock.free_inodes_count = superblock.free_inodes_count - 1
   }
-  if group_descriptors[group].free_inodes_count > 0 {
-    group_descriptors[group].free_inodes_count =
-      group_descriptors[group].free_inodes_count - 1
+  if group_descriptors[ino_group].free_inodes_count > 0 {
+    group_descriptors[ino_group].free_inodes_count =
+      group_descriptors[ino_group].free_inodes_count - 1
   }
 
-  if ext2_sync() != 0 {
+  if ext2_sync_unlocked() != 0 {
     // Roll back directory link, bitmaps, and in-memory free counts
     ext2_dir_unlink_ino(dir_ino, new_ino)
     var rb_sync: u32 = 0
     while rb_sync < alloc_count {
       let ridx: u32 = rb_sync
       if ridx < alloc_bits.len {
-        ext2_bitmap_release(bitmap_block_block, alloc_bits[ridx])
+        let rg: u32 = alloc_groups[ridx]
+        if rg < group_descriptors.len {
+          ext2_bitmap_release(group_descriptors[rg].block_bitmap, alloc_bits[ridx])
+          group_descriptors[rg].free_blocks_count = group_descriptors[rg].free_blocks_count + 1
+        }
       }
       rb_sync = rb_sync + 1
     }
     ext2_bitmap_release(bitmap_inode_block, ino_bit)
     superblock.free_blocks_count = prev_sb_free_blocks
-    group_descriptors[group].free_blocks_count = prev_gd_free_blocks
     superblock.free_inodes_count = prev_sb_free_inodes
-    group_descriptors[group].free_inodes_count = prev_gd_free_inodes
+    group_descriptors[ino_group].free_inodes_count = prev_ino_gd_free_inodes
     return 0
   }
 
