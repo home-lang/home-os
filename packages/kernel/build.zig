@@ -37,10 +37,35 @@ pub fn build(b: *std.Build) void {
     // Set code model for kernel
     kernel.root_module.code_model = .kernel;
 
-    // Add kernel dependencies (default to local freestanding Zig 0.17 basics shim; override via -Dbasics-path=...)
-    const basics_path = b.option([]const u8, "basics-path", "Path to basics.zig") orelse "src/basics.zig";
+    // Add kernel dependencies (generate freestanding Zig 0.17 basics shim by default; override via -Dbasics-path=...)
+    const basics_path_opt = b.option([]const u8, "basics-path", "Path to external basics.zig");
+    const basics_root: std.Build.LazyPath = if (basics_path_opt) |p|
+        b.path(p)
+    else blk: {
+        const wf = b.addWriteFiles();
+        break :blk wf.add("basics.zig",
+            \\const std = @import("std");
+            \\pub const mem = std.mem;
+            \\pub const math = std.math;
+            \\pub const atomic = std.atomic;
+            \\pub const sort = std.sort;
+            \\pub const fmt = std.fmt;
+            \\pub const builtin = std.builtin;
+            \\pub const debug = std.debug;
+            \\pub const heap = std.heap;
+            \\pub const testing = std.testing;
+            \\pub const Allocator = std.mem.Allocator;
+            \\pub const ArrayList = std.ArrayList;
+            \\pub const AutoHashMap = std.AutoHashMap;
+            \\pub const StackTrace = std.builtin.StackTrace;
+            \\pub fn println(comptime format: []const u8, args: anytype) void {
+            \\    std.debug.print(format ++ "\n", args);
+            \\}
+            \\
+        );
+    };
     const basics_module = b.createModule(.{
-        .root_source_file = b.path(basics_path),
+        .root_source_file = basics_root,
         .target = kernel_target,
         .optimize = optimize,
     });
@@ -48,7 +73,7 @@ pub fn build(b: *std.Build) void {
 
     // Separate host-targeted basics module for host-side tests and modules
     const host_basics_module = b.createModule(.{
-        .root_source_file = b.path(basics_path),
+        .root_source_file = basics_root,
         .target = target,
         .optimize = optimize,
     });

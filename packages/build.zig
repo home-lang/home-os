@@ -68,8 +68,29 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const basics_wf = b.addWriteFiles();
+    const basics_src = basics_wf.add("basics.zig",
+        \\const std = @import("std");
+        \\pub const mem = std.mem;
+        \\pub const math = std.math;
+        \\pub const atomic = std.atomic;
+        \\pub const sort = std.sort;
+        \\pub const fmt = std.fmt;
+        \\pub const builtin = std.builtin;
+        \\pub const debug = std.debug;
+        \\pub const heap = std.heap;
+        \\pub const testing = std.testing;
+        \\pub const Allocator = std.mem.Allocator;
+        \\pub const ArrayList = std.ArrayList;
+        \\pub const AutoHashMap = std.AutoHashMap;
+        \\pub const StackTrace = std.builtin.StackTrace;
+        \\pub fn println(comptime format: []const u8, args: anytype) void {
+        \\    std.debug.print(format ++ "\n", args);
+        \\}
+        \\
+    );
     const host_basics_mod = b.createModule(.{
-        .root_source_file = b.path("kernel/src/basics.zig"),
+        .root_source_file = basics_src,
         .target = target,
         .optimize = optimize,
     });
