@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../drivers/e1000.home" as e1000
+import "../sync/spinlock.home" as spinlock
 import "arp.home" as arp
 
 // ============================================================================
@@ -285,7 +286,26 @@ fn ntohl(x: u32): u32 {
 // Initialization
 // ============================================================================
 
+var icmp_lock: spinlock.Spinlock = undefined
+var icmp_lock_ready: u32 = 0
+var icmp_reply_timestamp: u32 = 0   // Disabled by default (W8-193)
+var icmp_reply_addr_mask: u32 = 0   // Disabled by default (W8-193)
+
+fn ensure_icmp_lock() {
+    if foundation.atomic_load_u32(@intFromPtr(&icmp_lock_ready)) == 2 { return }
+    if foundation.atomic_cas_u32(@intFromPtr(&icmp_lock_ready), 0, 1) == 1 {
+        spinlock.spinlock_init(&icmp_lock)
+        foundation.atomic_store_u32(@intFromPtr(&icmp_lock_ready), 2)
+    } else {
+        while foundation.atomic_load_u32(@intFromPtr(&icmp_lock_ready)) != 2 {
+            foundation.cpu_pause()
+        }
+    }
+}
+
 export fn icmp_init() {
+    ensure_icmp_lock()
+    spinlock.spinlock_acquire_irq(&icmp_lock)
     foundation.mem_set(&icmp_state as *u8, 0, @sizeOf(ICMPState))
 
     icmp_state.identifier = 0x1234  // Process identifier (simplified)
@@ -295,6 +315,7 @@ export fn icmp_init() {
     icmp_state.gateway = 0x0A000001  // 10.0.0.1
 
     icmp_state.initialized = 1
+    spinlock.spinlock_release_irq(&icmp_lock)
 
     foundation.serial_write_string("[ICMP] Initialized\n")
 }
@@ -313,15 +334,28 @@ fn build_ethernet_header(packet: *u8, dst_ip: u32): u32 {
     if packet == null { return 0 }
     var offset: u32 = 0
 
-    // Resolve unicast destination MAC via ARP cache; fall back to broadcast on miss.
-    if dst_ip == 0xFFFFFFFF or (dst_ip & 0xFF) == 0xFF or arp.arp_lookup(dst_ip, @intFromPtr(packet)) == 0 {
+    let is_bcast: bool = (dst_ip == 0xFFFFFFFF) or
+        (icmp_state.netmask != 0 and icmp_state.netmask != 0xFFFFFFFF and
+         (dst_ip & icmp_state.netmask) == (icmp_state.local_ip & icmp_state.netmask) and
+         (dst_ip | icmp_state.netmask) == 0xFFFFFFFF)
+
+    if is_bcast {
         var i: u32 = 0
         while i < 6 {
             write_byte(packet, offset + i, 0xFF)
             i = i + 1
         }
-        if dst_ip != 0xFFFFFFFF and (dst_ip & 0xFF) != 0xFF {
-            let _ = arp.arp_request(dst_ip)
+    } else {
+        // Route off-subnet unicast via default gateway and never broadcast on ARP miss (W8-192)
+        var next_hop: u32 = dst_ip
+        if icmp_state.netmask != 0 and
+           (dst_ip & icmp_state.netmask) != (icmp_state.local_ip & icmp_state.netmask) and
+           icmp_state.gateway != 0 {
+            next_hop = icmp_state.gateway
+        }
+        if arp.arp_lookup(next_hop, @intFromPtr(packet)) == 0 {
+            let _ = arp.arp_request(next_hop)
+            return 0
         }
     }
     offset = offset + 6
@@ -393,6 +427,7 @@ export fn icmp_ping_with_data(dst_ip: u32, data: *u8, data_len: u32): u32 {
 
     // Ethernet header
     offset = build_ethernet_header(&packet[0], dst_ip)
+    if offset == 0 { return 0xFFFF }
 
     // IP header
     let icmp_len: u32 = 8 + data_len
@@ -403,16 +438,36 @@ export fn icmp_ping_with_data(dst_ip: u32, data: *u8, data_len: u32): u32 {
         return 0xFFFF
     }
 
+    ensure_icmp_lock()
+    spinlock.spinlock_acquire_irq(&icmp_lock)
+    let req_id: u16 = icmp_state.identifier
+    let req_seq: u16 = icmp_state.sequence
+    icmp_state.sequence = icmp_state.sequence + 1
+
+    // Record pending ping for RTT measurement under lock (W8-193)
+    let ping_idx: u32 = find_free_pending_ping()
+    if ping_idx != 0xFFFFFFFF and ping_idx < icmp_state.pending_pings.len {
+        let pending: *PendingPing = &icmp_state.pending_pings[ping_idx]
+        pending.identifier = req_id
+        pending.sequence = req_seq
+        pending.dst_ip = dst_ip
+        pending.send_time = get_time_us()
+        pending.rtt_us = 0
+        pending.received = 0
+        pending.active = 1
+    }
+    spinlock.spinlock_release_irq(&icmp_lock)
+
     // ICMP Echo Request
     let icmp_start: u32 = offset
     write_byte(&packet[0], offset, ICMP_ECHO_REQUEST)
     write_byte(&packet[0], offset + 1, 0)  // Code
     write_byte(&packet[0], offset + 2, 0)  // Checksum (placeholder)
     write_byte(&packet[0], offset + 3, 0)
-    write_byte(&packet[0], offset + 4, ((icmp_state.identifier >> 8) & 0xFF) as u8)
-    write_byte(&packet[0], offset + 5, (icmp_state.identifier & 0xFF) as u8)
-    write_byte(&packet[0], offset + 6, ((icmp_state.sequence >> 8) & 0xFF) as u8)
-    write_byte(&packet[0], offset + 7, (icmp_state.sequence & 0xFF) as u8)
+    write_byte(&packet[0], offset + 4, ((req_id >> 8) & 0xFF) as u8)
+    write_byte(&packet[0], offset + 5, (req_id & 0xFF) as u8)
+    write_byte(&packet[0], offset + 6, ((req_seq >> 8) & 0xFF) as u8)
+    write_byte(&packet[0], offset + 7, (req_seq & 0xFF) as u8)
     offset = offset + 8
 
     // Payload data
@@ -437,28 +492,20 @@ export fn icmp_ping_with_data(dst_ip: u32, data: *u8, data_len: u32): u32 {
     write_byte(&packet[0], icmp_start + 2, ((checksum >> 8) & 0xFF) as u8)
     write_byte(&packet[0], icmp_start + 3, (checksum & 0xFF) as u8)
 
-    // Record pending ping for RTT measurement
-    let ping_idx: u32 = find_free_pending_ping()
-    if ping_idx != 0xFFFFFFFF and ping_idx < icmp_state.pending_pings.len {
-        let pending: *PendingPing = &icmp_state.pending_pings[ping_idx]
-        pending.identifier = icmp_state.identifier
-        pending.sequence = icmp_state.sequence
-        pending.dst_ip = dst_ip
-        pending.send_time = get_time_us()
-        pending.rtt_us = 0
-        pending.received = 0
-        pending.active = 1
+    let result: u32 = e1000.e1000_send_packet(&packet[0], offset)
+    if result != 0 {
+        // Release pending ping slot on TX failure (W8-193)
+        if ping_idx != 0xFFFFFFFF and ping_idx < icmp_state.pending_pings.len {
+            spinlock.spinlock_acquire_irq(&icmp_lock)
+            icmp_state.pending_pings[ping_idx].active = 0
+            spinlock.spinlock_release_irq(&icmp_lock)
+        }
+        return 0xFFFF
     }
 
-    icmp_state.sequence = icmp_state.sequence + 1
     icmp_state.stats.echo_requests_sent = icmp_state.stats.echo_requests_sent + 1
     icmp_state.stats.total_sent = icmp_state.stats.total_sent + 1
-
-    // 0 is success from the driver. Read the other way round, a ping that
-    // was never transmitted returned a sequence number the caller then waited
-    // for a reply to.
-    let result: u32 = e1000.e1000_send_packet(&packet[0], offset)
-    return if result == 0 { icmp_state.sequence - 1 } else { 0xFFFF }
+    return req_seq
 }
 
 fn find_free_pending_ping(): u32 {
@@ -491,6 +538,8 @@ fn find_pending_ping(identifier: u16, sequence: u16): u32 {
 }
 
 export fn icmp_get_ping_rtt(sequence: u16): i32 {
+    ensure_icmp_lock()
+    spinlock.spinlock_acquire_irq(&icmp_lock)
     var i: u32 = 0
     while i < MAX_PENDING_PINGS {
         let idx: u32 = i
@@ -500,13 +549,16 @@ export fn icmp_get_ping_rtt(sequence: u16): i32 {
                 if pending.received == 1 {
                     let rtt: i32 = pending.rtt_us as i32
                     pending.active = 0
+                    spinlock.spinlock_release_irq(&icmp_lock)
                     return rtt
                 }
+                spinlock.spinlock_release_irq(&icmp_lock)
                 return -1  // Not received yet
             }
         }
         i = i + 1
     }
+    spinlock.spinlock_release_irq(&icmp_lock)
     return -2  // Not found
 }
 
@@ -521,6 +573,7 @@ fn send_echo_reply(src_ip: u32, identifier: u16, sequence: u16, data: *u8, data_
 
     // Ethernet header
     offset = build_ethernet_header(&packet[0], src_ip)
+    if offset == 0 { return }
 
     // IP header
     let icmp_len: u32 = 8 + data_len
@@ -566,16 +619,23 @@ fn send_echo_reply(src_ip: u32, identifier: u16, sequence: u16, data: *u8, data_
 // Destination Unreachable
 // ============================================================================
 
-export fn icmp_send_dest_unreachable(dst_ip: u32, code: u8, original_ip_header: *u8, mtu: u16) {
-    if original_ip_header == null { return }
+export fn icmp_send_dest_unreachable(dst_ip: u32, code: u8, original_ip_header: *u8, mtu: u16, orig_len: u32 = 28) {
+    if original_ip_header == null or orig_len < 20 { return }
+    let ihl: u32 = @as(u32, read_byte(original_ip_header, 0) & 0x0F) * 4
+    if ihl < 20 or ihl > orig_len { return }
+    var copy_len: u32 = ihl + 8
+    if copy_len > orig_len { copy_len = orig_len }
+    if copy_len > 68 { copy_len = 68 }
+
     var packet: [u8; 1518] = [0; 1518]
     var offset: u32 = 0
 
     // Ethernet header
     offset = build_ethernet_header(&packet[0], dst_ip)
+    if offset == 0 { return }
 
-    // IP header - ICMP dest unreachable includes original IP header + 8 bytes
-    let icmp_len: u32 = 8 + 20 + 8  // Header + original IP + 8 bytes
+    // IP header - ICMP dest unreachable includes original IP header + up to 8 bytes
+    let icmp_len: u32 = 8 + copy_len
     offset = build_ip_header(&packet[0], offset, dst_ip, icmp_len, 64)
     if offset + icmp_len > packet.len { return }
 
@@ -598,13 +658,13 @@ export fn icmp_send_dest_unreachable(dst_ip: u32, code: u8, original_ip_header: 
     }
     offset = offset + 8
 
-    // Copy original IP header + 8 bytes
+    // Copy validated original IP header + up to 8 bytes (W8-193)
     var i: u32 = 0
-    while i < 28 {
+    while i < copy_len {
         write_byte(&packet[0], offset + i, read_byte(original_ip_header, i))
         i = i + 1
     }
-    offset = offset + 28
+    offset = offset + copy_len
 
     // Calculate checksum
     let checksum: u16 = calculate_checksum(@ptrFromInt(@intFromPtr(&packet[0]) + @as(u64, icmp_start)), icmp_len)
@@ -637,16 +697,23 @@ export fn icmp_send_frag_needed(dst_ip: u32, original_ip_header: *u8, mtu: u16) 
 // Time Exceeded
 // ============================================================================
 
-export fn icmp_send_time_exceeded(dst_ip: u32, code: u8, original_ip_header: *u8) {
-    if original_ip_header == null { return }
+export fn icmp_send_time_exceeded(dst_ip: u32, code: u8, original_ip_header: *u8, orig_len: u32 = 28) {
+    if original_ip_header == null or orig_len < 20 { return }
+    let ihl: u32 = @as(u32, read_byte(original_ip_header, 0) & 0x0F) * 4
+    if ihl < 20 or ihl > orig_len { return }
+    var copy_len: u32 = ihl + 8
+    if copy_len > orig_len { copy_len = orig_len }
+    if copy_len > 68 { copy_len = 68 }
+
     var packet: [u8; 1518] = [0; 1518]
     var offset: u32 = 0
 
     // Ethernet header
     offset = build_ethernet_header(&packet[0], dst_ip)
+    if offset == 0 { return }
 
     // IP header
-    let icmp_len: u32 = 8 + 20 + 8
+    let icmp_len: u32 = 8 + copy_len
     offset = build_ip_header(&packet[0], offset, dst_ip, icmp_len, 64)
     if offset + icmp_len > packet.len { return }
 
@@ -662,13 +729,13 @@ export fn icmp_send_time_exceeded(dst_ip: u32, code: u8, original_ip_header: *u8
     write_byte(&packet[0], offset + 7, 0)
     offset = offset + 8
 
-    // Copy original IP header + 8 bytes
+    // Copy validated original IP header + up to 8 bytes (W8-193)
     var i: u32 = 0
-    while i < 28 {
+    while i < copy_len {
         write_byte(&packet[0], offset + i, read_byte(original_ip_header, i))
         i = i + 1
     }
-    offset = offset + 28
+    offset = offset + copy_len
 
     // Calculate checksum
     let checksum: u16 = calculate_checksum(@ptrFromInt(@intFromPtr(&packet[0]) + @as(u64, icmp_start)), icmp_len)
@@ -938,6 +1005,7 @@ export fn icmp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
             handle_redirect(src_ip, data, len)
         }
         ICMP_TIMESTAMP_REQUEST => {
+            if icmp_reply_timestamp == 0 { return }
             if is_broadcast_or_multicast_ip(dst_ip) != 0 or is_broadcast_or_multicast_ip(src_ip) != 0 { return }
             handle_timestamp_request(src_ip, data, len)
         }
@@ -946,6 +1014,7 @@ export fn icmp_input(src_ip: u32, dst_ip: u32, data: *u8, len: u32) {
             handle_timestamp_reply(src_ip, data, len)
         }
         ICMP_ADDR_MASK_REQUEST => {
+            if icmp_reply_addr_mask == 0 { return }
             if is_broadcast_or_multicast_ip(dst_ip) != 0 or is_broadcast_or_multicast_ip(src_ip) != 0 { return }
             handle_addr_mask_request(src_ip, data, len)
         }
@@ -983,23 +1052,33 @@ fn handle_echo_reply(src_ip: u32, data: *u8, len: u32) {
     let identifier: u16 = ((read_byte(data, 4) as u16) << 8) | (read_byte(data, 5) as u16)
     let sequence: u16 = ((read_byte(data, 6) as u16) << 8) | (read_byte(data, 7) as u16)
 
-    // Find pending ping, verify source IP matches destination we pinged, and keep active until consumed
+    // Find pending ping under lock, verify source IP matches destination we pinged (W8-193)
+    ensure_icmp_lock()
+    spinlock.spinlock_acquire_irq(&icmp_lock)
     let idx: u32 = find_pending_ping(identifier, sequence)
+    var matched_rtt: u32 = 0
+    var matched: u32 = 0
     if idx != 0xFFFFFFFF and idx < icmp_state.pending_pings.len {
         let pending: *PendingPing = &icmp_state.pending_pings[idx]
-        if pending.dst_ip != src_ip { return }
-        let now: u64 = get_time_us()
-        pending.rtt_us = if now >= pending.send_time { (now - pending.send_time) as u32 } else { 0 }
-        pending.received = 1
+        if pending.dst_ip == src_ip {
+            let now: u64 = get_time_us()
+            pending.rtt_us = if now >= pending.send_time { (now - pending.send_time) as u32 } else { 0 }
+            pending.received = 1
+            matched_rtt = pending.rtt_us
+            matched = 1
+        }
+    }
+    spinlock.spinlock_release_irq(&icmp_lock)
 
+    if matched == 1 {
         foundation.serial_write_string("[ICMP] Reply from ")
         print_ip(src_ip)
         foundation.serial_write_string(": seq=")
         foundation.serial_write_u64(sequence as u32)
         foundation.serial_write_string(" time=")
-        foundation.serial_write_u64(pending.rtt_us / 1000)
+        foundation.serial_write_u64(matched_rtt / 1000)
         foundation.serial_write_string(".")
-        foundation.serial_write_u64(pending.rtt_us % 1000)
+        foundation.serial_write_u64(matched_rtt % 1000)
         foundation.serial_write_string("ms\n")
     }
 }

@@ -111,6 +111,51 @@ export fn arp_request(target_ip: u32): u32 {
   return 1
 }
 
+export fn arp_send_reply(target_ip: u32, target_mac: u64): u32 {
+  if target_mac == 0 { return 0 }
+  var packet: [u8; 64] = [0; 64]
+  if packet.len < 42 { return 0 }
+
+  // Ethernet header: dst MAC = requester MAC, src MAC = our MAC
+  var i: u32 = 0
+  while i < 6 {
+    packet[i] = unsafe { @as(*u8, @ptrFromInt(target_mac + @as(u64, i))).* }
+    i = i + 1
+  }
+  e1000.e1000_get_mac_address(@intFromPtr(&packet) + 6)
+  packet[12] = 0x08
+  packet[13] = 0x06
+
+  // ARP Reply header
+  packet[14] = 0x00
+  packet[15] = 0x01
+  packet[16] = 0x08
+  packet[17] = 0x00
+  packet[18] = 6
+  packet[19] = 4
+  packet[20] = @truncate((ARP_REPLY >> 8) & 0xFF, u8)
+  packet[21] = @truncate(ARP_REPLY & 0xFF, u8)
+
+  e1000.e1000_get_mac_address(@intFromPtr(&packet) + 22)
+  packet[28] = @truncate((arp_local_ip >> 24) & 0xFF, u8)
+  packet[29] = @truncate((arp_local_ip >> 16) & 0xFF, u8)
+  packet[30] = @truncate((arp_local_ip >> 8) & 0xFF, u8)
+  packet[31] = @truncate(arp_local_ip & 0xFF, u8)
+
+  i = 0
+  while i < 6 {
+    packet[32 + i] = unsafe { @as(*u8, @ptrFromInt(target_mac + @as(u64, i))).* }
+    i = i + 1
+  }
+  packet[38] = @truncate((target_ip >> 24) & 0xFF, u8)
+  packet[39] = @truncate((target_ip >> 16) & 0xFF, u8)
+  packet[40] = @truncate((target_ip >> 8) & 0xFF, u8)
+  packet[41] = @truncate(target_ip & 0xFF, u8)
+
+  if e1000.e1000_send_packet(@intFromPtr(&packet), 42) != 0 { return 0 }
+  return 1
+}
+
 // Copy the cached 6-byte MAC address for `ip` into `mac_out` while holding
 // arp_lock so callers never hold a dangling pointer across cache evictions.
 // Returns 1 on cache hit, 0 on miss or expired entry.
@@ -145,50 +190,71 @@ export fn arp_lookup(ip: u32, mac_out: u64): u32 {
 
 export fn arp_add_entry(ip: u32, mac: u64) {
   if mac == 0 { return }
+  // Reject invalid IP (0.0.0.0, broadcast, multicast) and zero/multicast MACs (W8-195)
+  if ip == 0 or ip == 0xFFFFFFFF or (ip >> 28) == 0xE { return }
+  let mac0: u8 = unsafe { @as(*u8, @ptrFromInt(mac)).* }
+  var mac_or: u8 = mac0
+  var mc: u32 = 1
+  while mc < 6 {
+    mac_or = mac_or | unsafe { @as(*u8, @ptrFromInt(mac + @as(u64, mc))).* }
+    mc = mc + 1
+  }
+  if mac_or == 0 or (mac0 & 1) != 0 { return }
+
   spinlock.spinlock_acquire_irq(&arp_lock)
   var now: u64 = foundation.get_ticks()
 
   // Update an existing entry for this IP rather than appending a
   // duplicate. Rate-limit updates to prevent cache poisoning floods.
+  var free_slot: u32 = 0xFFFFFFFF
   var j: u32 = 0
   while j < arp_cache_count {
     let idx: u32 = j
     if idx < arp_cache.len {
-      if arp_cache[idx].valid == 1 and arp_cache[idx].ip == ip {
-        if now >= arp_cache[idx].timestamp and (now - arp_cache[idx].timestamp) < ARP_RATE_LIMIT {
+      if arp_cache[idx].valid == 1 {
+        if now >= arp_cache[idx].timestamp and (now - arp_cache[idx].timestamp) > ARP_ENTRY_TTL {
+          arp_cache[idx].valid = 0
+          if free_slot == 0xFFFFFFFF { free_slot = idx }
+        } else if arp_cache[idx].ip == ip {
+          if now >= arp_cache[idx].timestamp and (now - arp_cache[idx].timestamp) < ARP_RATE_LIMIT {
+            spinlock.spinlock_release_irq(&arp_lock)
+            return
+          }
+
+          var k: u32 = 0
+          while k < 6 {
+            arp_cache[idx].mac[k] = unsafe { @as(*u8, @ptrFromInt(mac + @as(u64, k))).* }
+            k = k + 1
+          }
+          arp_cache[idx].timestamp = now
           spinlock.spinlock_release_irq(&arp_lock)
           return
         }
-
-        var k: u32 = 0
-        while k < 6 {
-          arp_cache[idx].mac[k] = unsafe { @as(*u8, @ptrFromInt(mac + @as(u64, k))).* }
-          k = k + 1
-        }
-        arp_cache[idx].timestamp = now
-        spinlock.spinlock_release_irq(&arp_lock)
-        return
+      } else if free_slot == 0xFFFFFFFF {
+        free_slot = idx
       }
     }
     j = j + 1
   }
 
-  // When the cache is full, reclaim the oldest slot instead of
-  // silently dropping the new mapping.
-  var slot_var: u32 = arp_cache_count
-  if slot_var >= arp_cache.len {
-    var m: u32 = 0
-    while m + 1 < arp_cache.len {
-      let cur: u32 = m
-      let nxt: u32 = m + 1
-      if cur < arp_cache.len and nxt < arp_cache.len {
-        arp_cache[cur] = arp_cache[nxt]
+  // Reuse an invalid/expired hole before growing or evicting live entries (W8-195)
+  var slot_var: u32 = free_slot
+  if slot_var == 0xFFFFFFFF {
+    if arp_cache_count < arp_cache.len {
+      slot_var = arp_cache_count
+      arp_cache_count = arp_cache_count + 1
+    } else {
+      var m: u32 = 0
+      while m + 1 < arp_cache.len {
+        let cur: u32 = m
+        let nxt: u32 = m + 1
+        if cur < arp_cache.len and nxt < arp_cache.len {
+          arp_cache[cur] = arp_cache[nxt]
+        }
+        m = m + 1
       }
-      m = m + 1
+      slot_var = ARP_CACHE_SIZE - 1
     }
-    slot_var = ARP_CACHE_SIZE - 1
-  } else {
-    arp_cache_count = arp_cache_count + 1
   }
 
   let slot: u32 = slot_var

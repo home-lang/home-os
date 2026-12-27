@@ -137,7 +137,11 @@ struct TlsConnection {
   keys: TlsKeys,
   certificate: TlsCertificate,
   send_seq: u64,
-  recv_seq: u64
+  recv_seq: u64,
+  conn_lock: spinlock.Spinlock,
+  rx_buf: u64,
+  rx_len: u32,
+  rx_cap: u32
 }
 
 struct TlsStats {
@@ -165,6 +169,20 @@ var tls_initialized: u32 = 0
 // concurrently could both have tls_find_free_connection() return the
 // same index, causing state corruption.
 var tls_table_lock: spinlock.Spinlock = undefined
+var tls_random_lock: spinlock.Spinlock = undefined
+var tls_random_lock_state: u32 = 0
+
+fn ensure_tls_random_lock() {
+  if foundation.atomic_load_u32(@intFromPtr(&tls_random_lock_state)) == 2 { return }
+  if foundation.atomic_cas_u32(@intFromPtr(&tls_random_lock_state), 0, 1) == 1 {
+    spinlock.spinlock_init(&tls_random_lock)
+    foundation.atomic_store_u32(@intFromPtr(&tls_random_lock_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&tls_random_lock_state)) != 2 {
+      foundation.cpu_pause()
+    }
+  }
+}
 
 // ============================================================================
 // RANDOM NUMBER GENERATION
@@ -239,11 +257,14 @@ fn tls_random_u8(): u8 {
 
 export fn tls_fill_random(buffer: u64, length: u32) {
   if buffer == 0 { return }
+  ensure_tls_random_lock()
+  spinlock.spinlock_acquire_irq(&tls_random_lock)
   var i: u32 = 0
   while i < length {
     wr_u8(buffer, i, tls_random_u8())
     i = i + 1
   }
+  spinlock.spinlock_release_irq(&tls_random_lock)
 }
 
 // ============================================================================
@@ -300,12 +321,16 @@ export fn tls_connect(host: u64, port: u16): u32 {
 
   if conn_idx < tls_connections.len {
     // Initialize connection
+    spinlock.spinlock_init(&tls_connections[conn_idx].conn_lock)
     tls_connections[conn_idx].id = conn_idx
     tls_connections[conn_idx].socket_fd = socket_fd
     tls_connections[conn_idx].version = TLS_VERSION_1_2
     tls_connections[conn_idx].cipher_suite = TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
     tls_connections[conn_idx].send_seq = 0
     tls_connections[conn_idx].recv_seq = 0
+    tls_connections[conn_idx].rx_buf = 0
+    tls_connections[conn_idx].rx_len = 0
+    tls_connections[conn_idx].rx_cap = 0
 
     // Generate client random
     tls_fill_random(@intFromPtr(&tls_connections[conn_idx].session.client_random), 32)
@@ -347,17 +372,19 @@ export fn tls_close(connection_id: u32): u32 {
     spinlock.spinlock_release_irq(&tls_table_lock)
     return 0
   }
+  let was_connected: u32 = if tls_connections[connection_id].state == TLS_STATE_CONNECTED { 1 } else { 0 }
   let sock_fd: u32 = tls_connections[connection_id].socket_fd
-  tls_connections[connection_id].state = TLS_STATE_CLOSED
   spinlock.spinlock_release_irq(&tls_table_lock)
 
-  // Audit log & notify peer outside the table lock
+  // Notify peer (encrypted if connected) before transitioning to CLOSED (W8-200, W8-203)
   audit.audit_log_network(0, 0, connection_id, TLS_AUDIT_DISCONNECT, 0)
-  tls_send_alert(connection_id, TLS_ALERT_WARNING, TLS_ALERT_CLOSE_NOTIFY)
-  tcp.tcp_close(sock_fd)
+  if was_connected == 1 {
+    _ = tls_send_alert(connection_id, TLS_ALERT_WARNING, TLS_ALERT_CLOSE_NOTIFY)
+  }
 
-  // Volatile-zero session secrets & traffic keys and release slot under tls_table_lock
-  spinlock.spinlock_acquire_irq(&tls_table_lock)
+  // Acquire per-connection lock so no in-flight encrypt/decrypt races with key zeroing (W8-200)
+  spinlock.spinlock_acquire_irq(&tls_connections[connection_id].conn_lock)
+  tls_connections[connection_id].state = TLS_STATE_CLOSED
   tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].session.master_secret), 48)
   tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.client_write_key), 32)
   tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.server_write_key), 32)
@@ -365,12 +392,22 @@ export fn tls_close(connection_id: u32): u32 {
   tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.server_write_mac), 32)
   tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.client_write_iv), 16)
   tls_volatile_zero(@intFromPtr(&tls_connections[connection_id].keys.server_write_iv), 16)
+  let rx_buf: u64 = tls_connections[connection_id].rx_buf
+  tls_connections[connection_id].rx_buf = 0
+  tls_connections[connection_id].rx_len = 0
+  tls_connections[connection_id].rx_cap = 0
+  spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
 
+  if rx_buf != 0 {
+    memory.kfree(rx_buf)
+  }
+  tcp.tcp_close(sock_fd)
+
+  spinlock.spinlock_acquire_irq(&tls_table_lock)
   tls_stats.connections_closed = tls_stats.connections_closed + 1
   if tls_connection_count > 0 {
     tls_connection_count = tls_connection_count - 1
   }
-
   tls_connections[connection_id].state = TLS_STATE_IDLE
   spinlock.spinlock_release_irq(&tls_table_lock)
 
@@ -520,108 +557,145 @@ fn tls_build_aead_params(iv_ptr: u64, seq: u64, rec_type: u8, payload_len: u32, 
   wr_u8(aad_out, 12, @truncate(payload_len & 0xFF, u8))
 }
 
-fn tls_encrypt_record(conn_idx: u32, data: u64, data_len: u32, output: u64): u32 {
+// Caller must hold tls_connections[conn_idx].conn_lock (W8-200)
+fn tls_encrypt_record_locked(conn_idx: u32, rec_type: u8, data: u64, data_len: u32, output: u64): u32 {
   if conn_idx >= MAX_TLS_CONNECTIONS or conn_idx >= tls_connections.len or output == 0 { return 0 }
   if data == 0 and data_len > 0 { return 0 }
   if data_len > 16384 - 16 { return 0 }
+  if tls_connections[conn_idx].state != TLS_STATE_CONNECTED { return 0 }
+  if tls_connections[conn_idx].send_seq == 0xFFFFFFFFFFFFFFFF { return 0 }
 
-  if conn_idx < tls_connections.len {
-    if tls_connections[conn_idx].send_seq == 0xFFFFFFFFFFFFFFFF { return 0 }
+  let wire_len: u32 = data_len + 16
 
-    let wire_len: u32 = data_len + 16
+  // TLS record header
+  wr_u8(output, 0, rec_type)
+  wr_u8(output, 1, @truncate(TLS_VERSION_1_2 >> 8, u8))
+  wr_u8(output, 2, @truncate(TLS_VERSION_1_2 & 0xFF, u8))
+  wr_u8(output, 3, @truncate((wire_len >> 8) & 0xFF, u8))
+  wr_u8(output, 4, @truncate(wire_len & 0xFF, u8))
 
-    // TLS record header
-    wr_u8(output, 0, TLS_RECORD_APPLICATION_DATA)
-    wr_u8(output, 1, @truncate(TLS_VERSION_1_2 >> 8, u8))
-    wr_u8(output, 2, @truncate(TLS_VERSION_1_2 & 0xFF, u8))
-    wr_u8(output, 3, @truncate((wire_len >> 8) & 0xFF, u8))
-    wr_u8(output, 4, @truncate(wire_len & 0xFF, u8))
+  var nonce: [u8; 12] = [0; 12]
+  var aad: [u8; 13] = [0; 13]
+  tls_build_aead_params(
+    @intFromPtr(&tls_connections[conn_idx].keys.client_write_iv),
+    tls_connections[conn_idx].send_seq,
+    rec_type,
+    data_len,
+    @intFromPtr(&nonce),
+    @intFromPtr(&aad)
+  )
 
-    var nonce: [u8; 12] = [0; 12]
-    var aad: [u8; 13] = [0; 13]
-    tls_build_aead_params(
-      @intFromPtr(&tls_connections[conn_idx].keys.client_write_iv),
-      tls_connections[conn_idx].send_seq,
-      TLS_RECORD_APPLICATION_DATA,
-      data_len,
-      @intFromPtr(&nonce),
-      @intFromPtr(&aad)
-    )
-
-    if chacha20.chacha20_poly1305_encrypt(
-      @intFromPtr(&tls_connections[conn_idx].keys.client_write_key),
-      @intFromPtr(&nonce),
-      @intFromPtr(&aad),
-      13,
-      data,
-      data_len,
-      output + 5,
-      output + 5 + @as(u64, data_len)
-    ) != 0 {
-      return 0
-    }
-
-    tls_stats.bytes_encrypted = tls_stats.bytes_encrypted + wire_len
-    tls_connections[conn_idx].send_seq = tls_connections[conn_idx].send_seq + 1
-    return wire_len + 5
+  if chacha20.chacha20_poly1305_encrypt(
+    @intFromPtr(&tls_connections[conn_idx].keys.client_write_key),
+    @intFromPtr(&nonce),
+    @intFromPtr(&aad),
+    13,
+    data,
+    data_len,
+    output + 5,
+    output + 5 + @as(u64, data_len)
+  ) != 0 {
+    return 0
   }
-  return 0
+
+  tls_stats.bytes_encrypted = tls_stats.bytes_encrypted + wire_len
+  tls_connections[conn_idx].send_seq = tls_connections[conn_idx].send_seq + 1
+  return wire_len + 5
 }
 
-fn tls_decrypt_record(conn_idx: u32, data: u64, data_len: u32, output: u64, max_output: u32): u32 {
+fn tls_encrypt_record(conn_idx: u32, data: u64, data_len: u32, output: u64): u32 {
+  if conn_idx >= MAX_TLS_CONNECTIONS or conn_idx >= tls_connections.len { return 0 }
+  spinlock.spinlock_acquire_irq(&tls_connections[conn_idx].conn_lock)
+  let n: u32 = tls_encrypt_record_locked(conn_idx, TLS_RECORD_APPLICATION_DATA, data, data_len, output)
+  spinlock.spinlock_release_irq(&tls_connections[conn_idx].conn_lock)
+  return n
+}
+
+// Caller must hold tls_connections[conn_idx].conn_lock (W8-200, W8-202)
+fn tls_decrypt_record_locked(conn_idx: u32, data: u64, data_len: u32, output: u64, max_output: u32, bad_mac_out: *u32): u32 {
+  unsafe { bad_mac_out.* = 0 }
   if conn_idx >= MAX_TLS_CONNECTIONS or conn_idx >= tls_connections.len or data == 0 or data_len < 21 or output == 0 {
     return 0
   }
-  if conn_idx < tls_connections.len {
-    if tls_connections[conn_idx].recv_seq == 0xFFFFFFFFFFFFFFFF {
-      return 0
-    }
-
-    if rd_u8(data, 0) != TLS_RECORD_APPLICATION_DATA {
-      foundation.serial_write_string("[TLS] Invalid record type\n")
-      return 0
-    }
-
-    var wire_len: u32 = (@as(u32, rd_u8(data, 3)) << 8) | @as(u32, rd_u8(data, 4))
-    let avail: u32 = data_len - 5
-    if wire_len < 16 or wire_len > avail {
-      return 0
-    }
-    let plain_len: u32 = wire_len - 16
-    if plain_len > max_output {
-      return 0
-    }
-
-    var nonce: [u8; 12] = [0; 12]
-    var aad: [u8; 13] = [0; 13]
-    tls_build_aead_params(
-      @intFromPtr(&tls_connections[conn_idx].keys.server_write_iv),
-      tls_connections[conn_idx].recv_seq,
-      TLS_RECORD_APPLICATION_DATA,
-      plain_len,
-      @intFromPtr(&nonce),
-      @intFromPtr(&aad)
-    )
-
-    if chacha20.chacha20_poly1305_decrypt(
-      @intFromPtr(&tls_connections[conn_idx].keys.server_write_key),
-      @intFromPtr(&nonce),
-      @intFromPtr(&aad),
-      13,
-      data + 5,
-      plain_len,
-      data + 5 + @as(u64, plain_len),
-      output
-    ) != 0 {
-      foundation.serial_write_string("[TLS] AEAD tag verification failed\n")
-      return 0
-    }
-
-    tls_stats.bytes_decrypted = tls_stats.bytes_decrypted + plain_len
-    tls_connections[conn_idx].recv_seq = tls_connections[conn_idx].recv_seq + 1
-    return plain_len
+  if tls_connections[conn_idx].state != TLS_STATE_CONNECTED {
+    return 0
   }
-  return 0
+  if tls_connections[conn_idx].recv_seq == 0xFFFFFFFFFFFFFFFF {
+    return 0
+  }
+
+  let rec_type: u8 = rd_u8(data, 0)
+  if rec_type != TLS_RECORD_APPLICATION_DATA and rec_type != TLS_RECORD_ALERT {
+    foundation.serial_write_string("[TLS] Invalid record type\n")
+    return 0
+  }
+
+  // Validate record protocol version bytes (TLS 1.0..1.2: 0x03, 0x01..0x03) (W8-202)
+  let ver_hi: u8 = rd_u8(data, 1)
+  let ver_lo: u8 = rd_u8(data, 2)
+  if ver_hi != 0x03 or ver_lo < 0x01 or ver_lo > 0x03 {
+    foundation.serial_write_string("[TLS] Invalid record version\n")
+    return 0
+  }
+
+  var wire_len: u32 = (@as(u32, rd_u8(data, 3)) << 8) | @as(u32, rd_u8(data, 4))
+  let avail: u32 = data_len - 5
+  if wire_len < 16 or wire_len > avail {
+    return 0
+  }
+  let plain_len: u32 = wire_len - 16
+  if plain_len > max_output {
+    return 0
+  }
+
+  var nonce: [u8; 12] = [0; 12]
+  var aad: [u8; 13] = [0; 13]
+  tls_build_aead_params(
+    @intFromPtr(&tls_connections[conn_idx].keys.server_write_iv),
+    tls_connections[conn_idx].recv_seq,
+    rec_type,
+    plain_len,
+    @intFromPtr(&nonce),
+    @intFromPtr(&aad)
+  )
+
+  if chacha20.chacha20_poly1305_decrypt(
+    @intFromPtr(&tls_connections[conn_idx].keys.server_write_key),
+    @intFromPtr(&nonce),
+    @intFromPtr(&aad),
+    13,
+    data + 5,
+    plain_len,
+    data + 5 + @as(u64, plain_len),
+    output
+  ) != 0 {
+    foundation.serial_write_string("[TLS] AEAD tag verification failed — closing connection\n")
+    // Wipe keys and close connection immediately to prevent AEAD oracle retries (W8-202)
+    tls_volatile_zero(@intFromPtr(&tls_connections[conn_idx].session.master_secret), 48)
+    tls_volatile_zero(@intFromPtr(&tls_connections[conn_idx].keys.client_write_key), 32)
+    tls_volatile_zero(@intFromPtr(&tls_connections[conn_idx].keys.server_write_key), 32)
+    tls_volatile_zero(@intFromPtr(&tls_connections[conn_idx].keys.client_write_iv), 16)
+    tls_volatile_zero(@intFromPtr(&tls_connections[conn_idx].keys.server_write_iv), 16)
+    tls_connections[conn_idx].state = TLS_STATE_CLOSED
+    unsafe { bad_mac_out.* = 1 }
+    return 0
+  }
+
+  tls_stats.bytes_decrypted = tls_stats.bytes_decrypted + plain_len
+  tls_connections[conn_idx].recv_seq = tls_connections[conn_idx].recv_seq + 1
+  return plain_len
+}
+
+fn tls_decrypt_record(conn_idx: u32, data: u64, data_len: u32, output: u64, max_output: u32): u32 {
+  if conn_idx >= MAX_TLS_CONNECTIONS or conn_idx >= tls_connections.len { return 0 }
+  var bad_mac: u32 = 0
+  spinlock.spinlock_acquire_irq(&tls_connections[conn_idx].conn_lock)
+  let n: u32 = tls_decrypt_record_locked(conn_idx, data, data_len, output, max_output, &bad_mac)
+  spinlock.spinlock_release_irq(&tls_connections[conn_idx].conn_lock)
+  if bad_mac != 0 {
+    _ = tls_send_alert(conn_idx, TLS_ALERT_FATAL, TLS_ALERT_BAD_RECORD_MAC)
+  }
+  return n
 }
 
 // ============================================================================
@@ -746,22 +820,33 @@ fn tls_derive_keys(conn_idx: u32) {
 
 fn tls_send_alert(conn_idx: u32, level: u8, description: u8): u32 {
   if conn_idx >= tls_connections.len { return 1 }
-  var buffer: [u8; 7] = [0; 7]
-  let bb: u64 = @intFromPtr(&buffer)
 
-  // TLS Record Header
-  wr_u8(bb, 0, TLS_RECORD_ALERT)
-  wr_u8(bb, 1, @truncate(TLS_VERSION_1_2 >> 8, u8))
-  wr_u8(bb, 2, @truncate(TLS_VERSION_1_2 & 0xFF, u8))
-  wr_u8(bb, 3, 0)
-  wr_u8(bb, 4, 2)
+  var alert_plain: [u8; 2] = [level, description]
+  var enc_buf: [u8; 32] = [0; 32]
+  let enc_base: u64 = @intFromPtr(&enc_buf)
+  var send_len: u32 = 0
+  var sock_fd: u32 = 0
 
-  // Alert
-  wr_u8(bb, 5, level)
-  wr_u8(bb, 6, description)
+  spinlock.spinlock_acquire_irq(&tls_connections[conn_idx].conn_lock)
+  sock_fd = tls_connections[conn_idx].socket_fd
+  if tls_connections[conn_idx].state == TLS_STATE_CONNECTED {
+    // Encrypt alerts whenever session keys are active (W8-203)
+    send_len = tls_encrypt_record_locked(conn_idx, TLS_RECORD_ALERT, @intFromPtr(&alert_plain), 2, enc_base)
+  } else {
+    // Unencrypted alert record during handshake or post-error teardown
+    wr_u8(enc_base, 0, TLS_RECORD_ALERT)
+    wr_u8(enc_base, 1, @truncate(TLS_VERSION_1_2 >> 8, u8))
+    wr_u8(enc_base, 2, @truncate(TLS_VERSION_1_2 & 0xFF, u8))
+    wr_u8(enc_base, 3, 0)
+    wr_u8(enc_base, 4, 2)
+    wr_u8(enc_base, 5, level)
+    wr_u8(enc_base, 6, description)
+    send_len = 7
+  }
+  spinlock.spinlock_release_irq(&tls_connections[conn_idx].conn_lock)
 
-  if conn_idx < tls_connections.len {
-    tcp.tcp_send(tls_connections[conn_idx].socket_fd, bb, 7)
+  if send_len > 0 {
+    tcp.tcp_send(sock_fd, enc_base, send_len)
   }
   tls_stats.alerts_sent = tls_stats.alerts_sent + 1
 
@@ -782,18 +867,20 @@ export fn tls_send(connection_id: u32, data: u64, length: u32): u32 {
     return 0
   }
 
-  var sock_fd: u32 = 0
-  if connection_id < tls_connections.len {
-    if tls_connections[connection_id].state != TLS_STATE_CONNECTED {
-      foundation.serial_write_string("[TLS] Connection not established\n")
-      return 0
-    }
-    sock_fd = tls_connections[connection_id].socket_fd
-  }
-
   let encrypted_buffer: u64 = memory.kmalloc(16389)
   if encrypted_buffer == 0 { return 0 }
-  var encrypted_len: u32 = tls_encrypt_record(connection_id, data, length, encrypted_buffer)
+
+  spinlock.spinlock_acquire_irq(&tls_connections[connection_id].conn_lock)
+  if tls_connections[connection_id].state != TLS_STATE_CONNECTED {
+    spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
+    memory.kfree(encrypted_buffer)
+    foundation.serial_write_string("[TLS] Connection not established\n")
+    return 0
+  }
+  let sock_fd: u32 = tls_connections[connection_id].socket_fd
+  let encrypted_len: u32 = tls_encrypt_record_locked(connection_id, TLS_RECORD_APPLICATION_DATA, data, length, encrypted_buffer)
+  spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
+
   if encrypted_len == 0 {
     memory.kfree(encrypted_buffer)
     return 0
@@ -805,30 +892,87 @@ export fn tls_send(connection_id: u32, data: u64, length: u32): u32 {
   return if sent == encrypted_len then length else 0
 }
 
+const TLS_RX_BUF_CAP: u32 = 32784
+
 export fn tls_receive(connection_id: u32, buffer: u64, max_length: u32): u32 {
-  if connection_id >= MAX_TLS_CONNECTIONS or connection_id >= tls_connections.len {
+  if connection_id >= MAX_TLS_CONNECTIONS or connection_id >= tls_connections.len or buffer == 0 or max_length == 0 {
     return 0
   }
 
-  var sock_fd: u32 = 0
-  if connection_id < tls_connections.len {
-    if tls_connections[connection_id].state != TLS_STATE_CONNECTED {
-      return 0
+  // Ensure persistent per-connection RX reassembly buffer is allocated (W8-203)
+  spinlock.spinlock_acquire_irq(&tls_connections[connection_id].conn_lock)
+  if tls_connections[connection_id].state != TLS_STATE_CONNECTED {
+    spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
+    return 0
+  }
+  let sock_fd: u32 = tls_connections[connection_id].socket_fd
+  var rx_buf: u64 = tls_connections[connection_id].rx_buf
+  if rx_buf == 0 {
+    spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
+    let alloc: u64 = memory.kmalloc(@as(u64, TLS_RX_BUF_CAP))
+    if alloc == 0 { return 0 }
+    spinlock.spinlock_acquire_irq(&tls_connections[connection_id].conn_lock)
+    if tls_connections[connection_id].rx_buf == 0 {
+      tls_connections[connection_id].rx_buf = alloc
+      tls_connections[connection_id].rx_cap = TLS_RX_BUF_CAP
+      tls_connections[connection_id].rx_len = 0
+      rx_buf = alloc
+    } else {
+      rx_buf = tls_connections[connection_id].rx_buf
+      spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
+      memory.kfree(alloc)
+      spinlock.spinlock_acquire_irq(&tls_connections[connection_id].conn_lock)
     }
-    sock_fd = tls_connections[connection_id].socket_fd
   }
 
-  let encrypted_buffer: u64 = memory.kmalloc(16389)
-  if encrypted_buffer == 0 { return 0 }
-  var received: u32 = tcp.tcp_receive(sock_fd, encrypted_buffer, 16389)
+  // If we do not yet have a full record in rx_buf, read more bytes from TCP
+  var need_more: u32 = 1
+  if tls_connections[connection_id].rx_len >= 5 {
+    let rec_wire_len: u32 = (@as(u32, rd_u8(rx_buf, 3)) << 8) | @as(u32, rd_u8(rx_buf, 4))
+    if 5 + rec_wire_len <= tls_connections[connection_id].rx_len {
+      need_more = 0
+    }
+  }
+  let cur_len: u32 = tls_connections[connection_id].rx_len
+  let cap: u32 = tls_connections[connection_id].rx_cap
+  spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
 
-  if received == 0 {
-    memory.kfree(encrypted_buffer)
-    return 0
+  if need_more == 1 and cur_len < cap {
+    let space: u32 = cap - cur_len
+    let got: u32 = tcp.tcp_receive(sock_fd, rx_buf + @as(u64, cur_len), space)
+    if got != 0 and got != 0xFFFFFFFF {
+      spinlock.spinlock_acquire_irq(&tls_connections[connection_id].conn_lock)
+      let add: u32 = if got > cap - tls_connections[connection_id].rx_len { cap - tls_connections[connection_id].rx_len } else { got }
+      tls_connections[connection_id].rx_len = tls_connections[connection_id].rx_len + add
+      spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
+    }
   }
 
-  var decrypted_len: u32 = tls_decrypt_record(connection_id, encrypted_buffer, received, buffer, max_length)
-  memory.kfree(encrypted_buffer)
+  var bad_mac: u32 = 0
+  var decrypted_len: u32 = 0
+  spinlock.spinlock_acquire_irq(&tls_connections[connection_id].conn_lock)
+  let total: u32 = tls_connections[connection_id].rx_len
+  if total >= 5 and tls_connections[connection_id].rx_buf != 0 {
+    let rb: u64 = tls_connections[connection_id].rx_buf
+    let wire_len: u32 = (@as(u32, rd_u8(rb, 3)) << 8) | @as(u32, rd_u8(rb, 4))
+    let record_total: u32 = 5 + wire_len
+    if record_total <= total {
+      decrypted_len = tls_decrypt_record_locked(connection_id, rb, record_total, buffer, max_length, &bad_mac)
+      // Shift any coalesced subsequent record bytes to the front of rx_buf (W8-203)
+      let rem: u32 = total - record_total
+      var si: u32 = 0
+      while si < rem {
+        wr_u8(rb, si, rd_u8(rb, record_total + si))
+        si = si + 1
+      }
+      tls_connections[connection_id].rx_len = rem
+    }
+  }
+  spinlock.spinlock_release_irq(&tls_connections[connection_id].conn_lock)
+
+  if bad_mac != 0 {
+    _ = tls_send_alert(connection_id, TLS_ALERT_FATAL, TLS_ALERT_BAD_RECORD_MAC)
+  }
 
   return decrypted_len
 }

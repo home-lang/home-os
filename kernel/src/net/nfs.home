@@ -3,6 +3,7 @@
 
 import "../core/foundation.home" as foundation
 import "../security/random.home" as random
+import "../sync/spinlock.home" as spinlock
 import "tcp.home" as tcp
 import "udp.home" as udp
 
@@ -336,14 +337,17 @@ fn xdr_encode_file_handle(buffer: *u8, offset: u32, handle: *NfsFileHandle): u32
 }
 
 fn xdr_decode_file_handle_bounded(buffer: *u8, offset: u32, max_len: u32, handle: *NfsFileHandle): u32 {
+    if handle == null { return max_len + 1 }
     handle.len = 0
     if offset > max_len or max_len - offset < 4 { return max_len + 1 }
     let len: u32 = xdr_decode_u32(buffer, offset)
+    // Strictly reject handles > MAX_FILE_HANDLE_SIZE (64) instead of truncating (W8-212, W8-213)
+    if len > MAX_FILE_HANDLE_SIZE { return max_len + 1 }
     let start: u32 = offset + 4
     let rem: u32 = max_len - start
     if len > rem { return max_len + 1 }
 
-    handle.len = if len < MAX_FILE_HANDLE_SIZE { len } else { MAX_FILE_HANDLE_SIZE }
+    handle.len = len
     var i: u32 = 0
     while i < handle.len {
         handle.data[i] = ptr_read_u8(buffer, start + i)
@@ -432,7 +436,24 @@ fn build_auth_none(buffer: *u8, offset: u32): u32 {
 // Initialization
 // ============================================================================
 
+var nfs_rpc_lock: spinlock.Spinlock = undefined
+var nfs_rpc_lock_state: u32 = 0
+
+fn ensure_nfs_lock() {
+    if foundation.atomic_load_u32(@intFromPtr(&nfs_rpc_lock_state)) == 2 { return }
+    if foundation.atomic_cas_u32(@intFromPtr(&nfs_rpc_lock_state), 0, 1) == 1 {
+        spinlock.spinlock_init(&nfs_rpc_lock)
+        foundation.atomic_store_u32(@intFromPtr(&nfs_rpc_lock_state), 2)
+    } else {
+        while foundation.atomic_load_u32(@intFromPtr(&nfs_rpc_lock_state)) != 2 {
+            foundation.cpu_pause()
+        }
+    }
+}
+
 export fn nfs_init() {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
     foundation.mem_set(&nfs_state as *u8, 0, @sizeOf(NfsState))
 
     nfs_state.next_xid = random.random_get_u32()
@@ -440,6 +461,7 @@ export fn nfs_init() {
     nfs_state.default_gid = 0
 
     nfs_state.initialized = 1
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
 
     foundation.serial_write_string("[NFS] Client initialized\n")
 }
@@ -467,6 +489,9 @@ fn tcp_recv_exact(sock: i32, dst: u64, want: u32): i32 {
     return got as i32
 }
 
+const MAX_RPC_FRAGMENTS: u32 = 64
+const RPC_TIMEOUT_TICKS: u64 = 30000
+
 fn send_rpc(mount: *NfsMount, buffer: *u8, len: u32, reply: *u8, reply_max: u32): i32 {
     if len > RPC_BUFFER_SIZE or reply_max > RPC_BUFFER_SIZE {
         return -1
@@ -486,23 +511,41 @@ fn send_rpc(mount: *NfsMount, buffer: *u8, len: u32, reply: *u8, reply_max: u32)
             i = i + 1
         }
 
-        // Send request
-        let sent: i32 = tcp.tcp_send(mount.tcp_socket, &nfs_state.tcp_buffer[0], len + 4)
-        if sent < 0 {
-            return -1
+        // Loop until all (len + 4) request bytes are written (W8-211)
+        let want_send: u32 = len + 4
+        var total_sent: u32 = 0
+        let send_base: u64 = @intFromPtr(&nfs_state.tcp_buffer[0])
+        while total_sent < want_send {
+            let sent: i32 = tcp.tcp_send(mount.tcp_socket, @ptrFromInt(send_base + @as(u64, total_sent)), want_send - total_sent)
+            if sent <= 0 {
+                return -1
+            }
+            total_sent = total_sent + (sent as u32)
         }
 
-        // Loop across RFC 5531 TCP record-marking fragments until last-fragment bit (0x80000000) is set
+        // Loop across RFC 5531 TCP record-marking fragments with cap, deadline, and empty non-last rejection (W8-211)
+        let start_ticks: u64 = foundation.get_ticks()
         var total: u32 = 0
         var last_frag: u32 = 0
+        var frag_count: u32 = 0
         var hdr: [u8; 4] = [0; 4]
         while last_frag == 0 {
+            if frag_count >= MAX_RPC_FRAGMENTS {
+                return -1
+            }
+            let now_ticks: u64 = foundation.get_ticks()
+            if now_ticks >= start_ticks and (now_ticks - start_ticks) > RPC_TIMEOUT_TICKS {
+                return -1
+            }
             if tcp_recv_exact(mount.tcp_socket, @intFromPtr(&hdr[0]), 4) < 0 {
                 return -1
             }
             let rm: u32 = ((hdr[0] as u32) << 24) | ((hdr[1] as u32) << 16) | ((hdr[2] as u32) << 8) | (hdr[3] as u32)
             last_frag = if (rm & 0x80000000) != 0 { 1 } else { 0 }
             let frag_len: u32 = rm & 0x7FFFFFFF
+            if frag_len == 0 and last_frag == 0 {
+                return -1  // Reject empty non-last fragments (remote DoS)
+            }
             if frag_len > reply_max - total {
                 return -1
             }
@@ -512,6 +555,7 @@ fn send_rpc(mount: *NfsMount, buffer: *u8, len: u32, reply: *u8, reply_max: u32)
                 }
                 total = total + frag_len
             }
+            frag_count = frag_count + 1
         }
 
         return total as i32
@@ -584,6 +628,14 @@ fn parse_rpc_reply(buffer: *u8, len: u32, expected_xid: u32): i32 {
 // ============================================================================
 
 export fn nfs_mount(server_ip: u32, export_path: *u8, path_len: u32, use_tcp: u32): i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_mount_locked(server_ip, export_path, path_len, use_tcp)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_mount_locked(server_ip: u32, export_path: *u8, path_len: u32, use_tcp: u32): i32 {
     // Find free mount slot
     var mount_id: i32 = -1
     var i: u32 = 0
@@ -678,8 +730,14 @@ export fn nfs_mount(server_ip: u32, export_path: *u8, path_len: u32, use_tcp: u3
         return -1
     }
 
-    // Parse mount reply
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    // Parse mount reply with strict reply_len bounds checks (W8-212)
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 {
+        if use_tcp == 1 { tcp.tcp_close(mount.tcp_socket) } else { udp.udp_close(mount.udp_socket) }
+        return -1
+    }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     if status != 0 {
         foundation.serial_write_string("[NFS] Mount failed with status ")
         foundation.serial_write_u64(status)
@@ -692,8 +750,12 @@ export fn nfs_mount(server_ip: u32, export_path: *u8, path_len: u32, use_tcp: u3
         return -1
     }
 
-    // Extract root file handle
-    let handle_offset: u32 = xdr_decode_file_handle(reply, (data_offset + 4) as u32, &mount.root_handle)
+    // Extract root file handle with strict bounded decoder (W8-212)
+    let handle_offset: u32 = xdr_decode_file_handle_bounded(reply, status_off + 4, rlen, &mount.root_handle)
+    if handle_offset > rlen {
+        if use_tcp == 1 { tcp.tcp_close(mount.tcp_socket) } else { udp.udp_close(mount.udp_socket) }
+        return -1
+    }
 
     mount.active = 1
 
@@ -711,9 +773,21 @@ export fn nfs_unmount(mount_id: i32) {
         return
     }
 
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
     let mount: *NfsMount = &nfs_state.mounts[mount_id as u32]
     if mount.active == 0 {
+        spinlock.spinlock_release_irq(&nfs_rpc_lock)
         return
+    }
+
+    // Invalidate all open files associated with this mount so none dangle (W8-213)
+    var fi: u32 = 0
+    while fi < 64 {
+        if nfs_state.open_files[fi].active == 1 and nfs_state.open_files[fi].mount_id == (mount_id as u32) {
+            nfs_state.open_files[fi].active = 0
+        }
+        fi = fi + 1
     }
 
     // Send UMNT request (optional)
@@ -736,6 +810,7 @@ export fn nfs_unmount(mount_id: i32) {
     }
 
     mount.active = 0
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
 
     foundation.serial_write_string("[NFS] Unmounted ")
     foundation.serial_write_string(&mount.export_path[0] as *u8)
@@ -747,6 +822,14 @@ export fn nfs_unmount(mount_id: i32) {
 // ============================================================================
 
 export fn nfs_lookup(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32, result_handle: *NfsFileHandle, attrs: *NfsFileAttrs): i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_lookup_locked(mount_id, dir_handle, name, name_len, result_handle, attrs)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_lookup_locked(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32, result_handle: *NfsFileHandle, attrs: *NfsFileAttrs): i32 {
     if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
         return -1
     }
@@ -861,7 +944,15 @@ fn decode_file_attrs(buffer: *u8, offset: u32, attrs: *NfsFileAttrs): u32 {
 }
 
 export fn nfs_getattr(mount_id: i32, handle: *NfsFileHandle, attrs: *NfsFileAttrs): i32 {
-    if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_getattr_locked(mount_id, handle, attrs)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_getattr_locked(mount_id: i32, handle: *NfsFileHandle, attrs: *NfsFileAttrs): i32 {
+    if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 or handle == null or attrs == null {
         return -1
     }
 
@@ -904,6 +995,14 @@ export fn nfs_getattr(mount_id: i32, handle: *NfsFileHandle, attrs: *NfsFileAttr
 }
 
 export fn nfs_read(mount_id: i32, handle: *NfsFileHandle, offset: u64, count: u32, buffer: *u8): i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_read_locked(mount_id, handle, offset, count, buffer)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_read_locked(mount_id: i32, handle: *NfsFileHandle, offset: u64, count: u32, buffer: *u8): i32 {
     if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
         return -1
     }
@@ -940,13 +1039,15 @@ export fn nfs_read(mount_id: i32, handle: *NfsFileHandle, offset: u64, count: u3
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let reply_u32: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > reply_u32 or reply_u32 - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     if status != NFS3_OK {
         return -(status as i32)
     }
 
-    let reply_u32: u32 = reply_len as u32
-    var pos: u32 = (data_offset + 4) as u32
+    var pos: u32 = status_off + 4
     if pos > reply_u32 or reply_u32 - pos < 4 { return -1 }
 
     // Skip post-op attributes
@@ -990,6 +1091,14 @@ export fn nfs_read(mount_id: i32, handle: *NfsFileHandle, offset: u64, count: u3
 }
 
 export fn nfs_write(mount_id: i32, handle: *NfsFileHandle, offset: u64, count: u32, data: *u8): i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_write_locked(mount_id, handle, offset, count, data)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_write_locked(mount_id: i32, handle: *NfsFileHandle, offset: u64, count: u32, data: *u8): i32 {
     if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
         return -1
     }
@@ -1060,13 +1169,26 @@ export fn nfs_write(mount_id: i32, handle: *NfsFileHandle, offset: u64, count: u
 
     if rlen - pos < 4 { return -1 }
     let written: u32 = xdr_decode_u32(reply, pos)
+    // Reject server-claimed written count exceeding requested write_count (W8-213)
+    if written > write_count {
+        mount.errors = mount.errors + 1
+        return -1
+    }
 
     mount.writes = mount.writes + 1
     return written as i32
 }
 
 export fn nfs_create(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32, mode: u32, result_handle: *NfsFileHandle): i32 {
-    if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_create_locked(mount_id, dir_handle, name, name_len, mode, result_handle)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_create_locked(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32, mode: u32, result_handle: *NfsFileHandle): i32 {
+    if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 or dir_handle == null or result_handle == null {
         return -1
     }
 
@@ -1143,6 +1265,14 @@ export fn nfs_create(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_
 }
 
 export fn nfs_remove(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32): i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_remove_locked(mount_id, dir_handle, name, name_len)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_remove_locked(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32): i32 {
     if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
         return -1
     }
@@ -1174,12 +1304,23 @@ export fn nfs_remove(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     return status as i32
 }
 
 export fn nfs_mkdir(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32, mode: u32, result_handle: *NfsFileHandle): i32 {
-    if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_mkdir_locked(mount_id, dir_handle, name, name_len, mode, result_handle)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_mkdir_locked(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32, mode: u32, result_handle: *NfsFileHandle): i32 {
+    if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 or dir_handle == null or result_handle == null {
         return -1
     }
 
@@ -1243,6 +1384,14 @@ export fn nfs_mkdir(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_l
 }
 
 export fn nfs_rmdir(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32): i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_rmdir_locked(mount_id, dir_handle, name, name_len)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_rmdir_locked(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_len: u32): i32 {
     if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
         return -1
     }
@@ -1273,11 +1422,22 @@ export fn nfs_rmdir(mount_id: i32, dir_handle: *NfsFileHandle, name: *u8, name_l
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     return status as i32
 }
 
 export fn nfs_rename(mount_id: i32, from_dir: *NfsFileHandle, from_name: *u8, from_len: u32, to_dir: *NfsFileHandle, to_name: *u8, to_len: u32): i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_rename_locked(mount_id, from_dir, from_name, from_len, to_dir, to_name, to_len)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_rename_locked(mount_id: i32, from_dir: *NfsFileHandle, from_name: *u8, from_len: u32, to_dir: *NfsFileHandle, to_name: *u8, to_len: u32): i32 {
     if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
         return -1
     }
@@ -1313,7 +1473,10 @@ export fn nfs_rename(mount_id: i32, from_dir: *NfsFileHandle, from_name: *u8, fr
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let rlen: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > rlen or rlen - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     return status as i32
 }
 
@@ -1322,6 +1485,14 @@ export fn nfs_rename(mount_id: i32, from_dir: *NfsFileHandle, from_name: *u8, fr
 // ============================================================================
 
 export fn nfs_readdir(mount_id: i32, dir_handle: *NfsFileHandle, cookie: u64, entries: *NfsDirEntry, max_entries: u32): i32 {
+    ensure_nfs_lock()
+    spinlock.spinlock_acquire_irq(&nfs_rpc_lock)
+    let res: i32 = nfs_readdir_locked(mount_id, dir_handle, cookie, entries, max_entries)
+    spinlock.spinlock_release_irq(&nfs_rpc_lock)
+    return res
+}
+
+fn nfs_readdir_locked(mount_id: i32, dir_handle: *NfsFileHandle, cookie: u64, entries: *NfsDirEntry, max_entries: u32): i32 {
     if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
         return -1
     }
@@ -1361,13 +1532,15 @@ export fn nfs_readdir(mount_id: i32, dir_handle: *NfsFileHandle, cookie: u64, en
         return -1
     }
 
-    let status: u32 = xdr_decode_u32(reply, data_offset as u32)
+    let reply_u32: u32 = reply_len as u32
+    let status_off: u32 = data_offset as u32
+    if status_off > reply_u32 or reply_u32 - status_off < 4 { return -1 }
+    let status: u32 = xdr_decode_u32(reply, status_off)
     if status != NFS3_OK {
         return -(status as i32)
     }
 
-    let reply_u32: u32 = reply_len as u32
-    var pos: u32 = (data_offset + 4) as u32
+    var pos: u32 = status_off + 4
     if pos > reply_u32 or reply_u32 - pos < 4 { return -1 }
 
     // Skip post-op attributes
@@ -1466,7 +1639,9 @@ export fn nfs_open(mount_id: i32, path: *u8, path_len: u32, flags: u32): i32 {
     // Resolve path to file handle
     var current_handle: NfsFileHandle = mount.root_handle
     var result_handle: NfsFileHandle
-    var attrs: NfsFileAttrs = file.attrs
+    var attrs: NfsFileAttrs = undefined
+    foundation.mem_set(&attrs as *u8, 0, @sizeOf(NfsFileAttrs))
+    if path_len == 0xFFFFFFFF { return -1 }
 
     // Parse path components
     var start: u32 = 0
@@ -1475,7 +1650,7 @@ export fn nfs_open(mount_id: i32, path: *u8, path_len: u32, flags: u32): i32 {
     }
 
     var pos: u32 = start
-    while pos <= path_len {
+    loop {
         let is_sep: bool = if pos == path_len { true } else { ptr_read_u8(path, pos) == 47 }
         if is_sep {
             if pos > start {
@@ -1491,6 +1666,7 @@ export fn nfs_open(mount_id: i32, path: *u8, path_len: u32, flags: u32): i32 {
             }
             start = pos + 1
         }
+        if pos >= path_len { break }
         pos = pos + 1
     }
 
@@ -1565,11 +1741,19 @@ export fn nfs_seek(file_id: i32, offset: i64, whence: u32): i64 {
         0 => {  // SEEK_SET
             target = offset
         }
-        1 => {  // SEEK_CUR
-            target = file.position as i64 + offset
+        1 => {  // SEEK_CUR (checked i64 arithmetic, W8-213)
+            if file.position > 0x7FFFFFFFFFFFFFFF { return -1 }
+            let base: i64 = file.position as i64
+            if offset > 0 and base > 0x7FFFFFFFFFFFFFFF - offset { return -1 }
+            if offset < 0 and base < -offset { return -1 }
+            target = base + offset
         }
-        2 => {  // SEEK_END
-            target = file.attrs.size as i64 + offset
+        2 => {  // SEEK_END (checked i64 arithmetic, W8-213)
+            if file.attrs.size > 0x7FFFFFFFFFFFFFFF { return -1 }
+            let base: i64 = file.attrs.size as i64
+            if offset > 0 and base > 0x7FFFFFFFFFFFFFFF - offset { return -1 }
+            if offset < 0 and base < -offset { return -1 }
+            target = base + offset
         }
         else => {
             return -1
@@ -1598,7 +1782,7 @@ fn print_ip(ip: u32) {
 }
 
 export fn nfs_get_root_handle(mount_id: i32, handle: *NfsFileHandle): i32 {
-    if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 {
+    if mount_id < 0 or mount_id >= MAX_NFS_MOUNTS as i32 or handle == null {
         return -1
     }
 

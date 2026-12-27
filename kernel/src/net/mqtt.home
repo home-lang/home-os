@@ -332,6 +332,9 @@ export fn mqtt_connect(broker_ip: u32, port: u16, client_id: u64): u32 {
         return 0
     }
 
+    // Reset RX buffer length on new connection attempt (W8-205)
+    mqtt_rx_len = 0
+
     // Send CONNECT packet
     if mqtt_send_connect() == 0 {
         foundation.serial_write_string("[MQTT] Failed to send CONNECT\n")
@@ -371,6 +374,9 @@ fn mqtt_send_connect(): u32 {
 
     // Will
     if mqtt_options.will.active == 1 {
+        if mqtt_options.protocol_version == MQTT_VERSION_5_0 {
+            remaining_length = remaining_length + 1  // Will Properties length (W8-206)
+        }
         remaining_length = remaining_length + 2 + mqtt_options.will.topic_len
         remaining_length = remaining_length + 2 + mqtt_options.will.payload_len
     }
@@ -383,6 +389,11 @@ fn mqtt_send_connect(): u32 {
     // Password
     if mqtt_options.password_len > 0 {
         remaining_length = remaining_length + 2 + mqtt_options.password_len
+    }
+
+    // Bounds check against mqtt_tx_buffer (W8-206)
+    if remaining_length > mqtt_tx_buffer.len - 5 {
+        return 0
     }
 
     // Fixed header
@@ -440,6 +451,10 @@ fn mqtt_send_connect(): u32 {
 
     // Will message
     if mqtt_options.will.active == 1 {
+        if mqtt_options.protocol_version == MQTT_VERSION_5_0 {
+            tx_wr(offset, 0)  // Will Properties length = 0 (W8-206)
+            offset = offset + 1
+        }
         tx_wr(offset, (mqtt_options.will.topic_len >> 8) & 0xFF)
         tx_wr(offset + 1, mqtt_options.will.topic_len & 0xFF)
         offset = offset + 2
@@ -508,6 +523,7 @@ export fn mqtt_disconnect() {
         tcp.tcp_socket_close(mqtt_socket)
         mqtt_socket = 0xFFFFFFFF
     }
+    mqtt_rx_len = 0  // Clear stale RX bytes across reconnects (W8-205)
 
     // Clear subscriptions
     var i: u32 = 0
@@ -545,6 +561,13 @@ export fn mqtt_publish_qos(topic: u64, message: u64, length: u32, qos: u8, retai
         return 0
     }
     if length > 0 and message == 0 {
+        return 0
+    }
+    if qos > 2 {
+        return 0
+    }
+    // Reject QoS 1/2 payloads larger than pending retry buffer rather than silently truncating (W8-206)
+    if qos > 0 and length > 1024 {
         return 0
     }
     // Clamp payload length BEFORE computing remaining_length so wire header matches body
@@ -800,11 +823,11 @@ export fn mqtt_process() {
         }
     }
 
-    // Keep-alive handling
-    if mqtt_state == STATE_CONNECTED {
-        var keep_alive_ms: u64 = mqtt_options.keep_alive * 1000
+    // Keep-alive handling (keep_alive == 0 disables keep-alive per MQTT spec) (W8-207)
+    if mqtt_state == STATE_CONNECTED and mqtt_options.keep_alive > 0 {
+        var keep_alive_ms: u64 = @as(u64, mqtt_options.keep_alive) * 1000
 
-        if now - mqtt_last_activity > keep_alive_ms {
+        if now >= mqtt_last_activity and (now - mqtt_last_activity) > keep_alive_ms {
             if mqtt_ping_pending == 1 {
                 // No PINGRESP, disconnect
                 foundation.serial_write_string("[MQTT] Keep-alive timeout\n")
@@ -873,6 +896,12 @@ fn mqtt_process_received() {
         // Process packet
         var payload_start: u32 = 1 + len_bytes
         mqtt_handle_packet(packet_type, flags, @intFromPtr(&mqtt_rx_buffer[0]) + @as(u64, payload_start), remaining_length)
+
+        // Guard against in-callback disconnect resetting mqtt_rx_len to 0 (W8-205)
+        if mqtt_rx_len < total_length {
+            mqtt_rx_len = 0
+            return
+        }
 
         // Remove processed data
         if mqtt_rx_len > total_length {
@@ -949,6 +978,11 @@ fn mqtt_handle_publish(flags: u8, payload: u64, len: u32) {
     }
 
     var qos: u8 = (flags >> 1) & 0x03
+    if qos == 3 {
+        // MQTT spec §3.3.1.2: QoS 3 is forbidden and MUST close connection (W8-207)
+        mqtt_handle_disconnect(REASON_PROTOCOL_ERROR)
+        return
+    }
     var retain: u8 = flags & 0x01
     var dup: u8 = (flags >> 3) & 0x01
 
@@ -974,12 +1008,24 @@ fn mqtt_handle_publish(flags: u8, payload: u64, len: u32) {
         offset = offset + 2
     }
 
-    // v5.0 properties (bounds-checked against len)
+    // v5.0 properties decoded as MQTT variable-byte integer (1..4 bytes) (W8-207)
     if mqtt_options.protocol_version == MQTT_VERSION_5_0 {
-        if offset >= len { return }
-        var prop_len: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(payload + @as(u64, offset))).* })
-        offset = offset + 1
-        if prop_len > len - offset { return }
+        var prop_len: u32 = 0
+        var pmult: u32 = 1
+        var pbytes: u32 = 0
+        var pdone: u32 = 0
+        while offset < len and pbytes < 4 {
+            let pb: u8 = unsafe { @as(*u8, @ptrFromInt(payload + @as(u64, offset))).* }
+            offset = offset + 1
+            prop_len = prop_len + (@as(u32, pb & 0x7F) * pmult)
+            pmult = pmult * 128
+            pbytes = pbytes + 1
+            if (pb & 0x80) == 0 {
+                pdone = 1
+                break
+            }
+        }
+        if pdone == 0 or prop_len > len - offset { return }
         offset = offset + prop_len
     }
 
@@ -989,7 +1035,7 @@ fn mqtt_handle_publish(flags: u8, payload: u64, len: u32) {
 
     mqtt_stats.messages_received = mqtt_stats.messages_received + 1
 
-    // Find matching subscription
+    // Dispatch to ALL matching subscriptions (W8-207)
     var i: u32 = 0
     while i < MQTT_MAX_SUBSCRIPTIONS {
         let si: u32 = i
@@ -999,7 +1045,6 @@ fn mqtt_handle_publish(flags: u8, payload: u64, len: u32) {
                     if mqtt_subscriptions[si].callback != 0 {
                         // Would call callback
                     }
-                    break
                 }
             }
         }
@@ -1152,7 +1197,9 @@ fn mqtt_send_pubcomp(packet_id: u16) {
 
 // Handle disconnect
 fn mqtt_handle_disconnect(reason: u8) {
+    let _ = reason
     mqtt_state = STATE_DISCONNECTED
+    mqtt_rx_len = 0  // Clear stale RX bytes (W8-205)
     if mqtt_socket != 0xFFFFFFFF {
         tcp.tcp_socket_close(mqtt_socket)
         mqtt_socket = 0xFFFFFFFF
@@ -1163,13 +1210,20 @@ fn mqtt_handle_disconnect(reason: u8) {
     }
 }
 
-// Helper: Send data
+// Helper: Send all bytes, rejecting tcp_socket_send error sentinel 0xFFFFFFFF (W8-204)
 fn mqtt_send_data(data: u64, len: u32): u32 {
-    var sent: u32 = tcp.tcp_socket_send(mqtt_socket, data, len)
-    if sent > 0 {
-        mqtt_stats.bytes_sent = mqtt_stats.bytes_sent + sent
+    if mqtt_socket == 0xFFFFFFFF or data == 0 or len == 0 { return 0 }
+    var total_sent: u32 = 0
+    while total_sent < len {
+        let sent: u32 = tcp.tcp_socket_send(mqtt_socket, data + @as(u64, total_sent), len - total_sent)
+        if sent == 0xFFFFFFFF or sent == 0 {
+            return 0
+        }
+        let step: u32 = if sent > len - total_sent { len - total_sent } else { sent }
+        total_sent = total_sent + step
+        mqtt_stats.bytes_sent = mqtt_stats.bytes_sent + @as(u64, step)
     }
-    return sent
+    return total_sent
 }
 
 // Helper: Get next packet ID
@@ -1204,31 +1258,40 @@ fn mqtt_write_remaining_length(buf: u64, length: u32): u32 {
     return offset
 }
 
-// Helper: Topic matches (with wildcards)
+// Helper: Topic matches (with wildcards per MQTT §4.7.1.2) (W8-207)
 fn mqtt_topic_matches(filter: u64, flen: u16, topic: u64, tlen: u16): u32 {
     var fi: u32 = 0
     var ti: u32 = 0
+    let flen32: u32 = @as(u32, flen)
+    let tlen32: u32 = @as(u32, tlen)
 
-    while fi < flen {
-        if ti >= tlen {
-            // Check for trailing #
-            if unsafe { @as(*u8, @ptrFromInt(filter + fi)).* } == '#' {
+    while fi < flen32 {
+        let fc: u8 = unsafe { @as(*u8, @ptrFromInt(filter + @as(u64, fi))).* }
+
+        if fc == '#' {
+            // '#' is valid ONLY as the last character and either at index 0 or preceded by '/'
+            if fi + 1 != flen32 { return 0 }
+            if fi > 0 and unsafe { @as(*u8, @ptrFromInt(filter + @as(u64, fi - 1))).* } != '/' {
+                return 0
+            }
+            return 1
+        }
+
+        if ti >= tlen32 {
+            // Parent-level match: filter "a/b/#" matches topic "a/b"
+            if fc == '/' and fi + 2 == flen32 and
+               unsafe { @as(*u8, @ptrFromInt(filter + @as(u64, fi + 1))).* } == '#' {
                 return 1
             }
             return 0
         }
 
-        var fc: u8 = unsafe { @as(*u8, @ptrFromInt(filter + fi)).* }
-        var tc: u8 = unsafe { @as(*u8, @ptrFromInt(topic + ti)).* }
-
-        if fc == '#' {
-            return 1  // Multi-level wildcard
-        }
+        let tc: u8 = unsafe { @as(*u8, @ptrFromInt(topic + @as(u64, ti))).* }
 
         if fc == '+' {
             // Single-level wildcard
-            while ti < tlen {
-                if unsafe { @as(*u8, @ptrFromInt(topic + ti)).* } == '/' { break }
+            while ti < tlen32 {
+                if unsafe { @as(*u8, @ptrFromInt(topic + @as(u64, ti))).* } == '/' { break }
                 ti = ti + 1
             }
             fi = fi + 1
@@ -1243,7 +1306,7 @@ fn mqtt_topic_matches(filter: u64, flen: u16, topic: u64, tlen: u16): u32 {
         ti = ti + 1
     }
 
-    return if ti == tlen { 1 } else { 0 }
+    return if ti == tlen32 { 1 } else { 0 }
 }
 
 // Helper: Add subscription
@@ -1301,18 +1364,44 @@ fn mqtt_remove_subscription(topic: u64, topic_len: u16) {
     }
 }
 
-// Helper: Resubscribe all
+// Helper: Resubscribe all without duplicating entries in mqtt_subscriptions[] (W8-207)
 fn mqtt_resubscribe_all() {
     var i: u32 = 0
     while i < MQTT_MAX_SUBSCRIPTIONS {
         let si: u32 = i
         if si < mqtt_subscriptions.len {
             if mqtt_subscriptions[si].active == 1 {
-                mqtt_subscribe_callback(
-                    @intFromPtr(&mqtt_subscriptions[si].topic[0]),
-                    mqtt_subscriptions[si].qos,
-                    mqtt_subscriptions[si].callback
-                )
+                let topic_len: u16 = mqtt_subscriptions[si].topic_len
+                var remaining_length: u32 = 2 + 2 + @as(u32, topic_len) + 1
+                if mqtt_options.protocol_version == MQTT_VERSION_5_0 {
+                    remaining_length = remaining_length + 1
+                }
+                if remaining_length <= mqtt_tx_buffer.len - 5 {
+                    var offset: u32 = 0
+                    tx_wr(offset, MQTT_SUBSCRIBE)
+                    offset = offset + 1
+                    offset = offset + mqtt_write_remaining_length(@intFromPtr(&mqtt_tx_buffer[0]) + @as(u64, offset), remaining_length)
+                    let packet_id: u16 = mqtt_get_packet_id()
+                    tx_wr(offset, (packet_id >> 8) & 0xFF)
+                    tx_wr(offset + 1, packet_id & 0xFF)
+                    offset = offset + 2
+                    if mqtt_options.protocol_version == MQTT_VERSION_5_0 {
+                        tx_wr(offset, 0)
+                        offset = offset + 1
+                    }
+                    tx_wr(offset, (topic_len >> 8) & 0xFF)
+                    tx_wr(offset + 1, topic_len & 0xFF)
+                    offset = offset + 2
+                    var j: u32 = 0
+                    while j < @as(u32, topic_len) and j < 256 {
+                        tx_wr(offset + j, mqtt_subscriptions[si].topic[j])
+                        j = j + 1
+                    }
+                    offset = offset + @as(u32, topic_len)
+                    tx_wr(offset, mqtt_subscriptions[si].qos & 0x03)
+                    offset = offset + 1
+                    _ = mqtt_send_data(@intFromPtr(&mqtt_tx_buffer[0]), offset)
+                }
             }
         }
         i = i + 1
@@ -1413,7 +1502,11 @@ fn mqtt_republish(pending: u64) {
     let pend: *MqttPending = @ptrFromInt(pending)
 
     var offset: u32 = 0
-    var remaining_length: u32 = 2 + pend.topic_len + 2 + pend.payload_len
+    var remaining_length: u32 = 2 + @as(u32, pend.topic_len) + 2 + @as(u32, pend.payload_len)
+    if mqtt_options.protocol_version == MQTT_VERSION_5_0 {
+        remaining_length = remaining_length + 1  // Properties length (W8-206)
+    }
+    if remaining_length > mqtt_tx_buffer.len - 5 { return }
 
     // Fixed header with DUP
     var header: u8 = MQTT_PUBLISH | 0x08  // DUP flag
@@ -1437,6 +1530,12 @@ fn mqtt_republish(pending: u64) {
     tx_wr(offset, (pend.packet_id >> 8) & 0xFF)
     tx_wr(offset + 1, pend.packet_id & 0xFF)
     offset = offset + 2
+
+    // v5.0 properties length byte (W8-206)
+    if mqtt_options.protocol_version == MQTT_VERSION_5_0 {
+        tx_wr(offset, 0)
+        offset = offset + 1
+    }
 
     // Payload
     i = 0

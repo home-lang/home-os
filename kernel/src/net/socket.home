@@ -5,6 +5,7 @@ import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/process.home" as process
 import "../security/capabilities.home" as capabilities
+import "../sync/spinlock.home" as spinlock
 import "tcp.home" as tcp
 import "udp.home" as udp
 
@@ -150,7 +151,12 @@ struct Socket {
   last_error: u32,
 
   // Owner process
-  owner_pid: u32
+  owner_pid: u32,
+
+  // Bound flag, refcount, and closing flag for SMP safety (W8-188, W8-189)
+  bound: u32,
+  refcount: u32,
+  closing: u32
 }
 
 // ============================================================================
@@ -161,16 +167,36 @@ var sockets: [Socket; 256] = undefined
 var socket_count: u32 = 0
 var next_socket_fd: u32 = 100  // Start after normal FDs
 var socket_initialized: u32 = 0
+var socket_lock: spinlock.Spinlock = undefined
+var socket_lock_state: u32 = 0  // 0=uninit, 1=initing, 2=ready
 
 // fd_table[h] = slot index, or 0xFFFFFFFF for empty, 0xFFFFFFFE for tombstone.
 var fd_table: [u32; 512] = undefined
+var fd_tombstone_count: u32 = 0
+
+fn ensure_socket_lock() {
+  if foundation.atomic_load_u32(@intFromPtr(&socket_lock_state)) == 2 { return }
+  if foundation.atomic_cas_u32(@intFromPtr(&socket_lock_state), 0, 1) == 1 {
+    spinlock.spinlock_init(&socket_lock)
+    foundation.atomic_store_u32(@intFromPtr(&socket_lock_state), 2)
+  } else {
+    while foundation.atomic_load_u32(@intFromPtr(&socket_lock_state)) != 2 {
+      foundation.cpu_pause()
+    }
+  }
+}
 
 // ============================================================================
 // INITIALIZATION
 // ============================================================================
 
 export fn socket_init() {
-  if socket_initialized == 1 { return }
+  ensure_socket_lock()
+  spinlock.spinlock_acquire_irq(&socket_lock)
+  if socket_initialized == 1 {
+    spinlock.spinlock_release_irq(&socket_lock)
+    return
+  }
 
   var i: u32 = 0
   while i < MAX_SOCKETS {
@@ -178,6 +204,9 @@ export fn socket_init() {
     if si < sockets.len {
       sockets[si].fd = 0
       sockets[si].state = SOCK_STATE_CLOSED
+      sockets[si].bound = 0
+      sockets[si].refcount = 0
+      sockets[si].closing = 0
     }
     i = i + 1
   }
@@ -191,8 +220,10 @@ export fn socket_init() {
     }
     i = i + 1
   }
+  fd_tombstone_count = 0
 
   socket_initialized = 1
+  spinlock.spinlock_release_irq(&socket_lock)
   foundation.serial_write_string("[Socket] Socket layer initialized\n")
 }
 
@@ -201,7 +232,37 @@ fn fd_hash(fd: u32): u32 {
   return ((fd - FD_BASE) * 2654435761) & FD_TABLE_MASK
 }
 
+// Must be called with socket_lock held.
+fn fd_table_rehash_locked() {
+  var i: u32 = 0
+  while i < FD_TABLE_SIZE {
+    fd_table[i] = 0xFFFFFFFF
+    i = i + 1
+  }
+  fd_tombstone_count = 0
+
+  i = 0
+  while i < MAX_SOCKETS {
+    if sockets[i].state != SOCK_STATE_CLOSED and sockets[i].closing == 0 and sockets[i].fd >= FD_BASE {
+      var h: u32 = fd_hash(sockets[i].fd)
+      var probes: u32 = 0
+      while probes < FD_TABLE_SIZE {
+        if fd_table[h] == 0xFFFFFFFF {
+          fd_table[h] = i
+          break
+        }
+        h = (h + 1) & FD_TABLE_MASK
+        probes = probes + 1
+      }
+    }
+    i = i + 1
+  }
+}
+
 fn fd_table_insert(fd: u32, slot: u32) {
+  if fd_tombstone_count >= (FD_TABLE_SIZE / 2) {
+    fd_table_rehash_locked()
+  }
   var h: u32 = fd_hash(fd)
   var probes: u32 = 0
   while probes < FD_TABLE_SIZE {
@@ -209,6 +270,9 @@ fn fd_table_insert(fd: u32, slot: u32) {
     if hi < fd_table.len {
       var cur: u32 = fd_table[hi]
       if cur == 0xFFFFFFFF or cur == 0xFFFFFFFE {
+        if cur == 0xFFFFFFFE and fd_tombstone_count > 0 {
+          fd_tombstone_count = fd_tombstone_count - 1
+        }
         fd_table[hi] = slot
         return
       }
@@ -229,6 +293,10 @@ fn fd_table_remove(fd: u32) {
       if cur != 0xFFFFFFFE and cur < sockets.len {
         if sockets[cur].fd == fd {
           fd_table[hi] = 0xFFFFFFFE
+          fd_tombstone_count = fd_tombstone_count + 1
+          if fd_tombstone_count >= (FD_TABLE_SIZE / 2) {
+            fd_table_rehash_locked()
+          }
           return
         }
       }
@@ -250,6 +318,13 @@ fn ensure_udp_handle(idx: u32): u32 {
   if sockets[idx].udp_handle >= 0 { return 1 }
   let handle: i32 = udp.udp_socket()
   if handle < 0 { return 0 }
+  // Apply saved socket options before binding (W8-189)
+  if sockets[idx].reuseaddr != 0 {
+    _ = udp.udp_setsockopt(handle, udp.UDP_OPT_REUSEADDR, sockets[idx].reuseaddr)
+  }
+  if sockets[idx].broadcast != 0 {
+    _ = udp.udp_setsockopt(handle, udp.UDP_OPT_BROADCAST, sockets[idx].broadcast)
+  }
   if sockets[idx].local_port == 0 {
     sockets[idx].local_port = allocate_ephemeral_port()
     if sockets[idx].local_port == 0 {
@@ -265,8 +340,13 @@ fn ensure_udp_handle(idx: u32): u32 {
   return 1
 }
 
-fn recvfrom_into(idx: u32, buf: u64, len: u32, src_ip: *u32, src_port: *u16): u64 {
+fn recvfrom_into(idx: u32, buf: u64, len: u32, src_ip: *u32, src_port: *u16, peek: u32): u64 {
   if idx >= sockets.len { return 0 }
+  if peek != 0 {
+    let got: i32 = udp.udp_peek(sockets[idx].udp_handle, @ptrFromInt(buf), len)
+    if got < 0 { return 0 }
+    return @as(u64, @as(u32, got))
+  }
   let got: i32 = udp.udp_recvfrom(sockets[idx].udp_handle, @ptrFromInt(buf),
                                   len, src_ip, src_port)
   if got < 0 { return 0 }
@@ -274,9 +354,7 @@ fn recvfrom_into(idx: u32, buf: u64, len: u32, src_ip: *u32, src_port: *u16): u6
 }
 
 export fn socket_create(domain: u32, sock_type: u32, protocol: u32): u32 {
-  if socket_count >= MAX_SOCKETS {
-    return 0  // No free sockets
-  }
+  ensure_socket_lock()
 
   // Validate domain
   if domain != AF_INET and domain != AF_INET6 and domain != AF_UNIX {
@@ -295,13 +373,19 @@ export fn socket_create(domain: u32, sock_type: u32, protocol: u32): u32 {
     }
   }
 
+  spinlock.spinlock_acquire_irq(&socket_lock)
+  if socket_count >= MAX_SOCKETS {
+    spinlock.spinlock_release_irq(&socket_lock)
+    return 0  // No free sockets
+  }
+
   // Find free slot
   var slot: u32 = 0xFFFFFFFF
   var i: u32 = 0
   while i < MAX_SOCKETS {
     let si: u32 = i
     if si < sockets.len {
-      if sockets[si].state == SOCK_STATE_CLOSED {
+      if sockets[si].state == SOCK_STATE_CLOSED and sockets[si].refcount == 0 {
         slot = si
         break
       }
@@ -311,6 +395,7 @@ export fn socket_create(domain: u32, sock_type: u32, protocol: u32): u32 {
 
   let s: u32 = slot
   if s == 0xFFFFFFFF or s >= sockets.len {
+    spinlock.spinlock_release_irq(&socket_lock)
     return 0
   }
 
@@ -340,12 +425,17 @@ export fn socket_create(domain: u32, sock_type: u32, protocol: u32): u32 {
   sockets[s].pending_connections = 0
   sockets[s].last_error = 0
   sockets[s].owner_pid = process.sys_getpid()
+  sockets[s].bound = 0
+  sockets[s].refcount = 1
+  sockets[s].closing = 0
 
-  fd_table_insert(sockets[s].fd, s)
+  let created_fd: u32 = sockets[s].fd
+  fd_table_insert(created_fd, s)
   socket_count = socket_count + 1
   next_socket_fd = next_socket_fd + 1
+  spinlock.spinlock_release_irq(&socket_lock)
 
-  return sockets[s].fd
+  return created_fd
 }
 
 const SOCKET_USER_LIMIT: u64 = 0x00007FFFFFFFFFFF
@@ -423,8 +513,37 @@ fn socket_copy_sockaddr_in(addr: u64, addrlen: u32, out: *SockAddrIn): u32 {
   return 1
 }
 
+fn socket_copy_from_user(kdst: u64, usrc: u64, len: u64): u32 {
+  if len == 0 { return 1 }
+  if kdst == 0 or socket_check_user_ptr(usrc, len) == 0 { return 0 }
+  let caller_pid: u32 = process.sys_getpid()
+  if caller_pid != 0 { foundation.asm_stac() }
+  var i: u64 = 0
+  while i < len {
+    unsafe { @as(*u8, @ptrFromInt(kdst + i)).* = @as(*u8, @ptrFromInt(usrc + i)).* }
+    i = i + 1
+  }
+  if caller_pid != 0 { foundation.asm_clac() }
+  return 1
+}
+
+fn socket_copy_to_user(udst: u64, ksrc: u64, len: u64): u32 {
+  if len == 0 { return 1 }
+  if ksrc == 0 or socket_check_user_ptr(udst, len) == 0 { return 0 }
+  let caller_pid: u32 = process.sys_getpid()
+  if caller_pid != 0 { foundation.asm_stac() }
+  var i: u64 = 0
+  while i < len {
+    unsafe { @as(*u8, @ptrFromInt(udst + i)).* = @as(*u8, @ptrFromInt(ksrc + i)).* }
+    i = i + 1
+  }
+  if caller_pid != 0 { foundation.asm_clac() }
+  return 1
+}
+
 // O(1) average FD → slot lookup via fd_table hash with per-process ownership isolation.
-fn find_socket(fd: u32): u32 {
+// Caller must hold socket_lock.
+fn find_socket_locked(fd: u32): u32 {
   if fd < FD_BASE { return 0xFFFFFFFF }
   let caller_pid: u32 = process.sys_getpid()
   var h: u32 = fd_hash(fd)
@@ -435,7 +554,7 @@ fn find_socket(fd: u32): u32 {
       var slot: u32 = fd_table[hi]
       if slot == 0xFFFFFFFF { return 0xFFFFFFFF }
       if slot != 0xFFFFFFFE and slot < sockets.len {
-        if sockets[slot].fd == fd and sockets[slot].state != SOCK_STATE_CLOSED {
+        if sockets[slot].fd == fd and sockets[slot].state != SOCK_STATE_CLOSED and sockets[slot].closing == 0 {
           if sockets[slot].owner_pid != 0 and caller_pid != 0 and sockets[slot].owner_pid != caller_pid {
             return 0xFFFFFFFF
           }
@@ -449,47 +568,82 @@ fn find_socket(fd: u32): u32 {
   return 0xFFFFFFFF
 }
 
-export fn socket_close(fd: u32): u32 {
-  var idx: u32 = find_socket(fd)
-  if idx == 0xFFFFFFFF or idx >= sockets.len {
-    return 1  // Not found
+// Acquire a refcounted handle to a live socket slot (W8-188).
+fn find_socket(fd: u32): u32 {
+  ensure_socket_lock()
+  spinlock.spinlock_acquire_irq(&socket_lock)
+  let slot: u32 = find_socket_locked(fd)
+  if slot != 0xFFFFFFFF and slot < sockets.len {
+    sockets[slot].refcount = sockets[slot].refcount + 1
+  }
+  spinlock.spinlock_release_irq(&socket_lock)
+  return slot
+}
+
+// Release a reference acquired via find_socket; tears down resources once refcount reaches 0.
+fn release_socket(idx: u32) {
+  if idx == 0xFFFFFFFF or idx >= sockets.len { return }
+  ensure_socket_lock()
+  spinlock.spinlock_acquire_irq(&socket_lock)
+  if sockets[idx].refcount > 0 {
+    sockets[idx].refcount = sockets[idx].refcount - 1
+  }
+  if sockets[idx].refcount > 0 or sockets[idx].closing == 0 {
+    spinlock.spinlock_release_irq(&socket_lock)
+    return
   }
 
-  // Close underlying connection (0 is a valid TCP handle; SOCK_NO_CONN means none)
-  if sockets[idx].conn_handle != SOCK_NO_CONN {
-    if sockets[idx].sock_type == SOCK_STREAM {
-      tcp.tcp_close(sockets[idx].conn_handle)
-    }
-    sockets[idx].conn_handle = SOCK_NO_CONN
-  }
-  // And the datagram descriptor, which is a table entry in udp.home that
-  // nothing else will ever release.
-  if sockets[idx].udp_handle >= 0 {
-    udp.udp_close(sockets[idx].udp_handle)
-    sockets[idx].udp_handle = -1
-  }
+  let sock_type: u32 = sockets[idx].sock_type
+  let conn_handle: u32 = sockets[idx].conn_handle
+  let udp_handle: i32 = sockets[idx].udp_handle
+  let recv_buf: u64 = sockets[idx].recv_buf
+  let send_buf: u64 = sockets[idx].send_buf
 
-  // Free buffers and zero pointers to prevent double-free
-  if sockets[idx].recv_buf != 0 {
-    memory.kfree(sockets[idx].recv_buf)
-    sockets[idx].recv_buf = 0
-  }
-  if sockets[idx].send_buf != 0 {
-    memory.kfree(sockets[idx].send_buf)
-    sockets[idx].send_buf = 0
-  }
-
-  // Mark as closed
-  var closed_fd: u32 = sockets[idx].fd
+  sockets[idx].conn_handle = SOCK_NO_CONN
+  sockets[idx].udp_handle = -1
+  sockets[idx].recv_buf = 0
+  sockets[idx].send_buf = 0
   sockets[idx].state = SOCK_STATE_CLOSED
   sockets[idx].fd = 0
+  sockets[idx].bound = 0
+  sockets[idx].closing = 0
   sockets[idx].recv_buf_len = 0
   sockets[idx].send_buf_len = 0
+  spinlock.spinlock_release_irq(&socket_lock)
+
+  if conn_handle != SOCK_NO_CONN and sock_type == SOCK_STREAM {
+    tcp.tcp_close(conn_handle)
+  }
+  if udp_handle >= 0 {
+    udp.udp_close(udp_handle)
+  }
+  if recv_buf != 0 {
+    memory.kfree(recv_buf)
+  }
+  if send_buf != 0 {
+    memory.kfree(send_buf)
+  }
+}
+
+export fn socket_close(fd: u32): u32 {
+  ensure_socket_lock()
+  spinlock.spinlock_acquire_irq(&socket_lock)
+  var idx: u32 = find_socket_locked(fd)
+  if idx == 0xFFFFFFFF or idx >= sockets.len {
+    spinlock.spinlock_release_irq(&socket_lock)
+    return 1  // Not found or already closing
+  }
+
+  let closed_fd: u32 = sockets[idx].fd
+  sockets[idx].closing = 1
   fd_table_remove(closed_fd)
   if socket_count > 0 {
     socket_count = socket_count - 1
   }
+  spinlock.spinlock_release_irq(&socket_lock)
 
+  // Drop the creation reference; if no I/O is in flight, resources are freed now.
+  release_socket(idx)
   return 0
 }
 
@@ -499,37 +653,52 @@ export fn socket_bind(fd: u32, addr: u64, addrlen: u32): u32 {
     return 1
   }
 
-  if sockets[idx].state != SOCK_STATE_UNCONNECTED {
-    return 1  // Already bound or connected
+  if sockets[idx].state != SOCK_STATE_UNCONNECTED or sockets[idx].bound != 0 or sockets[idx].local_port != 0 {
+    release_socket(idx)
+    return 1  // Already bound or connected (W8-189)
   }
 
   if sockets[idx].domain != AF_INET {
+    release_socket(idx)
     return 1
   }
 
   var kaddr: SockAddrIn = undefined
   if socket_copy_sockaddr_in(addr, addrlen, &kaddr) == 0 {
+    release_socket(idx)
     return 1
   }
   let req_port: u16 = ntohs(kaddr.sin_port)
   if req_port > 0 and req_port < 1024 {
     if capabilities.cap_has_capability(process.sys_getpid(), CAP_NET_BIND_SERVICE) == 0 {
+      release_socket(idx)
       return 1
     }
   }
 
-  // Reject duplicate binds to the same (sock_type, local_addr, local_port)
+  spinlock.spinlock_acquire_irq(&socket_lock)
+  if sockets[idx].bound != 0 or sockets[idx].local_port != 0 {
+    spinlock.spinlock_release_irq(&socket_lock)
+    release_socket(idx)
+    return 1
+  }
+
+  // Reject duplicate binds to the same (sock_type, local_addr, local_port) unless SO_REUSEADDR is set on both
   if req_port != 0 {
     var i: u32 = 0
     while i < sockets.len {
       let ii: u32 = i
       if ii < sockets.len {
-        if ii != idx and sockets[ii].state != SOCK_STATE_CLOSED and
+        if ii != idx and sockets[ii].state != SOCK_STATE_CLOSED and sockets[ii].closing == 0 and
            sockets[ii].sock_type == sockets[idx].sock_type and
            sockets[ii].local_port == req_port {
           if sockets[ii].local_addr == kaddr.sin_addr or
              sockets[ii].local_addr == 0 or kaddr.sin_addr == 0 {
-            return 1  // EADDRINUSE
+            if sockets[idx].reuseaddr == 0 or sockets[ii].reuseaddr == 0 {
+              spinlock.spinlock_release_irq(&socket_lock)
+              release_socket(idx)
+              return 1  // EADDRINUSE
+            }
           }
         }
       }
@@ -539,11 +708,14 @@ export fn socket_bind(fd: u32, addr: u64, addrlen: u32): u32 {
 
   sockets[idx].local_addr = kaddr.sin_addr
   sockets[idx].local_port = req_port
+  sockets[idx].bound = 1
+  spinlock.spinlock_release_irq(&socket_lock)
 
   foundation.serial_write_string("[Socket] Bound to port ")
   foundation.serial_write_hex(sockets[idx].local_port)
   foundation.serial_write_string("\n")
 
+  release_socket(idx)
   return 0
 }
 
@@ -554,10 +726,12 @@ export fn socket_listen(fd: u32, backlog: u32): u32 {
   }
 
   if sockets[idx].sock_type != SOCK_STREAM {
+    release_socket(idx)
     return 1  // Only TCP can listen
   }
 
   if sockets[idx].local_port == 0 {
+    release_socket(idx)
     return 1  // Must bind first
   }
 
@@ -565,6 +739,7 @@ export fn socket_listen(fd: u32, backlog: u32): u32 {
   let listen_handle: u32 = tcp.tcp_listen(sockets[idx].local_port)
   if listen_handle == 0xFFFFFFFF {
     sockets[idx].conn_handle = SOCK_NO_CONN
+    release_socket(idx)
     return 1
   }
 
@@ -577,6 +752,7 @@ export fn socket_listen(fd: u32, backlog: u32): u32 {
   foundation.serial_write_hex(sockets[idx].local_port)
   foundation.serial_write_string("\n")
 
+  release_socket(idx)
   return 0
 }
 
@@ -589,16 +765,14 @@ export fn socket_accept(fd: u32, addr: u64 = 0, addrlen: u64 = 0): u32 {
   }
 
   if sockets[idx].state != SOCK_STATE_LISTENING {
+    release_socket(idx)
     return 0
   }
 
   // Check for pending connection from TCP stack (tcp_accept returns 0xFFFFFFFF when none)
   var conn_info: tcp.TCPConnectionInfo = undefined
   if tcp.tcp_accept(sockets[idx].conn_handle, &conn_info) == 0xFFFFFFFF {
-    if sockets[idx].nonblocking != 0 {
-      return 0  // Would block
-    }
-    // For blocking socket, would wait here
+    release_socket(idx)
     return 0
   }
 
@@ -606,6 +780,7 @@ export fn socket_accept(fd: u32, addr: u64 = 0, addrlen: u64 = 0): u32 {
   var new_fd: u32 = socket_create(sockets[idx].domain, SOCK_STREAM, 0)
   if new_fd == 0 {
     tcp.tcp_close(conn_info.handle)
+    release_socket(idx)
     return 0
   }
 
@@ -613,6 +788,7 @@ export fn socket_accept(fd: u32, addr: u64 = 0, addrlen: u64 = 0): u32 {
   if new_idx == 0xFFFFFFFF or new_idx >= sockets.len {
     tcp.tcp_close(conn_info.handle)
     _ = socket_close(new_fd)
+    release_socket(idx)
     return 0
   }
 
@@ -628,6 +804,8 @@ export fn socket_accept(fd: u32, addr: u64 = 0, addrlen: u64 = 0): u32 {
     _ = socket_write_sockaddr_in(addr, addrlen, @intCast(AF_INET), htons(conn_info.remote_port), conn_info.remote_addr)
   }
 
+  release_socket(new_idx)
+  release_socket(idx)
   return new_fd
 }
 
@@ -638,15 +816,18 @@ export fn socket_connect(fd: u32, addr: u64, addrlen: u32): u32 {
   }
 
   if sockets[idx].state != SOCK_STATE_UNCONNECTED {
+    release_socket(idx)
     return 1  // Already connected
   }
 
   if sockets[idx].domain != AF_INET {
+    release_socket(idx)
     return 1
   }
 
   var kaddr: SockAddrIn = undefined
   if socket_copy_sockaddr_in(addr, addrlen, &kaddr) == 0 {
+    release_socket(idx)
     return 1
   }
   sockets[idx].remote_addr = kaddr.sin_addr
@@ -655,7 +836,10 @@ export fn socket_connect(fd: u32, addr: u64, addrlen: u32): u32 {
   // Allocate local port if not bound
   if sockets[idx].local_port == 0 {
     sockets[idx].local_port = allocate_ephemeral_port()
-    if sockets[idx].local_port == 0 { return 1 }  // No ports available
+    if sockets[idx].local_port == 0 {
+      release_socket(idx)
+      return 1
+    }
   }
 
   sockets[idx].state = SOCK_STATE_CONNECTING
@@ -667,6 +851,7 @@ export fn socket_connect(fd: u32, addr: u64, addrlen: u32): u32 {
     )
     if handle == SOCK_NO_CONN {
       sockets[idx].state = SOCK_STATE_UNCONNECTED
+      release_socket(idx)
       return 1
     }
     sockets[idx].conn_handle = handle
@@ -680,46 +865,79 @@ export fn socket_connect(fd: u32, addr: u64, addrlen: u32): u32 {
   foundation.serial_write_hex(sockets[idx].remote_port)
   foundation.serial_write_string("\n")
 
+  release_socket(idx)
   return 0
 }
 
 // `flags` is POSIX's fourth argument to send(). It defaults to 0 so a plain
 // send need not mention it.
 export fn socket_send(fd: u32, buf: u64, len: u64, flags: u32 = 0): u64 {
+  let _ = flags
   var idx: u32 = find_socket(fd)
   if idx == 0xFFFFFFFF or idx >= sockets.len {
     return 0xFFFFFFFFFFFFFFFF
   }
 
   if sockets[idx].state != SOCK_STATE_CONNECTED {
+    release_socket(idx)
     return 0xFFFFFFFFFFFFFFFF
   }
 
-  if buf == 0 { return 0xFFFFFFFFFFFFFFFF }
+  if buf == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  if len == 0 {
+    release_socket(idx)
+    return 0
+  }
   var send_cap: u64 = @as(u64, sockets[idx].send_buf_size)
-  if send_cap == 0 { return 0 }
+  if send_cap == 0 {
+    release_socket(idx)
+    return 0
+  }
   if len > send_cap { len = send_cap }
 
-  if sockets[idx].sock_type == SOCK_STREAM {
-    return tcp.tcp_send(sockets[idx].conn_handle, buf, len)
-  } else if sockets[idx].sock_type == SOCK_DGRAM {
-    if ensure_udp_handle(idx) == 0 { return 0 }
-    let sent: i32 = udp.udp_sendto(
-      sockets[idx].udp_handle,
-      @ptrFromInt(buf),
-      @intCast(len),
-      sockets[idx].remote_addr,
-      sockets[idx].remote_port
-    )
-    if sent < 0 { return 0 }
-    return @as(u64, @as(u32, sent))
+  // Validate user pointer and copy into kernel bounce buffer with SMAP guards (W8-187)
+  if socket_check_user_ptr(buf, len) == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  let kbuf: u64 = memory.kmalloc(len)
+  if kbuf == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  if socket_copy_from_user(kbuf, buf, len) == 0 {
+    memory.kfree(kbuf)
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
   }
 
-  return 0
+  var res: u64 = 0
+  if sockets[idx].sock_type == SOCK_STREAM {
+    res = tcp.tcp_send(sockets[idx].conn_handle, kbuf, len)
+  } else if sockets[idx].sock_type == SOCK_DGRAM {
+    if ensure_udp_handle(idx) != 0 {
+      let sent: i32 = udp.udp_sendto(
+        sockets[idx].udp_handle,
+        @ptrFromInt(kbuf),
+        @intCast(len),
+        sockets[idx].remote_addr,
+        sockets[idx].remote_port
+      )
+      if sent >= 0 {
+        res = @as(u64, @as(u32, sent))
+      }
+    }
+  }
+
+  memory.kfree(kbuf)
+  release_socket(idx)
+  return res
 }
 
-// `flags` carries MSG_PEEK, which reaches TCP as a real peek rather than
-// being dropped on the way.
+// `flags` carries MSG_PEEK, which reaches TCP and UDP as a real peek (W8-190).
 export fn socket_recv(fd: u32, buf: u64, len: u64, flags: u32 = 0): u64 {
   var idx: u32 = find_socket(fd)
   if idx == 0xFFFFFFFF or idx >= sockets.len {
@@ -727,37 +945,67 @@ export fn socket_recv(fd: u32, buf: u64, len: u64, flags: u32 = 0): u64 {
   }
 
   if sockets[idx].state != SOCK_STATE_CONNECTED {
+    release_socket(idx)
     return 0xFFFFFFFFFFFFFFFF
   }
 
-  // Reject null buffer or absurd lengths before they reach the transport
-  // layer. Cap at the per-socket recv buffer so a malicious `len` can't
-  // drive the stack into copying past whatever the caller owns.
-  if buf == 0 { return 0xFFFFFFFFFFFFFFFF }
+  if buf == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  if len == 0 {
+    release_socket(idx)
+    return 0
+  }
   var max_len: u64 = @as(u64, sockets[idx].recv_buf_size)
+  if max_len == 0 { max_len = SOCKET_BUFFER_SIZE }
   if len > max_len { len = max_len }
+
+  if socket_check_user_ptr(buf, len) == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  let kbuf: u64 = memory.kmalloc(len)
+  if kbuf == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
 
   var peek: u32 = 0
   if (flags & MSG_PEEK) != 0 {
     peek = 1
   }
 
+  var got: u64 = 0
   if sockets[idx].sock_type == SOCK_STREAM {
-    return tcp.tcp_recv(sockets[idx].conn_handle, buf, len, peek)
+    got = tcp.tcp_recv(sockets[idx].conn_handle, kbuf, len, peek)
   } else if sockets[idx].sock_type == SOCK_DGRAM {
     var remote_addr: u32 = 0
     var remote_port: u16 = 0
-    if ensure_udp_handle(idx) == 0 { return 0 }
-    return recvfrom_into(
-      idx,
-      buf,
-      @intCast(len),
-      &remote_addr,
-      &remote_port
-    )
+    if ensure_udp_handle(idx) != 0 {
+      got = recvfrom_into(
+        idx,
+        kbuf,
+        @intCast(len),
+        &remote_addr,
+        &remote_port,
+        peek
+      )
+    }
   }
 
-  return 0
+  if got > 0 and got != 0xFFFFFFFFFFFFFFFF {
+    let copy_n: u64 = if got > len { len } else { got }
+    if socket_copy_to_user(buf, kbuf, copy_n) == 0 {
+      memory.kfree(kbuf)
+      release_socket(idx)
+      return 0xFFFFFFFFFFFFFFFF
+    }
+  }
+
+  memory.kfree(kbuf)
+  release_socket(idx)
+  return got
 }
 
 export fn socket_sendto(fd: u32, buf: u64, len: u64, flags: u32, dest_addr: u64, addrlen: u32): u64 {
@@ -767,9 +1015,13 @@ export fn socket_sendto(fd: u32, buf: u64, len: u64, flags: u32, dest_addr: u64,
   }
 
   if sockets[idx].sock_type != SOCK_DGRAM {
+    release_socket(idx)
     return socket_send(fd, buf, len, flags)  // Fall back to send for TCP
   }
-  if buf == 0 { return 0xFFFFFFFFFFFFFFFF }
+  if buf == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
 
   var remote_addr: u32 = 0
   var remote_port: u16 = 0
@@ -777,6 +1029,7 @@ export fn socket_sendto(fd: u32, buf: u64, len: u64, flags: u32, dest_addr: u64,
   if dest_addr != 0 and addrlen >= 16 {
     var kaddr: SockAddrIn = undefined
     if socket_copy_sockaddr_in(dest_addr, addrlen, &kaddr) == 0 {
+      release_socket(idx)
       return 0xFFFFFFFFFFFFFFFF
     }
     remote_addr = kaddr.sin_addr
@@ -785,20 +1038,44 @@ export fn socket_sendto(fd: u32, buf: u64, len: u64, flags: u32, dest_addr: u64,
     remote_addr = sockets[idx].remote_addr
     remote_port = sockets[idx].remote_port
   } else {
+    release_socket(idx)
     return 0xFFFFFFFFFFFFFFFF  // No destination
   }
 
   // Allocate local port if not bound
   if sockets[idx].local_port == 0 {
     sockets[idx].local_port = allocate_ephemeral_port()
-    if sockets[idx].local_port == 0 { return 0xFFFFFFFFFFFFFFFF }
+    if sockets[idx].local_port == 0 {
+      release_socket(idx)
+      return 0xFFFFFFFFFFFFFFFF
+    }
   }
 
-  if ensure_udp_handle(idx) == 0 { return 0xFFFFFFFFFFFFFFFF }
+  if ensure_udp_handle(idx) == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
   var capped_len: u64 = len
   if capped_len > 65507 { capped_len = 65507 }
-  let sent: i32 = udp.udp_sendto(sockets[idx].udp_handle, @ptrFromInt(buf),
+  if capped_len > 0 and socket_check_user_ptr(buf, capped_len) == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  let alloc_len: u64 = if capped_len == 0 { 1 } else { capped_len }
+  let kbuf: u64 = memory.kmalloc(alloc_len)
+  if kbuf == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  if capped_len > 0 and socket_copy_from_user(kbuf, buf, capped_len) == 0 {
+    memory.kfree(kbuf)
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+  let sent: i32 = udp.udp_sendto(sockets[idx].udp_handle, @ptrFromInt(kbuf),
                                  @as(u32, @truncate(capped_len)), remote_addr, remote_port)
+  memory.kfree(kbuf)
+  release_socket(idx)
   if sent < 0 { return 0xFFFFFFFFFFFFFFFF }
   return @as(u64, @as(u32, sent))
 }
@@ -810,26 +1087,62 @@ export fn socket_recvfrom(fd: u32, buf: u64, len: u64, flags: u32, src_addr: u64
   }
 
   if sockets[idx].sock_type != SOCK_DGRAM {
+    release_socket(idx)
     return socket_recv(fd, buf, len, flags)  // Fall back to recv for TCP
   }
-  if buf == 0 { return 0xFFFFFFFFFFFFFFFF }
+  if buf == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
 
   var remote_addr: u32 = 0
   var remote_port: u16 = 0
 
-  if ensure_udp_handle(idx) == 0 { return 0xFFFFFFFFFFFFFFFF }
+  if ensure_udp_handle(idx) == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
   var capped_len: u64 = len
   var max_buf: u64 = @as(u64, sockets[idx].recv_buf_size)
   if max_buf == 0 { max_buf = 65507 }
   if capped_len > max_buf { capped_len = max_buf }
-  var received: u64 = recvfrom_into(idx, buf, @as(u32, @truncate(capped_len)), &remote_addr,
-                                    &remote_port)
+  if capped_len > 0 and socket_check_user_ptr(buf, capped_len) == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+
+  let alloc_len: u64 = if capped_len == 0 { 1 } else { capped_len }
+  let kbuf: u64 = memory.kmalloc(alloc_len)
+  if kbuf == 0 {
+    release_socket(idx)
+    return 0xFFFFFFFFFFFFFFFF
+  }
+
+  var peek: u32 = 0
+  if (flags & MSG_PEEK) != 0 { peek = 1 }
+  var received: u64 = recvfrom_into(idx, kbuf, @as(u32, @truncate(capped_len)), &remote_addr,
+                                    &remote_port, peek)
+
+  if received > 0 and received != 0xFFFFFFFFFFFFFFFF {
+    let copy_n: u64 = if received > capped_len { capped_len } else { received }
+    if socket_copy_to_user(buf, kbuf, copy_n) == 0 {
+      memory.kfree(kbuf)
+      release_socket(idx)
+      return 0xFFFFFFFFFFFFFFFF
+    }
+  }
 
   // Fill in source address via validated SMAP-safe usercopy only if caller provided >= 16 bytes
   if src_addr != 0 and addrlen != 0 {
-    _ = socket_write_sockaddr_in(src_addr, addrlen, @intCast(AF_INET), htons(remote_port), remote_addr)
+    if socket_write_sockaddr_in(src_addr, addrlen, @intCast(AF_INET), htons(remote_port), remote_addr) == 0 {
+      memory.kfree(kbuf)
+      release_socket(idx)
+      return 0xFFFFFFFFFFFFFFFF
+    }
   }
 
+  memory.kfree(kbuf)
+  release_socket(idx)
   return received
 }
 
@@ -848,6 +1161,7 @@ export fn socket_shutdown(fd: u32, how: u32): u32 {
     }
   }
 
+  release_socket(idx)
   return 0
 }
 
@@ -856,18 +1170,30 @@ export fn socket_setsockopt(fd: u32, level: u32, optname: u32, optval: u64, optl
   if idx == 0xFFFFFFFF or idx >= sockets.len {
     return 1
   }
-  if optval == 0 or optlen < 4 { return 1 }
+  if optval == 0 or optlen < 4 {
+    release_socket(idx)
+    return 1
+  }
 
   var v: u32 = 0
-  if socket_user_read_u32(optval, &v) == 0 { return 1 }
+  if socket_user_read_u32(optval, &v) == 0 {
+    release_socket(idx)
+    return 1
+  }
 
   if level == SOL_SOCKET {
     if optname == SO_REUSEADDR {
       sockets[idx].reuseaddr = v
+      if sockets[idx].sock_type == SOCK_DGRAM and sockets[idx].udp_handle >= 0 {
+        _ = udp.udp_setsockopt(sockets[idx].udp_handle, udp.UDP_OPT_REUSEADDR, v)
+      }
     } else if optname == SO_KEEPALIVE {
       sockets[idx].keepalive = v
     } else if optname == SO_BROADCAST {
       sockets[idx].broadcast = v
+      if sockets[idx].sock_type == SOCK_DGRAM and sockets[idx].udp_handle >= 0 {
+        _ = udp.udp_setsockopt(sockets[idx].udp_handle, udp.UDP_OPT_BROADCAST, v)
+      }
     } else if optname == SO_RCVBUF {
       var requested: u32 = v
       const MIN_SOCK_BUF: u32 = 1024
@@ -885,6 +1211,7 @@ export fn socket_setsockopt(fd: u32, level: u32, optname: u32, optval: u64, optl
     }
   }
 
+  release_socket(idx)
   return 0
 }
 
@@ -893,9 +1220,15 @@ export fn socket_getsockopt(fd: u32, level: u32, optname: u32, optval: u64, optl
   if idx == 0xFFFFFFFF or idx >= sockets.len {
     return 1
   }
-  if optval == 0 or optlen == 0 { return 1 }
+  if optval == 0 or optlen == 0 {
+    release_socket(idx)
+    return 1
+  }
   var caller_len: u32 = 0
-  if socket_user_read_u32(optlen, &caller_len) == 0 or caller_len < 4 { return 1 }
+  if socket_user_read_u32(optlen, &caller_len) == 0 or caller_len < 4 {
+    release_socket(idx)
+    return 1
+  }
 
   if level == SOL_SOCKET {
     var out_val: u32 = 0
@@ -912,11 +1245,18 @@ export fn socket_getsockopt(fd: u32, level: u32, optname: u32, optval: u64, optl
       matched = 1
     }
     if matched == 1 {
-      if socket_user_write_u32(optval, out_val) == 0 { return 1 }
-      if socket_user_write_u32(optlen, 4) == 0 { return 1 }
+      if socket_user_write_u32(optval, out_val) == 0 {
+        release_socket(idx)
+        return 1
+      }
+      if socket_user_write_u32(optlen, 4) == 0 {
+        release_socket(idx)
+        return 1
+      }
     }
   }
 
+  release_socket(idx)
   return 0
 }
 
@@ -927,15 +1267,18 @@ export fn socket_getpeername(fd: u32, addr: u64, addrlen: u64): u32 {
   }
 
   if sockets[idx].state != SOCK_STATE_CONNECTED {
+    release_socket(idx)
     return 1
   }
 
   if addr != 0 and addrlen != 0 {
     if socket_write_sockaddr_in(addr, addrlen, @intCast(AF_INET), htons(sockets[idx].remote_port), sockets[idx].remote_addr) == 0 {
+      release_socket(idx)
       return 1
     }
   }
 
+  release_socket(idx)
   return 0
 }
 
@@ -947,10 +1290,12 @@ export fn socket_getsockname(fd: u32, addr: u64, addrlen: u64): u32 {
 
   if addr != 0 and addrlen != 0 {
     if socket_write_sockaddr_in(addr, addrlen, @intCast(AF_INET), htons(sockets[idx].local_port), sockets[idx].local_addr) == 0 {
+      release_socket(idx)
       return 1
     }
   }
 
+  release_socket(idx)
   return 0
 }
 
@@ -1044,6 +1389,12 @@ export fn socket_poll(fd: u32, events: u32): u32 {
          (sockets[idx].sock_type == SOCK_STREAM and tcp.tcp_has_pending_connection(sockets[idx].conn_handle) != 0) {
         revents = revents | 1
       }
+    } else if sockets[idx].sock_type == SOCK_DGRAM {
+      if sockets[idx].recv_buf_len > 0 {
+        revents = revents | 1
+      } else if sockets[idx].udp_handle >= 0 and udp.udp_available(sockets[idx].udp_handle) > 0 {
+        revents = revents | 1
+      }
     } else if sockets[idx].state == SOCK_STATE_CONNECTED {
       if sockets[idx].recv_buf_len > 0 {
         revents = revents | 1
@@ -1058,7 +1409,9 @@ export fn socket_poll(fd: u32, events: u32): u32 {
   // Check for writable
   if (events & 4) != 0 {  // POLLOUT
     if sockets[idx].state == SOCK_STATE_CONNECTED {
-      revents = revents | 4  // Always writable for now
+      revents = revents | 4
+    } else if sockets[idx].sock_type == SOCK_DGRAM and sockets[idx].state != SOCK_STATE_CLOSED {
+      revents = revents | 4
     }
   }
 
@@ -1072,6 +1425,7 @@ export fn socket_poll(fd: u32, events: u32): u32 {
     revents = revents | 16  // POLLHUP
   }
 
+  release_socket(idx)
   return revents
 }
 
