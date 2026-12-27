@@ -138,8 +138,13 @@ const SYS_PIPE: u64 = 95
 const SYS_PIPE2: u64 = 96
 const SYS_UNAME: u64 = 101
 const SYS_GETRLIMIT: u64 = 102
+const SYS_GETRUSAGE: u64 = 103
 const SYS_SYSINFO: u64 = 104
+const SYS_MOUNT: u64 = 106
+const SYS_UMOUNT: u64 = 107
 const SYS_IO_URING_SETUP: u64 = 425
+const SYS_IO_URING_ENTER: u64 = 426
+const SYS_IO_URING_REGISTER: u64 = 427
 
 // Where a user program's standard input and output go.
 //
@@ -206,7 +211,7 @@ export fn set_task_stdio(task: u32, in_fd: u32, out_fd: u32): u32 {
 // does not have one; an eager copy is slower and correct.
 // ============================================================================
 
-const FORK_FRAME_WORDS: u32 = 15   // 10 saved registers + the 5-word iretq frame
+const FORK_FRAME_WORDS: u32 = 20   // 15 saved registers (incl. rbx, r12-r15) + 5-word iretq frame
 const MAX_CHILDREN: u32 = 4
 
 // A kernel stack per child. Entry from ring 3 reloads rsp from the TSS, so a
@@ -287,8 +292,77 @@ const SIGTERM: u32 = 15
 var task_pending: [4]u32 = undefined
 var task_sig_handler: [128]u64 = undefined       // task * MAX_SIGNALS + signal
 var task_trampoline: [4]u64 = undefined
-var task_sigframe: [60]u64 = undefined           // task * FORK_FRAME_WORDS
+var task_sigframe: [80]u64 = undefined           // task * FORK_FRAME_WORDS (4 * 20)
 var task_in_handler: [4]u32 = undefined
+
+// Per-task 512-byte FXSAVE/FXRSTOR state (16-byte aligned; 4 tasks * 512 = 2048 bytes)
+const FPU_STATE_BYTES: u32 = 512
+var task_fpu_state: [2048]u8 align(16) = undefined
+var task_fpu_valid: [4]u32 = undefined
+
+fn fpu_save_task(task: u32) {
+  if task >= MAX_TASKS or task >= task_fpu_valid.len { return }
+  if @targetIs("x86_64") {
+    let ptr: u64 = @intFromPtr(&task_fpu_state) + @as(u64, task * FPU_STATE_BYTES)
+    asm volatile ("fxsave64 (%[p])"
+      :
+      : [p] "r" (ptr)
+      : "memory"
+    )
+    task_fpu_valid[task] = 1
+  }
+}
+
+fn fpu_restore_task(task: u32) {
+  if task >= MAX_TASKS or task >= task_fpu_valid.len { return }
+  if @targetIs("x86_64") {
+    if task_fpu_valid[task] != 0 {
+      let ptr: u64 = @intFromPtr(&task_fpu_state) + @as(u64, task * FPU_STATE_BYTES)
+      asm volatile ("fxrstor64 (%[p])"
+        :
+        : [p] "r" (ptr)
+        : "memory"
+      )
+    } else {
+      var clean_mxcsr: u32 = 0x1F80
+      let mptr: u64 = @intFromPtr(&clean_mxcsr)
+      asm volatile ("fninit\nldmxcsr (%[m])"
+        :
+        : [m] "r" (mptr)
+        : "memory"
+      )
+    }
+  }
+}
+
+fn fpu_copy_task(from_task: u32, to_task: u32) {
+  if from_task >= MAX_TASKS or to_task >= MAX_TASKS or to_task >= task_fpu_valid.len { return }
+  fpu_save_task(from_task)
+  let src: u64 = @intFromPtr(&task_fpu_state) + @as(u64, from_task * FPU_STATE_BYTES)
+  let dst: u64 = @intFromPtr(&task_fpu_state) + @as(u64, to_task * FPU_STATE_BYTES)
+  var i: u32 = 0
+  while i < FPU_STATE_BYTES {
+    unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = @as(*u8, @ptrFromInt(src + @as(u64, i))).* }
+    i = i + 1
+  }
+  task_fpu_valid[to_task] = 1
+}
+
+// Restore kernel CR3, current_task=0, syscall PID=0, and task 0 RSP0 before
+// unwinding via return_to_kernel(), preventing job_reap(cur) from freeing an active CR3.
+fn restore_kernel_context_before_unwind() {
+  foundation.cli()
+  let kspace: u64 = memory.vmm_kernel_space()
+  current_task = 0
+  syscall.syscall_set_current_pid(0)
+  current_space = kspace
+  if kspace != 0 {
+    memory.vmm_switch_user_space(kspace)
+  }
+  if task_kstack_top.len > 0 and task_kstack_top[0] != 0 {
+    foundation.tss_set_rsp0(task_kstack_top[0])
+  }
+}
 
 fn signals_reset(task: u32) {
   if task >= task_pending.len or task >= task_trampoline.len or task >= task_in_handler.len { return }
@@ -422,7 +496,7 @@ fn deliver_signals(frame: u64, result: u64): u32 {
   // 128-byte System V AMD64 red zone, align to 16 bytes, then push the
   // 8-byte return trampoline so the handler starts with RSP % 16 == 8
   // (required by SSE instructions). Validate range and wrap write in STAC/CLAC.
-  var user_rsp: u64 = unsafe { @as(*u64, @ptrFromInt(frame + 13 * 8)).* }
+  var user_rsp: u64 = unsafe { @as(*u64, @ptrFromInt(frame + 18 * 8)).* }
   let tramp: u64 = task_trampoline[task]
   if user_rsp < USER_ADDR_MIN + 144 or user_rsp > USER_ADDR_MAX or
      handler < USER_ADDR_MIN or handler >= USER_ADDR_MAX or
@@ -442,8 +516,8 @@ fn deliver_signals(frame: u64, result: u64): u32 {
   user_write_u64(user_rsp, tramp)
 
   @as(*u64, @ptrFromInt(frame + 6 * 8)).* = @as(u64, found_sig) // rdi: the signal
-  @as(*u64, @ptrFromInt(frame + 10 * 8)).* = handler            // rip
-  @as(*u64, @ptrFromInt(frame + 13 * 8)).* = user_rsp           // rsp
+  @as(*u64, @ptrFromInt(frame + 15 * 8)).* = handler            // rip
+  @as(*u64, @ptrFromInt(frame + 18 * 8)).* = user_rsp           // rsp
   task_in_handler[task] = 1
   return 0
 }
@@ -487,6 +561,7 @@ fn scheduler_reset() {
   task_frame[0] = 0
   task_exit[0] = 0
   task_parent[0] = 0
+  if task_fpu_valid.len > 0 { task_fpu_valid[0] = 0 }
   // Deliberately *not* clearing task 0's stdin and stdout. This runs when a
   // program is loaded, which is after the shell has attached that program's
   // ends — clearing them here sent every redirection and every pipeline stage
@@ -519,6 +594,7 @@ fn scheduler_reset() {
         // whatever ran in it last, and write its output into a closed pipe.
         task_stdin[ti] = 0
         task_stdout[ti] = 0
+        if ti < task_fpu_valid.len { task_fpu_valid[ti] = 0 }
         signals_reset(ti)
         seccomp.seccomp_task_reset(ti)
       }
@@ -542,14 +618,17 @@ fn scheduler_yield() {
   if me >= task_state.len or next >= task_state.len { return }
   if next >= task_kstack_top.len or next >= task_cr3.len or next >= task_kernel_rsp.len { return }
 
+  fpu_save_task(me)
   if task_state[me] == TASK_RUNNING { task_state[me] = TASK_RUNNABLE }
   task_state[next] = TASK_RUNNING
   current_task = next
+  syscall.syscall_set_current_pid(next)
 
   // The incoming task's syscalls must land on its own kernel stack, not on
   // whichever stack happened to be current when it was created.
   foundation.tss_set_rsp0(task_kstack_top[next])
   current_space = task_cr3[next]
+  fpu_restore_task(next)
 
   unsafe { process_switch(@intFromPtr(&task_kernel_rsp) + @as(u64, me * 8),
                           task_kernel_rsp[next], task_cr3[next]) }
@@ -558,7 +637,7 @@ fn scheduler_yield() {
 const CHILD_KSTACK_BYTES: u32 = 8192
 var child_kstack: [32768]u8 = undefined
 
-var child_frame: [4][15]u64 = undefined
+var child_frame: [4][20]u64 = undefined
 var child_space: [4]u64 = undefined
 var child_exit: [4]u64 = undefined
 var child_live: [4]u32 = undefined
@@ -735,7 +814,9 @@ const PIPE_END_WRITE: u32 = 2
 // below has no scheduler.
 fn pipe_read_waiting(fd: u32, buf: u64, count: u64): u64 {
   loop {
+    foundation.asm_stac()
     let got: u64 = filesystem.vfs_read(fd, buf, count)
+    foundation.asm_clac()
     if got > 0 { return got }
     if filesystem.vfs_pipe_fd_at_eof(fd) == 1 { return 0 }
     // Empty, a writer still open, and nobody else to run. The writer can
@@ -755,7 +836,9 @@ fn pipe_read_waiting(fd: u32, buf: u64, count: u64): u64 {
 fn pipe_write_waiting(fd: u32, buf: u64, count: u64): u64 {
   var written: u64 = 0
   while written < count {
+    foundation.asm_stac()
     let put: u64 = filesystem.vfs_write(fd, buf + written, count - written)
+    foundation.asm_clac()
     if put > 0 {
       written = written + put
     } else {
@@ -928,10 +1011,17 @@ fn do_fork(frame: u64): u64 {
     child_frame[slot][0] = 0
   }
 
+  // Destroy any stale address space left on this reused slot before installing the new one
+  if child_space[slot] != 0 {
+    memory.vmm_destroy_user_space(child_space[slot])
+    child_space[slot] = 0
+  }
+
   child_space[slot] = space
   child_exit[slot] = 0
   child_live[slot] = 1
   if child_count <= slot { child_count = slot + 1 }
+  fpu_copy_task(parent, task)
 
   // The child becomes a task the scheduler can run rather than something
   // deferred until its parent waits. Its kernel stack is primed so that
@@ -1072,8 +1162,10 @@ export fn syscall_entry_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64)
     if next != me and next < task_state.len and next < task_kstack_top.len and next < task_cr3.len and next < task_kernel_rsp.len {
       task_state[next] = TASK_RUNNING
       current_task = next
+      syscall.syscall_set_current_pid(next)
       foundation.tss_set_rsp0(task_kstack_top[next])
       current_space = task_cr3[next]
+      fpu_restore_task(next)
       unsafe { process_switch(@intFromPtr(&task_kernel_rsp) + @as(u64, me * 8),
                               task_kernel_rsp[next], task_cr3[next]) }
     }
@@ -1081,6 +1173,7 @@ export fn syscall_entry_dispatch(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64)
     if cur < task_exit.len {
       user_exit_code = task_exit[cur]
     }
+    restore_kernel_context_before_unwind()
     unsafe { return_to_kernel() }
   }
 
@@ -1109,28 +1202,22 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
       task_state[cur] = TASK_DONE
       task_exit[cur] = a1
     }
-    // A task's descriptors close when it exits, and for a pipe end that is
-    // what the other end is waiting for: a reader learns there will be no
-    // more bytes because the last writer went away. Without this the writer's
-    // end stays counted for ever and the reader waits on a process that has
-    // already finished.
-    //
-    // Only pipe ends. A file this task was reading belongs to whoever opened
-    // it — closing that here would take it away from a shell that is about to
-    // read it too.
     release_task_pipe_ends(cur)
     if cur != 0 {
       let next: u32 = next_runnable(cur)
       if next != cur and next < task_state.len and next < task_kstack_top.len and next < task_cr3.len and next < task_kernel_rsp.len {
         task_state[next] = TASK_RUNNING
         current_task = next
+        syscall.syscall_set_current_pid(next)
         foundation.tss_set_rsp0(task_kstack_top[next])
         current_space = task_cr3[next]
+        fpu_restore_task(next)
         unsafe { process_switch(@intFromPtr(&task_kernel_rsp) + @as(u64, cur * 8),
                                 task_kernel_rsp[next], task_cr3[next]) }
       }
-      // Nothing else to run: fall through and unwind, which returns to
-      // whoever started the program in the first place.
+      // Nothing else to run: restore kernel CR3, current_task=0, and kernel RSP0
+      // before unwinding so subsequent job_reap(cur) never frees the active CR3.
+      restore_kernel_context_before_unwind()
     }
     unsafe { return_to_kernel() }
   }
@@ -1329,7 +1416,10 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
       if filesystem.vfs_fd_pipe_end(in_fd) == PIPE_END_READ {
         return pipe_read_waiting(in_fd, a2, a3)
       }
-      return filesystem.vfs_read(in_fd, a2, a3)
+      foundation.asm_stac()
+      let rgot: u64 = filesystem.vfs_read(in_fd, a2, a3)
+      foundation.asm_clac()
+      return rgot
     }
   }
 
@@ -1347,7 +1437,10 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
       if filesystem.vfs_fd_pipe_end(out_fd) == PIPE_END_WRITE {
         return pipe_write_waiting(out_fd, a2, a3)
       }
-      return filesystem.vfs_write(out_fd, a2, a3)
+      foundation.asm_stac()
+      let wput: u64 = filesystem.vfs_write(out_fd, a2, a3)
+      foundation.asm_clac()
+      return wput
     }
     if a1 < 3 {
       return write_console(a2, a3)
@@ -1399,26 +1492,48 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     if a2 != 0 and user_range_writable(a2, 16) == 0 { return USER_EFAULT }
     if a3 != 0 and user_range_writable(a3, 4) == 0 { return USER_EFAULT }
   }
-  if nr == SYS_SEND or nr == SYS_SENDTO {
+  if nr == SYS_SEND {
     if user_range_ok(a2, a3) == 0 { return USER_EFAULT }
   }
-  if nr == SYS_RECV or nr == SYS_RECVFROM {
+  if nr == SYS_SENDTO {
+    if user_range_ok(a2, a3) == 0 { return USER_EFAULT }
+    if a5 != 0 {
+      if a6 == 0 or a6 > 256 or user_range_ok(a5, a6) == 0 { return USER_EFAULT }
+    }
+  }
+  if nr == SYS_RECV {
     if user_range_writable(a2, a3) == 0 { return USER_EFAULT }
   }
+  if nr == SYS_RECVFROM {
+    if user_range_writable(a2, a3) == 0 { return USER_EFAULT }
+    if a5 != 0 {
+      if a6 == 0 or user_range_writable(a6, 4) == 0 { return USER_EFAULT }
+      let addrlen: u64 = @as(u64, user_read_u32(a6))
+      if addrlen == 0 or addrlen > 256 or user_range_writable(a5, addrlen) == 0 { return USER_EFAULT }
+    }
+  }
   if nr == SYS_GETSOCKOPT {
-    if a4 != 0 and user_range_writable(a4, 8) == 0 { return USER_EFAULT }
+    if a4 != 0 {
+      if a5 == 0 or user_range_writable(a5, 4) == 0 { return USER_EFAULT }
+      let optlen: u64 = @as(u64, user_read_u32(a5))
+      if optlen == 0 or optlen > 4096 or user_range_writable(a4, optlen) == 0 { return USER_EFAULT }
+    }
   }
   if nr == SYS_SETSOCKOPT {
-    if a4 != 0 and user_range_ok(a4, 8) == 0 { return USER_EFAULT }
+    if a4 != 0 {
+      if a5 == 0 or a5 > 4096 or user_range_ok(a4, a5) == 0 { return USER_EFAULT }
+    }
   }
   if nr == SYS_POLL {
     if a2 > 1024 { return USER_EINVAL }
     if a2 > 0 and user_range_writable(a1, a2 * 8) == 0 { return USER_EFAULT }
   }
   if nr == SYS_SELECT {
+    if a1 > 1024 { return USER_EINVAL }
     if a2 != 0 and user_range_writable(a2, 128) == 0 { return USER_EFAULT }
     if a3 != 0 and user_range_writable(a3, 128) == 0 { return USER_EFAULT }
     if a4 != 0 and user_range_writable(a4, 128) == 0 { return USER_EFAULT }
+    if a5 != 0 and user_range_ok(a5, 16) == 0 { return USER_EFAULT }
   }
   if nr == SYS_EPOLL_CTL {
     if a4 != 0 and user_range_ok(a4, 16) == 0 { return USER_EFAULT }
@@ -1484,12 +1599,21 @@ fn syscall_body(nr: u64, a1: u64, a2: u64, a3: u64, frame: u64): u64 {
     if pages > USER_XFER_MAX or user_range_writable(a3, pages) == 0 { return USER_EFAULT }
   }
   if nr == SYS_IOCTL {
-    if a3 != 0 and (a3 < USER_ADDR_MIN or a3 >= USER_ADDR_MAX) { return USER_EFAULT }
+    if a3 != 0 {
+      let ioc_size: u64 = (a2 >> 16) & 0x3FFF
+      let ioc_dir: u64 = (a2 >> 30) & 3
+      let check_len: u64 = if ioc_size > 0 { ioc_size } else { 8 }
+      let need_write: u32 = if (ioc_dir & 2) != 0 { 1 } else { 0 }
+      if user_range_ok_mode(a3, check_len, need_write) == 0 { return USER_EFAULT }
+    }
   }
 
-  // Everything else goes to the kernel's own table, forwarding all 6 arguments.
+  // Everything else goes to the kernel's own table, forwarding all 6 arguments
+  // with SMAP access bracketed tightly around the validated user buffers.
   syscall.syscall_set_current_pid(current_task)
+  foundation.asm_stac()
   var rc: i64 = syscall.syscall_dispatch(@as(u32, nr), a1, a2, a3, a4, a5, a6)
+  foundation.asm_clac()
   return @as(u64, rc)
 }
 
@@ -1786,7 +1910,128 @@ fn build_argv_array(argv_ptrs: u64, count_in: u32): u64 {
 // already proved.
 // ============================================================================
 
-// Start `path` as a background task. Returns its task id, or 0.
+// Map the stack directly into an isolated user address space `space`,
+// returning the physical address of the top stack page (or 0 on failure).
+fn map_user_stack_in(space: u64): u64 {
+  var top_phys: u64 = 0
+  var i: u32 = 0
+  while i < USER_STACK_PAGES {
+    let at: u64 = USER_STACK_TOP - @as(u64, (i + 1) * 4096)
+    let phys: u64 = memory.pmm_alloc_page()
+    if phys == 0 { return 0 }
+    var zi: u64 = 0
+    while zi < 4096 {
+      unsafe { @as(*u8, @ptrFromInt(phys + zi)).* = 0 }
+      zi = zi + 1
+    }
+    if memory.vmm_map_page_in(space, at, phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER | PAGE_NX) != 0 {
+      memory.pmm_free_page(phys)
+      return 0
+    }
+    if i == 0 { top_phys = phys }
+    i = i + 1
+  }
+  return top_phys
+}
+
+fn stack_phys_write_u8(top_phys: u64, vaddr: u64, val: u8) {
+  let page_base: u64 = USER_STACK_TOP - 4096
+  unsafe { @as(*u8, @ptrFromInt(top_phys + (vaddr - page_base))).* = val }
+}
+
+fn stack_phys_write_u64(top_phys: u64, vaddr: u64, val: u64) {
+  let page_base: u64 = USER_STACK_TOP - 4096
+  unsafe { @as(*u64, @ptrFromInt(top_phys + (vaddr - page_base))).* = val }
+}
+
+// Build argv directly into an isolated space's top stack page physical frame
+// without touching vmm_kernel_space() or switching CR3.
+fn build_argv_in_phys(top_phys: u64, line: u64): u64 {
+  argv_base = 0
+  argv_count = 0
+
+  let strings_top: u64 = USER_STACK_TOP - 16
+  let strings_at: u64 = strings_top - @as(u64, ARGV_BYTES_MAX)
+  let array_at: u64 = strings_at - @as(u64, (ARGV_MAX + 1) * 8)
+
+  var written: u32 = 0
+  var count: u32 = 0
+  var i: u32 = 0
+
+  if line != 0 {
+    loop {
+      if count >= ARGV_MAX { break }
+      while unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* } == 32 { i = i + 1 }
+      if unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* } == 0 { break }
+      if written + 1 >= ARGV_BYTES_MAX { break }
+      let word_at: u64 = strings_at + @as(u64, written)
+      loop {
+        let c: u8 = unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* }
+        if c == 0 or c == 32 { break }
+        if written + 1 >= ARGV_BYTES_MAX {
+          while unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* } != 0 and
+                unsafe { @as(*u8, @ptrFromInt(line + @as(u64, i))).* } != 32 {
+            i = i + 1
+          }
+          break
+        }
+        stack_phys_write_u8(top_phys, strings_at + @as(u64, written), c)
+        written = written + 1
+        i = i + 1
+      }
+      stack_phys_write_u8(top_phys, strings_at + @as(u64, written), 0)
+      written = written + 1
+      stack_phys_write_u64(top_phys, array_at + @as(u64, count) * 8, word_at)
+      count = count + 1
+      if written + 1 >= ARGV_BYTES_MAX { break }
+    }
+  }
+
+  stack_phys_write_u64(top_phys, array_at + @as(u64, count) * 8, 0)
+  argv_base = array_at
+  argv_count = count
+  return (array_at - 64) & ~@as(u64, 15)
+}
+
+fn build_argv_array_in_phys(top_phys: u64, argv_ptrs: u64, count_in: u32): u64 {
+  argv_base = 0
+  argv_count = 0
+  if count_in > ARGV_MAX { return 0 }
+
+  let strings_top: u64 = USER_STACK_TOP - 16
+  let strings_at: u64 = strings_top - @as(u64, ARGV_BYTES_MAX)
+  let array_at: u64 = strings_at - @as(u64, (ARGV_MAX + 1) * 8)
+
+  var written: u32 = 0
+  var count: u32 = 0
+  if argv_ptrs != 0 {
+    while count < count_in {
+      let arg_ptr: u64 = unsafe { @as(*u64, @ptrFromInt(argv_ptrs + @as(u64, count) * 8)).* }
+      if arg_ptr == 0 { break }
+      if written >= ARGV_BYTES_MAX { return 0 }
+      let word_at: u64 = strings_at + @as(u64, written)
+      var si: u32 = 0
+      loop {
+        let c: u8 = unsafe { @as(*u8, @ptrFromInt(arg_ptr + @as(u64, si))).* }
+        if written >= ARGV_BYTES_MAX { return 0 }
+        stack_phys_write_u8(top_phys, strings_at + @as(u64, written), c)
+        written = written + 1
+        if c == 0 { break }
+        si = si + 1
+      }
+      stack_phys_write_u64(top_phys, array_at + @as(u64, count) * 8, word_at)
+      count = count + 1
+    }
+  }
+
+  stack_phys_write_u64(top_phys, array_at + @as(u64, count) * 8, 0)
+  argv_base = array_at
+  argv_count = count
+  return (array_at - 64) & ~@as(u64, 15)
+}
+
+// Start `path` as a background task in its own isolated user address space.
+// Never touches vmm_kernel_space() or clobbers foreground task pages.
 export fn spawn_background(path: u64, command_line: u64 = 0): u32 {
   var slot: u32 = 0xFFFFFFFF
   var s: u32 = 1
@@ -1810,33 +2055,28 @@ export fn spawn_background(path: u64, command_line: u64 = 0): u32 {
     return 0
   }
 
-  // Load it where the loader can reach, then take a copy.
-  current_space = memory.vmm_kernel_space()
-  release_user_pages()
-
-  let entry: u64 = elf.elf_load(path)
-  if entry == 0 { return 0 }
-  if map_user_stack() == 0 {
-    foundation.serial_write_string("[job] could not map a stack\n")
-    return 0
-  }
-  let stack_at: u64 = build_argv(command_line)
-
+  // Allocate an isolated user address space first and load directly into it.
   let space: u64 = memory.vmm_create_user_space()
   if space == 0 {
     foundation.serial_write_string("[job] could not create an address space\n")
     return 0
   }
-  if copy_user_pages(memory.vmm_kernel_space(), space) == 0 {
-    foundation.serial_write_string("[job] could not copy the image\n")
+
+  let entry: u64 = elf.elf_load_into_space(path, space)
+  if entry == 0 {
     memory.vmm_destroy_user_space(space)
     return 0
   }
+  let top_stack_phys: u64 = map_user_stack_in(space)
+  if top_stack_phys == 0 {
+    foundation.serial_write_string("[job] could not map a stack\n")
+    memory.vmm_destroy_user_space(space)
+    return 0
+  }
+  let stack_at: u64 = build_argv_in_phys(top_stack_phys, command_line)
 
-  // The frame a task starts from, in the shape process_first_run pops: the
-  // registers, then rip, cs, rflags, rsp, ss. Everything not named is zero
-  // rather than whatever the kernel had — a register carried across the
-  // privilege drop is a kernel value readable at ring 3.
+  // Zero all 20 words of the fresh frame (including rbx, r12-r15) so ring 3
+  // observes zeroed registers on first entry.
   var i: u32 = 0
   while i < FORK_FRAME_WORDS {
     let fi: u32 = i
@@ -1845,14 +2085,14 @@ export fn spawn_background(path: u64, command_line: u64 = 0): u32 {
     }
     i = i + 1
   }
-  if child_frame[cslot].len >= 15 {
+  if child_frame[cslot].len >= 20 {
     child_frame[cslot][6] = @as(u64, argv_count)   // rdi: argc
     child_frame[cslot][5] = argv_base              // rsi: argv
-    child_frame[cslot][10] = entry                 // rip
-    child_frame[cslot][11] = 0x1b                  // cs, ring 3
-    child_frame[cslot][12] = 0x202                 // rflags, interrupts on
-    child_frame[cslot][13] = stack_at              // rsp
-    child_frame[cslot][14] = 0x23                  // ss, ring 3
+    child_frame[cslot][15] = entry                 // rip
+    child_frame[cslot][16] = 0x1b                  // cs, ring 3
+    child_frame[cslot][17] = 0x202                 // rflags, interrupts on
+    child_frame[cslot][18] = stack_at              // rsp
+    child_frame[cslot][19] = 0x23                  // ss, ring 3
   }
 
   let ktop: u64 = @intFromPtr(&child_kstack) + @as(u64, slot * CHILD_KSTACK_BYTES)
@@ -1865,9 +2105,6 @@ export fn spawn_background(path: u64, command_line: u64 = 0): u32 {
   @as(*u64, @ptrFromInt(primed + 40)).* = @intFromPtr(&child_frame[cslot])
   @as(*u64, @ptrFromInt(primed + 48)).* = @intFromPtr(&process_first_run)
 
-  // Finish tearing down any prior slot state and resetting signals/seccomp
-  // BEFORE publishing task_state[slot] = TASK_RUNNABLE so a timer IRQ cannot
-  // schedule the slot while old address-space or signal state is still live.
   if child_space[cslot] != 0 {
     memory.vmm_destroy_user_space(child_space[cslot])
   }
@@ -1877,6 +2114,7 @@ export fn spawn_background(path: u64, command_line: u64 = 0): u32 {
   task_kstack_top[slot] = ktop
   task_frame[slot] = @intFromPtr(&child_frame[cslot])
   task_exit[slot] = 0
+  if slot < task_fpu_valid.len { task_fpu_valid[slot] = 0 }
   if slot < task_parent.len { task_parent[slot] = 0 }
   if slot < task_stdin.len { task_stdin[slot] = 0 }
   if slot < task_stdout.len { task_stdout[slot] = 0 }
@@ -2004,13 +2242,16 @@ export fn preempt_from_irq(cs: u64): u32 {
   if next == me { return 0 }
   if next >= task_state.len or next >= task_kstack_top.len or next >= task_cr3.len or next >= task_kernel_rsp.len { return 0 }
 
+  fpu_save_task(me)
   if task_state[me] == TASK_RUNNING { task_state[me] = TASK_RUNNABLE }
   task_state[next] = TASK_RUNNING
   current_task = next
+  syscall.syscall_set_current_pid(next)
   preemptions = preemptions + 1
 
   foundation.tss_set_rsp0(task_kstack_top[next])
   current_space = task_cr3[next]
+  fpu_restore_task(next)
 
   // The same switch the cooperative path uses. What differs is only where it
   // is called from: this task's kernel stack holds an interrupt frame rather
@@ -2062,11 +2303,14 @@ export fn terminate_faulting_task(vector: u64) {
     if next != cur and next < task_state.len and next < task_kstack_top.len and next < task_cr3.len and next < task_kernel_rsp.len {
       task_state[next] = TASK_RUNNING
       current_task = next
+      syscall.syscall_set_current_pid(next)
       foundation.tss_set_rsp0(task_kstack_top[next])
       current_space = task_cr3[next]
+      fpu_restore_task(next)
       unsafe { process_switch(@intFromPtr(&task_kernel_rsp) + @as(u64, cur * 8),
                               task_kernel_rsp[next], task_cr3[next]) }
     }
+    restore_kernel_context_before_unwind()
   }
   unsafe { return_to_kernel() }
 }
@@ -2090,6 +2334,7 @@ export fn scheduler_run_ready(): u32 {
   // Mask interrupts across TSS/CR3/stack switch so a timer IRQ cannot fire
   // mid-transition between tss_set_rsp0, current_task, and process_switch.
   foundation.cli()
+  fpu_save_task(0)
   current_task = next
   syscall.syscall_set_current_pid(next)
   task_state[next] = TASK_RUNNING
@@ -2099,6 +2344,7 @@ export fn scheduler_run_ready(): u32 {
 
   foundation.tss_set_rsp0(task_kstack_top[next])
   current_space = task_cr3[next]
+  fpu_restore_task(next)
   unsafe { process_switch(@intFromPtr(&task_kernel_rsp), task_kernel_rsp[next], task_cr3[next]) }
 
   // Restore shell context under cli before re-enabling interrupts.
@@ -2109,6 +2355,7 @@ export fn scheduler_run_ready(): u32 {
   current_space = memory.vmm_kernel_space()
   memory.vmm_switch_user_space(current_space)
   foundation.tss_set_rsp0(task_kstack_top[0])
+  fpu_restore_task(0)
   foundation.sti()
   return 1
 }
@@ -2149,28 +2396,28 @@ export fn spawn_background_argv(path: u64, argv_ptrs: u64, count_in: u32): u32 {
     return 0
   }
 
-  current_space = memory.vmm_kernel_space()
-  release_user_pages()
-
-  let entry: u64 = elf.elf_load(path)
-  if entry == 0 { return 0 }
-  if map_user_stack() == 0 {
-    foundation.serial_write_string("[job] could not map a stack\n")
-    return 0
-  }
-  let stack_at: u64 = build_argv_array(argv_ptrs, count_in)
-  if stack_at == 0 {
-    foundation.serial_write_string("[job] argument list too long (E2BIG)\n")
-    return 0
-  }
-
+  // Allocate an isolated user address space first and load directly into it
+  // without touching vmm_kernel_space() or foreground task mappings.
   let space: u64 = memory.vmm_create_user_space()
   if space == 0 {
     foundation.serial_write_string("[job] could not create an address space\n")
     return 0
   }
-  if copy_user_pages(memory.vmm_kernel_space(), space) == 0 {
-    foundation.serial_write_string("[job] could not copy the image\n")
+
+  let entry: u64 = elf.elf_load_into_space(path, space)
+  if entry == 0 {
+    memory.vmm_destroy_user_space(space)
+    return 0
+  }
+  let top_stack_phys: u64 = map_user_stack_in(space)
+  if top_stack_phys == 0 {
+    foundation.serial_write_string("[job] could not map a stack\n")
+    memory.vmm_destroy_user_space(space)
+    return 0
+  }
+  let stack_at: u64 = build_argv_array_in_phys(top_stack_phys, argv_ptrs, count_in)
+  if stack_at == 0 {
+    foundation.serial_write_string("[job] argument list too long (E2BIG)\n")
     memory.vmm_destroy_user_space(space)
     return 0
   }
@@ -2183,14 +2430,14 @@ export fn spawn_background_argv(path: u64, argv_ptrs: u64, count_in: u32): u32 {
     }
     i = i + 1
   }
-  if child_frame[cslot].len >= 15 {
+  if child_frame[cslot].len >= 20 {
     child_frame[cslot][6] = @as(u64, argv_count)   // rdi: argc
     child_frame[cslot][5] = argv_base              // rsi: argv
-    child_frame[cslot][10] = entry                 // rip
-    child_frame[cslot][11] = 0x1b                  // cs, ring 3
-    child_frame[cslot][12] = 0x202                 // rflags, interrupts on
-    child_frame[cslot][13] = stack_at              // rsp
-    child_frame[cslot][14] = 0x23                  // ss, ring 3
+    child_frame[cslot][15] = entry                 // rip
+    child_frame[cslot][16] = 0x1b                  // cs, ring 3
+    child_frame[cslot][17] = 0x202                 // rflags, interrupts on
+    child_frame[cslot][18] = stack_at              // rsp
+    child_frame[cslot][19] = 0x23                  // ss, ring 3
   }
 
   let ktop: u64 = @intFromPtr(&child_kstack) + @as(u64, slot * CHILD_KSTACK_BYTES)
@@ -2212,14 +2459,15 @@ export fn spawn_background_argv(path: u64, argv_ptrs: u64, count_in: u32): u32 {
   task_kstack_top[slot] = ktop
   task_frame[slot] = @intFromPtr(&child_frame[cslot])
   task_exit[slot] = 0
+  if slot < task_fpu_valid.len { task_fpu_valid[slot] = 0 }
   if slot < task_parent.len { task_parent[slot] = 0 }
   if slot < task_stdin.len { task_stdin[slot] = 0 }
   if slot < task_stdout.len { task_stdout[slot] = 0 }
   signals_reset(slot)
   seccomp.seccomp_task_reset(slot)
-  task_state[slot] = TASK_RUNNABLE
   if task_count <= slot { task_count = slot + 1 }
   if child_count <= cslot { child_count = slot }
+  task_state[slot] = TASK_RUNNABLE
 
   return slot
 }

@@ -7,9 +7,18 @@ import "../../../sync/spinlock.home" as spinlock
 // GPIO Base Addresses
 // =============================================================================
 
-const GPIO_BASE_PI3: u64 = 0x3F200000    // BCM2837
-const GPIO_BASE_PI4: u64 = 0xFE200000    // BCM2711
-const GPIO_BASE_PI5: u64 = 0x107D508500  // BCM2712 (RP1 GPIO)
+const GPIO_BASE_PI3: u64 = 0x3F200000          // BCM2837
+const GPIO_BASE_PI4: u64 = 0xFE200000          // BCM2711
+const GPIO_BASE_BCM2712_GIO: u64 = 0x107D508500 // BCM2712 SoC GIO (incompatible with BCM2711/RP1)
+const GPIO_BASE_RP1_IO_BANK0: u64 = 0x1F000D0000 // RPi 5 RP1 IO_BANK0 (40-pin header GPIOs 0..27)
+const GPIO_BASE_RP1_SYS_RIO0: u64 = 0x1F000E0000 // RPi 5 RP1 SYS_RIO0 (OUT/OE/IN atomic SET/CLR)
+const RP1_MAX_GPIO_PINS: u8 = 28
+const RP1_FUNCSEL_RIO: u32 = 5
+const RP1_RIO_OUT_SET: u64 = 0x2000
+const RP1_RIO_OE_SET: u64  = 0x2004
+const RP1_RIO_OUT_CLR: u64 = 0x3000
+const RP1_RIO_OE_CLR: u64  = 0x3004
+const RP1_RIO_IN: u64      = 0x0008
 
 // =============================================================================
 // GPIO Register Offsets (BCM2711)
@@ -147,8 +156,10 @@ const MAX_GPIO_PINS: usize = 58
 
 struct GpioController {
     base: u64,
+    rio_base: u64,                 // RP1 SYS_RIO0 base when is_rp1 == true
     lock: spinlock.Spinlock,
-    is_bcm2711: bool,              // BCM2711 has different pull registers
+    is_bcm2711: bool,              // BCM2711 has GPIO_PUP_PDN_CNTRL pull registers
+    is_rp1: bool,                  // RPi 5 RP1 uses IO_BANK0 + SYS_RIO0 registers
     pin_configs: [GpioPinConfig; MAX_GPIO_PINS],
     irq_handlers: [GpioIrqHandler; MAX_GPIO_PINS],
     irq_enabled: [bool; MAX_GPIO_PINS],
@@ -187,9 +198,15 @@ fn delay_cycles(count: u32) {
 // =============================================================================
 
 export fn gpio_init(base: u64, is_bcm2711: bool): i32 {
+    // Reject BCM2712 GIO base in BCM2835/2711 mode; callers on Pi 5 must use gpio_init_rp1()
+    if base == GPIO_BASE_BCM2712_GIO {
+        return -1
+    }
     unsafe {
         GPIO.base = base
+        GPIO.rio_base = 0
         GPIO.is_bcm2711 = is_bcm2711
+        GPIO.is_rp1 = false
         spinlock.spinlock_init(&GPIO.lock)
 
         // Initialize all pins as inputs with no pull
@@ -208,6 +225,48 @@ export fn gpio_init(base: u64, is_bcm2711: bool): i32 {
     return 0
 }
 
+// Initialize Raspberry Pi 5 RP1 GPIO controller (IO_BANK0 + SYS_RIO0)
+export fn gpio_init_rp1(io_bank0_base: u64, sys_rio0_base: u64): i32 {
+    if io_bank0_base == 0 or sys_rio0_base == 0 {
+        return -1
+    }
+    unsafe {
+        GPIO.base = io_bank0_base
+        GPIO.rio_base = sys_rio0_base
+        GPIO.is_bcm2711 = false
+        GPIO.is_rp1 = true
+        spinlock.spinlock_init(&GPIO.lock)
+
+        for i in 0..MAX_GPIO_PINS {
+            GPIO.pin_configs[i] = GpioPinConfig {
+                pin: i as u8,
+                function: GpioFunction::Input,
+                pull: GpioPull::None,
+                irq_configured: false,
+            }
+            GPIO.irq_handlers[i] = null
+            GPIO.irq_enabled[i] = false
+        }
+    }
+    return 0
+}
+
+fn rp1_rio_write(offset: u64, value: u32) {
+    unsafe {
+        let addr = GPIO.rio_base + offset
+        asm!("str {0:w}, [{1}]", in(reg) value, in(reg) addr)
+    }
+}
+
+fn rp1_rio_read(offset: u64): u32 {
+    unsafe {
+        let addr = GPIO.rio_base + offset
+        var value: u32 = 0
+        asm!("ldr {0:w}, [{1}]", out(reg) value, in(reg) addr)
+        return value
+    }
+}
+
 // =============================================================================
 // GPIO Function Selection
 // =============================================================================
@@ -218,22 +277,36 @@ export fn gpio_set_function(pin: u8, func: GpioFunction): i32 {
         return -1  // EINVAL
     }
 
-    // Calculate register and bit offset
-    // Each GPFSEL register handles 10 GPIOs, 3 bits each
-    let reg_offset = (pin / 10) as u64 * 4
-    let bit_offset = ((pin % 10) * 3) as u32
-
     unsafe {
-        spinlock.spinlock_acquire(&GPIO.lock)
+        spinlock.spinlock_acquire_irq(&GPIO.lock)
 
-        let reg = gpio_read(reg_offset)
-        let mask = 0b111 << bit_offset
-        let value = (func as u32) << bit_offset
-        gpio_write(reg_offset, (reg & ~mask) | value)
+        if GPIO.is_rp1 {
+            if pin >= RP1_MAX_GPIO_PINS {
+                spinlock.spinlock_release_irq(&GPIO.lock)
+                return -1
+            }
+            let ctrl_off: u64 = (pin as u64) * 8 + 4
+            var ctrl: u32 = gpio_read(ctrl_off)
+            ctrl = (ctrl & ~0x1Fu32) | RP1_FUNCSEL_RIO
+            gpio_write(ctrl_off, ctrl)
+            let mask: u32 = 1u32 << (pin as u32)
+            if func == GpioFunction::Output {
+                rp1_rio_write(RP1_RIO_OE_SET, mask)
+            } else {
+                rp1_rio_write(RP1_RIO_OE_CLR, mask)
+            }
+        } else {
+            let reg_offset = (pin / 10) as u64 * 4
+            let bit_offset = ((pin % 10) * 3) as u32
+            let reg = gpio_read(reg_offset)
+            let mask = 0b111 << bit_offset
+            let value = (func as u32) << bit_offset
+            gpio_write(reg_offset, (reg & ~mask) | value)
+        }
 
         GPIO.pin_configs[pin as usize].function = func
 
-        spinlock.spinlock_release(&GPIO.lock)
+        spinlock.spinlock_release_irq(&GPIO.lock)
     }
 
     return 0
@@ -271,6 +344,13 @@ export fn gpio_set(pin: u8) {
     if pin >= MAX_GPIO_PINS as u8 {
         return
     }
+    unsafe {
+        if GPIO.is_rp1 {
+            if pin >= RP1_MAX_GPIO_PINS { return }
+            rp1_rio_write(RP1_RIO_OUT_SET, 1u32 << (pin as u32))
+            return
+        }
+    }
 
     let reg_offset = if pin < 32 { GPSET0 } else { GPSET1 }
     let bit = 1u32 << (pin % 32)
@@ -281,6 +361,13 @@ export fn gpio_set(pin: u8) {
 export fn gpio_clear(pin: u8) {
     if pin >= MAX_GPIO_PINS as u8 {
         return
+    }
+    unsafe {
+        if GPIO.is_rp1 {
+            if pin >= RP1_MAX_GPIO_PINS { return }
+            rp1_rio_write(RP1_RIO_OUT_CLR, 1u32 << (pin as u32))
+            return
+        }
     }
 
     let reg_offset = if pin < 32 { GPCLR0 } else { GPCLR1 }
@@ -314,6 +401,12 @@ export fn gpio_toggle(pin: u8) {
 export fn gpio_read_pin(pin: u8): bool {
     if pin >= MAX_GPIO_PINS as u8 {
         return false
+    }
+    unsafe {
+        if GPIO.is_rp1 {
+            if pin >= RP1_MAX_GPIO_PINS { return false }
+            return (rp1_rio_read(RP1_RIO_IN) & (1u32 << (pin as u32))) != 0
+        }
     }
 
     let reg_offset = if pin < 32 { GPLEV0 } else { GPLEV1 }
@@ -386,16 +479,22 @@ fn gpio_set_pull_legacy(pin: u8, pull: GpioPull) {
     gpio_write(clk_reg, 0)
 }
 
-// Set pull-up/pull-down (public API)
+// Set pull-up/pull-down (public API, IRQ-safe locked)
 export fn gpio_set_pull(pin: u8, pull: GpioPull): i32 {
     if pin >= MAX_GPIO_PINS as u8 {
         return -1
     }
 
     unsafe {
-        spinlock.spinlock_acquire(&GPIO.lock)
+        spinlock.spinlock_acquire_irq(&GPIO.lock)
 
-        if GPIO.is_bcm2711 {
+        if GPIO.is_rp1 {
+            // RP1 pull configuration lives in PADS_BANK0, not BCM2711/legacy regs
+            if pin >= RP1_MAX_GPIO_PINS {
+                spinlock.spinlock_release_irq(&GPIO.lock)
+                return -1
+            }
+        } else if GPIO.is_bcm2711 {
             gpio_set_pull_bcm2711(pin, pull)
         } else {
             gpio_set_pull_legacy(pin, pull)
@@ -403,19 +502,26 @@ export fn gpio_set_pull(pin: u8, pull: GpioPull): i32 {
 
         GPIO.pin_configs[pin as usize].pull = pull
 
-        spinlock.spinlock_release(&GPIO.lock)
+        spinlock.spinlock_release_irq(&GPIO.lock)
     }
 
     return 0
 }
 
-// Get pull configuration (BCM2711 only)
+// Get pull configuration (bounds-checked)
 export fn gpio_get_pull(pin: u8): GpioPull {
+    if pin >= MAX_GPIO_PINS as u8 {
+        return GpioPull::None
+    }
+
     unsafe {
-        if !GPIO.is_bcm2711 {
-            // Can't read pull state on legacy SoC
-            return GPIO.pin_configs[pin as usize].pull
+        spinlock.spinlock_acquire_irq(&GPIO.lock)
+        if !GPIO.is_bcm2711 or GPIO.is_rp1 {
+            let cached: GpioPull = GPIO.pin_configs[pin as usize].pull
+            spinlock.spinlock_release_irq(&GPIO.lock)
+            return cached
         }
+        spinlock.spinlock_release_irq(&GPIO.lock)
     }
 
     let bank: u8 = pin / 16
@@ -442,52 +548,7 @@ export fn gpio_get_pull(pin: u8): GpioPull {
 // Edge Detection / Interrupt Configuration
 // =============================================================================
 
-// Configure edge detection
-export fn gpio_set_edge_detect(pin: u8, edge: EdgeType): i32 {
-    if pin >= MAX_GPIO_PINS as u8 {
-        return -1
-    }
-
-    if edge == EdgeType::None or edge == EdgeType::Both {
-        gpio_clear_edge_detect(pin)
-        if edge == EdgeType::Both {
-            let r0 = if pin < 32 { GPREN0 } else { GPREN0 + 4 }
-            let f0 = if pin < 32 { GPFEN0 } else { GPFEN0 + 4 }
-            let bit = 1u32 << (pin % 32)
-            gpio_write(r0, gpio_read(r0) | bit)
-            gpio_write(f0, gpio_read(f0) | bit)
-        }
-        return 0
-    }
-
-    // Determine which detect register to use
-    var base_offset: u64 = GPREN0
-    if edge == EdgeType::Falling {
-        base_offset = GPFEN0
-    } else if edge == EdgeType::HighLevel {
-        base_offset = GPHEN0
-    } else if edge == EdgeType::LowLevel {
-        base_offset = GPLEN0
-    } else if edge == EdgeType::AsyncRising {
-        base_offset = GPAREN0
-    } else if edge == EdgeType::AsyncFalling {
-        base_offset = GPAFEN0
-    }
-
-    let reg_offset = if pin < 32 { base_offset } else { base_offset + 4 }
-    let bit = 1u32 << (pin % 32)
-
-    gpio_write(reg_offset, gpio_read(reg_offset) | bit)
-
-    return 0
-}
-
-// Clear all edge detection for a pin
-export fn gpio_clear_edge_detect(pin: u8) {
-    if pin >= MAX_GPIO_PINS as u8 {
-        return
-    }
-
+fn gpio_clear_edge_detect_unlocked(pin: u8) {
     let offset = if pin < 32 { 0u64 } else { 4u64 }
     let bit = 1u32 << (pin % 32)
     let mask = ~bit
@@ -498,6 +559,70 @@ export fn gpio_clear_edge_detect(pin: u8) {
     gpio_write(GPLEN0 + offset, gpio_read(GPLEN0 + offset) & mask)
     gpio_write(GPAREN0 + offset, gpio_read(GPAREN0 + offset) & mask)
     gpio_write(GPAFEN0 + offset, gpio_read(GPAFEN0 + offset) & mask)
+}
+
+// Configure edge detection (IRQ-safe locked RMW)
+export fn gpio_set_edge_detect(pin: u8, edge: EdgeType): i32 {
+    if pin >= MAX_GPIO_PINS as u8 {
+        return -1
+    }
+
+    unsafe {
+        spinlock.spinlock_acquire_irq(&GPIO.lock)
+        if GPIO.is_rp1 {
+            spinlock.spinlock_release_irq(&GPIO.lock)
+            return -1
+        }
+
+        if edge == EdgeType::None or edge == EdgeType::Both {
+            gpio_clear_edge_detect_unlocked(pin)
+            if edge == EdgeType::Both {
+                let r0 = if pin < 32 { GPREN0 } else { GPREN0 + 4 }
+                let f0 = if pin < 32 { GPFEN0 } else { GPFEN0 + 4 }
+                let bit = 1u32 << (pin % 32)
+                gpio_write(r0, gpio_read(r0) | bit)
+                gpio_write(f0, gpio_read(f0) | bit)
+            }
+            spinlock.spinlock_release_irq(&GPIO.lock)
+            return 0
+        }
+
+        var base_offset: u64 = GPREN0
+        if edge == EdgeType::Falling {
+            base_offset = GPFEN0
+        } else if edge == EdgeType::HighLevel {
+            base_offset = GPHEN0
+        } else if edge == EdgeType::LowLevel {
+            base_offset = GPLEN0
+        } else if edge == EdgeType::AsyncRising {
+            base_offset = GPAREN0
+        } else if edge == EdgeType::AsyncFalling {
+            base_offset = GPAFEN0
+        }
+
+        let reg_offset = if pin < 32 { base_offset } else { base_offset + 4 }
+        let bit = 1u32 << (pin % 32)
+        gpio_write(reg_offset, gpio_read(reg_offset) | bit)
+
+        spinlock.spinlock_release_irq(&GPIO.lock)
+    }
+
+    return 0
+}
+
+// Clear all edge detection for a pin (IRQ-safe locked RMW)
+export fn gpio_clear_edge_detect(pin: u8) {
+    if pin >= MAX_GPIO_PINS as u8 {
+        return
+    }
+
+    unsafe {
+        spinlock.spinlock_acquire_irq(&GPIO.lock)
+        if !GPIO.is_rp1 {
+            gpio_clear_edge_detect_unlocked(pin)
+        }
+        spinlock.spinlock_release_irq(&GPIO.lock)
+    }
 }
 
 // Check if event detected on pin
@@ -542,28 +667,26 @@ export fn gpio_clear_all_events() {
 // GPIO Interrupt Handlers
 // =============================================================================
 
-// Register interrupt handler
+// Register interrupt handler (IRQ-safe locked)
 export fn gpio_register_irq(pin: u8, edge: EdgeType, handler: GpioIrqHandler): i32 {
     if pin >= MAX_GPIO_PINS as u8 {
         return -1
     }
 
     unsafe {
-        spinlock.spinlock_acquire(&GPIO.lock)
-
+        spinlock.spinlock_acquire_irq(&GPIO.lock)
         GPIO.irq_handlers[pin as usize] = handler
         GPIO.irq_enabled[pin as usize] = true
-
-        spinlock.spinlock_release(&GPIO.lock)
+        spinlock.spinlock_release_irq(&GPIO.lock)
     }
 
     // Configure edge detection
-    gpio_set_edge_detect(pin, edge)
+    _ = gpio_set_edge_detect(pin, edge)
 
     return 0
 }
 
-// Unregister interrupt handler
+// Unregister interrupt handler (IRQ-safe locked)
 export fn gpio_unregister_irq(pin: u8) {
     if pin >= MAX_GPIO_PINS as u8 {
         return
@@ -572,26 +695,35 @@ export fn gpio_unregister_irq(pin: u8) {
     gpio_clear_edge_detect(pin)
 
     unsafe {
-        spinlock.spinlock_acquire(&GPIO.lock)
+        spinlock.spinlock_acquire_irq(&GPIO.lock)
         GPIO.irq_handlers[pin as usize] = null
         GPIO.irq_enabled[pin as usize] = false
-        spinlock.spinlock_release(&GPIO.lock)
+        spinlock.spinlock_release_irq(&GPIO.lock)
     }
 }
 
-// GPIO interrupt handler (called from GIC)
+// GPIO interrupt handler (called from GIC; snapshots handler under IRQ-safe lock)
 export fn gpio_irq_handler() {
+    unsafe {
+        if GPIO.is_rp1 { return }
+    }
+
     // Check events for GPIO 0-31
     let events0 = gpio_read(GPEDS0)
     if events0 != 0 {
         for pin in 0..32 {
             if (events0 & (1 << pin)) != 0 {
                 gpio_write(GPEDS0, 1 << pin)  // Clear event
+                var cb: GpioIrqHandler = null
                 unsafe {
+                    spinlock.spinlock_acquire_irq(&GPIO.lock)
                     if GPIO.irq_handlers[pin] != null and GPIO.irq_enabled[pin] {
-                        let cb: GpioIrqHandler = GPIO.irq_handlers[pin]
-                        cb(pin as u8)
+                        cb = GPIO.irq_handlers[pin]
                     }
+                    spinlock.spinlock_release_irq(&GPIO.lock)
+                }
+                if cb != null {
+                    cb(pin as u8)
                 }
             }
         }
@@ -603,12 +735,17 @@ export fn gpio_irq_handler() {
         for pin in 0..26 {
             if (events1 & (1 << pin)) != 0 {
                 gpio_write(GPEDS1, 1 << pin)  // Clear event
+                let idx = 32 + pin
+                var cb: GpioIrqHandler = null
                 unsafe {
-                    let idx = 32 + pin
+                    spinlock.spinlock_acquire_irq(&GPIO.lock)
                     if GPIO.irq_handlers[idx] != null and GPIO.irq_enabled[idx] {
-                        let cb: GpioIrqHandler = GPIO.irq_handlers[idx]
-                        cb(idx as u8)
+                        cb = GPIO.irq_handlers[idx]
                     }
+                    spinlock.spinlock_release_irq(&GPIO.lock)
+                }
+                if cb != null {
+                    cb(idx as u8)
                 }
             }
         }

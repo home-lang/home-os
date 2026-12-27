@@ -184,14 +184,14 @@ fn rpi3_uart_init() {
   // Disable UART0
   mmio_write(UART0_CR, 0)
 
-  // Setup GPIO pins 14 and 15 for UART
-  // GPIO14 = TXD0, GPIO15 = RXD0
+  // Configure GPIO pins 14 (TXD0) and 15 (RXD0) to ALT0 (0b100 = 4) for PL011 UART0
+  rpi3_gpio_set_function(14, 4)
+  rpi3_gpio_set_function(15, 4)
 
-  // Disable pull-up/down for all GPIO pins
+  // Disable pull-up/down for pins 14 and 15
   mmio_write(GPPUD, 0)
   rpi3_delay_cycles(150)
 
-  // Disable pull-up/down for pins 14, 15
   mmio_write(GPPUDCLK0, (1 << 14) | (1 << 15))
   rpi3_delay_cycles(150)
 
@@ -201,20 +201,15 @@ fn rpi3_uart_init() {
   // Clear pending interrupts
   mmio_write(UART0_ICR, 0x7FF)
 
-  // Set integer & fractional part of baud rate
-  // Divider = UART_CLOCK/(16 * Baud)
-  // UART_CLOCK = 48MHz (from GPU)
-  // Baud = 115200
-  // Divider = 48000000 / (16 * 115200) = 26.0417
-  // Integer = 26, Fractional = 0.0417 * 64 = 2.67 ≈ 3
+  // Set integer & fractional part of baud rate (48MHz / (16 * 115200) = 26.0417)
   mmio_write(UART0_IBRD, 26)
   mmio_write(UART0_FBRD, 3)
 
   // Enable FIFO & 8 bit data transmission (1 stop bit, no parity)
   mmio_write(UART0_LCRH, (1 << 4) | (1 << 5) | (1 << 6))
 
-  // Mask all interrupts
-  mmio_write(UART0_IMSC, (1 << 1) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10))
+  // Mask all PL011 interrupts (writing 0 masks; writing 1 would unmask and cause IRQ storm)
+  mmio_write(UART0_IMSC, 0)
 
   // Enable UART0, receive & transmit
   mmio_write(UART0_CR, (1 << 0) | (1 << 8) | (1 << 9))
@@ -282,33 +277,72 @@ fn rpi3_mailbox_init() {
   foundation.serial_write_string("[RPI3] Mailbox initialized\n")
 }
 
-export fn rpi3_mailbox_call(channel: u32, data: u64): u32 {
-  // Combine data address with channel
-  let msg: u32 = ((data & 0xFFFFFFF0) | (channel & 0xF))
+fn rpi3_dcache_clean(addr: u64, len: u64) {
+  var cur: u64 = addr & ~@as(u64, 63)
+  let end: u64 = addr + len
+  while cur < end {
+    asm volatile ("dc cvac, %0" :: "r" (cur))
+    cur = cur + 64
+  }
+  asm volatile ("dsb sy")
+}
 
-  // Wait until we can write to the mailbox
+fn rpi3_dcache_invalidate(addr: u64, len: u64) {
+  var cur: u64 = addr & ~@as(u64, 63)
+  let end: u64 = addr + len
+  while cur < end {
+    asm volatile ("dc ivac, %0" :: "r" (cur))
+    cur = cur + 64
+  }
+  asm volatile ("dsb sy")
+}
+
+export fn rpi3_mailbox_call(channel: u32, data: u64): u32 {
+  if data == 0 or (data & 0xF) != 0 { return 0 }
+
+  var buf_len: u64 = @as(u64, unsafe { @as(*volatile u32, @ptrFromInt(data)).* })
+  if buf_len < 16 or buf_len > 4096 { buf_len = 64 }
+
+  // Flush D-cache so VideoCore DMA reads fresh request data
+  rpi3_dcache_clean(data, buf_len)
+
+  // Apply VideoCore uncached bus alias (0xC0000000) and combine with channel
+  let bus_addr: u32 = @truncate(((data & 0x3FFFFFF0) | 0xC0000000), u32)
+  let msg: u32 = bus_addr | (channel & 0xF)
+
+  // Wait until we can write to the mailbox (bounded timeout)
+  var wtimeout: u32 = 1000000
   loop {
     if (mmio_read(MBOX_STATUS) & MBOX_FULL) == 0 { break }
+    if wtimeout == 0 { return 0 }
+    wtimeout = wtimeout - 1
   }
 
   // Write the message
   mmio_write(MBOX_WRITE, msg)
 
   // Wait for response
-  loop {
+  var tries: u32 = 1000000
+  while tries > 0 {
+    var rtimeout: u32 = 1000000
     loop {
       if (mmio_read(MBOX_STATUS) & MBOX_EMPTY) == 0 { break }
+      if rtimeout == 0 { return 0 }
+      rtimeout = rtimeout - 1
     }
 
     let response: u32 = mmio_read(MBOX_READ)
 
     // Is it a response to our message?
-    if (response & 0xF) == channel {
-      // Return success status
-      let status_ptr: *u32 = (data + 4)
+    if response == msg {
+      // Invalidate D-cache before reading DMA-written response
+      rpi3_dcache_invalidate(data, buf_len)
+      let status_ptr: *volatile u32 = @ptrFromInt(data + 4)
       return unsafe { *status_ptr }
     }
+    tries = tries - 1
   }
+  return 0
 }
 
 // ============================================================================
@@ -316,19 +350,19 @@ export fn rpi3_mailbox_call(channel: u32, data: u64): u32 {
 // ============================================================================
 
 export fn rpi3_get_board_revision(): u32 {
-  // 16-byte aligned buffer
-  var buffer: [8]u32 align(16) = [32, 0, 0x00010002, 4, 0, 0, 0, 0]
+  // 64-byte aligned, full cache-line buffer so dc ivac cannot touch adjacent stack
+  var buffer: [16]u32 align(64) = [32, 0, 0x00010002, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-  rpi3_mailbox_call(MBOX_CH_PROP, &buffer)
+  _ = rpi3_mailbox_call(MBOX_CH_PROP, @intFromPtr(&buffer))
 
   if buffer.len > 5 { return buffer[5] }
   return 0
 }
 
 export fn rpi3_get_arm_memory(): u64 {
-  var buffer: [9]u32 align(16) = [36, 0, 0x00010005, 8, 0, 0, 0, 0, 0]
+  var buffer: [16]u32 align(64) = [36, 0, 0x00010005, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-  rpi3_mailbox_call(MBOX_CH_PROP, &buffer)
+  _ = rpi3_mailbox_call(MBOX_CH_PROP, @intFromPtr(&buffer))
 
   if buffer.len > 6 {
     rpi3_arm_memory_base = buffer[5]
@@ -339,18 +373,18 @@ export fn rpi3_get_arm_memory(): u64 {
 }
 
 export fn rpi3_get_clock_rate(clock_id: u32): u32 {
-  var buffer: [9]u32 align(16) = [36, 0, 0x00030002, 8, 0, clock_id, 0, 0, 0]
+  var buffer: [16]u32 align(64) = [36, 0, 0x00030002, 8, 0, clock_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-  rpi3_mailbox_call(MBOX_CH_PROP, &buffer)
+  _ = rpi3_mailbox_call(MBOX_CH_PROP, @intFromPtr(&buffer))
 
   if buffer.len > 6 { return buffer[6] }
   return 0
 }
 
 export fn rpi3_set_clock_rate(clock_id: u32, rate: u32): u32 {
-  var buffer: [10]u32 align(16) = [40, 0, 0x00038002, 12, 0, clock_id, rate, 0, 0, 0]
+  var buffer: [16]u32 align(64) = [40, 0, 0x00038002, 12, 0, clock_id, rate, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-  rpi3_mailbox_call(MBOX_CH_PROP, &buffer)
+  _ = rpi3_mailbox_call(MBOX_CH_PROP, @intFromPtr(&buffer))
 
   if buffer.len > 6 { return buffer[6] }
   return 0
@@ -536,9 +570,9 @@ export fn rpi3_minimal_boot() {
 // ============================================================================
 
 export fn rpi3_power_off() {
-  var buffer: [8]u32 align(16) = [32, 0, 0x00028001, 8, 0, 0, 0, 0]
+  var buffer: [16]u32 align(64) = [32, 0, 0x00028001, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-  rpi3_mailbox_call(MBOX_CH_PROP, &buffer)
+  _ = rpi3_mailbox_call(MBOX_CH_PROP, @intFromPtr(&buffer))
 }
 
 export fn rpi3_reboot() {
@@ -562,8 +596,8 @@ export fn rpi3_reboot() {
 // ============================================================================
 
 export fn rpi3_proc_read(buffer: *u8, size: u32): u32 {
-  if size == 0 { return 0 }
   let base: u64 = @intFromPtr(buffer)
+  if base == 0 or size == 0 { return 0 }
   var offset: u32 = 0
 
   let header: []const u8 = "Raspberry Pi 3 B+ (BCM2837B0)\n"

@@ -4,6 +4,7 @@
 import "../../core/foundation.home" as foundation
 import "../../core/memory.home" as memory
 import "arm64.home" as arm64
+import "devicetree.home" as devicetree
 
 // Page table entry bits
 const PTE_VALID: u64 = 1 << 0
@@ -17,17 +18,13 @@ const PTE_PXN: u64 = 1 << 53  // Privileged execute never
 const PTE_UXN: u64 = 1 << 54  // User execute never
 const PTE_ADDR_MASK: u64 = 0x0000_FFFF_FFFF_F000  // Bits [47:12] physical address
 
-export const PAGE_KERNEL_EXEC: u64 = PTE_VALID | PTE_TABLE | PTE_SHARED | PTE_AF | PTE_UXN
+// Enforce W^X: executable kernel code is read-only (PTE_READONLY | PTE_UXN), never RWX
+export const PAGE_KERNEL_EXEC: u64 = PTE_VALID | PTE_TABLE | PTE_READONLY | PTE_SHARED | PTE_AF | PTE_UXN
+export const PAGE_KERNEL_DATA: u64 = PTE_VALID | PTE_TABLE | PTE_SHARED | PTE_AF | PTE_PXN | PTE_UXN
 
+// Unified return convention (1 = success, 0 = failure) with overflow check and rollback
 export fn map_region(pgd: u64, virt: u64, phys: u64, size: u64, flags: u64): u32 {
-  var offset: u64 = 0
-  while offset < size {
-    if arm64_map_page(pgd, virt + offset, phys + offset, flags) == 0 {
-      return 1
-    }
-    offset = offset + PAGE_SIZE_4K
-  }
-  return 0
+  return arm64_map_region(pgd, virt, phys, size, flags)
 }
 
 // Page sizes
@@ -50,10 +47,28 @@ var boot_pgd: u64 = 0    // TTBR0_EL1 (low identity-mapped boot RAM + peripheral
 const PTE_ATTR_DEVICE: u64 = 1 << 2  // MAIR AttrIndx 1 (Device-nGnRnE)
 const KERNEL_VA_BASE: u64 = 0xFFFF_0000_0000_0000
 
+var configured_periph_base: u64 = 0
+var configured_periph_size: u64 = 0
+
+export fn arm64_mmu_set_periph_region(base: u64, size: u64) {
+  configured_periph_base = base
+  configured_periph_size = size
+}
+
+// Invalidate TLB entry by VA across ALL ASIDs (tlbi vaae1is) so non-zero ASIDs are never stale
 fn arm64_tlbi_vae1(virt: u64) {
   let shifted: u64 = (virt >> 12) & 0x0000_0FFF_FFFF_FFFF
   unsafe { asm!("dsb ish") }
-  unsafe { asm!("tlbi vae1is, {}", in(reg) shifted) }
+  unsafe { asm!("tlbi vaae1is, {}", in(reg) shifted) }
+  unsafe { asm!("dsb ish") }
+  unsafe { asm!("isb") }
+}
+
+// Invalidate TLB entry for a specific ASID + VA
+export fn arm64_tlbi_vae1_asid(virt: u64, asid: u16) {
+  let operand: u64 = (@as(u64, asid) << 48) | ((virt >> 12) & 0x0000_0FFF_FFFF_FFFF)
+  unsafe { asm!("dsb ish") }
+  unsafe { asm!("tlbi vae1is, {}", in(reg) operand) }
   unsafe { asm!("dsb ish") }
   unsafe { asm!("isb") }
 }
@@ -105,14 +120,14 @@ fn arm64_map_kernel() {
   var virt: u64 = KERNEL_VA_BASE
   var end: u64 = KERNEL_VA_BASE + kernel_size
 
-  // Enforce W^X: initial 2MB code region is executable (RX/RW-boot), remaining
-  // 14MB data/heap/stack region is non-executable (PTE_PXN | PTE_UXN).
+  // Enforce strict W^X: initial 2MB code region is RX (PTE_READONLY | PTE_UXN),
+  // remaining 14MB data/heap/stack region is RW+NX (PTE_PXN | PTE_UXN).
   var code_limit: u64 = KERNEL_VA_BASE + (2 * 1024 * 1024)
   while virt < end {
     let kflags: u64 = if virt < code_limit {
-      PTE_VALID | PTE_TABLE | PTE_SHARED | PTE_AF | PTE_UXN
+      PAGE_KERNEL_EXEC
     } else {
-      PTE_VALID | PTE_TABLE | PTE_SHARED | PTE_AF | PTE_PXN | PTE_UXN
+      PAGE_KERNEL_DATA
     }
     _ = arm64_map_page(kernel_pgd, virt, phys, kflags)
     _ = arm64_map_page(boot_pgd, phys, phys, kflags)
@@ -120,26 +135,52 @@ fn arm64_map_kernel() {
     phys = phys + PAGE_SIZE_4K
   }
 
-  foundation.serial_write_string("[ARM64-MMU] Kernel mapped (TTBR1 + TTBR0 identity)\n")
+  foundation.serial_write_string("[ARM64-MMU] Kernel mapped (W^X: RX text, RW+NX data)\n")
 }
 
 fn arm64_map_peripherals() {
-  // Map Raspberry Pi 4 peripherals (BCM2711) as Device-nGnRnE, non-executable
-  // (PTE_PXN | PTE_UXN) in both TTBR0 (identity) and TTBR1 (higher-half).
-  var periph_base: u64 = 0xFE000000
-  var periph_size: u64 = 16 * 1024 * 1024  // 16MB
+  // Resolve peripheral MMIO region from explicit override or FDT compatible nodes
+  // (falling back to BCM2711 0xFE000000 only when FDT has no peripheral entry).
+  var periph_base: u64 = configured_periph_base
+  var periph_size: u64 = configured_periph_size
 
-  var phys: u64 = periph_base
-  var end: u64 = periph_base + periph_size
+  if periph_base == 0 {
+    if devicetree.devicetree_find_compatible(@intFromPtr("brcm,bcm2712")) != 0 or
+       devicetree.devicetree_find_compatible(@intFromPtr("raspberrypi,5-model-b")) != 0 or
+       devicetree.devicetree_find_compatible(@intFromPtr("raspberrypi,rp1")) != 0 {
+      periph_base = 0x1F00000000
+      periph_size = 16 * 1024 * 1024
+    } else if devicetree.devicetree_find_compatible(@intFromPtr("brcm,bcm2837")) != 0 {
+      periph_base = 0x3F000000
+      periph_size = 16 * 1024 * 1024
+    } else {
+      let dt_uart: u64 = devicetree.devicetree_find_compatible(@intFromPtr("arm,pl011"))
+      if dt_uart != 0 {
+        periph_base = dt_uart & ~@as(u64, 0x00FFFFFF)
+        periph_size = 16 * 1024 * 1024
+      } else {
+        periph_base = 0xFE000000
+        periph_size = 16 * 1024 * 1024
+      }
+    }
+  }
+  if periph_size == 0 { periph_size = 16 * 1024 * 1024 }
+
   let dev_flags: u64 = PTE_VALID | PTE_TABLE | PTE_ATTR_DEVICE | PTE_AF | PTE_PXN | PTE_UXN
+  _ = arm64_map_region(boot_pgd, periph_base, periph_base, periph_size, dev_flags)
+  _ = arm64_map_region(kernel_pgd, KERNEL_VA_BASE + periph_base, periph_base, periph_size, dev_flags)
 
-  while phys < end {
-    _ = arm64_map_page(boot_pgd, phys, phys, dev_flags)
-    _ = arm64_map_page(kernel_pgd, KERNEL_VA_BASE + phys, phys, dev_flags)
-    phys = phys + PAGE_SIZE_4K
+  // On RPi5 (BCM2712), also map the SoC GIC/interrupt/peripheral aperture at 0x107C000000 (64MB)
+  if periph_base == 0x1F00000000 {
+    let soc_base: u64 = 0x107C000000
+    let soc_size: u64 = 64 * 1024 * 1024
+    _ = arm64_map_region(boot_pgd, soc_base, soc_base, soc_size, dev_flags)
+    _ = arm64_map_region(kernel_pgd, KERNEL_VA_BASE + soc_base, soc_base, soc_size, dev_flags)
   }
 
-  foundation.serial_write_string("[ARM64-MMU] Peripherals mapped\n")
+  foundation.serial_write_string("[ARM64-MMU] Peripherals mapped at 0x")
+  foundation.serial_write_hex(periph_base)
+  foundation.serial_write_string("\n")
 }
 
 export fn arm64_map_page(pgd: u64, virt: u64, phys: u64, flags: u64): u32 {
@@ -268,6 +309,44 @@ export fn arm64_get_kernel_pgd(): u64 {
 
 export fn arm64_get_boot_pgd(): u64 {
   return boot_pgd
+}
+
+// Translate virtual address to physical address by walking TTBR1 (kernel_pgd) or TTBR0 (boot_pgd)
+export fn arm64_virt_to_phys(virt: u64): u64 {
+  let pgd: u64 = if virt >= KERNEL_VA_BASE { kernel_pgd } else { boot_pgd }
+  if pgd == 0 {
+    if virt >= KERNEL_VA_BASE {
+      return (virt - KERNEL_VA_BASE) + 0x80000
+    }
+    return virt
+  }
+
+  let pgd_idx: u32 = @truncate((virt >> 39) & 0x1FF, u32)
+  let pud_idx: u32 = @truncate((virt >> 30) & 0x1FF, u32)
+  let pmd_idx: u32 = @truncate((virt >> 21) & 0x1FF, u32)
+  let pte_idx: u32 = @truncate((virt >> 12) & 0x1FF, u32)
+
+  let pgd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pgd + @as(u64, pgd_idx) * 8)).* }
+  if (pgd_entry & PTE_VALID) == 0 or (pgd_entry & PTE_TABLE) == 0 { return 0 }
+
+  let pud: u64 = pgd_entry & PTE_ADDR_MASK
+  let pud_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pud + @as(u64, pud_idx) * 8)).* }
+  if (pud_entry & PTE_VALID) == 0 { return 0 }
+  if (pud_entry & PTE_TABLE) == 0 {
+    return (pud_entry & 0x0000_FFFF_C000_0000) | (virt & 0x3FFF_FFFF)
+  }
+
+  let pmd: u64 = pud_entry & PTE_ADDR_MASK
+  let pmd_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pmd + @as(u64, pmd_idx) * 8)).* }
+  if (pmd_entry & PTE_VALID) == 0 { return 0 }
+  if (pmd_entry & PTE_TABLE) == 0 {
+    return (pmd_entry & 0x0000_FFFF_FFE0_0000) | (virt & 0x1F_FFFF)
+  }
+
+  let pte: u64 = pmd_entry & PTE_ADDR_MASK
+  let pte_entry: u64 = unsafe { @as(*volatile u64, @ptrFromInt(pte + @as(u64, pte_idx) * 8)).* }
+  if (pte_entry & PTE_VALID) == 0 { return 0 }
+  return (pte_entry & PTE_ADDR_MASK) | (virt & 0xFFF)
 }
 
 export fn arm64_switch_pgd(pgd: u64) {
