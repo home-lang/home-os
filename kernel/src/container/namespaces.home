@@ -2,8 +2,10 @@
 // Linux-style namespace isolation for containers
 
 import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
 import "../core/process.home" as process
 import "../security/capabilities.home" as capabilities
+import "../security/hardened_usercopy.home" as hardened_usercopy
 import "../sync/spinlock.home" as spinlock
 
 const CAP_SETGID_BIT: u64 = 1 << 6
@@ -245,6 +247,9 @@ fn namespace_create_root(): u32 {
 
   if ns_id < namespaces.len {
     let ns: *Namespace = &namespaces[ns_id]
+    if reusing == 1 {
+      memory.memset(@intFromPtr(ns), 0, @sizeOf(Namespace))
+    }
     ns.id = ns_id
     ns.types = NS_ALL
     ns.parent_ns = 0xFFFFFFFF  // No parent
@@ -367,6 +372,9 @@ export fn namespace_create(types: u32, parent_ns: u32): u32 {
 
   if ns_id < namespaces.len {
     let ns: *Namespace = &namespaces[ns_id]
+    if reusing == 1 {
+      memory.memset(@intFromPtr(ns), 0, @sizeOf(Namespace))
+    }
     ns.id = ns_id
     ns.types = types
     ns.parent_ns = parent_id
@@ -442,6 +450,12 @@ export fn namespace_create(types: u32, parent_ns: u32): u32 {
       ns.root_mount = parent.root_mount
       ns_stats.mount_ns_count = ns_stats.mount_ns_count + 1
     } else {
+      // Copy parent's mounts even when sharing mount ns so reused slots never expose stale mounts
+      var i: u32 = 0
+      while i < parent.mount_count and i < MAX_MOUNTS_PER_NS {
+        ns.mounts[i] = parent.mounts[i]
+        i = i + 1
+      }
       ns.mount_count = parent.mount_count
       ns.root_mount = parent.root_mount
     }
@@ -547,6 +561,7 @@ export fn namespace_enter(ns_id: u32, ns_type: u32): u32 {
   }
 
   let caller: u32 = process.process_get_current()
+  var newly_added: u32 = 1
   if caller != 0 {
     var already: u32 = 0
     var i: u32 = 0
@@ -564,10 +579,25 @@ export fn namespace_enter(ns_id: u32, ns_type: u32): u32 {
       }
       ns.processes[ns.process_count] = caller
       ns.process_count = ns.process_count + 1
+    } else {
+      newly_added = 0
+    }
+    // Update per-process namespace bindings for requested types
+    if caller < process_ns.len {
+      if (ns_type & NS_PID) != 0 and (ns.types & NS_PID) != 0 { process_ns[caller].pid_ns = ns_id }
+      if (ns_type & NS_MOUNT) != 0 and (ns.types & NS_MOUNT) != 0 { process_ns[caller].mount_ns = ns_id }
+      if (ns_type & NS_NETWORK) != 0 and (ns.types & NS_NETWORK) != 0 { process_ns[caller].net_ns = ns_id }
+      if (ns_type & NS_UTS) != 0 and (ns.types & NS_UTS) != 0 { process_ns[caller].uts_ns = ns_id }
+      if (ns_type & NS_IPC) != 0 and (ns.types & NS_IPC) != 0 { process_ns[caller].ipc_ns = ns_id }
+      if (ns_type & NS_USER) != 0 and (ns.types & NS_USER) != 0 { process_ns[caller].user_ns = ns_id }
+      if (ns_type & NS_CGROUP) != 0 and (ns.types & NS_CGROUP) != 0 { process_ns[caller].cgroup_ns = ns_id }
+      if (ns_type & NS_TIME) != 0 and (ns.types & NS_TIME) != 0 { process_ns[caller].time_ns = ns_id }
     }
   }
 
-  ns.ref_count = ns.ref_count + 1
+  if newly_added == 1 {
+    ns.ref_count = ns.ref_count + 1
+  }
   ns_lock_release()
 
   foundation.serial_write_string("[Namespaces] Process entered namespace ")
@@ -732,52 +762,111 @@ fn parent_covers_range(pns: *Namespace, is_gid: u32, outside_id: u32, count: u32
   return if cur >= end { 1 } else { 0 }
 }
 
-// Verify that every ID in [outside_id, outside_id + count - 1] is covered by
-// valid mappings across the FULL ancestor user namespace chain up to root 0.
-fn ancestor_chain_covers_range(start_parent_id: u32, is_gid: u32, outside_id: u32, count: u32): u32 {
+// Recursively verify that EVERY sub-segment of [outside_id, outside_id + count)
+// is covered by valid mappings across the FULL ancestor user namespace chain up to root 0.
+fn ancestor_chain_covers_range_depth(ns_id: u32, is_gid: u32, start_id: u64, count: u64, depth: u32): u32 {
   if count == 0 { return 0 }
-  var cur_ns_id: u32 = start_parent_id
-  var cur_start: u64 = @as(u64, outside_id)
-  var cur_count: u64 = @as(u64, count)
-  var depth: u32 = 0
-  while cur_ns_id != 0 and cur_ns_id != 0xFFFFFFFF and depth < 64 {
-    let pns: *Namespace = get_ns(cur_ns_id)
-    if @intFromPtr(pns) == 0 or pns.active == 0 { return 0 }
-    if (pns.types & NS_USER) != 0 {
-      if parent_covers_range(pns, is_gid, @truncate(cur_start, u32), @truncate(cur_count, u32)) == 0 {
-        return 0
-      }
-      // Translate the range start through this ancestor's mapping to validate the next level up
-      let mcount: u32 = if is_gid != 0 { pns.gid_mapping_count } else { pns.uid_mapping_count }
-      var translated: u32 = 0
-      var i: u32 = 0
-      while i < mcount and i < MAX_UID_MAPPINGS {
-        let m_valid: u32 = if is_gid != 0 { pns.gid_mappings[i].valid } else { pns.uid_mappings[i].valid }
-        let m_count: u32 = if is_gid != 0 { pns.gid_mappings[i].count } else { pns.uid_mappings[i].count }
-        let m_inside: u32 = if is_gid != 0 { pns.gid_mappings[i].inside_id } else { pns.uid_mappings[i].inside_id }
-        let m_outside: u32 = if is_gid != 0 { pns.gid_mappings[i].outside_id } else { pns.uid_mappings[i].outside_id }
-        if m_valid == 1 and m_count > 0 {
-          if cur_start >= @as(u64, m_inside) and cur_start < @as(u64, m_inside) + @as(u64, m_count) {
-            cur_start = @as(u64, m_outside) + (cur_start - @as(u64, m_inside))
-            let rem_in_seg: u64 = (@as(u64, m_inside) + @as(u64, m_count)) - (@as(u64, m_inside) + (cur_start - @as(u64, m_outside)))
-            if cur_count > rem_in_seg { cur_count = rem_in_seg }
-            translated = 1
-            break
-          }
-        }
-        i = i + 1
-      }
-      if translated == 0 { return 0 }
-    }
-    if pns.parent_ns == cur_ns_id { break }
-    cur_ns_id = pns.parent_ns
-    depth = depth + 1
+  if ns_id == 0 or ns_id == 0xFFFFFFFF { return 1 }
+  if depth >= 64 { return 0 }
+
+  let pns: *Namespace = get_ns(ns_id)
+  if @intFromPtr(pns) == 0 or pns.active == 0 { return 0 }
+  let next_parent: u32 = pns.parent_ns
+  if next_parent == ns_id { return 0 }
+
+  if (pns.types & NS_USER) == 0 {
+    return ancestor_chain_covers_range_depth(next_parent, is_gid, start_id, count, depth + 1)
   }
-  if cur_ns_id != 0 and cur_ns_id != 0xFFFFFFFF { return 0 }
+
+  let mcount: u32 = if is_gid != 0 { pns.gid_mapping_count } else { pns.uid_mapping_count }
+  var cursor: u64 = start_id
+  let target_end: u64 = start_id + count
+  var guard: u32 = 0
+  while cursor < target_end and guard < MAX_UID_MAPPINGS {
+    var matched: u32 = 0
+    var i: u32 = 0
+    while i < mcount and i < MAX_UID_MAPPINGS {
+      let m_valid: u32 = if is_gid != 0 { pns.gid_mappings[i].valid } else { pns.uid_mappings[i].valid }
+      let m_count: u32 = if is_gid != 0 { pns.gid_mappings[i].count } else { pns.uid_mappings[i].count }
+      let m_inside: u32 = if is_gid != 0 { pns.gid_mappings[i].inside_id } else { pns.uid_mappings[i].inside_id }
+      let m_outside: u32 = if is_gid != 0 { pns.gid_mappings[i].outside_id } else { pns.uid_mappings[i].outside_id }
+      if m_valid == 1 and m_count > 0 {
+        let seg_start: u64 = @as(u64, m_inside)
+        let seg_end: u64 = seg_start + @as(u64, m_count)
+        if cursor >= seg_start and cursor < seg_end {
+          let sub_end: u64 = if seg_end < target_end { seg_end } else { target_end }
+          let sub_len: u64 = sub_end - cursor
+          let translated_start: u64 = @as(u64, m_outside) + (cursor - seg_start)
+          if ancestor_chain_covers_range_depth(next_parent, is_gid, translated_start, sub_len, depth + 1) == 0 {
+            return 0
+          }
+          cursor = sub_end
+          matched = 1
+          break
+        }
+      }
+      i = i + 1
+    }
+    if matched == 0 { return 0 }
+    guard = guard + 1
+  }
+  return if cursor >= target_end { 1 } else { 0 }
+}
+
+fn ancestor_chain_covers_range(start_parent_id: u32, is_gid: u32, outside_id: u32, count: u32): u32 {
+  return ancestor_chain_covers_range_depth(start_parent_id, is_gid, @as(u64, outside_id), @as(u64, count), 0)
+}
+
+// Check whether caller holds CAP_SETUID/CAP_SETGID in parent user namespace
+fn caller_has_cap_in_parent_userns(caller: u32, parent_id: u32, cap_bit: u64): u32 {
+  if caller == 0 { return 1 }
+  // Global capability in root userns grants authority over all child userns
+  let caller_userns: u32 = if caller < process_ns.len { process_ns[caller].user_ns } else { 0 }
+  if caller_userns == 0 {
+    return capabilities.cap_has_capability(caller, cap_bit)
+  }
+  // In a nested userns, caller must be in parent_id (or an ancestor) and hold cap_bit
+  var cur: u32 = parent_id
+  var d: u32 = 0
+  while cur != 0 and cur != 0xFFFFFFFF and d < 64 {
+    if cur == caller_userns {
+      return capabilities.cap_has_capability(caller, cap_bit)
+    }
+    let p: *Namespace = get_ns(cur)
+    if @intFromPtr(p) == 0 or p.parent_ns == cur { break }
+    cur = p.parent_ns
+    d = d + 1
+  }
+  return 0
+}
+
+// Finalize UID map (prevents further writes)
+export fn namespace_finalize_uid_map(ns_id: u32): u32 {
+  ns_lock_acquire()
+  let ns: *Namespace = get_ns(ns_id)
+  if @intFromPtr(ns) == 0 or ns.active == 0 or (ns.types & NS_USER) == 0 {
+    ns_lock_release()
+    return 0
+  }
+  ns.uid_map_written = 1
+  ns_lock_release()
   return 1
 }
 
-// Add UID mapping to user namespace (write-once + overflow checks + CAP_SETUID or single self-UID mapping)
+// Finalize GID map (prevents further writes)
+export fn namespace_finalize_gid_map(ns_id: u32): u32 {
+  ns_lock_acquire()
+  let ns: *Namespace = get_ns(ns_id)
+  if @intFromPtr(ns) == 0 or ns.active == 0 or (ns.types & NS_USER) == 0 {
+    ns_lock_release()
+    return 0
+  }
+  ns.gid_map_written = 1
+  ns_lock_release()
+  return 1
+}
+
+// Add UID mapping to user namespace (supports up to MAX_UID_MAPPINGS non-overlapping entries until finalized)
 export fn namespace_add_uid_map(ns_id: u32, inside_id: u32, outside_id: u32, count: u32): u32 {
   if count == 0 { return 0 }
   // Reject ranges that would wrap u32 and allow mapping into host UID 0
@@ -795,20 +884,35 @@ export fn namespace_add_uid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
     return 0
   }
 
+  let parent_id: u32 = ns.parent_ns
   let caller: u32 = process.process_get_current()
   if caller != 0 {
-    let has_cap: u32 = capabilities.cap_has_capability(caller, CAP_SETUID_BIT)
+    let has_cap: u32 = caller_has_cap_in_parent_userns(caller, parent_id, CAP_SETUID_BIT)
     if has_cap == 0 {
       let caller_uid: u32 = process.process_get_uid(caller)
-      if ns.owner_uid != caller_uid or count != 1 or outside_id != caller_uid {
+      if ns.owner_uid != caller_uid or count != 1 or outside_id != caller_uid or ns.uid_mapping_count > 0 {
         ns_lock_release()
         return 0
       }
     }
   }
 
+  // Reject overlapping inside_id ranges
+  let new_end: u64 = @as(u64, inside_id) + @as(u64, count)
+  var oi: u32 = 0
+  while oi < ns.uid_mapping_count and oi < MAX_UID_MAPPINGS {
+    if ns.uid_mappings[oi].valid == 1 {
+      let e_start: u64 = @as(u64, ns.uid_mappings[oi].inside_id)
+      let e_end: u64 = e_start + @as(u64, ns.uid_mappings[oi].count)
+      if @as(u64, inside_id) < e_end and new_end > e_start {
+        ns_lock_release()
+        return 0
+      }
+    }
+    oi = oi + 1
+  }
+
   // Validate full ancestor userns chain covers [outside_id, outside_id + count - 1]
-  let parent_id: u32 = ns.parent_ns
   if parent_id != 0 and parent_id != 0xFFFFFFFF {
     if ancestor_chain_covers_range(parent_id, 0, outside_id, count) == 0 {
       ns_lock_release()
@@ -822,13 +926,15 @@ export fn namespace_add_uid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
   ns.uid_mappings[idx].count = count
   ns.uid_mappings[idx].valid = 1
   ns.uid_mapping_count = ns.uid_mapping_count + 1
-  ns.uid_map_written = 1
+  if ns.uid_mapping_count >= MAX_UID_MAPPINGS {
+    ns.uid_map_written = 1
+  }
   ns_lock_release()
 
   return 1
 }
 
-// Add GID mapping to user namespace (write-once + overflow checks + CAP_SETGID or single self-GID mapping)
+// Add GID mapping to user namespace (supports up to MAX_UID_MAPPINGS non-overlapping entries until finalized)
 export fn namespace_add_gid_map(ns_id: u32, inside_id: u32, outside_id: u32, count: u32): u32 {
   if count == 0 { return 0 }
   // Reject ranges that would wrap u32 and allow mapping into host GID 0
@@ -846,20 +952,35 @@ export fn namespace_add_gid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
     return 0
   }
 
+  let parent_id: u32 = ns.parent_ns
   let caller: u32 = process.process_get_current()
   if caller != 0 {
-    let has_cap: u32 = capabilities.cap_has_capability(caller, CAP_SETGID_BIT)
+    let has_cap: u32 = caller_has_cap_in_parent_userns(caller, parent_id, CAP_SETGID_BIT)
     if has_cap == 0 {
       let caller_uid: u32 = process.process_get_uid(caller)
       let caller_gid: u32 = process.process_get_gid(caller)
-      if ns.owner_uid != caller_uid or count != 1 or outside_id != caller_gid or ns.deny_setgroups == 0 {
+      if ns.owner_uid != caller_uid or count != 1 or outside_id != caller_gid or ns.deny_setgroups == 0 or ns.gid_mapping_count > 0 {
         ns_lock_release()
         return 0
       }
     }
   }
 
-  let parent_id: u32 = ns.parent_ns
+  // Reject overlapping inside_id ranges
+  let new_end: u64 = @as(u64, inside_id) + @as(u64, count)
+  var oi: u32 = 0
+  while oi < ns.gid_mapping_count and oi < MAX_UID_MAPPINGS {
+    if ns.gid_mappings[oi].valid == 1 {
+      let e_start: u64 = @as(u64, ns.gid_mappings[oi].inside_id)
+      let e_end: u64 = e_start + @as(u64, ns.gid_mappings[oi].count)
+      if @as(u64, inside_id) < e_end and new_end > e_start {
+        ns_lock_release()
+        return 0
+      }
+    }
+    oi = oi + 1
+  }
+
   if parent_id != 0 and parent_id != 0xFFFFFFFF {
     if ancestor_chain_covers_range(parent_id, 1, outside_id, count) == 0 {
       ns_lock_release()
@@ -873,7 +994,9 @@ export fn namespace_add_gid_map(ns_id: u32, inside_id: u32, outside_id: u32, cou
   ns.gid_mappings[idx].count = count
   ns.gid_mappings[idx].valid = 1
   ns.gid_mapping_count = ns.gid_mapping_count + 1
-  ns.gid_map_written = 1
+  if ns.gid_mapping_count >= MAX_UID_MAPPINGS {
+    ns.gid_map_written = 1
+  }
   ns_lock_release()
 
   return 1
@@ -1051,19 +1174,33 @@ export fn namespace_alloc_pid(ns_id: u32): u32 {
   return pid
 }
 
-// PID namespace: translate PID to global
+// PID namespace: translate PID to global (locked + active check)
 export fn namespace_pid_to_global(ns_id: u32, ns_pid: u32): u64 {
+  ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return @as(u64, ns_pid) }
-  return ns.pid_offset + @as(u64, ns_pid)
+  if @intFromPtr(ns) == 0 or ns.active == 0 {
+    ns_lock_release()
+    return 0
+  }
+  let res: u64 = ns.pid_offset + @as(u64, ns_pid)
+  ns_lock_release()
+  return res
 }
 
-// PID namespace: translate global PID to namespace local (with upper bound check)
+// PID namespace: translate global PID to namespace local (locked + active + upper bound check)
 export fn namespace_pid_from_global(ns_id: u32, global_pid: u64): u32 {
+  ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return @truncate(global_pid, u32) }
-  if global_pid < ns.pid_offset { return 0 }
+  if @intFromPtr(ns) == 0 or ns.active == 0 {
+    ns_lock_release()
+    return 0
+  }
+  if global_pid < ns.pid_offset {
+    ns_lock_release()
+    return 0
+  }
   let delta: u64 = global_pid - ns.pid_offset
+  ns_lock_release()
   if delta >= NS_PID_RESERVATION_SIZE { return 0 }
   return @truncate(delta, u32)
 }
@@ -1331,38 +1468,68 @@ export fn namespace_destroy(ns_id: u32): u32 {
   return 1
 }
 
-// Get namespace info
+// Get namespace info (locked, active check, usercopy-safe)
 export fn namespace_get_info(ns_id: u32, types_out: u64, parent_out: u64, proc_count_out: u64): u32 {
   if types_out == 0 or parent_out == 0 or proc_count_out == 0 { return 0 }
+  ns_lock_acquire()
   let ns: *Namespace = get_ns(ns_id)
-  if @intFromPtr(ns) == 0 { return 0 }
+  if @intFromPtr(ns) == 0 or ns.active == 0 {
+    ns_lock_release()
+    return 0
+  }
+  var t: u32 = ns.types
+  var p: u32 = ns.parent_ns
+  var pc: u32 = ns.process_count
+  ns_lock_release()
 
-  @as(*volatile u32, @ptrFromInt(types_out)).* = ns.types
-  @as(*volatile u32, @ptrFromInt(parent_out)).* = ns.parent_ns
-  @as(*volatile u32, @ptrFromInt(proc_count_out)).* = ns.process_count
+  if process.process_get_current() != 0 {
+    if hardened_usercopy.copy_to_user(types_out, @intFromPtr(&t), 4) < 0 { return 0 }
+    if hardened_usercopy.copy_to_user(parent_out, @intFromPtr(&p), 4) < 0 { return 0 }
+    if hardened_usercopy.copy_to_user(proc_count_out, @intFromPtr(&pc), 4) < 0 { return 0 }
+    return 1
+  }
+
+  @as(*volatile u32, @ptrFromInt(types_out)).* = t
+  @as(*volatile u32, @ptrFromInt(parent_out)).* = p
+  @as(*volatile u32, @ptrFromInt(proc_count_out)).* = pc
 
   return 1
 }
 
 // Get namespace count
 export fn namespace_get_count(): u32 {
-  return namespace_count
+  ns_lock_acquire()
+  let c: u32 = namespace_count
+  ns_lock_release()
+  return c
 }
 
-// Get namespace stats
+// Get namespace stats (locked + usercopy-safe)
 export fn namespace_get_stats(stats_out: u64): u32 {
   if stats_out == 0 { return 0 }
+  var local_stats: NamespaceStats = undefined
+  ns_lock_acquire()
+  local_stats = ns_stats
+  ns_lock_release()
+
+  if process.process_get_current() != 0 {
+    if hardened_usercopy.copy_to_user(stats_out, @intFromPtr(&local_stats), @sizeOf(NamespaceStats)) < 0 {
+      return 0
+    }
+    return 1
+  }
+
   // Copy stats structure
-  @as(*u64, @ptrFromInt(stats_out)).* = ns_stats.total_created
-  @as(*u64, @ptrFromInt(stats_out + 8)).* = ns_stats.total_destroyed
-  @as(*volatile u32, @ptrFromInt(stats_out + 16)).* = ns_stats.pid_ns_count
-  @as(*volatile u32, @ptrFromInt(stats_out + 20)).* = ns_stats.mount_ns_count
-  @as(*volatile u32, @ptrFromInt(stats_out + 24)).* = ns_stats.net_ns_count
-  @as(*volatile u32, @ptrFromInt(stats_out + 28)).* = ns_stats.uts_ns_count
-  @as(*volatile u32, @ptrFromInt(stats_out + 32)).* = ns_stats.ipc_ns_count
-  @as(*volatile u32, @ptrFromInt(stats_out + 36)).* = ns_stats.user_ns_count
-  @as(*volatile u32, @ptrFromInt(stats_out + 40)).* = ns_stats.cgroup_ns_count
-  @as(*volatile u32, @ptrFromInt(stats_out + 44)).* = ns_stats.time_ns_count
+  @as(*u64, @ptrFromInt(stats_out)).* = local_stats.total_created
+  @as(*u64, @ptrFromInt(stats_out + 8)).* = local_stats.total_destroyed
+  @as(*volatile u32, @ptrFromInt(stats_out + 16)).* = local_stats.pid_ns_count
+  @as(*volatile u32, @ptrFromInt(stats_out + 20)).* = local_stats.mount_ns_count
+  @as(*volatile u32, @ptrFromInt(stats_out + 24)).* = local_stats.net_ns_count
+  @as(*volatile u32, @ptrFromInt(stats_out + 28)).* = local_stats.uts_ns_count
+  @as(*volatile u32, @ptrFromInt(stats_out + 32)).* = local_stats.ipc_ns_count
+  @as(*volatile u32, @ptrFromInt(stats_out + 36)).* = local_stats.user_ns_count
+  @as(*volatile u32, @ptrFromInt(stats_out + 40)).* = local_stats.cgroup_ns_count
+  @as(*volatile u32, @ptrFromInt(stats_out + 44)).* = local_stats.time_ns_count
 
   return 1
 }

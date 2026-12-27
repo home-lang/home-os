@@ -3,7 +3,12 @@
 // Part of the kernel memory footprint audit for build profile optimization
 
 import "../drivers/serial.home" as serial
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
 import "../security/hardened_usercopy.home" as usercopy
+import "../sync/spinlock.home" as spinlock
+
+const MF_CAP_SYS_ADMIN_BIT: u64 = 1 << 21
 
 // ============================================================================
 // Memory Budget Constants by Profile
@@ -170,6 +175,20 @@ const ProfileConfig = struct {
 }
 
 var profiles: [4]ProfileConfig = undefined
+var mem_footprint_initialized: u32 = 0
+var mf_lock: spinlock.Spinlock = spinlock.Spinlock {
+    locked: 0,
+    owner_cpu: 0xFFFFFFFF,
+    irq_flags: 0,
+    lock_count: 0,
+    contention_count: 0
+}
+
+fn mf_caller_authorized(): u32 {
+    let caller: u32 = process.process_get_current()
+    if (caller == 0) { return 1 }
+    return capabilities.cap_has_capability(caller, MF_CAP_SYS_ADMIN_BIT)
+}
 
 fn rd_u8(base: u64, off: u32): u8 {
     return unsafe { @as(*u8, @ptrFromInt(base + @as(u64, off))).* }
@@ -225,26 +244,43 @@ fn init_profile(
 }
 
 export fn mem_footprint_init() void {
+    if (mf_caller_authorized() == 0) { return }
+    spinlock.spinlock_acquire(&mf_lock)
+    if (mem_footprint_initialized == 1) {
+        spinlock.spinlock_release(&mf_lock)
+        return
+    }
     init_profile(0, @intFromPtr("minimal"), BUDGET_MINIMAL_HEADLESS, 1, 0, 0, 0, 0, 64, 128, 32, 4)
     init_profile(1, @intFromPtr("server"), BUDGET_SERVER, 1, 0, 1, 1, 1, 256, 512, 256, 16)
     init_profile(2, @intFromPtr("desktop"), BUDGET_DESKTOP, 1, 1, 1, 1, 1, 512, 1024, 256, 32)
     init_profile(3, @intFromPtr("pi"), 24 * 1024 * 1024, 1, 1, 0, 0, 0, 128, 256, 64, 8)
+    mem_footprint_initialized = 1
+    spinlock.spinlock_release(&mf_lock)
 
     serial.write_string("[MEM_FOOTPRINT] Initialized with profile configurations\n")
 }
 
 export fn mem_footprint_set_profile(profile_id: u32) void {
-    if (profile_id < 4) {
+    if (mf_caller_authorized() == 0) { return }
+    spinlock.spinlock_acquire(&mf_lock)
+    if (mem_footprint_initialized != 0 and profile_id < 4) {
         current_profile = profile_id
+        spinlock.spinlock_release(&mf_lock)
         serial.write_string("[MEM_FOOTPRINT] Profile set: ")
         serial.write_u32(profile_id)
         serial.write_string("\n")
+        return
     }
+    spinlock.spinlock_release(&mf_lock)
 }
 
 export fn mem_footprint_register_category(name: u64, static_size: u64, heap_size: u64, max_inst: u32, cat_type: u32) u32 {
+    if (mf_caller_authorized() == 0) { return 0xFFFFFFFF }
+    let _ = cat_type
+    spinlock.spinlock_acquire(&mf_lock)
     let idx: u32 = category_count
     if (idx >= MAX_CATEGORIES or idx >= categories.len) {
+        spinlock.spinlock_release(&mf_lock)
         return 0xFFFFFFFF
     }
     category_count = idx + 1
@@ -261,22 +297,27 @@ export fn mem_footprint_register_category(name: u64, static_size: u64, heap_size
 
     total_static_bytes += static_size
     total_heap_bytes += heap_size
+    spinlock.spinlock_release(&mf_lock)
 
     return idx
 }
 
 export fn mem_footprint_update_heap(category_id: u32, heap_bytes: u64) void {
+    if (mf_caller_authorized() == 0) { return }
+    spinlock.spinlock_acquire(&mf_lock)
     if (category_id < category_count and category_id < categories.len) {
         if (category_id < categories.len) {
-            var old: u64 = categories[category_id].heap_bytes
-            categories[category_id].heap_bytes = heap_bytes
-            if (total_heap_bytes >= old) {
-                total_heap_bytes = total_heap_bytes - old + heap_bytes
+            if (total_heap_bytes >= categories[category_id].heap_bytes) {
+                total_heap_bytes -= categories[category_id].heap_bytes
             } else {
-                total_heap_bytes = heap_bytes
+                total_heap_bytes = 0
             }
+            categories[category_id].heap_bytes = heap_bytes
+            total_heap_bytes += heap_bytes
         }
     }
+    spinlock.spinlock_release(&mf_lock)
+    return
 }
 
 export fn mem_footprint_calculate_total() u64 {
@@ -504,10 +545,18 @@ export fn mem_footprint_feature_enabled(feature: u32) u32 {
 // ============================================================================
 
 export fn mem_footprint_proc_read(buffer: u64, max_len: u32) u32 {
-    if (buffer == 0 or max_len == 0) { return 0 }
+    if (buffer == 0 or max_len == 0 or mem_footprint_initialized == 0) { return 0 }
+    spinlock.spinlock_acquire(&mf_lock)
     let prof: u32 = if current_profile < profiles.len { current_profile } else { 0 }
-    if (prof >= profiles.len) { return 0 }
-    var cfg: *ProfileConfig = &profiles[prof]
+    if (prof >= profiles.len) {
+        spinlock.spinlock_release(&mf_lock)
+        return 0
+    }
+    var cfg_copy: ProfileConfig = profiles[prof]
+    let total_bytes: u64 = mem_footprint_calculate_total()
+    spinlock.spinlock_release(&mf_lock)
+    var cfg: *ProfileConfig = &cfg_copy
+    let _ = total_bytes
 
     // Format into a kernel scratch buffer first, then copy safely via copy_to_user
     var scratch: [1024]u8 = [0; 1024]
@@ -560,8 +609,9 @@ export fn mem_footprint_proc_read(buffer: u64, max_len: u32) u32 {
         pos = scratch_cap - 1
     }
 
+    // Gate usercopy strictly on process_get_current() != 0 (never branch on attacker-supplied pointer)
     let copy_bytes: u64 = @as(u64, pos) + 1
-    if (buffer < 0x0000800000000000) {
+    if (process.process_get_current() != 0) {
         if (usercopy.copy_to_user(buffer, @intFromPtr(&scratch[0]), copy_bytes) < 0) {
             return 0
         }

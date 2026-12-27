@@ -2,8 +2,10 @@
 // Comprehensive resource management and accounting for containers
 
 import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
 import "../core/process.home" as process
 import "../security/capabilities.home" as capabilities
+import "../security/hardened_usercopy.home" as hardened_usercopy
 import "../sync/spinlock.home" as spinlock
 
 const CAP_SYS_ADMIN_BIT: u64 = 1 << 21
@@ -275,7 +277,12 @@ fn get_cg(cg_id: u32): *Cgroup {
 }
 
 export fn cgroup_init() {
-  if cgroup_initialized == 1 { return }
+  if process.process_get_current() != 0 { return }
+  cg_lock_acquire()
+  if cgroup_initialized == 1 {
+    cg_lock_release()
+    return
+  }
 
   cgroup_count = 0
 
@@ -289,6 +296,7 @@ export fn cgroup_init() {
   cgroup_create_root()
 
   cgroup_initialized = 1
+  cg_lock_release()
   foundation.serial_write_string("[Cgroups] Control groups initialized (v2 unified hierarchy)\n")
 }
 
@@ -460,9 +468,17 @@ export fn cgroup_create(name: u64, parent: u32): u32 {
     cg_lock_release()
     return 0xFFFFFFFF
   }
+  // Enforce CGROUP_MAX_DEPTH so deep hierarchies can never bypass ancestor checks
+  if cgroup_get_depth(parent_id) + 1 >= CGROUP_MAX_DEPTH {
+    cg_lock_release()
+    return 0xFFFFFFFF
+  }
 
   if cg_id < cgroups.len {
     let cg: *Cgroup = &cgroups[cg_id]
+    if reusing == 1 {
+      memory.memset(@intFromPtr(cg), 0, @sizeOf(Cgroup))
+    }
     cg.id = cg_id
 
     // Copy name
@@ -830,8 +846,9 @@ fn cgroup_cpu_charge_locked(cg_id: u32, usage_usec: u64, user_usec: u64, system_
   }
 }
 
-// CPU controller: update accounting (synchronized)
+// CPU controller: update accounting (kernel-only, synchronized)
 export fn cgroup_cpu_charge(cg_id: u32, usage_usec: u64, user_usec: u64, system_usec: u64) {
+  if process.process_get_current() != 0 { return }
   cg_lock_acquire()
   cgroup_cpu_charge_locked(cg_id, usage_usec, user_usec, system_usec, 0)
   cg_lock_release()
@@ -1015,9 +1032,13 @@ fn cgroup_memory_charge_depth(cg_id: u32, bytes: u64, depth: u32): u32 {
   return 1
 }
 
-// Memory controller: charge memory.
+// Memory controller: charge memory (kernel-only, synchronized under cg_lock).
 export fn cgroup_memory_charge(cg_id: u32, bytes: u64): u32 {
-  return cgroup_memory_charge_depth(cg_id, bytes, 0)
+  if process.process_get_current() != 0 { return 0 }
+  cg_lock_acquire()
+  let ok: u32 = cgroup_memory_charge_depth(cg_id, bytes, 0)
+  cg_lock_release()
+  return ok
 }
 
 // Non-recursive local uncharge for rollback when an ancestor charge fails
@@ -1048,10 +1069,12 @@ fn cgroup_memory_uncharge_depth(cg_id: u32, bytes: u64, depth: u32) {
   }
 }
 
-// Memory controller: uncharge memory atomically via CAS saturating subtraction
-// Prevents losing concurrent charge updates under SMP.
+// Memory controller: uncharge memory atomically via CAS saturating subtraction (kernel-only)
 export fn cgroup_memory_uncharge(cg_id: u32, bytes: u64) {
+  if process.process_get_current() != 0 { return }
+  cg_lock_acquire()
   cgroup_memory_uncharge_depth(cg_id, bytes, 0)
+  cg_lock_release()
 }
 
 // Memory controller: check if under memory pressure
@@ -1117,8 +1140,9 @@ fn cgroup_io_charge_locked(cg_id: u32, read_bytes: u64, write_bytes: u64, read_i
   }
 }
 
-// I/O controller: charge I/O (synchronized)
+// I/O controller: charge I/O (kernel-only, synchronized)
 export fn cgroup_io_charge(cg_id: u32, read_bytes: u64, write_bytes: u64, read_ios: u64, write_ios: u64) {
+  if process.process_get_current() != 0 { return }
   cg_lock_acquire()
   cgroup_io_charge_locked(cg_id, read_bytes, write_bytes, read_ios, write_ios, 0)
   cg_lock_release()
@@ -1177,8 +1201,11 @@ export fn cgroup_devices_set_default_allow(cg_id: u32, allow: u32): u32 {
 }
 
 fn cgroup_devices_check_single(cg: *Cgroup, dev_type: u8, major: u32, minor: u32, access: u32): u32 {
+  if access == 0 { return 0 }
   if (cg.enabled_controllers & CGROUP_DEVICES) == 0 { return 1 }
 
+  // Evaluate ALL matching rules so explicit DENY always takes precedence over ALLOW
+  var explicit_allow: u32 = 0
   var i: u32 = 0
   while i < cg.devices.device_count and i < MAX_DEVICES {
     if cg.devices.devices[i].valid == 1 {
@@ -1189,14 +1216,15 @@ fn cgroup_devices_check_single(cg: *Cgroup, dev_type: u8, major: u32, minor: u32
       var minor_match: u32 = if d.minor == 0xFFFFFFFF || d.minor == minor { 1 } else { 0 }
 
       if type_match == 1 && major_match == 1 && minor_match == 1 {
-        if (d.permissions & access) == access {
-          return 1
+        if (d.permissions & access) != access {
+          return 0  // Explicit DENY overrides any ALLOW
         }
-        return 0
+        explicit_allow = 1
       }
     }
     i = i + 1
   }
+  if explicit_allow == 1 { return 1 }
 
   return cg.devices.default_allow
 }
@@ -1375,52 +1403,68 @@ export fn cgroup_destroy(cg_id: u32): u32 {
   return 1
 }
 
-// Get cgroup statistics
+// Get cgroup statistics (locked + usercopy-safe)
 export fn cgroup_get_stats(cg_id: u32, stats_out: u64): u32 {
   if stats_out == 0 { return 0 }
+  var local_buf: [u8; 120] = [0; 120]
+  let b: u64 = @intFromPtr(&local_buf[0])
+
+  cg_lock_acquire()
   let cg: *Cgroup = get_cg(cg_id)
-  if @intFromPtr(cg) == 0 { return 0 }
+  if @intFromPtr(cg) == 0 or cg.active == 0 {
+    cg_lock_release()
+    return 0
+  }
 
-  // Copy CPU stats
-  @as(*u64, @ptrFromInt(stats_out)).* = cg.cpu.usage_usec
-  @as(*u64, @ptrFromInt(stats_out + 8)).* = cg.cpu.user_usec
-  @as(*u64, @ptrFromInt(stats_out + 16)).* = cg.cpu.system_usec
-  @as(*u64, @ptrFromInt(stats_out + 24)).* = cg.cpu.nr_throttled
-  @as(*u64, @ptrFromInt(stats_out + 32)).* = cg.cpu.throttled_usec
+  @as(*u64, @ptrFromInt(b)).* = cg.cpu.usage_usec
+  @as(*u64, @ptrFromInt(b + 8)).* = cg.cpu.user_usec
+  @as(*u64, @ptrFromInt(b + 16)).* = cg.cpu.system_usec
+  @as(*u64, @ptrFromInt(b + 24)).* = cg.cpu.nr_throttled
+  @as(*u64, @ptrFromInt(b + 32)).* = cg.cpu.throttled_usec
+  @as(*u64, @ptrFromInt(b + 40)).* = cg.memory.current_bytes
+  @as(*u64, @ptrFromInt(b + 48)).* = cg.memory.max_usage_bytes
+  @as(*u64, @ptrFromInt(b + 56)).* = cg.memory.limit_bytes
+  @as(*u64, @ptrFromInt(b + 64)).* = cg.memory.failcnt
+  @as(*u64, @ptrFromInt(b + 72)).* = cg.memory.oom_kill
+  @as(*u64, @ptrFromInt(b + 80)).* = cg.io.read_bytes
+  @as(*u64, @ptrFromInt(b + 88)).* = cg.io.write_bytes
+  @as(*u64, @ptrFromInt(b + 96)).* = cg.io.read_ios
+  @as(*u64, @ptrFromInt(b + 104)).* = cg.io.write_ios
+  @as(*u32, @ptrFromInt(b + 112)).* = cg.pids.current
+  @as(*u32, @ptrFromInt(b + 116)).* = cg.pids.max
+  cg_lock_release()
 
-  // Copy memory stats
-  @as(*u64, @ptrFromInt(stats_out + 40)).* = cg.memory.current_bytes
-  @as(*u64, @ptrFromInt(stats_out + 48)).* = cg.memory.max_usage_bytes
-  @as(*u64, @ptrFromInt(stats_out + 56)).* = cg.memory.limit_bytes
-  @as(*u64, @ptrFromInt(stats_out + 64)).* = cg.memory.failcnt
-  @as(*u64, @ptrFromInt(stats_out + 72)).* = cg.memory.oom_kill
-
-  // Copy I/O stats
-  @as(*u64, @ptrFromInt(stats_out + 80)).* = cg.io.read_bytes
-  @as(*u64, @ptrFromInt(stats_out + 88)).* = cg.io.write_bytes
-  @as(*u64, @ptrFromInt(stats_out + 96)).* = cg.io.read_ios
-  @as(*u64, @ptrFromInt(stats_out + 104)).* = cg.io.write_ios
-
-  // Copy PIDs stats
-  @as(*volatile u32, @ptrFromInt(stats_out + 112)).* = cg.pids.current
-  @as(*volatile u32, @ptrFromInt(stats_out + 116)).* = cg.pids.max
-
+  if process.process_get_current() != 0 {
+    return if hardened_usercopy.copy_to_user(stats_out, b, 120) < 0 { 0 } else { 1 }
+  }
+  memory.memcpy(stats_out, b, 120)
   return 1
 }
 
 // Get cgroup count
 export fn cgroup_get_count(): u32 {
-  return cgroup_count
+  cg_lock_acquire()
+  let c: u32 = cgroup_count
+  cg_lock_release()
+  return c
 }
 
-// Get global statistics
+// Get global statistics (locked + usercopy-safe)
 export fn cgroup_get_global_stats(stats_out: u64): u32 {
   if stats_out == 0 { return 0 }
-  @as(*u64, @ptrFromInt(stats_out)).* = cg_stats.total_created
-  @as(*u64, @ptrFromInt(stats_out + 8)).* = cg_stats.total_destroyed
-  @as(*volatile u32, @ptrFromInt(stats_out + 16)).* = cg_stats.max_depth
-  @as(*volatile u32, @ptrFromInt(stats_out + 20)).* = cg_stats.total_processes
+  var local_buf: [u8; 24] = [0; 24]
+  let b: u64 = @intFromPtr(&local_buf[0])
+  cg_lock_acquire()
+  @as(*u64, @ptrFromInt(b)).* = cg_stats.total_created
+  @as(*u64, @ptrFromInt(b + 8)).* = cg_stats.total_destroyed
+  @as(*u32, @ptrFromInt(b + 16)).* = cg_stats.max_depth
+  @as(*u32, @ptrFromInt(b + 20)).* = cg_stats.total_processes
+  cg_lock_release()
 
+  if process.process_get_current() != 0 {
+    return if hardened_usercopy.copy_to_user(stats_out, b, 24) < 0 { 0 } else { 1 }
+  }
+  memory.memcpy(stats_out, b, 24)
   return 1
 }
 

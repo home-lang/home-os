@@ -2,7 +2,11 @@
 // Advanced debugging with breakpoints, watchpoints, and tracing
 
 import "../core/foundation.home" as foundation
+import "../core/memory.home" as memory
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
 
+const KDB_CAP_SYS_ADMIN_BIT: u64 = 1 << 21
 const MAX_BREAKPOINTS: u32 = 32
 const MAX_WATCHPOINTS: u32 = 4   // x86_64 provides 4 hardware debug registers (DR0-DR3)
 const MAX_STACK_FRAMES: u32 = 64
@@ -13,6 +17,7 @@ struct Breakpoint {
   hit_count: u64,
   condition: u64,  // Optional condition function
   original_byte: u8,
+  original_inst: u32,
   has_original: u8
 }
 
@@ -40,6 +45,40 @@ var single_step_mode: u32 = 0
 var kdb_trap_rflags_ptr: u64 = 0
 var kdb_trap_rip_ptr: u64 = 0
 var kdb_pending_rearm_bp: u32 = 0xFFFFFFFF
+var kdb_lock_flag: u32 = 0
+
+fn kdb_caller_authorized(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, KDB_CAP_SYS_ADMIN_BIT)
+}
+
+fn kdb_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&kdb_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  return flags
+}
+
+fn kdb_lock_release(flags: u64) {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&kdb_lock_flag), 0)
+  foundation.irq_restore(flags)
+}
+
+fn kdb_addr_is_kernel_text(addr: u64): u32 {
+  if addr == 0 { return 0 }
+  if @targetIs("aarch64") {
+    if (addr & 3) != 0 { return 0 }
+  }
+  let is_high: u32 = if addr >= 0xFFFF800000000000 and addr <= 0xFFFFFFFFFFFFFFFC { 1 } else { 0 }
+  let is_low: u32 = if addr >= 0x0000000000080000 and addr <= 0x000000003FFFFFFC { 1 } else { 0 }
+  if is_high == 0 and is_low == 0 { return 0 }
+  let page_virt: u64 = addr & ~@as(u64, 0xFFF)
+  if memory.vmm_get_kernel_physical(page_virt) == 0 { return 0 }
+  return 1
+}
 
 fn kdb_read_rbp(): u64 {
   var fp: u64 = 0
@@ -62,25 +101,34 @@ fn kdb_read_rsp(): u64 {
 }
 
 export fn kdb_init() {
-  if kdb_enabled == 1 { return }
+  if kdb_caller_authorized() == 0 { return }
+  let lf: u64 = kdb_lock_acquire()
+  if kdb_enabled == 1 {
+    kdb_lock_release(lf)
+    return
+  }
   
   breakpoint_count = 0
   watchpoint_count = 0
   single_step_mode = 0
   
   kdb_enabled = 1
+  kdb_lock_release(lf)
   foundation.serial_write_string("[KDB] Enhanced kernel debugger initialized\n")
 }
 
 export fn kdb_add_breakpoint(addr: u64): u32 {
-  if addr == 0 { return 0xFFFFFFFF }
+  if kdb_caller_authorized() == 0 { return 0xFFFFFFFF }
+  if kdb_addr_is_kernel_text(addr) == 0 { return 0xFFFFFFFF }
 
-  // Reject duplicate enabled breakpoints at the same address (would overwrite saved opcode with 0xCC)
+  let lf: u64 = kdb_lock_acquire()
+  // Reject duplicate enabled breakpoints at the same address (would overwrite saved opcode)
   var d: u32 = 0
   while d < breakpoint_count {
     let di: u32 = d
     if di < breakpoints.len {
       if breakpoints[di].enabled == 1 and breakpoints[di].addr == addr {
+        kdb_lock_release(lf)
         return di
       }
     }
@@ -88,19 +136,23 @@ export fn kdb_add_breakpoint(addr: u64): u32 {
   }
 
   let bp_id: u32 = breakpoint_count
-  if bp_id >= MAX_BREAKPOINTS { return 0xFFFFFFFF }
-  if bp_id >= breakpoints.len { return 0xFFFFFFFF }
+  if bp_id >= MAX_BREAKPOINTS or bp_id >= breakpoints.len {
+    kdb_lock_release(lf)
+    return 0xFFFFFFFF
+  }
   
   breakpoints[bp_id].addr = addr
   breakpoints[bp_id].enabled = 1
   breakpoints[bp_id].hit_count = 0
   breakpoints[bp_id].condition = 0
   breakpoints[bp_id].original_byte = 0
+  breakpoints[bp_id].original_inst = 0
   breakpoints[bp_id].has_original = 0
 
-  // Publish slot before patching so kdb_set_int3 saves original_byte into this exact slot
+  // Publish slot before patching so kdb_set_int3 saves original opcode into this exact slot
   breakpoint_count = bp_id + 1
   kdb_set_int3(bp_id, addr)
+  kdb_lock_release(lf)
   
   foundation.serial_write_string("[KDB] Breakpoint ")
   foundation.serial_write_hex(bp_id)
@@ -112,22 +164,32 @@ export fn kdb_add_breakpoint(addr: u64): u32 {
 }
 
 export fn kdb_remove_breakpoint(bp_id: u32): u32 {
-  if bp_id >= breakpoint_count { return 0 }
-  if bp_id >= breakpoints.len { return 0 }
-  if breakpoints[bp_id].enabled == 0 { return 0 }
+  if kdb_caller_authorized() == 0 { return 0 }
+  let lf: u64 = kdb_lock_acquire()
+  if bp_id >= breakpoint_count or bp_id >= breakpoints.len or breakpoints[bp_id].enabled == 0 {
+    kdb_lock_release(lf)
+    return 0
+  }
   
-  // Remove INT3 instruction using the saved original opcode byte
+  // Restore original instruction
   kdb_clear_int3(bp_id, breakpoints[bp_id].addr)
-  
   breakpoints[bp_id].enabled = 0
+  kdb_lock_release(lf)
   
   return 1
 }
 
 export fn kdb_add_watchpoint(addr: u64, size: u32, type: u32): u32 {
+  if kdb_caller_authorized() == 0 { return 0xFFFFFFFF }
+  if addr == 0 { return 0xFFFFFFFF }
+  if size != 1 and size != 2 and size != 4 and size != 8 { return 0xFFFFFFFF }
+
+  let lf: u64 = kdb_lock_acquire()
   let wp_id: u32 = watchpoint_count
-  if wp_id >= MAX_WATCHPOINTS { return 0xFFFFFFFF }
-  if wp_id >= watchpoints.len { return 0xFFFFFFFF }
+  if wp_id >= MAX_WATCHPOINTS or wp_id >= watchpoints.len {
+    kdb_lock_release(lf)
+    return 0xFFFFFFFF
+  }
   
   watchpoints[wp_id].addr = addr
   watchpoints[wp_id].size = size
@@ -139,6 +201,7 @@ export fn kdb_add_watchpoint(addr: u64, size: u32, type: u32): u32 {
   kdb_set_hw_watchpoint(wp_id, addr, size, type)
   
   watchpoint_count = wp_id + 1
+  kdb_lock_release(lf)
   
   foundation.serial_write_string("[KDB] Watchpoint ")
   foundation.serial_write_hex(wp_id)
@@ -186,18 +249,31 @@ fn kdb_write_text_u8(addr: u64, val: u8) {
 
 fn kdb_set_int3(bp_id: u32, addr: u64) {
   if addr == 0 or bp_id >= breakpoints.len { return }
-  // Save original byte directly into the breakpoint slot before patching INT3 (0xCC)
-  var original: u8 = unsafe { @as(*u8, @ptrFromInt(addr)).* }
-  breakpoints[bp_id].original_byte = original
-  breakpoints[bp_id].has_original = 1
-  // Write INT3 (0xCC) safely across RO kernel .text
-  kdb_write_text_u8(addr, 0xCC)
+  if @targetIs("x86_64") {
+    var original: u8 = unsafe { @as(*u8, @ptrFromInt(addr)).* }
+    breakpoints[bp_id].original_byte = original
+    breakpoints[bp_id].has_original = 1
+    kdb_write_text_u8(addr, 0xCC)
+  } else if @targetIs("aarch64") {
+    if (addr & 3) != 0 { return }
+    let orig_inst: u32 = unsafe { @as(*u32, @ptrFromInt(addr)).* }
+    breakpoints[bp_id].original_inst = orig_inst
+    breakpoints[bp_id].has_original = 1
+    unsafe { @as(*volatile u32, @ptrFromInt(addr)).* = 0xD4200000 }  // BRK #0
+    asm volatile ("dc cvau, %[a]\ndsb ish\nic ivau, %[a]\ndsb ish\nisb" : : [a] "r" (addr) : "memory")
+  }
 }
 
 fn kdb_clear_int3(bp_id: u32, addr: u64) {
   if addr == 0 or bp_id >= breakpoints.len { return }
   if breakpoints[bp_id].has_original == 0 { return }
-  kdb_write_text_u8(addr, breakpoints[bp_id].original_byte)
+  if @targetIs("x86_64") {
+    kdb_write_text_u8(addr, breakpoints[bp_id].original_byte)
+  } else if @targetIs("aarch64") {
+    if (addr & 3) != 0 { return }
+    unsafe { @as(*volatile u32, @ptrFromInt(addr)).* = breakpoints[bp_id].original_inst }
+    asm volatile ("dc cvau, %[a]\ndsb ish\nic ivau, %[a]\ndsb ish\nisb" : : [a] "r" (addr) : "memory")
+  }
   breakpoints[bp_id].has_original = 0
 }
 
@@ -302,8 +378,12 @@ export fn kdb_handle_breakpoint(rip: u64) {
 
     kdb_prompt(bp_addr)
 
-    // Always single-step one instruction when resuming from a software breakpoint so we can re-arm 0xCC
-    kdb_enable_single_step()
+    // Arm trapped TF for 1-instruction breakpoint re-arm WITHOUT forcing user single_step_mode=1
+    // (so 'c' continues cleanly after re-arming INT3 in kdb_handle_debug_trap).
+    if kdb_trap_rflags_ptr != 0 {
+      var rflags: u64 = unsafe { @as(*u64, @ptrFromInt(kdb_trap_rflags_ptr)).* }
+      unsafe { @as(*u64, @ptrFromInt(kdb_trap_rflags_ptr)).* = rflags | 0x100 }
+    }
   }
 }
 
@@ -399,17 +479,20 @@ fn kdb_print_backtrace(rip: u64) {
 
 fn kdb_print_registers() {
   foundation.serial_write_string("\n[KDB] Registers:\n")
-  foundation.serial_write_string("  CR0: 0x")
-  foundation.serial_write_hex(foundation.read_cr0())
-  foundation.serial_write_string("\n  CR2: 0x")
-  foundation.serial_write_hex(foundation.read_cr2())
-  foundation.serial_write_string("\n  CR3: 0x")
-  foundation.serial_write_hex(foundation.read_cr3())
-  foundation.serial_write_string("\n  CR4: 0x")
-  foundation.serial_write_hex(foundation.read_cr4())
-  foundation.serial_write_string("\n  DR7: 0x")
-  foundation.serial_write_hex(kdb_dr7)
-  foundation.serial_write_string("\n  RSP: 0x")
+  if @targetIs("x86_64") {
+    foundation.serial_write_string("  CR0: 0x")
+    foundation.serial_write_hex(foundation.read_cr0())
+    foundation.serial_write_string("\n  CR2: 0x")
+    foundation.serial_write_hex(foundation.read_cr2())
+    foundation.serial_write_string("\n  CR3: 0x")
+    foundation.serial_write_hex(foundation.read_cr3())
+    foundation.serial_write_string("\n  CR4: 0x")
+    foundation.serial_write_hex(foundation.read_cr4())
+    foundation.serial_write_string("\n  DR7: 0x")
+    foundation.serial_write_hex(kdb_dr7)
+    foundation.serial_write_string("\n")
+  }
+  foundation.serial_write_string("  RSP: 0x")
   foundation.serial_write_hex(kdb_read_rsp())
   foundation.serial_write_string("\n  RBP: 0x")
   foundation.serial_write_hex(kdb_read_rbp())
@@ -469,6 +552,7 @@ export fn kdb_handle_breakpoint_frame(rip: u64, trap_rflags_ptr: u64) {
 }
 
 export fn kdb_enable_single_step() {
+  if kdb_caller_authorized() == 0 { return }
   single_step_mode = 1
 
   // Set TF (Trap Flag, bit 8) in the trapped context's RFLAGS — never in the debugger's own RFLAGS.
@@ -479,6 +563,7 @@ export fn kdb_enable_single_step() {
 }
 
 export fn kdb_disable_single_step() {
+  if kdb_caller_authorized() == 0 { return }
   single_step_mode = 0
 
   // Clear TF in the trapped context's RFLAGS.

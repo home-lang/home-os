@@ -71,6 +71,31 @@ struct GDBState {
 
 var gdb_state: GDBState = undefined
 var initialized: u32 = 0
+var gdb_lock_flag: u32 = 0
+
+fn gdb_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&gdb_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  return flags
+}
+
+fn gdb_lock_release(flags: u64) {
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&gdb_lock_flag), 0)
+  foundation.irq_restore(flags)
+}
+
+fn gdb_addr_is_valid_kernel_text(addr: u64): u32 {
+  if addr == 0 { return 0 }
+  let is_high: u32 = if addr >= 0xFFFF800000000000 and addr <= 0xFFFFFFFFFFFFFFFC { 1 } else { 0 }
+  let is_low: u32 = if addr >= 0x0000000000080000 and addr <= 0x000000003FFFFFFC { 1 } else { 0 }
+  if is_high == 0 and is_low == 0 { return 0 }
+  let page_virt: u64 = addr & ~@as(u64, 0xFFF)
+  if memory.vmm_get_kernel_physical(page_virt) == 0 { return 0 }
+  return 1
+}
 
 // Statistics
 var packets_sent: u64 = 0
@@ -488,20 +513,27 @@ export fn gdb_enable() {
 // Disable GDB debugging
 export fn gdb_disable() {
   if gdb_caller_authorized() == 0 { return }
+  let lf: u64 = gdb_lock_acquire()
+  if initialized == 0 {
+    gdb_lock_release(lf)
+    return
+  }
   gdb_state.enabled = 0
   gdb_state.connected = 0
+  gdb_lock_release(lf)
 
   foundation.serial_write_string("[GDB] GDB debugging disabled\n")
 }
 
 // Check if GDB is enabled
 export fn gdb_is_enabled(): u32 {
+  if initialized == 0 { return 0 }
   return gdb_state.enabled
 }
 
 // Main GDB stub loop - call this from exception handler
 export fn gdb_handle_exception(frame: *exceptions.ExceptionFrame, signal: u32) {
-  if gdb_state.enabled == 0 {
+  if initialized == 0 or gdb_state.enabled == 0 {
     return
   }
 
@@ -542,7 +574,7 @@ export fn gdb_handle_exception(frame: *exceptions.ExceptionFrame, signal: u32) {
 
 // Software breakpoint handler
 export fn gdb_breakpoint() {
-  if gdb_state.enabled == 0 { return }
+  if initialized == 0 or gdb_state.enabled == 0 { return }
 
   foundation.serial_write_string("[GDB] Breakpoint hit\n")
 
@@ -581,40 +613,53 @@ fn gdb_write_code_u8(addr: u64, val: u8) {
 }
 
 // Validate & temporarily remap RO executable page writable on ARM64, patch 32-bit opcode,
-// flush D-cache to PoU + invalidate I-cache, then restore RO permissions (W^X safe).
+// flush D-cache to PoU + invalidate I-cache + TLB, then restore RO permissions (W^X safe).
 fn gdb_write_code_u32_arm64(addr: u64, val: u32): u32 {
   if addr == 0 or (addr & 3) != 0 { return 1 }
-  // Require canonical kernel address or RAM identity-mapped executable region
-  let is_high_kernel: u32 = if addr >= 0xFFFF800000000000 and addr <= 0xFFFFFFFFFFFFFFFC { 1 } else { 0 }
-  let is_low_kernel: u32 = if addr >= 0x0000000000080000 and addr <= 0x00000000FFFFFFFC { 1 } else { 0 }
-  if is_high_kernel == 0 and is_low_kernel == 0 { return 1 }
+  if gdb_addr_is_valid_kernel_text(addr) == 0 { return 1 }
 
   let page_virt: u64 = addr & ~@as(u64, 0xFFF)
   let phys: u64 = memory.vmm_get_kernel_physical(page_virt)
+  // Fail closed when target page is unmapped (never data-abort)
+  if phys == 0 { return 1 }
+
+  // ARM64 stage-1 block/page attributes: Valid(0x1)|Page(0x2)|AF(0x400)|SH_ISH(0x300)
+  // AP[2]=0 (RW EL1) = 0x703; AP[2]=1 (RO EL1) = 0x783
+  const ARM64_PTE_RW: u64 = 0x703
+  const ARM64_PTE_RO: u64 = 0x783
+
   let flags: u64 = foundation.irq_save()
-  if phys != 0 {
-    // Temporarily remap page Present | Writable (0x3) to patch RO .text safely
-    if memory.vmm_map_page(page_virt, phys, 0x3) != 0 {
-      foundation.irq_restore(flags)
-      return 1
-    }
+  if memory.vmm_map_page(page_virt, phys, ARM64_PTE_RW) != 0 {
+    foundation.irq_restore(flags)
+    return 1
+  }
+  if @targetIs("aarch64") {
+    let va_shift: u64 = page_virt >> 12
+    asm volatile ("dsb ishst\ntlbi vae1is, %[v]\ndsb ish\nisb" : : [v] "r" (va_shift) : "memory")
   }
   unsafe { @as(*volatile u32, @ptrFromInt(addr)).* = val }
   gdb_sync_icache(addr)
-  if phys != 0 {
-    // Restore Read-Only executable mapping (0x1)
-    _ = memory.vmm_map_page(page_virt, phys, 0x1)
+  _ = memory.vmm_map_page(page_virt, phys, ARM64_PTE_RO)
+  if @targetIs("aarch64") {
+    let va_shift: u64 = page_virt >> 12
+    asm volatile ("dsb ishst\ntlbi vae1is, %[v]\ndsb ish\nisb" : : [v] "r" (va_shift) : "memory")
   }
   foundation.irq_restore(flags)
   return 0
 }
 
-// Insert software breakpoint (requires CAP_SYS_ADMIN, arch-aware: x86_64 INT3 vs ARM64 BRK)
+// Insert software breakpoint (requires CAP_SYS_ADMIN, locked, validates kernel .text on both arches)
 export fn gdb_insert_breakpoint(addr: u64): u32 {
   if gdb_caller_authorized() == 0 { return 1 }
-  if addr == 0 { return 1 }
+  if gdb_addr_is_valid_kernel_text(addr) == 0 { return 1 }
   if @targetIs("aarch64") {
     if (addr & 3) != 0 { return 1 }
+  }
+
+  let lf: u64 = gdb_lock_acquire()
+  if initialized == 0 {
+    gdb_lock_release(lf)
+    return 1
   }
 
   // Reject duplicate breakpoints at the same address (would overwrite saved_inst with trap opcode).
@@ -623,6 +668,7 @@ export fn gdb_insert_breakpoint(addr: u64): u32 {
     let didx: u32 = d
     if didx < gdb_state.breakpoints.len {
       if gdb_state.breakpoints[didx].active == 1 and gdb_state.breakpoints[didx].addr == addr {
+        gdb_lock_release(lf)
         return 0
       }
     }
@@ -630,6 +676,7 @@ export fn gdb_insert_breakpoint(addr: u64): u32 {
   }
 
   if gdb_state.num_breakpoints >= MAX_BREAKPOINTS {
+    gdb_lock_release(lf)
     return 1
   }
 
@@ -642,6 +689,7 @@ export fn gdb_insert_breakpoint(addr: u64): u32 {
         if @targetIs("aarch64") {
           let orig: u32 = memory.read_u32(addr)
           if gdb_write_code_u32_arm64(addr, ARM64_BREAKPOINT_INST) != 0 {
+            gdb_lock_release(lf)
             return 1
           }
           gdb_state.breakpoints[idx].saved_inst = orig
@@ -658,7 +706,7 @@ export fn gdb_insert_breakpoint(addr: u64): u32 {
         gdb_state.breakpoints[idx].addr = addr
 
         gdb_state.num_breakpoints = gdb_state.num_breakpoints + 1
-
+        gdb_lock_release(lf)
         return 0
       }
     }
@@ -666,15 +714,21 @@ export fn gdb_insert_breakpoint(addr: u64): u32 {
     i = i + 1
   }
 
+  gdb_lock_release(lf)
   return 1
 }
 
-// Remove software breakpoint (requires CAP_SYS_ADMIN)
+// Remove software breakpoint (requires CAP_SYS_ADMIN, locked)
 export fn gdb_remove_breakpoint(addr: u64): u32 {
   if gdb_caller_authorized() == 0 { return 1 }
-  if addr == 0 { return 1 }
+  if gdb_addr_is_valid_kernel_text(addr) == 0 { return 1 }
   if @targetIs("aarch64") {
     if (addr & 3) != 0 { return 1 }
+  }
+  let lf: u64 = gdb_lock_acquire()
+  if initialized == 0 {
+    gdb_lock_release(lf)
+    return 1
   }
   var i: u32 = 0
   while i < MAX_BREAKPOINTS {
@@ -683,6 +737,7 @@ export fn gdb_remove_breakpoint(addr: u64): u32 {
       if gdb_state.breakpoints[idx].active == 1 && gdb_state.breakpoints[idx].addr == addr {
         if @targetIs("aarch64") {
           if gdb_write_code_u32_arm64(addr, gdb_state.breakpoints[idx].saved_inst) != 0 {
+            gdb_lock_release(lf)
             return 1
           }
         } else {
@@ -692,7 +747,7 @@ export fn gdb_remove_breakpoint(addr: u64): u32 {
 
         gdb_state.breakpoints[idx].active = 0
         gdb_state.num_breakpoints = gdb_state.num_breakpoints - 1
-
+        gdb_lock_release(lf)
         return 0
       }
     }
@@ -700,6 +755,7 @@ export fn gdb_remove_breakpoint(addr: u64): u32 {
     i = i + 1
   }
 
+  gdb_lock_release(lf)
   return 1
 }
 

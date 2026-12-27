@@ -4,8 +4,12 @@
 
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
-import "../arch/arm64/timer.home" as timer
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
+import "../security/hardened_usercopy.home" as hardened_usercopy
 import "../sync/spinlock.home" as spinlock
+
+const MEMLEAK_CAP_SYS_ADMIN_BIT: u64 = 1 << 21
 
 // Configuration
 const MAX_TRACKED_ALLOCATIONS: u32 = 10000
@@ -37,7 +41,19 @@ var allocations_ptr: u64 = 0
 var num_allocations: u32 = 0
 var leak_detector_enabled: u32 = 0
 var initialized: u32 = 0
-var memleak_lock: spinlock.Spinlock = undefined
+var memleak_lock: spinlock.Spinlock = spinlock.Spinlock {
+  locked: 0,
+  owner_cpu: 0xFFFFFFFF,
+  irq_flags: 0,
+  lock_count: 0,
+  contention_count: 0
+}
+
+fn memleak_caller_authorized(): u32 {
+  let caller: u32 = process.process_get_current()
+  if caller == 0 { return 1 }
+  return capabilities.cap_has_capability(caller, MEMLEAK_CAP_SYS_ADMIN_BIT)
+}
 
 fn alloc_entry(idx: u32): *Allocation {
   return @ptrFromInt(allocations_ptr + @as(u64, idx) * @sizeOf(Allocation))
@@ -62,16 +78,14 @@ var peak_memory_usage: u64 = 0
 var current_memory_usage: u64 = 0
 var allocation_failures: u64 = 0
 
-// Initialize memory leak detector
+// Initialize memory leak detector (statically initialized lock + admin check)
 export fn memleak_init() {
+  if memleak_caller_authorized() == 0 { return }
+  spinlock.spinlock_acquire_irq(&memleak_lock)
   if initialized == 1 {
-    foundation.serial_write_string("[MEMLEAK] Already initialized\n")
+    spinlock.spinlock_release_irq(&memleak_lock)
     return
   }
-
-  foundation.serial_write_string("[MEMLEAK] Initializing memory leak detector...\n")
-
-  spinlock.spinlock_init(&memleak_lock)
 
   num_allocations = 0
   leak_detector_enabled = 0
@@ -85,6 +99,7 @@ export fn memleak_init() {
   allocation_failures = 0
 
   initialized = 1
+  spinlock.spinlock_release_irq(&memleak_lock)
 
   foundation.serial_write_string("[MEMLEAK] Memory leak detector initialized\n")
   foundation.serial_write_string("[MEMLEAK] Tracking up to ")
@@ -94,6 +109,7 @@ export fn memleak_init() {
 
 // Enable leak detection (allocates tracking table BEFORE acquiring IRQ-off spinlock)
 export fn memleak_enable() {
+  if memleak_caller_authorized() == 0 { return }
   if initialized == 0 { return }
 
   var prealloc: u64 = 0
@@ -131,6 +147,7 @@ export fn memleak_enable() {
 
 // Disable leak detection
 export fn memleak_disable() {
+  if memleak_caller_authorized() == 0 { return }
   if initialized == 0 { return }
   spinlock.spinlock_acquire_irq(&memleak_lock)
   leak_detector_enabled = 0
@@ -139,7 +156,7 @@ export fn memleak_disable() {
   foundation.serial_write_string("[MEMLEAK] Leak detection disabled\n")
 }
 
-// Track an allocation
+// Track an allocation (deduplicates reused addresses)
 export fn memleak_track_alloc(addr: u64, size: u64, file: *u8, line: u32, function: *u8) {
   if initialized == 0 or leak_detector_enabled == 0 { return }
   if addr == 0 { return }
@@ -150,19 +167,43 @@ export fn memleak_track_alloc(addr: u64, size: u64, file: *u8, line: u32, functi
     return
   }
 
-  // Find free slot
+  // Find existing entry for reused address OR first free slot
   var slot: u32 = 0xFFFFFFFF
+  var existing_slot: u32 = 0xFFFFFFFF
   var i: u32 = 0
 
   loop {
     if i >= MAX_TRACKED_ALLOCATIONS { break }
-
-    if alloc_entry(i).active == 0 {
-      slot = i
+    let cur: *Allocation = alloc_entry(i)
+    if cur.active != 0 and cur.addr == addr {
+      existing_slot = i
       break
     }
-
+    if cur.active == 0 and slot == 0xFFFFFFFF {
+      slot = i
+    }
     i = i + 1
+  }
+
+  if existing_slot != 0xFFFFFFFF {
+    let e: *Allocation = alloc_entry(existing_slot)
+    if current_memory_usage >= e.size {
+      current_memory_usage = current_memory_usage - e.size
+    } else {
+      current_memory_usage = 0
+    }
+    e.size = size
+    e.timestamp = foundation.timer_get_ticks()
+    e.file = file
+    e.line = line
+    e.function = function
+    e.stack_depth = 0
+    current_memory_usage = current_memory_usage + size
+    if current_memory_usage > peak_memory_usage { peak_memory_usage = current_memory_usage }
+    total_allocations = total_allocations + 1
+    total_bytes_allocated = total_bytes_allocated + size
+    spinlock.spinlock_release_irq(&memleak_lock)
+    return
   }
 
   if slot == 0xFFFFFFFF {
@@ -176,7 +217,7 @@ export fn memleak_track_alloc(addr: u64, size: u64, file: *u8, line: u32, functi
   e.active = 1
   e.addr = addr
   e.size = size
-  e.timestamp = timer.timer_get_us()
+  e.timestamp = foundation.timer_get_ticks()
   e.file = file
   e.line = line
   e.function = function
@@ -302,7 +343,7 @@ export fn memleak_report() {
   var samples: [50]LeakSnapshotItem = undefined
   var bucket_count: u32 = 0
   var buckets: [20]LeakBucket = undefined
-  let now: u64 = timer.timer_get_us()
+  let now: u64 = foundation.timer_get_ticks()
 
   if initialized != 0 {
     spinlock.spinlock_acquire_irq(&memleak_lock)
@@ -484,6 +525,7 @@ export fn memleak_report() {
 
 // Clear all tracked allocations
 export fn memleak_clear() {
+  if memleak_caller_authorized() == 0 { return }
   if initialized == 0 { return }
   spinlock.spinlock_acquire_irq(&memleak_lock)
   if allocations_ptr != 0 {
@@ -512,26 +554,33 @@ export fn memleak_clear() {
   foundation.serial_write_string("[MEMLEAK] Tracking data cleared\n")
 }
 
-// Get current statistics (null-checked & synchronized under IRQ-safe lock)
+// Get current statistics (admin-checked, locked, usercopy-safe)
 export fn memleak_get_stats(stats: *MemLeakStats) {
+  if memleak_caller_authorized() == 0 { return }
   if stats == null or initialized == 0 { return }
+  var local: MemLeakStats = undefined
   spinlock.spinlock_acquire_irq(&memleak_lock)
-  let s_alloc: u64 = total_allocations
-  let s_dealloc: u64 = total_deallocations
-  let s_bytes_alloc: u64 = total_bytes_allocated
-  let s_bytes_freed: u64 = total_bytes_freed
-  let s_peak: u64 = peak_memory_usage
-  let s_cur: u64 = current_memory_usage
-  let s_num: u32 = num_allocations
+  local.total_allocations = total_allocations
+  local.total_deallocations = total_deallocations
+  local.total_bytes_allocated = total_bytes_allocated
+  local.total_bytes_freed = total_bytes_freed
+  local.peak_memory_usage = peak_memory_usage
+  local.current_memory_usage = current_memory_usage
+  local.active_allocations = num_allocations
   spinlock.spinlock_release_irq(&memleak_lock)
 
-  memory.write_u64(stats as u64, s_alloc)
-  memory.write_u64(stats as u64 + 8, s_dealloc)
-  memory.write_u64(stats as u64 + 16, s_bytes_alloc)
-  memory.write_u64(stats as u64 + 24, s_bytes_freed)
-  memory.write_u64(stats as u64 + 32, s_peak)
-  memory.write_u64(stats as u64 + 40, s_cur)
-  memory.write_u32(stats as u64 + 48, s_num)
+  if process.process_get_current() != 0 {
+    _ = hardened_usercopy.copy_to_user(stats as u64, @intFromPtr(&local), @sizeOf(MemLeakStats))
+    return
+  }
+
+  memory.write_u64(stats as u64, local.total_allocations)
+  memory.write_u64(stats as u64 + 8, local.total_deallocations)
+  memory.write_u64(stats as u64 + 16, local.total_bytes_allocated)
+  memory.write_u64(stats as u64 + 24, local.total_bytes_freed)
+  memory.write_u64(stats as u64 + 32, local.peak_memory_usage)
+  memory.write_u64(stats as u64 + 40, local.current_memory_usage)
+  memory.write_u32(stats as u64 + 48, local.active_allocations)
 }
 
 // Statistics structure
@@ -573,7 +622,7 @@ export fn memleak_periodic_check() {
   let cur_usage: u64 = current_memory_usage
 
   // Check for old allocations (potential leaks)
-  let now: u64 = timer.timer_get_us()
+  let now: u64 = foundation.timer_get_ticks()
   let old_threshold: u64 = 60000000  // 60 seconds
 
   var old_count: u32 = 0

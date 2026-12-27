@@ -245,18 +245,97 @@ fn overlayfs_build_whiteout_path(dest: u64, dest_cap: u32, base: u64, rel_path: 
   return 1
 }
 
-// Return 1 if a whiteout marker (.wh.<basename>) exists in `base` for `rel_path`.
-fn overlayfs_has_whiteout(base: u64, rel_path: u64): u32 {
-  var wh_path: [u8; 512] = [0; 512]
-  if overlayfs_build_whiteout_path(@intFromPtr(&wh_path[0]), 512, base, rel_path) == 0 {
-    return 0
+// Reject user-supplied paths containing any ".wh." whiteout component
+fn overlayfs_path_has_whiteout_component(path: u64, max_len: u32): u32 {
+  if path == 0 { return 1 }
+  var i: u32 = 0
+  while i < max_len {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(path + @as(u64, i))).* }
+    if ch == 0 { break }
+    let at_start: u32 = if i == 0 or unsafe { @as(*u8, @ptrFromInt(path + @as(u64, i - 1))).* } == '/' { 1 } else { 0 }
+    if at_start == 1 and ch == '.' and i + 3 < max_len {
+      let c1: u8 = unsafe { @as(*u8, @ptrFromInt(path + @as(u64, i + 1))).* }
+      let c2: u8 = unsafe { @as(*u8, @ptrFromInt(path + @as(u64, i + 2))).* }
+      let c3: u8 = unsafe { @as(*u8, @ptrFromInt(path + @as(u64, i + 3))).* }
+      if c1 == 'w' and c2 == 'h' and c3 == '.' {
+        return 1
+      }
+    }
+    i = i + 1
   }
+  return 0
+}
+
+// Return 1 if ANY component of `rel_path` has a whiteout (.wh.<comp>) or any
+// ancestor directory has an opaque marker (.wh..wh..opq) in `base`.
+fn overlayfs_has_whiteout(base: u64, rel_path: u64): u32 {
+  if base == 0 or rel_path == 0 { return 0 }
   var st: filesystem.StatInfo = filesystem.StatInfo {
     ino: 0, file_type: 0, mode: 0, uid: 0, gid: 0,
     link_count: 0, size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0
   }
-  if filesystem.vfs_lstat(@intFromPtr(&wh_path[0]), &st) == 0 and st.file_type != FILE_TYPE_SYMLINK {
-    return 1
+  var prefix: [u8; 256] = [0; 256]
+  var wh_path: [u8; 512] = [0; 512]
+  var opq_path: [u8; 512] = [0; 512]
+
+  var pos: u32 = 0
+  while pos < 255 and unsafe { @as(*u8, @ptrFromInt(rel_path + @as(u64, pos))).* } == '/' {
+    pos = pos + 1
+  }
+  var plen: u32 = 0
+  while pos < 255 {
+    let ch: u8 = unsafe { @as(*u8, @ptrFromInt(rel_path + @as(u64, pos))).* }
+    if ch == 0 { break }
+    if ch == '/' {
+      pos = pos + 1
+      continue
+    }
+    if plen > 0 {
+      if plen + 1 >= 255 { return 0 }
+      prefix[plen] = '/'
+      plen = plen + 1
+    }
+    while pos < 255 {
+      let c: u8 = unsafe { @as(*u8, @ptrFromInt(rel_path + @as(u64, pos))).* }
+      if c == 0 or c == '/' { break }
+      if plen + 1 >= 255 { return 0 }
+      prefix[plen] = c
+      plen = plen + 1
+      pos = pos + 1
+    }
+    prefix[plen] = 0
+
+    // Check .wh.<component> for this prefix
+    if overlayfs_build_whiteout_path(@intFromPtr(&wh_path[0]), 512, base, @intFromPtr(&prefix[0])) != 0 {
+      if filesystem.vfs_lstat(@intFromPtr(&wh_path[0]), &st) == 0 and st.file_type != FILE_TYPE_SYMLINK {
+        return 1
+      }
+    }
+    // If more components remain, check opaque marker <prefix>/.wh..wh..opq
+    var peek: u32 = pos
+    while peek < 255 and unsafe { @as(*u8, @ptrFromInt(rel_path + @as(u64, peek))).* } == '/' {
+      peek = peek + 1
+    }
+    if peek < 255 and unsafe { @as(*u8, @ptrFromInt(rel_path + @as(u64, peek))).* } != 0 {
+      var opq_rel: [u8; 280] = [0; 280]
+      var k: u32 = 0
+      while k < plen and k < 255 {
+        opq_rel[k] = prefix[k]
+        k = k + 1
+      }
+      let opq_sfx: u64 = @intFromPtr("/.wh..wh..opq")
+      var s: u32 = 0
+      while s < 13 and k + s < 279 {
+        opq_rel[k + s] = unsafe { @as(*u8, @ptrFromInt(opq_sfx + @as(u64, s))).* }
+        s = s + 1
+      }
+      opq_rel[k + s] = 0
+      if overlayfs_build_path(@intFromPtr(&opq_path[0]), 512, base, @intFromPtr(&opq_rel[0])) != 0 {
+        if filesystem.vfs_lstat(@intFromPtr(&opq_path[0]), &st) == 0 and st.file_type != FILE_TYPE_SYMLINK {
+          return 1
+        }
+      }
+    }
   }
   return 0
 }
@@ -273,15 +352,24 @@ export fn overlayfs_create(name: u64, upperdir: u64, workdir: u64, merged: u64):
   if overlayfs_is_root_or_empty(merged, 256) != 0 { return 0xFFFFFFFF }
 
   spinlock.spinlock_acquire(&overlay_lock)
-  if overlay_count >= MAX_OVERLAYS or overlay_count >= overlays.len {
-    spinlock.spinlock_release(&overlay_lock)
-    return 0xFFFFFFFF
+  // Reuse any inactive/unmounted slot before growing overlay_count
+  var overlay_id: u32 = 0xFFFFFFFF
+  var s: u32 = 0
+  while s < overlay_count and s < overlays.len {
+    if overlays[s].active == 0 {
+      overlay_id = s
+      break
+    }
+    s = s + 1
   }
-
-  let overlay_id: u32 = overlay_count
-  if overlay_id >= overlays.len {
-    spinlock.spinlock_release(&overlay_lock)
-    return 0xFFFFFFFF
+  var reusing: u32 = 1
+  if overlay_id == 0xFFFFFFFF {
+    reusing = 0
+    if overlay_count >= MAX_OVERLAYS or overlay_count >= overlays.len {
+      spinlock.spinlock_release(&overlay_lock)
+      return 0xFFFFFFFF
+    }
+    overlay_id = overlay_count
   }
 
   var i: u32 = 0
@@ -307,7 +395,9 @@ export fn overlayfs_create(name: u64, upperdir: u64, workdir: u64, merged: u64):
   overlays[overlay_id].layer_count = 0
   overlays[overlay_id].active = 1
 
-  overlay_count = overlay_id + 1
+  if reusing == 0 {
+    overlay_count = overlay_id + 1
+  }
   spinlock.spinlock_release(&overlay_lock)
 
   foundation.serial_write_string("[OverlayFS] Created overlay\n")
@@ -394,6 +484,13 @@ export fn overlayfs_unmount(overlay_id: u32): u32 {
   }
   var name_copy: [u8; 128] = [0; 128]
   overlayfs_copy_string(@intFromPtr(&name_copy[0]), @intFromPtr(&overlays[overlay_id].name[0]), 128)
+  // Clear and recycle slot on unmount so overlay slots never leak
+  overlays[overlay_id].active = 0
+  overlays[overlay_id].layer_count = 0
+  overlays[overlay_id].name[0] = 0
+  overlays[overlay_id].upperdir[0] = 0
+  overlays[overlay_id].workdir[0] = 0
+  overlays[overlay_id].merged[0] = 0
   spinlock.spinlock_release(&overlay_lock)
 
   foundation.serial_write_string("[OverlayFS] Unmounting ")
@@ -403,11 +500,16 @@ export fn overlayfs_unmount(overlay_id: u32): u32 {
   return 1
 }
 
+export fn overlayfs_destroy(overlay_id: u32): u32 {
+  return overlayfs_unmount(overlay_id)
+}
+
 export fn overlayfs_read(overlay_id: u32, path: u64, buffer: u64, size: u32): u32 {
   if overlayfs_caller_authorized() == 0 { return 0 }
   if path == 0 { return 0 }
   if buffer == 0 and size > 0 { return 0 }
   if overlayfs_path_has_dotdot(path, 256) != 0 { return 0 }
+  if overlayfs_path_has_whiteout_component(path, 256) != 0 { return 0 }
 
   spinlock.spinlock_acquire(&overlay_lock)
   if overlay_id >= overlay_count or overlay_id >= overlays.len or overlays[overlay_id].active == 0 {
@@ -525,6 +627,7 @@ export fn overlayfs_write(overlay_id: u32, path: u64, buffer: u64, size: u32): u
   if path == 0 { return 0 }
   if buffer == 0 and size > 0 { return 0 }
   if overlayfs_path_has_dotdot(path, 256) != 0 { return 0 }
+  if overlayfs_path_has_whiteout_component(path, 256) != 0 { return 0 }
 
   spinlock.spinlock_acquire(&overlay_lock)
   if overlay_id >= overlay_count or overlay_id >= overlays.len or overlays[overlay_id].active == 0 {
@@ -566,6 +669,7 @@ export fn overlayfs_unlink(overlay_id: u32, path: u64): u32 {
   if overlayfs_caller_authorized() == 0 { return 0 }
   if path == 0 { return 0 }
   if overlayfs_path_has_dotdot(path, 256) != 0 { return 0 }
+  if overlayfs_path_has_whiteout_component(path, 256) != 0 { return 0 }
 
   spinlock.spinlock_acquire(&overlay_lock)
   if overlay_id >= overlay_count or overlay_id >= overlays.len or overlays[overlay_id].active == 0 {
@@ -574,25 +678,34 @@ export fn overlayfs_unlink(overlay_id: u32, path: u64): u32 {
   }
   var upper_copy: [u8; 256] = [0; 256]
   overlayfs_copy_string(@intFromPtr(&upper_copy[0]), @intFromPtr(&overlays[overlay_id].upperdir[0]), 256)
-  spinlock.spinlock_release(&overlay_lock)
 
+  // Hold overlay_lock across symlink containment check, lstat verification, and unlink
+  // to prevent concurrent symlink-swap TOCTOU races.
   var full_path: [u8; 512] = [0; 512]
   let upper_len: u32 = overlayfs_build_path(@intFromPtr(&full_path[0]), 512, @intFromPtr(&upper_copy[0]), path)
-  if upper_len == 0 { return 0 }
-  if overlayfs_verify_no_symlink_escape(@intFromPtr(&full_path[0]), upper_len, 1) == 0 {
+  if upper_len == 0 or overlayfs_verify_no_symlink_escape(@intFromPtr(&full_path[0]), upper_len, 1) == 0 {
+    spinlock.spinlock_release(&overlay_lock)
+    return 0
+  }
+  var target_st: filesystem.StatInfo = filesystem.StatInfo {
+    ino: 0, file_type: 0, mode: 0, uid: 0, gid: 0,
+    link_count: 0, size: 0, blocks: 0, atime: 0, mtime: 0, ctime: 0
+  }
+  if filesystem.vfs_lstat(@intFromPtr(&full_path[0]), &target_st) == 0 and target_st.file_type == FILE_TYPE_SYMLINK {
+    spinlock.spinlock_release(&overlay_lock)
     return 0
   }
 
   _ = filesystem.vfs_unlink(@intFromPtr(&full_path[0]))
 
   var wh_path: [u8; 512] = [0; 512]
-  if overlayfs_build_whiteout_path(@intFromPtr(&wh_path[0]), 512, @intFromPtr(&upper_copy[0]), path) == 0 {
-    return 0
-  }
-  if overlayfs_verify_no_symlink_escape(@intFromPtr(&wh_path[0]), upper_len, 1) == 0 {
+  if overlayfs_build_whiteout_path(@intFromPtr(&wh_path[0]), 512, @intFromPtr(&upper_copy[0]), path) == 0 or
+     overlayfs_verify_no_symlink_escape(@intFromPtr(&wh_path[0]), upper_len, 1) == 0 {
+    spinlock.spinlock_release(&overlay_lock)
     return 0
   }
   let wh_fd: u32 = filesystem.vfs_open(@intFromPtr(&wh_path[0]), O_RDWR_CREAT_TRUNC_NOFOLLOW, 0x1A4)
+  spinlock.spinlock_release(&overlay_lock)
   if wh_fd == 0 or wh_fd == 0xFFFFFFFF { return 0 }
   _ = filesystem.vfs_close(wh_fd)
   return 1

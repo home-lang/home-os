@@ -365,7 +365,7 @@ export fn bridge_create(name: *u8): u32 {
     if !bridge_caller_has_net_admin() { return 0 }
     if name == null { return 0 }
     spinlock.spinlock_acquire(&bridge_lock)
-    if registry.bridge_count >= MAX_BRIDGES {
+    if bridge_initialized == 0 or registry.bridge_count >= MAX_BRIDGES {
         spinlock.spinlock_release(&bridge_lock)
         return 0
     }
@@ -421,6 +421,10 @@ export fn bridge_create(name: *u8): u32 {
 export fn bridge_delete(bridge_id: u32): bool {
     if !bridge_caller_has_net_admin() { return false }
     spinlock.spinlock_acquire(&bridge_lock)
+    if bridge_initialized == 0 {
+        spinlock.spinlock_release(&bridge_lock)
+        return false
+    }
     var i: u32 = 0
     while i < registry.bridge_count {
         let br = registry.bridges[i]
@@ -480,6 +484,10 @@ fn find_bridge_locked(bridge_id: u32): *Bridge {
 export fn bridge_find_by_name(name: *u8): u32 {
     if name == null { return 0 }
     spinlock.spinlock_acquire(&bridge_lock)
+    if bridge_initialized == 0 {
+        spinlock.spinlock_release(&bridge_lock)
+        return 0
+    }
     var i: u32 = 0
     while i < registry.bridge_count {
         if registry.bridges[i] != null {
@@ -571,6 +579,15 @@ export fn bridge_down(bridge_id: u32): bool {
 fn bridge_add_port_locked(br: *Bridge, if_name: *u8, port_type: u32): bool {
     if br == null or if_name == null or br.port_count >= MAX_PORTS_PER_BRIDGE {
         return false
+    }
+
+    // Reject duplicate port names on the same bridge
+    var pi: u32 = 0
+    while pi < br.port_count {
+        if br_strcmp(&br.ports[pi].name, if_name) == 0 {
+            return false
+        }
+        pi = pi + 1
     }
 
     let port = &br.ports[br.port_count]
@@ -671,12 +688,18 @@ export fn bridge_add_port_mapping(
     container_ip: *u8
 ): u32 {
     if !bridge_caller_has_net_admin() { return 0 }
+    if host_port == 0 or container_port == 0 { return 0 }
+    if protocol != PROTO_TCP and protocol != PROTO_UDP { return 0 }
     var parsed_ip: IPv4Address = IPv4Address { bytes: [0, 0, 0, 0] }
     if !parse_ipv4_checked(container_ip, &parsed_ip) {
         return 0
     }
 
     spinlock.spinlock_acquire(&bridge_lock)
+    if bridge_initialized == 0 {
+        spinlock.spinlock_release(&bridge_lock)
+        return 0
+    }
 
     // Check for duplicate host port and locate reusable inactive slot
     var free_slot: u32 = 0xFFFFFFFF
@@ -873,6 +896,7 @@ export fn firewall_add_rule(
 ): u32 {
     if !bridge_caller_has_net_admin() { return 0 }
     if chain > CHAIN_POSTROUTING { return 0 }
+    if action > ACTION_SNAT { return 0 }
     var parsed_src: IPv4Address = IPv4Address { bytes: [0, 0, 0, 0] }
     var parsed_dst: IPv4Address = IPv4Address { bytes: [0, 0, 0, 0] }
     if src_ip != null and !parse_ipv4_checked(src_ip, &parsed_src) {
@@ -883,7 +907,7 @@ export fn firewall_add_rule(
     }
 
     spinlock.spinlock_acquire(&bridge_lock)
-    if registry.firewall_rule_count >= MAX_FIREWALL_RULES {
+    if bridge_initialized == 0 or registry.firewall_rule_count >= MAX_FIREWALL_RULES {
         spinlock.spinlock_release(&bridge_lock)
         return 0
     }
@@ -1084,15 +1108,26 @@ fn ip_matches_masked(pkt_ip: *IPv4Address, rule_ip: *IPv4Address, rule_mask: *IP
 // Enforce firewall and PREROUTING DNAT rules on IPv4 Ethernet frames.
 // Caller MUST hold bridge_lock. Returns true if permitted, false if dropped.
 fn bridge_filter_and_nat_locked(br: *Bridge, packet: *u8, len: u32): bool {
-    if @intFromPtr(packet) == 0 or len < 34 { return true }
+    if @intFromPtr(packet) == 0 or len < 14 { return false }
     let base: u64 = @intFromPtr(packet)
 
-    // Check Ethernet EtherType == 0x0800 (IPv4)
-    let et0: u8 = unsafe { @as(*u8, @ptrFromInt(base + 12)).* }
-    let et1: u8 = unsafe { @as(*u8, @ptrFromInt(base + 13)).* }
-    if et0 != 0x08 or et1 != 0x00 { return true }
+    // Parse Ethernet EtherType, unwrapping 802.1Q VLAN tag (0x8100) if present
+    var ip_off: u64 = 14
+    var et0: u8 = unsafe { @as(*u8, @ptrFromInt(base + 12)).* }
+    var et1: u8 = unsafe { @as(*u8, @ptrFromInt(base + 13)).* }
+    if et0 == 0x81 and et1 == 0x00 {
+        if len < 18 { return false }
+        et0 = unsafe { @as(*u8, @ptrFromInt(base + 16)).* }
+        et1 = unsafe { @as(*u8, @ptrFromInt(base + 17)).* }
+        ip_off = 18
+    }
+    // Permit ARP (0x0806); fail closed on IPv6 (0x86DD) and unknown non-IPv4 frames when firewall rules exist
+    if et0 == 0x08 and et1 == 0x06 { return true }
+    if et0 != 0x08 or et1 != 0x00 {
+        return registry.firewall_rule_count == 0
+    }
+    if @as(u64, len) < ip_off + 20 { return false }
 
-    let ip_off: u64 = 14
     let ver_ihl: u8 = unsafe { @as(*u8, @ptrFromInt(base + ip_off)).* }
     if (ver_ihl >> 4) != 4 { return false }
     let ihl: u32 = (@as(u32, ver_ihl) & 0x0F) * 4
@@ -1105,6 +1140,11 @@ fn bridge_filter_and_nat_locked(br: *Bridge, packet: *u8, len: u32): bool {
     if ip_total_len < ihl or ip_off + @as(u64, ip_total_len) > @as(u64, len) { return false }
     let ip_end_len: u32 = @as(u32, ip_off) + ip_total_len
 
+    // Check IPv4 fragment offset (bytes 6..7, low 13 bits) before parsing/mutating L4 headers
+    let frag_hi: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + ip_off + 6)).* })
+    let frag_lo: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(base + ip_off + 7)).* })
+    let frag_offset: u32 = ((frag_hi & 0x1F) << 8) | frag_lo
+
     let proto: u8 = unsafe { @as(*u8, @ptrFromInt(base + ip_off + 9)).* }
     var src_ip: IPv4Address = IPv4Address { bytes: [0, 0, 0, 0] }
     var dst_ip: IPv4Address = IPv4Address { bytes: [0, 0, 0, 0] }
@@ -1115,10 +1155,14 @@ fn bridge_filter_and_nat_locked(br: *Bridge, packet: *u8, len: u32): bool {
         k = k + 1
     }
 
+    var src_port: u16 = 0
     var dst_port: u16 = 0
     let l4_off: u64 = ip_off + @as(u64, ihl)
-    let has_l4_ports: bool = (proto == PROTO_TCP or proto == PROTO_UDP) and (l4_off + 4 <= @as(u64, ip_end_len))
+    let has_l4_ports: bool = frag_offset == 0 and (proto == PROTO_TCP or proto == PROTO_UDP) and (l4_off + 4 <= @as(u64, ip_end_len))
     if has_l4_ports {
+        let sp0: u16 = @as(u16, unsafe { @as(*u8, @ptrFromInt(base + l4_off + 0)).* })
+        let sp1: u16 = @as(u16, unsafe { @as(*u8, @ptrFromInt(base + l4_off + 1)).* })
+        src_port = (sp0 << 8) | sp1
         let p0: u16 = @as(u16, unsafe { @as(*u8, @ptrFromInt(base + l4_off + 2)).* })
         let p1: u16 = @as(u16, unsafe { @as(*u8, @ptrFromInt(base + l4_off + 3)).* })
         dst_port = (p0 << 8) | p1
@@ -1166,15 +1210,24 @@ fn bridge_filter_and_nat_locked(br: *Bridge, packet: *u8, len: u32): bool {
         }
     }
 
-    // 2. Evaluate active CHAIN_FORWARD firewall rules in ascending priority order
+    // 2. Evaluate active firewall rules (FORWARD/INPUT/OUTPUT) in ascending priority order
     var fi: u32 = 0
     while fi < registry.firewall_rule_count {
         let fr = &registry.firewall_rules[fi]
-        if fr.active and fr.chain == CHAIN_FORWARD {
+        let chain_ok: bool = (fr.chain == CHAIN_FORWARD or fr.chain == CHAIN_INPUT or fr.chain == CHAIN_OUTPUT)
+        if fr.active and chain_ok {
             var matched: bool = true
-            if fr.protocol != 0 and fr.protocol != proto { matched = false }
+            if fr.interface[0] != 0 and br != null {
+                if br_strcmp(&fr.interface[0], &br.name[0]) != 0 { matched = false }
+            }
+            if matched and fr.protocol != 0 and fr.protocol != proto { matched = false }
             if matched and !ip_matches_masked(&src_ip, &fr.src_ip, &fr.src_mask) { matched = false }
             if matched and !ip_matches_masked(&dst_ip, &fr.dst_ip, &fr.dst_mask) { matched = false }
+            if matched and (fr.src_port_min != 0 or fr.src_port_max != 0) {
+                if !has_l4_ports or src_port < fr.src_port_min or src_port > fr.src_port_max {
+                    matched = false
+                }
+            }
             if matched and (fr.dst_port_min != 0 or fr.dst_port_max != 0) {
                 if !has_l4_ports or dst_port < fr.dst_port_min or dst_port > fr.dst_port_max {
                     matched = false
@@ -1201,6 +1254,10 @@ fn bridge_filter_and_nat_locked(br: *Bridge, packet: *u8, len: u32): bool {
 export fn bridge_rx_packet(port_id: u32, packet: *u8, len: u32): bool {
     if @intFromPtr(packet) == 0 or len == 0 { return false }
     spinlock.spinlock_acquire(&bridge_lock)
+    if bridge_initialized == 0 {
+        spinlock.spinlock_release(&bridge_lock)
+        return false
+    }
     // Find the port and its bridge
     var bridge_idx: u32 = 0
     while bridge_idx < registry.bridge_count {

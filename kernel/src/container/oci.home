@@ -7,6 +7,32 @@
 // silent truncation of future/longer OCI type identifiers.
 
 import "../core/foundation.home" as foundation
+import "../core/process.home" as process
+import "../security/capabilities.home" as capabilities
+import "../sync/spinlock.home" as spinlock
+
+const OCI_CAP_SYS_ADMIN_BIT: u64 = 1 << 21
+
+var oci_layer_lock: spinlock.Spinlock = spinlock.Spinlock {
+    locked: 0,
+    owner_cpu: 0xFFFFFFFF,
+    irq_flags: 0,
+    lock_count: 0,
+    contention_count: 0
+}
+
+fn oci_caller_authorized(): bool {
+    let caller: u32 = process.process_get_current()
+    if caller == 0 { return true }
+    return capabilities.cap_has_capability(caller, OCI_CAP_SYS_ADMIN_BIT) != 0
+}
+
+fn json_hex_nibble(c: u8): i32 {
+    if c >= '0' and c <= '9' { return @as(i32, c - '0') }
+    if c >= 'a' and c <= 'f' { return @as(i32, c - 'a' + 10) }
+    if c >= 'A' and c <= 'F' { return @as(i32, c - 'A' + 10) }
+    return -1
+}
 
 fn rd_u8(base: u64, off: u64): u8 {
     return unsafe { @as(*u8, @ptrFromInt(base + off)).* }
@@ -294,7 +320,39 @@ fn json_parse_string(p: *JsonParser, out: *u8, max_len: u32): bool {
             if escaped == 'n' { wr_u8(ob, @as(u64, len), '\n') }
             else if escaped == 't' { wr_u8(ob, @as(u64, len), '\t') }
             else if escaped == 'r' { wr_u8(ob, @as(u64, len), '\r') }
-            else { wr_u8(ob, @as(u64, len), escaped) }
+            else if escaped == '"' or escaped == '\\' or escaped == '/' { wr_u8(ob, @as(u64, len), escaped) }
+            else if escaped == 'b' { wr_u8(ob, @as(u64, len), 0x08) }
+            else if escaped == 'f' { wr_u8(ob, @as(u64, len), 0x0C) }
+            else if escaped == 'u' {
+                // Decode \uXXXX (preventing duplicate-key bypasses like "media\u0054ype")
+                if p.pos + 4 >= p.len { return false }
+                let h0: i32 = json_hex_nibble(rd_u8(db, @as(u64, p.pos + 1)))
+                let h1: i32 = json_hex_nibble(rd_u8(db, @as(u64, p.pos + 2)))
+                let h2: i32 = json_hex_nibble(rd_u8(db, @as(u64, p.pos + 3)))
+                let h3: i32 = json_hex_nibble(rd_u8(db, @as(u64, p.pos + 4)))
+                if h0 < 0 or h1 < 0 or h2 < 0 or h3 < 0 { return false }
+                let cp: u32 = (@as(u32, h0) << 12) | (@as(u32, h1) << 8) | (@as(u32, h2) << 4) | @as(u32, h3)
+                // Reject NUL and UTF-16 surrogate halves
+                if cp == 0 or (cp >= 0xD800 and cp <= 0xDFFF) { return false }
+                p.pos = p.pos + 4
+                if cp < 0x80 {
+                    wr_u8(ob, @as(u64, len), @as(u8, cp))
+                } else if cp < 0x800 {
+                    if len + 1 >= limit { return false }
+                    wr_u8(ob, @as(u64, len), @as(u8, 0xC0 | (cp >> 6)))
+                    len = len + 1
+                    wr_u8(ob, @as(u64, len), @as(u8, 0x80 | (cp & 0x3F)))
+                } else {
+                    if len + 2 >= limit { return false }
+                    wr_u8(ob, @as(u64, len), @as(u8, 0xE0 | (cp >> 12)))
+                    len = len + 1
+                    wr_u8(ob, @as(u64, len), @as(u8, 0x80 | ((cp >> 6) & 0x3F)))
+                    len = len + 1
+                    wr_u8(ob, @as(u64, len), @as(u8, 0x80 | (cp & 0x3F)))
+                }
+            } else {
+                return false
+            }
         } else {
             wr_u8(ob, @as(u64, len), c)
         }
@@ -571,6 +629,7 @@ export fn oci_parse_manifest(data: *u8, len: u32, manifest: *OciManifest): bool 
         json_skip_ws(&p)
         if p.pos >= p.len { return false }
         if rd_u8(db, @as(u64, p.pos)) == '}' {
+            p.pos = p.pos + 1
             break
         }
 
@@ -636,6 +695,10 @@ export fn oci_parse_manifest(data: *u8, len: u32, manifest: *OciManifest): bool 
             p.pos = p.pos + 1
         }
     }
+
+    // Reject trailing non-whitespace bytes after root closing '}' (polyglot smuggling)
+    json_skip_ws(&p)
+    if p.pos != p.len { return false }
 
     if manifest.schema_version != 2 { return false }
     if !has_config or !has_layers or manifest.layer_count == 0 { return false }
@@ -908,10 +971,22 @@ struct OciLayer {
 var layers: [MAX_LAYERS]OciLayer = undefined
 var layer_count: u32 = 0
 
-// Add layer from manifest
+// Reset layer registry (requires CAP_SYS_ADMIN)
+export fn oci_reset_layers(): void {
+    if !oci_caller_authorized() { return }
+    spinlock.spinlock_acquire(&oci_layer_lock)
+    layer_count = 0
+    spinlock.spinlock_release(&oci_layer_lock)
+}
+
+// Add layer from manifest (requires CAP_SYS_ADMIN, locked)
 export fn oci_add_layer(desc: *OciDescriptor): u32 {
+    if !oci_caller_authorized() { return 0xFFFFFFFF }
+    if desc == null { return 0xFFFFFFFF }
+    spinlock.spinlock_acquire(&oci_layer_lock)
     let lc: u32 = layer_count
-    if lc >= MAX_LAYERS or lc >= layers.len or desc == null {
+    if lc >= MAX_LAYERS or lc >= layers.len {
+        spinlock.spinlock_release(&oci_layer_lock)
         return 0xFFFFFFFF
     }
 
@@ -926,39 +1001,54 @@ export fn oci_add_layer(desc: *OciDescriptor): u32 {
     }
 
     layer_count = lc + 1
+    spinlock.spinlock_release(&oci_layer_lock)
     return lc
 }
 
-// Get layer by index
+// Get layer by index (locked, kernel-only pointer return)
 export fn oci_get_layer(idx: u32): *OciLayer {
+    if process.process_get_current() != 0 { return null }
+    spinlock.spinlock_acquire(&oci_layer_lock)
+    var res: *OciLayer = null
     if idx < layer_count and idx < layers.len {
-        if idx < layers.len {
-            return &layers[idx]
-        }
+        res = &layers[idx]
     }
-    return null
+    spinlock.spinlock_release(&oci_layer_lock)
+    return res
+}
+
+// Compute chain ID with explicit output capacity and strict overflow rejection
+export fn oci_compute_chain_id_bounded(parent_chain_id: *u8, diff_id: *u8, out: *u8, out_cap: u32): bool {
+    if out == null or diff_id == null or out_cap < 72 { return false }
+    let dlen: u32 = oci_strlen(diff_id, 512)
+    if dlen == 0 or dlen >= 512 { return false }
+    if parent_chain_id == null or rd_u8(@intFromPtr(parent_chain_id), 0) == 0 {
+        if dlen >= out_cap { return false }
+        oci_str_copy_n(out, diff_id, out_cap)
+        return true
+    }
+    let plen: u32 = oci_strlen(parent_chain_id, 512)
+    if plen == 0 or plen + 1 + dlen >= 512 { return false }
+
+    var combined: [512]u8 = [0; 512]
+    let comb_ptr: *u8 = @as(*u8, @ptrFromInt(@intFromPtr(&combined)))
+    oci_str_copy_n(comb_ptr, parent_chain_id, 512)
+    oci_str_append_n(comb_ptr, " ", 512)
+    oci_str_append_n(comb_ptr, diff_id, 512)
+
+    var hash: [32]u8 = [0; 32]
+    let h_ptr: *u8 = @as(*u8, @ptrFromInt(@intFromPtr(&hash)))
+    oci_sha256(comb_ptr, plen + 1 + dlen, h_ptr)
+
+    oci_str_copy_n(out, "sha256:", out_cap)
+    hash_to_hex(h_ptr, 32, unsafe { out + 7 })
+    return true
 }
 
 // Compute chain ID for content addressing
 export fn oci_compute_chain_id(parent_chain_id: *u8, diff_id: *u8, out: *u8): void {
-    if out == null or diff_id == null { return }
-    if parent_chain_id == null or rd_u8(@intFromPtr(parent_chain_id), 0) == 0 {
-        // First layer: chain_id = diff_id
-        oci_str_copy_n(out, diff_id, 128)
-    } else {
-        // chain_id = sha256(parent_chain_id + " " + diff_id)
-        var combined: [512]u8 = [0; 512]
-        let comb_ptr: *u8 = @as(*u8, @ptrFromInt(@intFromPtr(&combined)))
-        oci_str_copy_n(comb_ptr, parent_chain_id, 512)
-        oci_str_append_n(comb_ptr, " ", 512)
-        oci_str_append_n(comb_ptr, diff_id, 512)
-
-        var hash: [32]u8 = [0; 32]
-        let h_ptr: *u8 = @as(*u8, @ptrFromInt(@intFromPtr(&hash)))
-        oci_sha256(comb_ptr, oci_strlen(comb_ptr, 512), h_ptr)
-
-        oci_str_copy_n(out, "sha256:", 128)
-        hash_to_hex(h_ptr, 32, unsafe { out + 7 })
+    if !oci_compute_chain_id_bounded(parent_chain_id, diff_id, out, 128) and out != null {
+        wr_u8(@intFromPtr(out), 0, 0)
     }
 }
 

@@ -77,15 +77,20 @@ var ptrace_lock: spinlock.Spinlock = spinlock.Spinlock {
 }
 
 export fn ptrace_init() {
+  if process.process_get_current() != 0 { return }
   spinlock.spinlock_acquire(&ptrace_lock)
   traced_count = 0
   spinlock.spinlock_release(&ptrace_lock)
   foundation.serial_write_string("[Ptrace] Process tracing initialized\n")
 }
 
-// Clean up trace entries when a process exits (prevents PID-reuse trace hijacking)
+// Clean up trace entries when a process exits (kernel-only; resumes orphans outside ptrace_lock)
 export fn ptrace_on_exit(pid: u32) {
+  if process.process_get_current() != 0 { return }
   if pid == 0 { return }
+  var orphans: [u32; 32] = [0; 32]
+  var orphan_count: u32 = 0
+
   spinlock.spinlock_acquire(&ptrace_lock)
   var i: u32 = 0
   while i < traced_count {
@@ -99,18 +104,27 @@ export fn ptrace_on_exit(pid: u32) {
       traced_processes[last].stopped = 0
       traced_processes[last].signal = 0
       traced_count = last
-      if orphan_pid != 0 {
-        process.process_resume(orphan_pid)
+      if orphan_pid != 0 and orphan_count < 32 {
+        orphans[orphan_count] = orphan_pid
+        orphan_count = orphan_count + 1
       }
       continue
     }
     i = i + 1
   }
   spinlock.spinlock_release(&ptrace_lock)
+
+  // Resume orphaned tracees outside ptrace_lock to avoid lock-inversion deadlocks
+  var oi: u32 = 0
+  while oi < orphan_count {
+    _ = process.process_resume(orphans[oi])
+    oi = oi + 1
+  }
 }
 
-// Detach non-privileged tracer on setuid/privileged execve to prevent privilege escalation
+// Detach non-privileged tracer on setuid/privileged execve to prevent privilege escalation (kernel-only)
 export fn ptrace_on_exec(pid: u32, is_setuid: u32) {
+  if process.process_get_current() != 0 { return }
   if pid == 0 or is_setuid == 0 { return }
   var resume_pid: u32 = 0
   spinlock.spinlock_acquire(&ptrace_lock)
@@ -175,16 +189,31 @@ fn ptrace_is_user_range(addr: u64, len: u64, writable: u32): u32 {
   return ptr_safety.ptr_check_user_range(addr, len, writable)
 }
 
-// Validate a user-space range against the *tracee's* CR3/page table rather than the tracer's
-fn ptrace_is_tracee_user_range(pid: u32, addr: u64, len: u64): u32 {
+// Validate a user-space range against the *tracee's* page table, verifying PTE_USER
+// (and performing COW when require_write != 0 so shared read-only code pages are never corrupted).
+fn ptrace_is_tracee_user_range(pid: u32, addr: u64, len: u64, require_write: u32): u32 {
   if addr < 0x1000 or len == 0 { return 0 }
   if addr >= USER_SPACE_LIMIT or len > USER_SPACE_LIMIT - addr { return 0 }
   let start_page: u64 = addr & ~@as(u64, 0xFFF)
   let end_page: u64 = (addr + len - 1) & ~@as(u64, 0xFFF)
   var cur: u64 = start_page
   while cur <= end_page {
-    if memory.vmm_get_physical(pid, cur) == 0 {
+    let phys: u64 = memory.vmm_get_physical(pid, cur)
+    if phys == 0 {
       return 0
+    }
+    // Verify user-space mapping bit (x86_64 PTE_USER=0x4, ARM64 AP[1]=0x40)
+    let pte: u64 = memory.memory_get_pte(cur)
+    if @targetIs("x86_64") {
+      if (pte & 0x5) != 0x5 { return 0 }
+      if require_write != 0 and (pte & 0x2) == 0 {
+        if memory.vmm_handle_cow(pid, cur) == 0 { return 0 }
+      }
+    } else if @targetIs("aarch64") {
+      if (pte & 0x41) != 0x41 { return 0 }
+      if require_write != 0 and (pte & 0x80) != 0 {
+        if memory.vmm_handle_cow(pid, cur) == 0 { return 0 }
+      }
     }
     if cur >= 0xFFFFFFFFFFFFF000 { break }
     cur = cur + 4096
@@ -462,80 +491,114 @@ export fn ptrace_wait_stop(pid: u32): i32 {
 const PTRACE_REGS_SIZE: u32 = 128  // 16 x u64 typed PtraceRegs frame
 
 fn ptrace_getregs(pid: u32, regs_out: u64): i64 {
-  if ptrace_find_owned(pid, 1) < 0 { return -1 }
   if ptrace_is_user_range(regs_out, @as(u64, PTRACE_REGS_SIZE), 1) == 0 { return -1 }
-  // Get process registers
+
+  // Snapshot tracee registers into a kernel buffer while holding ptrace_lock (prevents TOCTOU)
+  var kregs: [u8; 128] = [0; 128]
+  spinlock.spinlock_acquire(&ptrace_lock)
+  if ptrace_find_owned_locked(pid, 1) < 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
   var regs: u64 = process.process_get_registers(pid)
+  if regs == 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
+  var k: u32 = 0
+  while k < PTRACE_REGS_SIZE {
+    kregs[k] = unsafe { @as(*u8, @ptrFromInt(regs + @as(u64, k))).* }
+    k = k + 1
+  }
+  spinlock.spinlock_release(&ptrace_lock)
 
-  if regs == 0 { return -1 }
-
-  // Copy full 128-byte register frame to user space with SMAP guarding
-  foundation.asm_stac()
+  // Copy register frame to user space with arch-guarded SMAP handling
+  if @targetIs("x86_64") { foundation.asm_stac() }
   var i: u32 = 0
   while i < PTRACE_REGS_SIZE {
-    unsafe { @as(*u8, @ptrFromInt(regs_out + @as(u64, i))).* = @as(*u8, @ptrFromInt(regs + @as(u64, i))).* }
+    unsafe { @as(*u8, @ptrFromInt(regs_out + @as(u64, i))).* = kregs[i] }
     i = i + 1
   }
-  foundation.asm_clac()
+  if @targetIs("x86_64") { foundation.asm_clac() }
 
   return 0
 }
 
 fn ptrace_setregs(pid: u32, regs: u64): i64 {
-  if ptrace_find_owned(pid, 1) < 0 { return -1 }
   if ptrace_is_user_range(regs, @as(u64, PTRACE_REGS_SIZE), 0) == 0 { return -1 }
 
-  // Copy register frame into typed kernel struct with SMAP guarding
+  // Copy register frame into typed kernel struct with arch-guarded SMAP handling
   var kregs: PtraceRegs = PtraceRegs {
     rip: 0, rsp: 0, rbp: 0, rflags: 0,
     cs: PTRACE_USER_CS, ss: PTRACE_USER_SS,
     gprs: [0; 10]
   }
   let dst: u64 = @intFromPtr(&kregs)
-  foundation.asm_stac()
+  if @targetIs("x86_64") { foundation.asm_stac() }
   var i: u32 = 0
   while i < PTRACE_REGS_SIZE {
     unsafe { @as(*u8, @ptrFromInt(dst + @as(u64, i))).* = @as(*u8, @ptrFromInt(regs + @as(u64, i))).* }
     i = i + 1
   }
-  foundation.asm_clac()
+  if @targetIs("x86_64") { foundation.asm_clac() }
 
-  // Enforce canonical user RIP/RSP/RBP, ALWAYS force ring-3 CS/SS, and sanitize RFLAGS
+  // Enforce canonical user RIP/RSP/RBP; apply x86_64 CS/SS/RFLAGS sanitization only on x86_64
   if kregs.rip >= USER_SPACE_LIMIT or kregs.rsp >= USER_SPACE_LIMIT or kregs.rbp >= USER_SPACE_LIMIT {
     return -1
   }
-  kregs.cs = PTRACE_USER_CS
-  kregs.ss = PTRACE_USER_SS
-  kregs.rflags = (kregs.rflags & PTRACE_USER_RFLAGS_MASK) | PTRACE_USER_RFLAGS_SET
+  if @targetIs("x86_64") {
+    kregs.cs = PTRACE_USER_CS
+    kregs.ss = PTRACE_USER_SS
+    kregs.rflags = (kregs.rflags & PTRACE_USER_RFLAGS_MASK) | PTRACE_USER_RFLAGS_SET
+  }
 
-  return @bitCast(process.process_set_registers(pid, dst), i64)
+  // Hold ptrace_lock across ownership/stop verification and register write
+  spinlock.spinlock_acquire(&ptrace_lock)
+  if ptrace_find_owned_locked(pid, 1) < 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
+  let res: i64 = @bitCast(process.process_set_registers(pid, dst), i64)
+  spinlock.spinlock_release(&ptrace_lock)
+  return res
 }
 
 // Error-separated memory peek so valid 64-bit words with bit 63 set are not misread as errors.
 export fn ptrace_peekdata_safe(pid: u32, addr: u64, out_value: u64): i64 {
   if ptrace_is_user_range(out_value, 8, 1) == 0 { return -1 }
-  if ptrace_find_owned(pid, 1) < 0 { return -1 }
-  if ptrace_is_tracee_user_range(pid, addr, 8) == 0 { return -1 }
+  spinlock.spinlock_acquire(&ptrace_lock)
+  if ptrace_find_owned_locked(pid, 1) < 0 or ptrace_is_tracee_user_range(pid, addr, 8, 0) == 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
   var value: u64 = process.process_read_memory(pid, addr, 8)
-  foundation.asm_stac()
+  spinlock.spinlock_release(&ptrace_lock)
+  if @targetIs("x86_64") { foundation.asm_stac() }
   unsafe { @as(*u64, @ptrFromInt(out_value)).* = value }
-  foundation.asm_clac()
+  if @targetIs("x86_64") { foundation.asm_clac() }
   return 0
 }
 
 fn ptrace_peekdata(pid: u32, addr: u64): i64 {
-  if ptrace_find_owned(pid, 1) < 0 { return -1 }
-  if ptrace_is_tracee_user_range(pid, addr, 8) == 0 { return -1 }
-  // Read word from tracee process memory
+  spinlock.spinlock_acquire(&ptrace_lock)
+  if ptrace_find_owned_locked(pid, 1) < 0 or ptrace_is_tracee_user_range(pid, addr, 8, 0) == 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
   var value: u64 = process.process_read_memory(pid, addr, 8)
+  spinlock.spinlock_release(&ptrace_lock)
   return @bitCast(value, i64)
 }
 
 fn ptrace_pokedata(pid: u32, addr: u64, data: u64): i64 {
-  if ptrace_find_owned(pid, 1) < 0 { return -1 }
-  if ptrace_is_tracee_user_range(pid, addr, 8) == 0 { return -1 }
-  // Write word to tracee process memory
-  return @bitCast(process.process_write_memory(pid, addr, data, 8), i64)
+  spinlock.spinlock_acquire(&ptrace_lock)
+  if ptrace_find_owned_locked(pid, 1) < 0 or ptrace_is_tracee_user_range(pid, addr, 8, 1) == 0 {
+    spinlock.spinlock_release(&ptrace_lock)
+    return -1
+  }
+  let res: i64 = @bitCast(process.process_write_memory(pid, addr, data, 8), i64)
+  spinlock.spinlock_release(&ptrace_lock)
+  return res
 }
 
 fn ptrace_setoptions(pid: u32, options: u32): i64 {
@@ -556,6 +619,7 @@ fn ptrace_setoptions(pid: u32, options: u32): i64 {
 }
 
 export fn ptrace_notify_syscall(pid: u32, syscall_nr: u32, entering: u32) {
+  if process.process_get_current() != 0 { return }
   let _ = syscall_nr
   let _ = entering
   var notify_tracer: u32 = 0
