@@ -19,7 +19,7 @@ LOG="${LOG:-$REPO_ROOT/kernel/build/boot-test.log}"
 
 usage() {
     cat <<USAGE
-Usage: scripts/boot-test.sh [--kernel PATH] [--expect STRING] [--timeout SECS]
+Usage: scripts/boot-test.sh [--kernel PATH] [--expect STRING] [--timeout SECS] [--log PATH]
 
 Environment overrides: KERNEL, EXPECT, TIMEOUT, LOG, QEMU
 USAGE
@@ -48,8 +48,7 @@ if ! [[ "$TIMEOUT" =~ ^[0-9]+$ ]]; then
     exit 2
 fi
 
-# Resolve QEMU: $QEMU, PATH, then the pantry-installed toolchain declared in
-# this repo's deps.yaml (pantry install).
+# Resolve QEMU: $QEMU, PATH, then a repo-local pantry installation.
 QEMU="${QEMU:-}"
 if [ -z "$QEMU" ]; then
     if command -v qemu-system-x86_64 >/dev/null 2>&1; then

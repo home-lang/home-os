@@ -11,10 +11,24 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 
-# Parse configuration file (last value wins, strip CR/tab/space)
+# Parse configuration file (last value wins, support INI spacing, strip unquoted inline # comments and quotes)
 parse_config() {
     local key="$1"
-    grep "^${key}=" "$CONFIG_FILE" 2>/dev/null | tail -n 1 | cut -d'=' -f2- | tr -d ' \t\r'
+    local raw val
+    raw="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$CONFIG_FILE" 2>/dev/null | tail -n 1 || true)"
+    [ -z "$raw" ] && return 0
+    raw="${raw%$'\r'}"
+    val="${raw#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    else
+        val="${val%%#*}"
+        val="${val%"${val##*[![:space:]]}"}"
+    fi
+    printf '%s\n' "$val"
 }
 
 # Generate Home compiler defines
@@ -117,14 +131,27 @@ print_summary() {
 
     echo "Features enabled:"
 
-    # Count enabled features (strip CR and trailing whitespace for CRLF files)
-    local count=0
+    # Count enabled features (strip CR, inline comments, quotes, and whitespace)
+    local count=0 key val
     while IFS= read -r line || [ -n "$line" ]; do
-        line="$(printf '%s' "$line" | tr -d '\r' | sed 's/[[:space:]]*$//')"
-        if [[ "$line" =~ ^FEATURE_.*=yes$ ]]; then
-            count=$((count + 1))
-            feature=$(echo "$line" | sed 's/FEATURE_//' | sed 's/=yes//')
-            echo "  + $feature"
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in ''|\#*) continue ;; esac
+        if [[ "$line" =~ ^(FEATURE_[A-Za-z0-9_]+)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            elif [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+                val="${BASH_REMATCH[1]}"
+            else
+                val="${val%%#*}"
+                val="${val%"${val##*[![:space:]]}"}"
+            fi
+            if [ "$val" = "yes" ]; then
+                count=$((count + 1))
+                echo "  + ${key#FEATURE_}"
+            fi
         fi
     done < "$CONFIG_FILE"
 

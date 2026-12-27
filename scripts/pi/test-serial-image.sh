@@ -23,13 +23,33 @@ reject "$build" pi-image --target=rpi5 --target=rpi4 --profile=serial
 reject "$build" pi-image --target=rpi5 --profile=serial --profile=tv
 [[ ! -e "$target" ]]
 
+SEVENZIP=""
+for cand in 7z 7zz; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        SEVENZIP="$cand"
+        break
+    fi
+done
+[ -n "$SEVENZIP" ] || { echo "Error: 7z or 7zz is required to extract FAT32 image readback" >&2; exit 2; }
+
+sha256_print() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1"
+    else
+        echo "Error: sha256sum or shasum is required" >&2
+        exit 2
+    fi
+}
+
 "$build" pi-image --target=rpi5 --profile=serial
 disk=home-os-rpi5-serial.img
 [[ $(wc -c < "$target/$disk") -eq 537919488 ]]
 reject "$build" pi-image --target=rpi5 --profile=serial
 reject python3 -B "$packer" "$target"
 mkdir -p "$root/readback/rpi5/bin"
-7z x "-o$root/readback/rpi5/boot" "$target/$disk"
+"$SEVENZIP" x "-o$root/readback/rpi5/boot" "$target/$disk"
 diff -r "$target/boot" "$root/readback/rpi5/boot"
 cp "$target/bin/home-kernel.elf" "$root/readback/rpi5/bin/"
 PROJECT_BUILD_DIR="$root/readback" python3 -B "$here/test-pl011.py"
@@ -37,7 +57,7 @@ PROJECT_BUILD_DIR="$root/readback" python3 -B "$here/test-pl011.py"
 export PROJECT_BUILD_DIR="$root/second"
 TZ=Pacific/Honolulu "$build" pi-image --profile=serial --target=rpi5
 cmp "$target/$disk" "$PROJECT_BUILD_DIR/rpi5/$disk"
-shasum -a 256 "$target/$disk"
+sha256_print "$target/$disk"
 
 bad="$root/damaged"
 mkdir "$bad"

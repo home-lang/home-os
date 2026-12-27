@@ -62,8 +62,17 @@ fi
 if [ "$RECORD" = 1 ]; then
     for t in "${tests[@]}"; do
         body="$(grep -v '^[[:space:]]*#' "$t" | grep -v '^[[:space:]]*$')"
-        "$DEN" -c "$body" > "${t%.den}.expected" 2>&1
-        echo "den-conform: recorded ${t%.den}.expected from $DEN"
+        tmp_expected="$(mktemp "${t%.den}.expected.tmp.XXXXXX")"
+        if "$DEN" -c "$body" > "$tmp_expected" 2>&1; then
+            mv "$tmp_expected" "${t%.den}.expected"
+            echo "den-conform: recorded ${t%.den}.expected from $DEN"
+        else
+            rc=$?
+            echo "error: $DEN failed (exit $rc) recording $t; leaving ${t%.den}.expected untouched" >&2
+            cat "$tmp_expected" >&2
+            rm -f "$tmp_expected"
+            exit 1
+        fi
     done
     exit 0
 fi

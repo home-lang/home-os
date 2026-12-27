@@ -59,6 +59,7 @@ PLAN = os.path.join(REPO, "docs", "MASTER_PLAN.md")
 OUT = os.path.join(REPO, "IMPLEMENTATION_STATUS.md")
 
 SOURCE_DIRS = ["kernel", "userland", "apps", "libs", "installer", "tools"]
+EXCLUDE_DIRS = {"build", "iso", "zig-out", ".zig-cache"}
 
 
 def find_compiler():
@@ -92,7 +93,8 @@ def compiler_revision(path):
 
 def home_files(root):
     out = []
-    for d, _, files in os.walk(os.path.join(REPO, root)):
+    for d, dirnames, files in os.walk(os.path.join(REPO, root)):
+        dirnames[:] = [dn for dn in dirnames if dn not in EXCLUDE_DIRS]
         for f in files:
             if f.endswith(".home"):
                 out.append(os.path.join(d, f))
@@ -135,12 +137,15 @@ def register_entries():
             if not re.match(r"^\| S\d+ \|", line):
                 continue
             cols = [c.strip() for c in line.strip().strip("|").split("|")]
+            if len(cols) < 3:
+                continue
             sid, desc, path = cols[0], cols[1], cols[2].strip("`")
+            is_closed = bool(re.match(r"^\*\*CLOSED\*\*", desc))
             entries.append({
                 "id": sid,
                 "desc": desc.replace("**CLOSED** — ", ""),
                 "path": path,
-                "closed": "CLOSED" in desc,
+                "closed": is_closed,
                 "gate": cols[4] if len(cols) > 4 else "",
             })
     return entries
@@ -153,7 +158,8 @@ def count_markers():
         root = os.path.join(REPO, d)
         if not os.path.isdir(root):
             continue
-        for dirpath, _, files in os.walk(root):
+        for dirpath, dirnames, files in os.walk(root):
+            dirnames[:] = [dn for dn in dirnames if dn not in EXCLUDE_DIRS]
             for f in files:
                 p = os.path.join(dirpath, f)
                 try:

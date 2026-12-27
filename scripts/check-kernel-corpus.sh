@@ -63,7 +63,10 @@ run_worker() {
     : > "$out_file"
     while IFS= read -r rel; do
         [ -z "$rel" ] && continue
-        if "$HOME_COMPILER" check --kernel "$rel" >/dev/null 2>&1; then
+        local out rc=0 stripped
+        out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1)" || rc=$?
+        stripped="$(printf '%s\n' "$out" | sed -E $'s/\x1b\\[[0-9;]*[mK]//g')"
+        if [ "$rc" -eq 0 ] && ! printf '%s\n' "$stripped" | grep -qE '(^|[[:space:]])error:'; then
             printf 'CLEAN %s\n' "$rel" >> "$out_file"
         else
             printf 'OPEN  %s\n' "$rel" >> "$out_file"

@@ -1,6 +1,7 @@
 """Host-only Pi 5 serial image packer. No mounts, block devices or root access."""
 import hashlib
 import os
+import signal
 import stat
 import struct
 import subprocess
@@ -8,6 +9,33 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+def run_bounded(cmd, *, timeout=60):
+    """Run cmd in its own process group and always reap the group on exit/timeout."""
+    proc = subprocess.Popen(
+        [str(c) for c in cmd],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        proc.communicate()
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+    return stdout
 
 HERE = Path(__file__).resolve().parent
 # One 512 MiB FAT32 LBA partition, aligned to 1 MiB. Fixed geometry,
@@ -89,12 +117,12 @@ def read_stage(boot):
         for name, contents in files.items():
             if name.endswith(".dtb"):
                 (work / name).write_bytes(contents)
-        subprocess.run(["bash", HERE / "fetch-firmware-dtb.sh", "--verify", work], check=True)
+        run_bounded(["bash", HERE / "fetch-firmware-dtb.sh", "--verify", work], timeout=60)
         elf = boot.parent / "bin/home-kernel.elf"
         if elf.is_symlink() or not elf.is_file():
             raise ValueError("Missing linked kernel")
-        subprocess.run([os.environ.get("ZIG", "zig"), "objcopy", "-O", "binary",
-                        elf, work / "kernel"], check=True)
+        run_bounded([os.environ.get("ZIG", "zig"), "objcopy", "-O", "binary",
+                     elf, work / "kernel"], timeout=60)
         if files["kernel_2712.img"] != (work / "kernel").read_bytes():
             raise ValueError("Boot kernel differs from linked ELF")
     return files

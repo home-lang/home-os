@@ -41,18 +41,9 @@ if [[ ! "$ITERATIONS" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
-# Resolved the way every other gate resolves it. This one alone demanded the
-# variable be set, so running the gates in a row worked for six of them and
-# stopped at this one with an error that reads like a missing toolchain rather
-# than a script that declined to look.
-HOME_COMPILER="${HOME_COMPILER:-}"
-if [ -z "$HOME_COMPILER" ]; then
-    for root in "${HOME_REPO:-}" "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-        [ -z "$root" ] && continue
-        if [ -x "$root/zig-out/bin/home" ]; then HOME_COMPILER="$root/zig-out/bin/home"; break; fi
-    done
-fi
-[ -x "$HOME_COMPILER" ] || { echo "error: home compiler not found (set HOME_COMPILER)" >&2; exit 2; }
+# shellcheck source=scripts/lib/home-compiler.sh
+source "$SCRIPT_DIR/lib/home-compiler.sh"
+resolve_home_compiler "$REPO_ROOT" || exit $?
 
 QEMU="${QEMU:-}"
 if [ -z "$QEMU" ]; then
@@ -79,7 +70,7 @@ trap cleanup EXIT INT TERM
 # The kernel is the boot gate's, built the same way. Reusing its build keeps
 # the two gates testing the same image rather than two that drifted apart.
 echo "==> building the kernel"
-if ! BOOT_GATE_BUILD_ONLY=1 BUILD_OUT="$workdir/crash-gate.bin" \
+if ! BUILD_OUT="$workdir/crash-gate.bin" \
      "$SCRIPT_DIR/boot-gate.sh" --build-only >"$workdir/build.log" 2>&1; then
     echo "error: could not build the kernel; see $workdir/build.log" >&2
     tail -20 "$workdir/build.log" >&2
@@ -89,7 +80,10 @@ fi
 # A blank second disk for homefs. The first disk stays ext2 so the boot gate's
 # own assertions keep working on the same image.
 fsdisk="$workdir/homefs.img"
-dd if=/dev/zero of="$fsdisk" bs=1048576 count=16 >/dev/null 2>&1
+dd if=/dev/zero of="$fsdisk" bs=1048576 count=16 >/dev/null 2>&1 || {
+    echo "error: failed to allocate homefs disk image $fsdisk" >&2
+    exit 2
+}
 
 # Run QEMU for `seconds`, then SIGKILL it.
 #
@@ -145,7 +139,7 @@ while [ "$iteration" -le "$ITERATIONS" ]; do
 
     # A run that could not open the image proves nothing either way, and
     # reporting it as a filesystem failure would be wrong.
-    if grep -qF 'Failed to get "write" lock' "$verify_log" 2>/dev/null; then
+    if grep -qaF 'Failed to get "write" lock' "$verify_log" 2>/dev/null; then
         echo "FAIL iteration $iteration: the image was still locked by the previous run"
         failures=$((failures + 1))
         iteration=$((iteration + 1))
@@ -157,27 +151,27 @@ while [ "$iteration" -le "$ITERATIONS" ]; do
     # complete transaction — after that it is data loss wearing the same
     # message, and counting it as a pass is how a crash gate comes to certify
     # a filesystem that quietly starts over.
-    if [ "$committed_any" = 1 ] && grep -qF '[homefs] volume formatted' "$verify_log" 2>/dev/null; then
+    if [ "$committed_any" = 1 ] && grep -qaF '[homefs] volume formatted' "$verify_log" 2>/dev/null; then
         echo "FAIL iteration $iteration (killed at ${kill_after}s): the volume was reformatted, losing a committed transaction"
-        grep -F '[homefs]' "$verify_log" | head -5
+        grep -aF '[homefs]' "$verify_log" | head -5
         failures=$((failures + 1))
         iteration=$((iteration + 1))
         continue
     fi
 
-    if grep -qF '[homefs] mount inconsistent' "$verify_log" 2>/dev/null; then
+    if grep -qaF '[homefs] mount inconsistent' "$verify_log" 2>/dev/null; then
         echo "FAIL iteration $iteration (killed at ${kill_after}s): the volume mounted a mixture"
-        grep -F '[homefs]' "$verify_log" | head -5
+        grep -aF '[homefs]' "$verify_log" | head -5
         failures=$((failures + 1))
-    elif grep -qF '[homefs] volume consistent' "$verify_log" 2>/dev/null; then
+    elif grep -qaF '[homefs] volume consistent' "$verify_log" 2>/dev/null; then
         printf 'ok   iteration %d (killed at %ss): %s\n' "$iteration" "$kill_after" \
-            "$(grep -F '[homefs] volume consistent' "$verify_log" | head -1)"
-        if grep -qE '\[homefs\] committed to key [1-9]' "$verify_log" 2>/dev/null; then
+            "$(grep -aF '[homefs] volume consistent' "$verify_log" | head -1)"
+        if grep -qaE '\[homefs\] committed to key [1-9]' "$verify_log" 2>/dev/null; then
             committed_any=1
         fi
     else
         echo "FAIL iteration $iteration (killed at ${kill_after}s): the volume did not mount"
-        grep -F '[homefs]' "$verify_log" | head -5
+        grep -aF '[homefs]' "$verify_log" | head -5
         failures=$((failures + 1))
     fi
     iteration=$((iteration + 1))

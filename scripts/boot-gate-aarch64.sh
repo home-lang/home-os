@@ -43,6 +43,7 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || { echo "error: --entry requires a file path" >&2; exit 2; }
             ENTRY="$2"; shift 2 ;;
         --entry=*) ENTRY="${1#*=}"; shift ;;
+        -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
 done
@@ -109,7 +110,9 @@ collect_modules() {
         imported="$(sed -n 's/^[[:space:]]*import[[:space:]]*"\([^"]*\.home\)".*/\1/p' "$current" 2>/dev/null)"
         while IFS= read -r rel; do
             [ -z "$rel" ] && continue
-            abs="$(cd "$dir" 2>/dev/null && cd "$(dirname "$rel")" 2>/dev/null && pwd)/$(basename "$rel")"
+            local resolved_dir
+            resolved_dir="$(cd "$dir" 2>/dev/null && cd "$(dirname "$rel")" 2>/dev/null && pwd)" || continue
+            abs="$resolved_dir/$(basename "$rel")"
             [ -f "$abs" ] && pending="$pending"$'\n'"$abs"
         done <<< "$imported"
     done
@@ -164,7 +167,7 @@ boot() {
     # Poll rather than sleeping the whole timeout: a passing run should finish in
     # well under a second, and a CI job should not pay 30s for it.
     deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
-    last_needed="$(grep -vE '^\s*(#|$)' "$MILESTONES" | tail -1)"
+    last_needed="$(grep -vE '^[[:space:]]*(#|$)' "$MILESTONES" | tail -1 | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
     while [ "$(date +%s)" -lt "$deadline" ]; do
         if [ -n "$last_needed" ] && grep -qaF -e "$last_needed" "$LOG" 2>/dev/null; then
             break
@@ -185,6 +188,8 @@ boot() {
     pos=0
     missing=0
     while IFS= read -r line; do
+        line="${line%$'\r'}"
+        line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
         case "$line" in ''|\#*) continue ;; esac
         rel_found="$(tail -n +"$((pos + 1))" "$LOG" 2>/dev/null | grep -anF -m1 -e "$line" | cut -d: -f1)"
         if [ -n "$rel_found" ]; then
@@ -215,11 +220,53 @@ boot() {
 # raw-image boot stub or its device-tree handoff.
 boot "$BUILD/serial.log" -M virt -kernel "$BUILD/kernel.elf"
 
-NM="${NM:-}"
-if [ -z "$NM" ]; then
-    NM="$(command -v llvm-nm || command -v nm)" || fail "an ELF symbol reader is required (set NM)"
-fi
-"$NM" "$BUILD/kernel.elf" >"$BUILD/symbols" || fail "cannot read kernel symbols with $NM"
+read_elf64_symbols() {
+    local elf="$1" out="$2" cand=""
+    if [ -n "${NM:-}" ]; then
+        "$NM" "$elf" >"$out" 2>/dev/null && return 0
+        fail "cannot read kernel symbols with NM=$NM"
+    fi
+    for cand in \
+        "$(command -v llvm-nm 2>/dev/null || true)" \
+        /opt/homebrew/opt/llvm/bin/llvm-nm \
+        /usr/local/opt/llvm/bin/llvm-nm \
+        "$(command -v aarch64-linux-gnu-nm 2>/dev/null || true)" \
+        "$(command -v nm 2>/dev/null || true)"; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        if "$cand" "$elf" >"$out" 2>/dev/null && [ -s "$out" ]; then
+            return 0
+        fi
+    done
+    # Minimal Python ELF64 .symtab fallback (for hosts where /usr/bin/nm only parses Mach-O)
+    python3 - "$elf" >"$out" <<'ELFSYM' || return 1
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    sys.exit(1)
+e_shoff = struct.unpack_from("<Q", data, 40)[0]
+e_shentsize, e_shnum = struct.unpack_from("<HH", data, 58)
+shdrs = [struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+for sh in shdrs:
+    if sh[1] == 2:  # SHT_SYMTAB
+        _, _, _, _, off, size, link, _, _, entsize = sh
+        str_off, str_sz = shdrs[link][4], shdrs[link][5]
+        strtab = data[str_off:str_off + str_sz]
+        if entsize == 0:
+            continue
+        for pos in range(off, off + size, entsize):
+            st_name, st_info, _, st_shndx, st_value, _ = struct.unpack_from("<IBBHQQ", data, pos)
+            if st_name == 0 or st_shndx == 0:
+                continue
+            end = strtab.find(b"\x00", st_name)
+            if end == -1:
+                continue
+            name = strtab[st_name:end].decode("utf-8", "replace")
+            if name:
+                print(f"{st_value:016x} T {name}")
+ELFSYM
+    [ -s "$out" ]
+}
+read_elf64_symbols "$BUILD/kernel.elf" "$BUILD/symbols" || fail "cannot read ELF64 kernel symbols (set NM)"
 symbol() {
     local address
     address="$(awk -v name="$1" '$3 == name {print tolower($1)}' "$BUILD/symbols")"

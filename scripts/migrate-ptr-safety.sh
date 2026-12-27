@@ -193,7 +193,7 @@ generate_report() {
 
     echo ""
     echo -e "${BLUE}Migration Checklist:${NC}"
-    echo "1. Add 'import ptr_safety from \"./security/ptr_safety.home\"'"
+    echo "1. Add 'import \"./security/ptr_safety.home\" as ptr_safety'"
     echo "2. Replace @ptrFromInt with validated access patterns"
     echo "3. Use ptr_safe_read/write for user-space data"
     echo "4. Add ptr_check_range before buffer operations"

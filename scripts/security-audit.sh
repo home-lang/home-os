@@ -9,10 +9,11 @@ KERNEL_SRC="$REPO_ROOT/kernel/src"
 mkdir -p "$REPO_ROOT/build"
 REPORT_FILE="${REPORT_FILE:-$REPO_ROOT/build/security-report.md}"
 
-# Strip single-line comments before matching so TODO/doc comments don't cause false positives
-code_lines() {
-  find "$KERNEL_SRC" -name '*.home' -type f -exec sed 's|//.*||' {} + 2>/dev/null
-}
+# Capture comment-stripped kernel lines once so grep -qE never triggers
+# SIGPIPE (141) under `set -o pipefail`.
+CODE_LINES_TMP="$(mktemp)"
+trap 'rm -f "$CODE_LINES_TMP"' EXIT INT TERM
+find "$KERNEL_SRC" -name '*.home' -type f -exec sed 's|//.*||' {} + 2>/dev/null > "$CODE_LINES_TMP"
 
 echo "=========================================="
 echo "home-os Security Audit"
@@ -115,8 +116,8 @@ fi
 echo "[4/10] Scanning for null pointer dereferences..."
 add_section "Null Pointer Analysis"
 
-NULL_CHECKS=$(code_lines | grep -cE "if .* (==|!=) 0 \{" || true)
-POINTER_DEREFS=$(code_lines | grep -cE "@as\(\*|\.\*" || true)
+NULL_CHECKS=$(grep -cE "if .* (==|!=) 0 \{" "$CODE_LINES_TMP" || true)
+POINTER_DEREFS=$(grep -cE "@as\(\*|\.\*" "$CODE_LINES_TMP" || true)
 
 CHECK_RATIO=$(awk -v n="$NULL_CHECKS" -v p="$POINTER_DEREFS" 'BEGIN { if (p > 0) printf "%.2f", (n * 100.0) / p; else print "0.00" }')
 add_finding "INFO" "Null Pointer Checking" \
@@ -172,7 +173,7 @@ fi
 echo "[8/10] Verifying stack protection..."
 add_section "Stack Protection Analysis"
 
-STACK_CANARY=$({ grep -r "stack_canary\|stack_guard" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+STACK_CANARY=$({ grep -rE "stack_canary|stack_guard" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 
 if [ "$STACK_CANARY" -eq 0 ]; then
   add_finding "HIGH" "Missing Stack Canaries" \
@@ -186,7 +187,7 @@ fi
 echo "[9/10] Checking address space randomization..."
 add_section "Address Space Randomization"
 
-KASLR=$({ grep -r "kaslr\|randomize.*base" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
+KASLR=$({ grep -rE "kaslr|randomize.*base" "$KERNEL_SRC" --include="*.home" || true; } | wc -l | tr -d ' ')
 
 if [ "$KASLR" -eq 0 ]; then
   add_finding "MEDIUM" "KASLR Not Implemented" \
@@ -202,42 +203,42 @@ add_section "Kernel Hardening Features"
 
 HARDENING_FEATURES=0
 
-if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*stack_canary"; then
+if grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*stack_canary" "$CODE_LINES_TMP"; then
   echo "- ✅ Stack canaries" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Stack canaries" >> "$REPORT_FILE"
 fi
 
-if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*kaslr"; then
+if grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*kaslr" "$CODE_LINES_TMP"; then
   echo "- ✅ KASLR" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ KASLR" >> "$REPORT_FILE"
 fi
 
-if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(smep|smap|pxn|pan)"; then
+if grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(smep|smap|pxn|pan)" "$CODE_LINES_TMP"; then
   echo "- ✅ Privileged execute protection" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Privileged execute protection" >> "$REPORT_FILE"
 fi
 
-if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*seccomp"; then
+if grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*seccomp" "$CODE_LINES_TMP"; then
   echo "- ✅ Seccomp filtering" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Seccomp filtering" >> "$REPORT_FILE"
 fi
 
-if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(kasan|asan)"; then
+if grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(kasan|asan)" "$CODE_LINES_TMP"; then
   echo "- ✅ Address sanitizer" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else
   echo "- ❌ Address sanitizer" >> "$REPORT_FILE"
 fi
 
-if code_lines | grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(write_protect|ro_after_init)"; then
+if grep -qE "(fn|var|const)[[:space:]]+[a-zA-Z0-9_]*(write_protect|ro_after_init)" "$CODE_LINES_TMP"; then
   echo "- ✅ Write protection" >> "$REPORT_FILE"
   HARDENING_FEATURES=$((HARDENING_FEATURES + 1))
 else

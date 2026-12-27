@@ -336,19 +336,19 @@ HEADER
             echo "### $dirname ($count modules)" >> "$OUTPUT_FILE"
             echo "" >> "$OUTPUT_FILE"
 
-            # List modules in this directory
+            # List all modules recursively under this directory
             echo "| Module | Description |" >> "$OUTPUT_FILE"
             echo "|--------|-------------|" >> "$OUTPUT_FILE"
 
-            for module in "$dir"*.home; do
+            while IFS= read -r module; do
                 [ -f "$module" ] || continue
-                local name
-                name=$(basename "$module" .home)
-                local desc
+                local rel name desc
+                rel="${module#"$dir"}"
+                name="${rel%.home}"
                 desc="$(awk 'NR<=3 && /^\/\/ / { sub(/^\/\/ /, ""); print substr($0, 1, 60); exit }' "$module")"
                 [ -z "$desc" ] && desc="-"
                 echo "| \`$name\` | $desc |" >> "$OUTPUT_FILE"
-            done
+            done < <(find "$dir" -name "*.home" -type f 2>/dev/null | sort)
 
             echo "" >> "$OUTPUT_FILE"
         fi

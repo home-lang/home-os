@@ -34,15 +34,54 @@ reject "$build" rpi5
 [[ -L $target && ! -e $root/absent ]]
 unlink "$target"
 
+resolve_tool() {
+    local cand
+    for cand in "$@"; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+READELF="$(resolve_tool llvm-readelf /opt/homebrew/opt/llvm/bin/llvm-readelf /usr/local/opt/llvm/bin/llvm-readelf readelf aarch64-linux-gnu-readelf)" \
+    || { echo "Error: llvm-readelf or readelf is required" >&2; exit 2; }
+OBJDUMP="$(resolve_tool llvm-objdump /opt/homebrew/opt/llvm/bin/llvm-objdump /usr/local/opt/llvm/bin/llvm-objdump aarch64-linux-gnu-objdump objdump)" \
+    || { echo "Error: llvm-objdump or aarch64 objdump is required" >&2; exit 2; }
+OBJCOPY_BIN="$(resolve_tool llvm-objcopy /opt/homebrew/opt/llvm/bin/llvm-objcopy /usr/local/opt/llvm/bin/llvm-objcopy aarch64-linux-gnu-objcopy objcopy || true)"
+
+objcopy_to_bin() {
+    if [ -n "$OBJCOPY_BIN" ]; then
+        "$OBJCOPY_BIN" -O binary "$1" "$2"
+    elif command -v "${ZIG:-zig}" >/dev/null 2>&1; then
+        "${ZIG:-zig}" objcopy -O binary "$1" "$2"
+    else
+        echo "Error: llvm-objcopy, objcopy, or zig is required" >&2
+        exit 2
+    fi
+}
+
+sha256_print() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1"
+    else
+        echo "Error: sha256sum or shasum is required" >&2
+        exit 2
+    fi
+}
+
 "$build" rpi5 --profile=serial
 "$here/fetch-firmware-dtb.sh" --verify "$target/boot"
 elf="$target/bin/home-kernel.elf"
-llvm-readelf -h "$elf" > "$root/header"
+"$READELF" -h "$elf" > "$root/header"
 grep -Eq 'Machine: +AArch64$' "$root/header"
 grep -Eq 'Entry point address: +0x80000$' "$root/header"
-llvm-objcopy -O binary "$elf" "$root/raw"
+objcopy_to_bin "$elf" "$root/raw"
 cmp "$root/raw" "$target/boot/kernel_2712.img"
-llvm-objdump -d "$elf" > "$root/disassembly"
+"$OBJDUMP" -d "$elf" > "$root/disassembly"
 grep -qi CNTFRQ_EL0 "$root/disassembly"
 grep -qi CNTVCT_EL0 "$root/disassembly"
 for message in "debug RX enabled" "debug RX unavailable" "counter Hz " "counter advanced" "counter did not advance" "counter frequency below 1000 Hz"; do
@@ -54,5 +93,5 @@ grep -q 'Refusing to replace' "$root/rejected.log"
 export PROJECT_BUILD_DIR="$root/second"
 "$build" unified arm64 --profile=serial
 diff -r "$target/boot" "$PROJECT_BUILD_DIR/rpi5/boot"
-shasum -a 256 "$target/boot/kernel_2712.img"
+sha256_print "$target/boot/kernel_2712.img"
 echo "Pi 5 serial build checks passed"

@@ -13,20 +13,26 @@ resolve_home_compiler() {
         for root in "${HOME_REPO:-}" "$repo_root/../home" "$repo_root/../lang" "$repo_root/../lang-ecosystem"; do
             [ -z "$root" ] && continue
             for cand in "$root/zig-out/bin/home" "$root/lang/zig-out/bin/home"; do
-                if [ -x "$cand" ]; then
+                if [ -f "$cand" ] && [ -x "$cand" ]; then
                     hc="$cand"
                     break 2
                 fi
             done
         done
     fi
-    if [ -z "$hc" ] && [ -x "${HOME:-}/.cache/home-eco/bc/home" ]; then
+    if [ -z "$hc" ] && [ -f "${HOME:-}/.cache/home-eco/bc/home" ] && [ -x "${HOME:-}/.cache/home-eco/bc/home" ]; then
         hc="${HOME}/.cache/home-eco/bc/home"
     fi
     if [ -z "$hc" ] && command -v home >/dev/null 2>&1; then
         hc="$(command -v home)"
     fi
-    if [ -z "$hc" ] || [ ! -x "$hc" ]; then
+    if [ -n "$hc" ] && [ ! -f "$hc" ]; then
+        local resolved=""
+        if resolved="$(command -v "$hc" 2>/dev/null)"; then
+            hc="$resolved"
+        fi
+    fi
+    if [ -z "$hc" ] || [ ! -f "$hc" ] || [ ! -x "$hc" ]; then
         echo "error: home compiler not found (set HOME_COMPILER)" >&2
         return 2
     fi

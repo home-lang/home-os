@@ -129,10 +129,34 @@ expect {
   "home-os> " {
     send_user "\n✓ Shell prompt reached\n"
     send "help\r"
-    expect "home-os> "
+    expect {
+      "home-os> " {}
+      timeout {
+        send_user "\n✗ Timeout waiting for prompt after help\n"
+        catch { exec kill -9 [exp_pid] }
+        catch { close }
+        catch { wait }
+        exit 1
+      }
+      eof {
+        send_user "\n✗ Unexpected EOF after help\n"
+        catch { wait }
+        exit 1
+      }
+    }
     send "exit\r"
-    expect eof
-    exit 0
+    expect {
+      eof {
+        exit 0
+      }
+      timeout {
+        send_user "\n✗ Timeout waiting for QEMU exit\n"
+        catch { exec kill -9 [exp_pid] }
+        catch { close }
+        catch { wait }
+        exit 1
+      }
+    }
   }
   "Kernel panic" {
     send_user "\n✗ Kernel panic detected\n"

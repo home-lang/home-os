@@ -56,6 +56,15 @@ for arg in "$@"; do
         # Build the kernel and stop. scripts/crash-gate.sh uses this so both
         # gates test the same image rather than two builds that drifted apart.
         --build-only) BUILD_ONLY=1 ;;
+        -h|--help)
+            echo "Usage: scripts/boot-gate.sh [--verbose] [--keep] [--build-only]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option: $arg" >&2
+            echo "Usage: scripts/boot-gate.sh [--verbose] [--keep] [--build-only]" >&2
+            exit 2
+            ;;
     esac
 done
 
@@ -105,22 +114,80 @@ files="$(awk '
 ' "$PLAN" | sort -u)"
 [ -n "$files" ] || { echo "error: no Appendix A files found in $PLAN" >&2; exit 2; }
 
-# A port for QEMU's monitor. Derived from the pid so two runs on one machine
-# do not collide.
-MONITOR_PORT=$(( 24000 + ($$ % 1000) ))
-
 workdir="$(mktemp -d)"
+
+# QEMU monitor sockets live in $workdir so concurrent runs never collide on
+# TCP ports.
+MON_MAIN="$workdir/mon-main.sock"
+MON_KBD="$workdir/mon-kbd.sock"
+MON_PS2="$workdir/mon-ps2.sock"
+MON_S3="$workdir/mon-s3.sock"
+
+mon_send() {
+    local sock="$1"
+    shift
+    python3 - "$sock" "$@" 2>/dev/null <<'MONSEND'
+import socket, sys, time
+sock_path = sys.argv[1]
+cmds = sys.argv[2:]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3.0)
+try:
+    s.connect(sock_path)
+    for cmd in cmds:
+        if cmd.startswith("@sleep:"):
+            time.sleep(float(cmd[7:]))
+        else:
+            s.sendall((cmd + "\n").encode("utf-8"))
+finally:
+    s.close()
+MONSEND
+}
+
+mon_query_status() {
+    local sock="$1"
+    python3 - "$sock" 2>/dev/null <<'MONSTAT'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+try:
+    s.connect(sys.argv[1])
+    s.sendall(b"info status\n")
+    buf = b""
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        try:
+            chunk = s.recv(1024)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if b"VM status" in buf:
+            break
+    print(buf.decode("utf-8", "replace"))
+finally:
+    s.close()
+MONSTAT
+}
+
+reap_pid() {
+    local p="${1:-}"
+    [ -n "$p" ] || return 0
+    if kill -0 "$p" 2>/dev/null; then
+        pkill -TERM -P "$p" 2>/dev/null || true
+        kill "$p" 2>/dev/null || true
+        sleep 0.1
+        pkill -KILL -P "$p" 2>/dev/null || true
+        kill -9 "$p" 2>/dev/null || true
+    fi
+    wait "$p" 2>/dev/null || true
+}
+
 cleanup() {
     local p
     for p in "${qemu_pid:-}" "${feeder_pid:-}" "${keypress_pid:-}" "${kbd_pid:-}" "${kbd_feeder_pid:-}" "${ps2_pid:-}" "${ps2_feeder_pid:-}" "${s3_pid:-}" "${s3_feeder_pid:-}" "${echo_srv_pid:-}" "${echo_client_pid:-}"; do
-        if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
-            # Reap child subshells/processes as well as direct PID
-            pkill -TERM -P "$p" 2>/dev/null || true
-            kill "$p" 2>/dev/null || true
-            sleep 0.1
-            pkill -KILL -P "$p" 2>/dev/null || true
-            kill -9 "$p" 2>/dev/null || true
-        fi
+        reap_pid "$p"
     done
     [ "$KEEP" = 1 ] || rm -rf "$workdir"
 }
@@ -355,7 +422,7 @@ fi
 # Ports for the net-echo gate: dynamically pick an unused loopback port for
 # ECHO_HOST_PORT so concurrent runs on one machine never collide.
 ECHO_HOST_PORT="${ECHO_HOST_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)')}"
-ECHO_FWD_PORT=$(( 27000 + ($$ % 1000) ))
+ECHO_FWD_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 
 # An echo server on the host's loopback. The guest reaches it at 10.0.2.2,
 # which is what QEMU's user-mode networking maps the host to — so the
@@ -423,7 +490,7 @@ feeder_pid=$!
     -device usb-mouse,bus=xhci.0 \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$ECHO_FWD_PORT-:7002,guestfwd=tcp:10.0.2.2:7001-tcp:127.0.0.1:$ECHO_HOST_PORT" \
     -device e1000,netdev=n0 \
-    -monitor "telnet:127.0.0.1:$MONITOR_PORT,server,nowait" \
+    -monitor "unix:$MON_MAIN,server,nowait" \
     -display none -vga std -no-reboot -m 256M < "$feed_fifo" > "$log" 2>&1 &
 qemu_pid=$!
 
@@ -458,10 +525,7 @@ qemu_pid=$!
         sleep 1
         kwait=$(( kwait + 1 ))
     done
-    exec 3<>"/dev/tcp/127.0.0.1/$MONITOR_PORT" 2>/dev/null || exit 0
-    printf 'sendkey shift\n' >&3
-    sleep 1
-    printf 'sendkey shift\n' >&3
+    mon_send "$MON_MAIN" "sendkey shift" "@sleep:1" "sendkey shift"
 
     # Move the emulated mouse so the HID device has something to report. A
     # HID endpoint NAKs until something changes, so without this the `hid`
@@ -473,7 +537,7 @@ qemu_pid=$!
     # A screenshot is the only way to tell a console that drew the log from
     # one that drew nothing: both leave the serial output identical.
     sleep 8
-    printf 'screendump %s\n' "$SHOT" >&3
+    mon_send "$MON_MAIN" "screendump $SHOT"
 
     # Keep the mouse moving until the shell's `hid` command has reported, or
     # the feed has had time to finish.
@@ -487,15 +551,10 @@ qemu_pid=$!
     moves=0
     while [ "$moves" -lt 200 ]; do
         if grep -qaF '[HID] mouse report:' "$log" 2>/dev/null; then break; fi
-        printf 'mouse_move 24 16\n' >&3
+        mon_send "$MON_MAIN" "mouse_move 24 16"
         sleep 2
         moves=$(( moves + 1 ))
     done
-
-    # Hold the connection until the run is over. QEMU treats the monitor
-    # closing as a reason to exit, which cut every run short at the moment
-    # the keys had been delivered.
-    sleep "$BOOT_TIMEOUT"
 ) &
 keypress_pid=$!
 
@@ -559,7 +618,7 @@ echo_client_pid=$!
 # the deadline. "Final" means the last real entry — taking the file's last
 # line would pick up a blank or a comment, and grep for an empty string
 # matches immediately, which ends the run before the kernel has done anything.
-last_milestone="$(grep -vE '^\s*(#|$)' "$MILESTONES" | tail -n 1 | sed 's/^ *//; s/ *$//')"
+last_milestone="$(grep -vE '^[[:space:]]*(#|$)' "$MILESTONES" | tail -n 1 | sed 's/^ *//; s/ *$//')"
 [ -n "$last_milestone" ] || { echo "error: $MILESTONES has no entries" >&2; exit 2; }
 
 deadline=$(( $(date +%s) + $FEED_TIMEOUT ))
@@ -578,9 +637,16 @@ if [ "$cut_short" = 1 ]; then
     echo "boot-gate: the run hit its ${FEED_TIMEOUT}s deadline without reaching the last milestone." >&2
     echo "boot-gate: every failure below may be a command that never ran. Raise FEED_TIMEOUT and re-run before believing any of them." >&2
 fi
-kill "$qemu_pid" 2>/dev/null
-wait "$qemu_pid" 2>/dev/null
-kill "$keypress_pid" 2>/dev/null
+# Give the echo client a brief moment to flush its log if it just completed, then
+# reap every main-phase background process cleanly before starting later phases.
+if [ -n "${echo_client_pid:-}" ] && kill -0 "$echo_client_pid" 2>/dev/null; then
+    sleep 0.2
+fi
+reap_pid "$qemu_pid"; qemu_pid=""
+reap_pid "$feeder_pid"; feeder_pid=""
+reap_pid "$keypress_pid"; keypress_pid=""
+reap_pid "$echo_client_pid"; echo_client_pid=""
+reap_pid "$echo_srv_pid"; echo_srv_pid=""
 
 [ -f "$log" ] || { echo "boot-gate: no serial output at all" >&2; exit 1; }
 
@@ -720,7 +786,6 @@ sed 's/^/boot-gate: /' "$workdir/usbcheck.out"
 # The boot-protocol keyboard report layout is decoded by the same driver the
 # mouse uses, and this is the only test that reaches that branch.
 kbdlog="$workdir/serial-kbd.log"
-KBD_MONITOR_PORT=$(( MONITOR_PORT + 1 ))
 kbd_fifo="$workdir/kbd.fifo"
 mkfifo "$kbd_fifo"
 (
@@ -735,12 +800,7 @@ mkfifo "$kbd_fifo"
     sleep 1
     tries=0
     while [ "$tries" -lt 12 ]; do
-        (
-            exec 4<>"/dev/tcp/127.0.0.1/$KBD_MONITOR_PORT" 2>/dev/null || exit 0
-            printf 'sendkey a\n' >&4
-            sleep 1
-            printf 'sendkey b\n' >&4
-        )
+        mon_send "$MON_KBD" "sendkey a" "@sleep:1" "sendkey b"
         printf 'hid\n'
         sleep 2
         if grep -qaF '[HID] keyboard report:' "$kbdlog" 2>/dev/null; then break; fi
@@ -755,7 +815,7 @@ kbd_feeder_pid=$!
     -serial stdio \
     -device qemu-xhci,id=xhci \
     -device usb-kbd,bus=xhci.0 \
-    -monitor "telnet:127.0.0.1:$KBD_MONITOR_PORT,server,nowait" \
+    -monitor "unix:$MON_KBD,server,nowait" \
     -display none -vga std -no-reboot -m 256M < "$kbd_fifo" > "$kbdlog" 2>&1 &
 kbd_pid=$!
 
@@ -766,10 +826,8 @@ while kill -0 "$kbd_pid" 2>/dev/null && [ "$(date +%s)" -lt "$kbd_deadline" ]; d
     fi
     sleep 1
 done
-kill "$kbd_pid" "$kbd_feeder_pid" 2>/dev/null || true
-wait "$kbd_pid" "$kbd_feeder_pid" 2>/dev/null || true
-kbd_pid=""
-kbd_feeder_pid=""
+reap_pid "$kbd_pid"; kbd_pid=""
+reap_pid "$kbd_feeder_pid"; kbd_feeder_pid=""
 
 kbd_report="$(grep -aF '[HID] keyboard report:' "$kbdlog" 2>/dev/null | head -1)"
 if [ -z "$kbd_report" ]; then
@@ -807,7 +865,6 @@ echo "boot-gate: usb keyboard reported keycode $kbd_key"
 # would only prove the controller works; asserting the shell answered proves
 # the whole path — interrupt, decode, buffer, console, command.
 ps2log="$workdir/ps2.log"
-PS2_MONITOR_PORT=$(( MONITOR_PORT + 3 ))
 ps2_fifo="$workdir/ps2.fifo"
 mkfifo "$ps2_fifo"
 (
@@ -820,9 +877,8 @@ mkfifo "$ps2_fifo"
         kwait=$(( kwait + 1 ))
     done
     sleep 2
-    exec 5<>"/dev/tcp/127.0.0.1/$PS2_MONITOR_PORT" 2>/dev/null || exit 0
     for k in u n a m e spc minus a ret; do
-        printf 'sendkey %s\n' "$k" >&5
+        mon_send "$MON_PS2" "sendkey $k"
         sleep 1
     done
     sleep 3
@@ -832,7 +888,7 @@ ps2_feeder_pid=$!
 "$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
     -drive file="$disk",format=raw,if=ide,index=0 \
     -serial stdio \
-    -monitor "telnet:127.0.0.1:$PS2_MONITOR_PORT,server,nowait" \
+    -monitor "unix:$MON_PS2,server,nowait" \
     -display none -vga std -no-reboot -m 256M < "$ps2_fifo" > "$ps2log" 2>&1 &
 ps2_pid=$!
 
@@ -843,10 +899,8 @@ while kill -0 "$ps2_pid" 2>/dev/null && [ "$(date +%s)" -lt "$ps2_deadline" ]; d
     fi
     sleep 1
 done
-kill "$ps2_pid" "$ps2_feeder_pid" 2>/dev/null || true
-wait "$ps2_pid" "$ps2_feeder_pid" 2>/dev/null || true
-ps2_pid=""
-ps2_feeder_pid=""
+reap_pid "$ps2_pid"; ps2_pid=""
+reap_pid "$ps2_feeder_pid"; ps2_feeder_pid=""
 
 if ! grep -qaF 'home-os home-os x86_64' "$ps2log" 2>/dev/null; then
     echo "" >&2
@@ -868,7 +922,6 @@ echo "boot-gate: ps2 keyboard typed a command and the shell ran it"
 # ever suspending would pass a serial-only check; QEMU reporting the VM as
 # suspended is the part the guest cannot fake.
 s3log="$workdir/serial-s3.log"
-S3_MONITOR_PORT=$(( MONITOR_PORT + 2 ))
 s3_fifo="$workdir/s3.fifo"
 mkfifo "$s3_fifo"
 (
@@ -889,7 +942,7 @@ s3_feeder_pid=$!
 "$QEMU" -kernel "$workdir/boot-gate.bin" -initrd "$initrd" \
     -drive file="$disk",format=raw,if=ide,index=0 \
     -serial stdio \
-    -monitor "telnet:127.0.0.1:$S3_MONITOR_PORT,server,nowait" \
+    -monitor "unix:$MON_S3,server,nowait" \
     -display none -vga std -no-reboot -m 256M < "$s3_fifo" > "$s3log" 2>&1 &
 s3_pid=$!
 
@@ -898,18 +951,7 @@ s3_suspended=0
 s3_deadline=$(( $(date +%s) + BOOT_TIMEOUT ))
 while kill -0 "$s3_pid" 2>/dev/null && [ "$(date +%s)" -lt "$s3_deadline" ]; do
     if [ -s "$s3log" ] && grep -qaF '[S3] suspending' "$s3log" 2>/dev/null; then
-        # `read -t` rather than a timeout(1) that macOS does not ship.
-        # The monitor answers "VM status: ..." and then waits for more input,
-        # so the read has to stop on that line rather than on end of stream.
-        s3_status=""
-        if exec 5<>"/dev/tcp/127.0.0.1/$S3_MONITOR_PORT" 2>/dev/null; then
-            printf 'info status\n' >&5
-            while IFS= read -r -t 2 line <&5; do
-                s3_status="$s3_status $line"
-                case "$line" in *"VM status"*) break ;; esac
-            done
-            exec 5<&-
-        fi
+        s3_status="$(mon_query_status "$MON_S3" || true)"
         case "$s3_status" in
             *suspended*) s3_suspended=1; break ;;
         esac
@@ -919,11 +961,7 @@ done
 
 if [ "$s3_suspended" = 1 ]; then
     # Wake it, the way a power button or a timer would.
-    (
-        exec 6<>"/dev/tcp/127.0.0.1/$S3_MONITOR_PORT" 2>/dev/null || exit 0
-        printf 'system_wakeup\n' >&6
-        sleep 3
-    )
+    mon_send "$MON_S3" "system_wakeup" "@sleep:3"
     wake_deadline=$(( $(date +%s) + 30 ))
     while kill -0 "$s3_pid" 2>/dev/null && [ "$(date +%s)" -lt "$wake_deadline" ]; do
         if grep -qaF '[S3] resumed from suspend-to-RAM' "$s3log" 2>/dev/null; then
@@ -932,10 +970,8 @@ if [ "$s3_suspended" = 1 ]; then
         sleep 1
     done
 fi
-kill "$s3_pid" "$s3_feeder_pid" 2>/dev/null || true
-wait "$s3_pid" "$s3_feeder_pid" 2>/dev/null || true
-s3_pid=""
-s3_feeder_pid=""
+reap_pid "$s3_pid"; s3_pid=""
+reap_pid "$s3_feeder_pid"; s3_feeder_pid=""
 
 if [ "$s3_suspended" != 1 ]; then
     echo "" >&2

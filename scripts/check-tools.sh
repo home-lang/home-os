@@ -39,11 +39,13 @@ failed=""
 while IFS= read -r rel; do
     [ -z "$rel" ] && continue
     total=$((total + 1))
-    check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1 || true)"
-    if printf '%s\n' "$check_out" | grep -q "Type checking passed"; then
+    check_rc=0
+    check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1)" || check_rc=$?
+    if [ "$check_rc" -eq 0 ] && printf '%s\n' "$check_out" | grep -q "Type checking passed"; then
         checked=$((checked + 1))
-        ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null || true)"
-        if printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
+        ver_rc=0
+        ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null)" || ver_rc=$?
+        if [ "$ver_rc" -eq 0 ] && printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
             verified=$((verified + 1))
             [ "$LIST" = 1 ] && echo "VERIFIED $rel"
         else

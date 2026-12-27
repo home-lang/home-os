@@ -169,7 +169,7 @@ if [ $TEXT_SIZE -gt 0 ]; then
   fi
 fi
 
-# Alignment waste analysis (portable awk without strtonum)
+# Inter-section alignment padding analysis (portable awk without strtonum)
 echo "Alignment Analysis:"
 ALIGN_WASTE=$(printf '%s\n' "$SECTION_HEADERS" | awk '
   function hex2dec(s,   i, c, v, d) {
@@ -183,17 +183,39 @@ ALIGN_WASTE=$(printf '%s\n' "$SECTION_HEADERS" | awk '
     }
     return v
   }
-  BEGIN { total_waste = 0 }
-  /PROGBITS|NOBITS/ {
+  BEGIN {
+    vma_pad = 0
+    file_pad = 0
+    has_prev_vma = 0
+    has_prev_off = 0
+  }
+  /PROGBITS/ {
     sub(/^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]*/, "")
     addr = hex2dec($3)
+    off  = hex2dec($4)
+    size = hex2dec($5)
     align = $NF + 0
-    if (align > 1) {
-      waste = (align - (addr % align)) % align
-      total_waste += waste
+    if (addr > 0) {
+      if (has_prev_vma && addr > prev_vma_end && align > 1) {
+        gap = addr - prev_vma_end
+        if (gap < align) vma_pad += gap
+      }
+      prev_vma_end = addr + size
+      has_prev_vma = 1
+    }
+    if (off > 0) {
+      if (has_prev_off && off > prev_off_end && align > 1) {
+        fgap = off - prev_off_end
+        if (fgap < align) file_pad += fgap
+      }
+      prev_off_end = off + size
+      has_prev_off = 1
     }
   }
-  END { printf "  Alignment waste: %10d bytes\n", total_waste }
+  END {
+    printf "  Inter-section VMA padding:  %10d bytes\n", vma_pad
+    printf "  Inter-section file padding: %10d bytes\n", file_pad
+  }
 ')
 echo "$ALIGN_WASTE"
 echo ""

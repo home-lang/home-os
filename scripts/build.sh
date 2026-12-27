@@ -34,30 +34,39 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=scripts/lib/home-compiler.sh
 source "$SCRIPT_DIR/lib/home-compiler.sh"
 
-KERNEL_DIR="${KERNEL_DIR:-$REPO_ROOT/kernel}"
-ISO_DIR="${ISO_DIR:-$KERNEL_DIR/iso}"
-BUILD_DIR="${BUILD_DIR:-$KERNEL_DIR/build}"
+# Canonicalize a path to an absolute path even if it does not yet exist.
+abspath() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *)  printf '%s/%s\n' "$PWD" "$1" ;;
+    esac
+}
+
+KERNEL_DIR="$(abspath "${KERNEL_DIR:-$REPO_ROOT/kernel}")"
+ISO_DIR="$(abspath "${ISO_DIR:-$KERNEL_DIR/iso}")"
+BUILD_DIR="$(abspath "${BUILD_DIR:-$KERNEL_DIR/build}")"
 # Home compiler discovery via shared helper (falls back to HOME_REPO/zig-out/bin/home
 # so non-compiler subcommands such as `help` or `clean` still run cleanly).
 if [ -z "${HOME_REPO:-}" ]; then
     for _cand in "$REPO_ROOT/../home" "$REPO_ROOT/../lang"; do
-        if [ -x "$_cand/zig-out/bin/home" ]; then HOME_REPO="$_cand"; break; fi
+        if [ -f "$_cand/zig-out/bin/home" ] && [ -x "$_cand/zig-out/bin/home" ]; then HOME_REPO="$_cand"; break; fi
     done
     HOME_REPO="${HOME_REPO:-$REPO_ROOT/../home}"
 fi
+HOME_REPO="$(abspath "$HOME_REPO")"
 if [ -z "${HOME_COMPILER:-}" ]; then
     resolve_home_compiler "$REPO_ROOT" 2>/dev/null || HOME_COMPILER="$HOME_REPO/zig-out/bin/home"
 fi
 
 # Minimum Viable Kernel entry point (MASTER_PLAN Appendix A / Phase 0).
-MVK_ENTRY="${MVK_ENTRY:-$KERNEL_DIR/src/mvk_poc.home}"
+MVK_ENTRY="$(abspath "${MVK_ENTRY:-$KERNEL_DIR/src/mvk_poc.home}")"
 
 # Top-level build directory for multi-target builds (rpi5, pi-image, etc.).
 # Differs from BUILD_DIR which targets the x86-64 kernel build tree.
-PROJECT_BUILD_DIR="${PROJECT_BUILD_DIR:-$REPO_ROOT/build}"
+PROJECT_BUILD_DIR="$(abspath "${PROJECT_BUILD_DIR:-$REPO_ROOT/build}")"
 
 # Pi firmware staging directory (used by rpi5 subcommand).
-RPI5_DIR="${RPI5_DIR:-$REPO_ROOT/rpi5}"
+RPI5_DIR="$(abspath "${RPI5_DIR:-$REPO_ROOT/rpi5}")"
 
 # Colors (only used when stdout is a tty).
 if [ -t 1 ]; then
@@ -149,15 +158,15 @@ Environment variables:
   RPI5_DIR           Pi 5 firmware staging dir        (default: \$REPO_ROOT/rpi5)
 
 Examples:
-  ./scripts/build.sh                       # generic x86-64 kernel + ISO
-  ./scripts/build.sh kernel                # same as above
-  ./scripts/build.sh home                  # build via Home compiler
-  ./scripts/build.sh rpi5                  # build for Raspberry Pi 5
+  ./scripts/build.sh                           # Minimum Viable Kernel (x86-64)
+  ./scripts/build.sh mvk                       # same as above
+  ./scripts/build.sh home                      # build via Home compiler
+  ./scripts/build.sh rpi5 --profile=serial     # build for Raspberry Pi 5 (serial)
   ./scripts/build.sh pi-image --target=rpi4
   ./scripts/build.sh pi-image --target=rpi5 --profile=serial
   ./scripts/build.sh initramfs --profile=minimal
-  ./scripts/build.sh --target=rpi5 --release    # forwarded to unified
-  ./scripts/build.sh unified all --iso          # build all targets + ISO
+  ./scripts/build.sh --target=x86-64 --release # forwarded to unified
+  ./scripts/build.sh unified all --iso         # build all implemented targets + ISO
 EOF
 }
 
@@ -203,8 +212,8 @@ require_zig() {
 }
 
 require_home_compiler() {
-    if [ ! -f "$HOME_COMPILER" ]; then
-        log_error "Home compiler not found at $HOME_COMPILER"
+    if ! resolve_home_compiler "$REPO_ROOT"; then
+        log_error "Home compiler not found"
         echo "  Build the Home compiler first:" >&2
         echo "    cd \"$HOME_REPO\" && zig build" >&2
         echo "  Or set HOME_COMPILER / HOME_REPO env vars to point at an existing build." >&2
@@ -424,6 +433,7 @@ cmd_home_simple() {
     require_home_compiler
     require_file "$KERNEL_DIR/src/kernel_simple.home"
 
+    mkdir -p "$BUILD_DIR"
     cd "$KERNEL_DIR"
     log_info "Compiling Home kernel_main..."
     "$HOME_COMPILER" build src/kernel_simple.home --kernel -o "$BUILD_DIR/home_kernel_main.s"
@@ -482,8 +492,11 @@ cmd_standalone() {
 
     log_info "Step 2: Assembling + linking with Zig ($opt_flag)..."
     local asm_inputs=("src/boot.s")
-    if [ -f "src/arch/x86_64/idt_stubs.s" ]; then
-        asm_inputs+=("src/arch/x86_64/idt_stubs.s")
+    if [ -f "src/idt_stubs.s" ]; then
+        asm_inputs+=("src/idt_stubs.s")
+    fi
+    if [ -f "src/arch/x86_64/s3.s" ]; then
+        asm_inputs+=("src/arch/x86_64/s3.s")
     fi
     # Compile additional Appendix A modules alongside entry when present
     local extra_s=()
@@ -497,6 +510,11 @@ cmd_standalone() {
             mod_name="$(echo "$mod" | sed 's|/|_|g; s|\.home$||')"
             mod_s="$BUILD_DIR/mods/${mod_name}.s"
             "$HOME_COMPILER" build "$REPO_ROOT/$mod" --kernel -o "$mod_s"
+            if grep -qE '# (ERROR|unsupported)' "$mod_s"; then
+                log_error "Home compiler emitted unlowered markers in $mod ($mod_s):"
+                grep -m5 -E '# (ERROR|unsupported)' "$mod_s" >&2
+                exit 1
+            fi
             extra_s+=("$mod_s")
         done < <(appendix_a_files "$REPO_ROOT")
     fi
@@ -512,6 +530,9 @@ cmd_standalone() {
         --name home-kernel \
         -femit-bin="$BUILD_DIR/home-kernel.elf"
     ls -lh "$BUILD_DIR/home-kernel.elf"
+
+    "$ZIG" objcopy -O binary "$BUILD_DIR/home-kernel.elf" "$BUILD_DIR/home-kernel.bin"
+    require_file "$BUILD_DIR/home-kernel.bin"
 
     cp "$BUILD_DIR/home-kernel.elf" "$ISO_DIR/boot/"
 
@@ -587,8 +608,10 @@ cmd_rpi5() (
     stage="$(mktemp -d "$PROJECT_BUILD_DIR/.serial.XXXXXXXX")"
     mkdir -p "$stage/bundle/boot" "$stage/bundle/bin"
 
-    while IFS= read -r module; do
-        name="$(basename "$module" .home)"
+    while IFS= read -r module || [ -n "$module" ]; do
+        module="${module%$'\r'}"
+        case "$module" in ''|\#*) continue ;; esac
+        name="$(printf '%s' "$module" | sed 's|/|_|g; s|\.home$||')"
         log_info "Compiling $module for aarch64-freestanding"
         "$HOME_COMPILER" build "$REPO_ROOT/$module" --kernel --target=aarch64-freestanding \
             -o "$stage/$name.s"
@@ -642,8 +665,22 @@ cmd_pi_image() {
                 if (( target_set )); then log_error "Duplicate image target"; return 2; fi
                 target_set=1
                 target="${1#*=}" ;;
-            --size=*)      custom_size=1; image_size="${1#*=}" ;;
-            --boot-size=*) custom_size=1; boot_size="${1#*=}" ;;
+            --size=*)
+                custom_size=1
+                image_size="${1#*=}"
+                if [[ ! "$image_size" =~ ^[1-9][0-9]*[GM]$ ]]; then
+                    log_error "Invalid --size value '$image_size' (expected e.g. 2G or 512M)"
+                    return 2
+                fi
+                ;;
+            --boot-size=*)
+                custom_size=1
+                boot_size="${1#*=}"
+                if [[ ! "$boot_size" =~ ^[1-9][0-9]*[GM]$ ]]; then
+                    log_error "Invalid --boot-size value '$boot_size' (expected e.g. 256M or 1G)"
+                    return 2
+                fi
+                ;;
             --profile=*)
                 if (( profile_set )); then log_error "Duplicate image profile"; return 2; fi
                 profile_set=1
@@ -1000,7 +1037,7 @@ cmd_pi3_minimal() {
         fi
     }
 
-    check_profile_setting "enable_gui" "false"
+    check_profile_setting "enable_gui_apps" "false"
     check_profile_setting "enable_tls" "false"
     check_profile_setting "enable_gpu" "false"
     check_profile_setting "enable_smp" "true"
@@ -1247,9 +1284,13 @@ CMDLINE
     echo ""
 
     if [ $create_image -eq 1 ]; then
-        log_error "Pi 3 SD card image creation is not yet implemented (refusing to emit an all-zero unbootable image)."
-        log_error "Use './scripts/build.sh rpi5 --profile=serial' for supported Raspberry Pi bring-up."
-        exit 1
+        if [ $dry_run -eq 0 ]; then
+            log_error "Pi 3 SD card image creation is not yet implemented (refusing to emit an all-zero unbootable image)."
+            log_error "Use './scripts/build.sh rpi5 --profile=serial' for supported Raspberry Pi bring-up."
+            exit 1
+        else
+            log_warn "[dry-run] Pi 3 SD card image creation is not yet implemented (would exit 1 without --dry-run)."
+        fi
     fi
 
     echo ""
@@ -1765,27 +1806,15 @@ cmd_all() {
 
 # Auto-detect Home compiler for the unified path; honors HOME_COMPILER if set.
 unified_resolve_home_compiler() {
-    if [ -n "${HOME_COMPILER:-}" ] && [ -f "$HOME_COMPILER" ]; then
+    if resolve_home_compiler "$REPO_ROOT" 2>/dev/null; then
         echo "$HOME_COMPILER"
         return
     fi
-    if [ -n "${HOME_COMPILER_PATH:-}" ] && [ -f "$HOME_COMPILER_PATH" ]; then
+    if [ -n "${HOME_COMPILER_PATH:-}" ] && [ -f "$HOME_COMPILER_PATH" ] && [ -x "$HOME_COMPILER_PATH" ]; then
         echo "$HOME_COMPILER_PATH"
         return
     fi
-    if [ -f "$HOME_REPO/zig-out/bin/home" ]; then
-        echo "$HOME_REPO/zig-out/bin/home"
-        return
-    fi
-    if [ -f "$HOME/Code/home/zig-out/bin/home" ]; then
-        echo "$HOME/Code/home/zig-out/bin/home"
-        return
-    fi
-    if [ -f "$HOME/Documents/Projects/home/zig-out/bin/home" ]; then
-        echo "$HOME/Documents/Projects/home/zig-out/bin/home"
-        return
-    fi
-    echo "$HOME_COMPILER"
+    echo "${HOME_COMPILER:-$HOME_REPO/zig-out/bin/home}"
 }
 
 unified_print_usage() {
@@ -1828,6 +1857,7 @@ cmd_unified() {
     local unified_build_dir="$PROJECT_BUILD_DIR"
     local target="x86-64"
     local optimize="Debug"
+    local optimize_set=false
     local create_iso=false
     local run_qemu=false
     local run_tests=false
@@ -1843,21 +1873,26 @@ cmd_unified() {
         local profile_file="$profile_dir/${profile_name}.config"
         if [ -f "$profile_file" ]; then
             log_info "Loading profile: $profile_name"
-            # Parse KEY=VALUE safely without executing arbitrary shell code via '.'
+            # Parse KEY=VALUE and INI-style `key = value` safely without executing shell code.
             local raw_line key val
             while IFS= read -r raw_line || [ -n "$raw_line" ]; do
                 raw_line="${raw_line%$'\r'}"
+                # Trim leading whitespace
+                raw_line="${raw_line#"${raw_line%%[![:space:]]*}"}"
                 case "$raw_line" in
-                    ""|\#*) continue ;;
+                    ""|\#*|\[*\]) continue ;;
                 esac
-                if [[ "$raw_line" =~ ^([A-Z][A-Z0-9_]*)=(.*)$ ]]; then
+                if [[ "$raw_line" =~ ^([A-Za-z][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]]; then
                     key="${BASH_REMATCH[1]}"
                     val="${BASH_REMATCH[2]}"
-                    # Strip optional matching single/double quotes
-                    if [[ "$val" =~ ^\"([^\"]*)\"$ ]]; then
+                    # Handle quoted values (preserving `#` inside quotes) or strip unquoted inline `#.*`
+                    if [[ "$val" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ ]]; then
                         val="${BASH_REMATCH[1]}"
-                    elif [[ "$val" =~ ^\'([^\']*)\'$ ]]; then
+                    elif [[ "$val" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
                         val="${BASH_REMATCH[1]}"
+                    else
+                        val="${val%%#*}"
+                        val="${val%"${val##*[![:space:]]}"}"
                     fi
                     # Reject shell metacharacters / command substitution
                     if [[ "$val" =~ [\$\`\;\&\|\<\>] ]]; then
@@ -1868,6 +1903,10 @@ cmd_unified() {
                         PROFILE|PROFILE_DESCRIPTION|TARGET_ARCH|OPTIMIZE|TARGET_KERNEL_MB|TARGET_SYSTEM_MB|TARGET_RAM_MB|TARGET_BOOT_MS|FEATURE_*)
                             printf -v "$key" '%s' "$val"
                             ;;
+                        name)            PROFILE="$val" ;;
+                        description)     PROFILE_DESCRIPTION="$val" ;;
+                        target)          TARGET_ARCH="$val" ;;
+                        total_budget_mb) TARGET_KERNEL_MB="$val" ;;
                     esac
                 fi
             done < "$profile_file"
@@ -1961,12 +2000,24 @@ menuentry "HomeOS (Safe Mode)" {
     boot
 }
 EOF
-        local grub
+        local grub iso_log
         if ! grub="$(find_grub_mkrescue)"; then
             log_error "grub-mkrescue not found"
             return 1
         fi
-        "$grub" -o "$target_dir/home-os.iso" "$target_dir/iso" 2>/dev/null
+        iso_log="$(mktemp)"
+        if ! "$grub" -o "$target_dir/home-os.iso" "$target_dir/iso" >"$iso_log" 2>&1; then
+            grep -v "warning:" "$iso_log" >&2 || cat "$iso_log" >&2
+            rm -f "$iso_log"
+            log_error "grub-mkrescue failed to create $target_dir/home-os.iso"
+            return 1
+        fi
+        grep -v "warning:" "$iso_log" || true
+        rm -f "$iso_log"
+        if [ ! -s "$target_dir/home-os.iso" ]; then
+            log_error "ISO file was not created or is empty: $target_dir/home-os.iso"
+            return 1
+        fi
         log_success "ISO created: $target_dir/home-os.iso"
         ls -lh "$target_dir/home-os.iso"
     }
@@ -1994,6 +2045,9 @@ EOF
             HOME_COMPILER="$home_compiler" OPT_FLAG="$opt_flag" cmd_standalone
             if [ -f "$BUILD_DIR/home-kernel.elf" ]; then
                 cp "$BUILD_DIR/home-kernel.elf" "$target_dir/"
+            fi
+            if [ -f "$BUILD_DIR/home-kernel.bin" ]; then
+                cp "$BUILD_DIR/home-kernel.bin" "$target_dir/"
             fi
         elif [ -n "$home_entry" ]; then
             # No silent stub fallback (MASTER_PLAN Phase 0, stub register S1):
@@ -2049,22 +2103,23 @@ EOF
         log_info "Running in QEMU..."
         case "$target" in
             x86-64)
-                if [ "$create_iso" = true ] && [ -f "$unified_build_dir/$target/home-os.iso" ]; then
+                if [ "$create_iso" = true ] && [ -s "$unified_build_dir/$target/home-os.iso" ]; then
                     qemu-system-x86_64 -cdrom "$unified_build_dir/$target/home-os.iso" -serial stdio -m 256M
-                elif [ -f "$unified_build_dir/$target/home-kernel.elf" ]; then
-                    qemu-system-x86_64 -kernel "$unified_build_dir/$target/home-kernel.elf" -serial stdio -m 256M
+                elif [ -s "$unified_build_dir/$target/home-kernel.bin" ]; then
+                    qemu-system-x86_64 -kernel "$unified_build_dir/$target/home-kernel.bin" -serial stdio -m 256M
+                elif [ -s "$unified_build_dir/$target/home-kernel.elf" ]; then
+                    require_zig
+                    "$ZIG" objcopy -O binary "$unified_build_dir/$target/home-kernel.elf" "$unified_build_dir/$target/home-kernel.bin"
+                    qemu-system-x86_64 -kernel "$unified_build_dir/$target/home-kernel.bin" -serial stdio -m 256M
                 else
                     log_error "No kernel or ISO found to run"
                     exit 1
                 fi
                 ;;
             arm64|rpi*)
-                if [ -f "$unified_build_dir/$target/home-kernel.elf" ]; then
-                    qemu-system-aarch64 -M raspi3b -kernel "$unified_build_dir/$target/home-kernel.elf" -serial stdio -m 1G
-                else
-                    log_error "No ARM64 kernel found"
-                    exit 1
-                fi
+                log_error "QEMU has no supported machine model for '$target' via unified --run."
+                log_error "For QEMU ARM64 (virt) boot testing, run: ./scripts/boot-gate-aarch64.sh"
+                exit 1
                 ;;
         esac
     }
@@ -2098,8 +2153,8 @@ EOF
                 log_success "Build directory cleaned"
                 return 0
                 ;;
-            --release)        optimize="Release" ;;
-            --debug)          optimize="Debug" ;;
+            --release)        optimize="Release"; optimize_set=true ;;
+            --debug)          optimize="Debug"; optimize_set=true ;;
             --iso)            create_iso=true ;;
             --run)            run_qemu=true ;;
             --test)           run_tests=true ;;
@@ -2112,8 +2167,8 @@ EOF
                 for p in "$profile_dir"/*.config; do
                     if [ -f "$p" ]; then
                         name=$(basename "$p" .config)
-                        desc=$({ grep '^PROFILE_DESCRIPTION=' "$p" || true; } | head -1 | cut -d'"' -f2)
-                        tgt=$({ grep '^TARGET_KERNEL_MB=' "$p" || true; } | head -1 | cut -d'=' -f2)
+                        desc=$({ grep -E '^(PROFILE_DESCRIPTION=|description[[:space:]]*=)' "$p" || true; } | head -1 | sed -E 's/^[^=]*=[[:space:]]*//; s/^"//; s/"[[:space:]]*(#.*)?$//; s/#.*//; s/[[:space:]]*$//')
+                        tgt=$({ grep -E '^(TARGET_KERNEL_MB=|total_budget_mb[[:space:]]*=)' "$p" || true; } | head -1 | sed -E 's/^[^=]*=[[:space:]]*//; s/#.*//; s/[[:space:]]*$//')
                         printf "  %-18s %sMB kernel - %s\n" "$name" "${tgt:-?}" "${desc:-No description}"
                     fi
                 done
@@ -2139,6 +2194,16 @@ EOF
                 log_error "The Pi 5 serial build accepts no --iso, --run or --test option"
                 return 2
             fi
+            if [ "$optimize_set" = true ] && [ "$optimize" != "Release" ]; then
+                log_error "The Pi 5 serial build only supports release output (cannot use --debug)"
+                return 2
+            fi
+            if [ -n "$profile_option" ] && [ "$profile_option" != "--profile=serial" ]; then
+                log_error "The Pi 5 build only supports --profile=serial (got '$profile_option')"
+                return 2
+            fi
+            target="rpi5"
+            unified_check_deps
             unified_build_rpi5 "${profile_option:---profile=serial}"
             return
             ;;

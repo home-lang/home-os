@@ -39,11 +39,13 @@ failed=""
 while IFS= read -r rel; do
     [ -z "$rel" ] && continue
     libc_total=$((libc_total + 1))
-    check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1 || true)"
-    if printf '%s\n' "$check_out" | grep -q "Type checking passed"; then
+    check_rc=0
+    check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1)" || check_rc=$?
+    if [ "$check_rc" -eq 0 ] && printf '%s\n' "$check_out" | grep -q "Type checking passed"; then
         libc_checked=$((libc_checked + 1))
-        ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null || true)"
-        if printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
+        ver_rc=0
+        ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null)" || ver_rc=$?
+        if [ "$ver_rc" -eq 0 ] && printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
             libc_verified=$((libc_verified + 1))
             [ "$LIST" = 1 ] && echo "VERIFIED $rel"
         else
@@ -56,10 +58,12 @@ while IFS= read -r rel; do
 done < <(find libs/libc -maxdepth 1 -name '*.home' | sort)
 
 installer_ok=0
-inst_chk="$("$HOME_COMPILER" check --kernel installer/installer.home 2>&1 || true)"
-if printf '%s\n' "$inst_chk" | grep -q "Type checking passed"; then
-    inst_ver="$("$HOME_COMPILER" verify --kernel installer/installer.home 2>/dev/null || true)"
-    if printf '%s\n' "$inst_ver" | grep -q "verdict: VERIFIED"; then
+inst_chk_rc=0
+inst_chk="$("$HOME_COMPILER" check --kernel installer/installer.home 2>&1)" || inst_chk_rc=$?
+if [ "$inst_chk_rc" -eq 0 ] && printf '%s\n' "$inst_chk" | grep -q "Type checking passed"; then
+    inst_ver_rc=0
+    inst_ver="$("$HOME_COMPILER" verify --kernel installer/installer.home 2>/dev/null)" || inst_ver_rc=$?
+    if [ "$inst_ver_rc" -eq 0 ] && printf '%s\n' "$inst_ver" | grep -q "verdict: VERIFIED"; then
         installer_ok=1
         [ "$LIST" = 1 ] && echo "VERIFIED installer/installer.home"
     else

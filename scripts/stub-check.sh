@@ -19,7 +19,20 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PLAN="$REPO_ROOT/docs/MASTER_PLAN.md"
 SEARCH_DIRS=(kernel userland apps libs installer tools)
 LIST=0
-[ "${1:-}" = "--list" ] && LIST=1
+for arg in "$@"; do
+    case "$arg" in
+        --list) LIST=1 ;;
+        -h|--help)
+            echo "Usage: scripts/stub-check.sh [--list]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option: $arg" >&2
+            echo "Usage: scripts/stub-check.sh [--list]" >&2
+            exit 2
+            ;;
+    esac
+done
 
 [ -f "$PLAN" ] || { echo "error: $PLAN not found" >&2; exit 2; }
 
@@ -38,7 +51,7 @@ while IFS='|' read -r _ id desc path _rest; do
     case "$id" in S[0-9]*) ;; *) continue ;; esac
     rows=$(( rows + 1 ))
     path="$(echo "$path" | tr -d ' `')"
-    if echo "$desc" | grep -qi 'closed'; then continue; fi
+    if echo "$desc" | grep -qE '^[[:space:]]*\*\*CLOSED\*\*'; then continue; fi
     IDS+=("$id")
     PATHS+=("$path")
 done < <(grep -E '^\| S[0-9]+ \|' "$PLAN")
@@ -91,7 +104,7 @@ while IFS= read -r hit; do
     esac
     seen "$id" || SEEN="$SEEN$id "
     [ "$LIST" = 1 ] && echo "  $id  $file"
-done < <(grep -rn '// STUB' "${existing_dirs[@]}" 2>/dev/null)
+done < <(grep -rn --exclude-dir=build --exclude-dir=iso --exclude-dir=zig-out --exclude-dir=.zig-cache '// STUB' "${existing_dirs[@]}" 2>/dev/null)
 
 # --- Direction 2: every open register entry is marked in source --------------
 open_count=0

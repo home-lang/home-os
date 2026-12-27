@@ -17,6 +17,17 @@ readonly pins='a5165cb562035f479ea9f5a81cedf7b6596ea32a0598608c4dc3b77ada909c60 
 9d1f50e6b505261ce13fd332ae204b389c58a178c3e8050af2d3235109178f9e  bcm2712-d-rpi-5-b.dtb
 4082ebf6aa3203728e6d58449a8162550d06f76b994f590605aaa8638128c6a1  bcm2712d0-rpi-5-b.dtb'
 
+sha256_check() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -c -
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -c
+    else
+        echo "Error: neither sha256sum nor shasum found" >&2
+        exit 1
+    fi
+}
+
 verify() (
     cd -- "$1"
     while read -r digest name; do
@@ -24,7 +35,7 @@ verify() (
             echo "Missing or indirect device tree: $name" >&2
             exit 1
         fi
-        printf '%s  %s\n' "$digest" "$name" | shasum -a 256 -c
+        printf '%s  %s\n' "$digest" "$name" | sha256_check
     done <<< "$pins"
 )
 

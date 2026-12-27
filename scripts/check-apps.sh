@@ -60,11 +60,11 @@ run_worker() {
     : > "$out_file"
     while IFS= read -r rel; do
         [ -z "$rel" ] && continue
-        local check_out ver_out
-        check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1 || true)"
-        if printf '%s\n' "$check_out" | grep -q "Type checking passed"; then
-            ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null || true)"
-            if printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
+        local check_out ver_out check_rc=0 ver_rc=0
+        check_out="$("$HOME_COMPILER" check --kernel "$rel" 2>&1)" || check_rc=$?
+        if [ "$check_rc" -eq 0 ] && printf '%s\n' "$check_out" | grep -q "Type checking passed"; then
+            ver_out="$("$HOME_COMPILER" verify --kernel "$rel" 2>/dev/null)" || ver_rc=$?
+            if [ "$ver_rc" -eq 0 ] && printf '%s\n' "$ver_out" | grep -q "verdict: VERIFIED"; then
                 printf 'VERIFIED %s\n' "$rel" >> "$out_file"
             else
                 printf 'CHECK_OK %s\n' "$rel" >> "$out_file"

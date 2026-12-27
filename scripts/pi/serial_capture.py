@@ -158,7 +158,12 @@ def main():
     if path is None:
         directory = Path(os.getenv("PI_ARTIFACT_DIR", "./artifacts/pi"))
         directory.mkdir(parents=True, exist_ok=True)
-        path = directory / time.strftime("serial-%Y%m%dT%H%M%SZ.log", time.gmtime())
+        now = time.time()
+        ms = int((now - int(now)) * 1000)
+        stamp = time.strftime("serial-%Y%m%dT%H%M%SZ", time.gmtime(now))
+        path = directory / f"{stamp}-{ms:03d}-{os.getpid()}.log"
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(args.device, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
     except OSError as exc:
@@ -184,7 +189,10 @@ def main():
                     print(f"ready {args.device} baud={args.baud} log={path}", file=sys.stderr, flush=True)
                 return capture(fd, log, args.timeout, pattern, Pi5Boot() if args.check_pi5_boot else None)
             finally:
-                termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
+                try:
+                    termios.tcsetattr(fd, termios.TCSAFLUSH, saved)
+                except termios.error:
+                    pass
     finally:
         os.close(fd)
 

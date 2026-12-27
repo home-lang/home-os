@@ -20,6 +20,15 @@ for arg in "$@"; do
     case "$arg" in
         --list) LIST=1 ;;
         --keep) KEEP=1 ;;
+        -h|--help)
+            echo "Usage: scripts/mvk-links.sh [--list] [--keep]"
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option: $arg" >&2
+            echo "Usage: scripts/mvk-links.sh [--list] [--keep]" >&2
+            exit 2
+            ;;
     esac
 done
 

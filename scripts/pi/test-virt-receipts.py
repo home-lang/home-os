@@ -1,10 +1,40 @@
 """Exercise the linked virt receiver with a counter step inside a PL011 read."""
+import os
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+
+def run_bounded(cmd, *, timeout=60, text=True):
+    """Run cmd in its own process group and always reap the group on exit/timeout."""
+    proc = subprocess.Popen(
+        [str(c) for c in cmd],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=text,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        proc.communicate()
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+    return stdout
 
 from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM, UC_HOOK_INSN, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_WRITE
 from unicorn.arm64_const import UC_ARM64_INS_MRS, UC_ARM64_REG_LR, UC_ARM64_REG_SP, UC_ARM64_REG_X0, UC_ARM64_REG_X1
@@ -21,12 +51,12 @@ SECOND = bytes.fromhex("fd09000002010100000000000000020c00040387a9")
 class Receipts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        listing = subprocess.check_output(["llvm-nm", cls.elf], text=True)
+        listing = run_bounded(["llvm-nm", cls.elf], timeout=30, text=True)
         cls.entry = int(next(line.split()[0] for line in listing.splitlines()
                              if line.endswith(" kernel_main")), 16)
         with tempfile.TemporaryDirectory() as tmp:
             raw = Path(tmp) / "kernel.bin"
-            subprocess.run(["llvm-objcopy", "-O", "binary", cls.elf, raw], check=True)
+            run_bounded(["llvm-objcopy", "-O", "binary", cls.elf, raw], timeout=30, text=False)
             cls.image = raw.read_bytes()
 
     def replay(self, hz, second, extra):
