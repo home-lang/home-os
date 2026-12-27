@@ -76,10 +76,11 @@ asm_s3_suspend:
     movq %rdx, %r8           /* pm1b port  */
     movq %rcx, %r9           /* pm1b value */
 
-    /* Save caller RFLAGS so interrupt state is restored across S3. */
+    /* Save caller RFLAGS and mask interrupts before capturing state and writing PM1. */
     pushfq
     popq %rax
     movq %rax, SAVE_RFLAGS
+    cli
 
     /* The state the trampoline restores. */
     movq %cr0, %rax
@@ -179,19 +180,18 @@ asm_s3_suspend:
     decq %rcx
     jnz .Ls3_spin
 
-    /* Never suspended. */
+    /* Never suspended — restore caller RFLAGS (including IF) before returning 0. */
 .Ls3_cr3_too_high:
+    movq SAVE_RFLAGS, %rcx
+    pushq %rcx
+    popfq
     xorq %rax, %rax
     jmp .Ls3_return
 
 .Ls3_resumed:
-    /* Reached from the trampoline, in 64-bit mode with rsp restored.
-     * Restore CR4 and CR0 (preserving CR0.WP and FPU/SSE MP/NE/EM bits). */
-    movq SAVE_CR4, %rax
-    movq %rax, %cr4
-    movq SAVE_CR0, %rax
-    movq %rax, %cr0
-
+    /* Reached from the trampoline, in 64-bit mode with rsp, CR4, and CR3
+     * restored. Keep CR0.WP clear until after clearing the TSS busy bit in the
+     * GDT so a read-only GDT page never faults (#PF), then restore full CR0. */
     movq SAVE_RBX, %rbx
     movq SAVE_RBP, %rbp
     movq SAVE_R12, %r12
@@ -212,6 +212,10 @@ asm_s3_suspend:
     andb $0xFD, 5(%rax)
     ltr %cx
 .Ls3_skip_tr:
+
+    /* Restore CR0 (including CR0.WP and FPU/SSE MP/NE/EM bits) after TSS reload. */
+    movq SAVE_CR0, %rax
+    movq %rax, %cr0
 
     /* Restore SYSCALL and FS/GS base MSRs. */
     movl $0xC0000081, %ecx
@@ -311,6 +315,8 @@ s3_trampoline_start:
 .Lprot32_use_save_cr3:
     movl SAVE_CR3, %eax
 .Lprot32_load_cr3:
+    /* Clear PCID bits [11:0] before CR4.PCIDE is enabled in .Llong64 (#GP otherwise). */
+    andl $0xFFFFF000, %eax
     movl %eax, %cr3
 
     /* Restore full saved EFER (including NXE=0x800 and SCE=0x1, plus LME=0x100)

@@ -25,12 +25,16 @@
 .set KERNEL_LOAD_ADDR,  0x100000    /* 1MB - kernel load address */
 .set KERNEL_LOW_ADDR,   0x10000     /* Temporary kernel buffer (physical 0x10000 = 1000:0000) */
 .set KERNEL_LOW_SEG,    0x1000      /* Real-mode segment for KERNEL_LOW_ADDR */
-.set KERNEL_SECTOR,     33          /* Kernel starts after Stage 2 (sector 33) */
-.set KERNEL_SECTORS,    256         /* Load 256 sectors (128KB) in 64-sector BIOS chunks */
-.set KERNEL_CHUNK_SECS, 64          /* Max sectors per INT 13h AH=42h read (<= 127 BIOS limit) */
-.set KERNEL_CHUNK_SEG,  0x0800      /* 64 * 512 = 32KB = 0x8000 bytes = 0x0800 paragraphs */
-.set E820_BUFFER,       0x5000      /* Safe low-RAM buffer (0x5000..0x5304), clear of Stage 2 (0x7E00+) */
-.set MAX_E820_ENTRIES,  32
+.set KERNEL_SECTOR,          33      /* Kernel starts after Stage 2 (sector 33) */
+.set KERNEL_SECTORS_DEFAULT, 256     /* Fallback sector count (128KB) if header has no size */
+.set KERNEL_SECTORS_MAX,     1024    /* Cap at 512KB (0x10000..0x8FFFF, below EBDA 0x9FC00) */
+.set KERNEL_HDR_SEG,         0x0600  /* Temporary 512B probe buffer at physical 0x6000 */
+.set KERNEL_HDR_ADDR,        0x6000
+.set KERNEL_CHUNK_SECS,      64      /* Max sectors per INT 13h AH=42h read (<= 127 BIOS limit) */
+.set KERNEL_CHUNK_SEG,       0x0800  /* 64 * 512 = 32KB = 0x8000 bytes = 0x0800 paragraphs */
+.set E820_BUFFER,            0x5000  /* Safe low-RAM buffer (0x5000..0x5304), clear of Stage 2 (0x7E00+) */
+.set MAX_E820_ENTRIES,       32
+.set BOOT_MAGIC_STAGE2,      0x4F4F4248  /* 'HBOO' LE, unified with bootloader.home */
 
 _start:
     /* Set up segments */
@@ -271,9 +275,11 @@ get_memory_map:
     jl .e820_loop
 
 .e820_done:
-    /* Store full 32-bit zero-extended entry count at start of buffer */
+    /* Store full 32-bit zero-extended entry count at start of buffer and in boot_info */
     movl $0, (E820_BUFFER)
     mov %bp, (E820_BUFFER)
+    movzx %bp, %eax
+    movl %eax, boot_info_mmap_entries
 
     pop %bp
     pop %edx
@@ -285,14 +291,89 @@ get_memory_map:
 
 /* ============================================================================
  * Load Kernel from Disk
- * Uses LBA extended read in <= 64-sector chunks (respecting BIOS 127-sector
- * limit and 64KB segment boundary) into physical 0x10000..0x2FFFF.
+ * Probes sector KERNEL_SECTOR into 0x6000 to derive exact kernel size from
+ * ELF64 section headers or Multiboot1 a.out header, then loads the full image
+ * in <= 64-sector BIOS LBA chunks into physical 0x10000+.
  * ============================================================================
  */
 load_kernel:
-    movw $KERNEL_SECTORS, %cx       /* Remaining sectors */
-    movw $KERNEL_LOW_SEG, %bx       /* Current destination segment */
-    movl $KERNEL_SECTOR, %eax       /* Current starting LBA */
+    /* Read first sector into scratch buffer 0x6000 to inspect ELF/MB1 metadata */
+    movw $1, kernel_dap_count
+    movw $0, kernel_dap_off
+    movw $KERNEL_HDR_SEG, kernel_dap_seg
+    movl $KERNEL_SECTOR, kernel_dap_lba
+    movl $0, kernel_dap_lba_hi
+
+    mov $kernel_dap, %si
+    mov $0x42, %ah
+    mov boot_drive, %dl
+    int $0x13
+    jc .load_error
+
+    /* Default sector count if no recognizable header provides a size */
+    movw $KERNEL_SECTORS_DEFAULT, %cx
+
+    /* Check ELF64 header at 0x6000: magic 0x464C457F and EI_CLASS == 2 */
+    cmpl $0x464C457F, (KERNEL_HDR_ADDR)
+    jne .probe_mb1
+    cmpb $2, (KERNEL_HDR_ADDR + 4)
+    jne .probe_mb1
+    movzwl (KERNEL_HDR_ADDR + 58), %eax     /* e_shentsize */
+    movzwl (KERNEL_HDR_ADDR + 60), %edx     /* e_shnum */
+    imul %edx, %eax
+    addl (KERNEL_HDR_ADDR + 40), %eax       /* e_shoff (low 32) */
+    test %eax, %eax
+    jz .sectors_ready
+    addl $511, %eax
+    shrl $9, %eax
+    jmp .clamp_sectors
+
+.probe_mb1:
+    /* Scan first 512 bytes for Multiboot1 header (0x1BADB002) with a.out kludge (bit 16) */
+    movw $KERNEL_HDR_ADDR, %si
+    movw $120, %di
+.probe_mb1_loop:
+    cmpl $0x1BADB002, (%si)
+    jne .probe_mb1_next
+    movl 4(%si), %eax                       /* flags */
+    testl $0x00010000, %eax                 /* a.out kludge bit 16 */
+    jz .probe_mb1_next
+    /* Verify Multiboot1 checksum: magic + flags + checksum == 0 */
+    addl (%si), %eax
+    addl 8(%si), %eax
+    jnz .probe_mb1_next
+    /* Kernel size = load_end_addr (+24) - load_addr (+16) */
+    movl 24(%si), %eax
+    subl 16(%si), %eax
+    jbe .sectors_ready
+    addl $511, %eax
+    shrl $9, %eax
+    jmp .clamp_sectors
+.probe_mb1_next:
+    addw $4, %si
+    decw %di
+    jnz .probe_mb1_loop
+    jmp .sectors_ready
+
+.clamp_sectors:
+    cmpl $1, %eax
+    jae .clamp_max
+    movl $1, %eax
+.clamp_max:
+    cmpl $KERNEL_SECTORS_MAX, %eax
+    jbe .store_clamped
+    movl $KERNEL_SECTORS_MAX, %eax
+.store_clamped:
+    movw %ax, %cx
+
+.sectors_ready:
+    movw %cx, loaded_kernel_sectors
+    movzx %cx, %eax
+    shll $9, %eax                           /* sectors * 512 */
+    movl %eax, boot_info_kernel_size
+
+    movw $KERNEL_LOW_SEG, %bx               /* Current destination segment */
+    movl $KERNEL_SECTOR, %eax               /* Current starting LBA */
 
 .load_chunk_loop:
     test %cx, %cx
@@ -377,10 +458,11 @@ protected_mode_entry:
     /* Print 'P' to show we're in protected mode (direct VGA write) */
     movl $0x0F500F50, 0xB8000   /* 'PP' in white on black */
 
-    /* Copy kernel from low memory to high memory (1MB) */
+    /* Copy loaded kernel from low memory to high memory (1MB) */
     mov $KERNEL_LOW_ADDR, %esi
     mov $KERNEL_LOAD_ADDR, %edi
-    mov $(KERNEL_SECTORS * 512 / 4), %ecx  /* Copy as dwords */
+    movzwl loaded_kernel_sectors, %ecx
+    shll $7, %ecx                   /* sectors * (512 / 4) = sectors * 128 dwords */
     rep movsl
 
     /* Now set up for long mode */
@@ -496,9 +578,9 @@ long_mode_entry:
     movl $0x0F4C0F4C, 0xB8004   /* 'LL' after 'PP' */
 
     /* Prepare arguments for kernel_main */
-    /* RDI = magic number (aligned with bootloader.home BOOT_MAGIC) */
-    /* RSI = pointer to boot info structure */
-    mov $0xB007CAFE, %edi       /* HomeOS BootInfo magic */
+    /* RDI = BOOT_MAGIC_STAGE2 ('HBOO' = 0x4F4F4248, matching boot_info.magic) */
+    /* RSI = pointer to 32-byte Stage2BootInfo structure */
+    mov $BOOT_MAGIC_STAGE2, %edi
     mov $boot_info, %rsi
 
     /* Call kernel entry so SysV ABI stack alignment (RSP % 16 == 8) holds */
@@ -547,6 +629,9 @@ halt:
 
 boot_drive:
     .byte 0
+.align 2
+loaded_kernel_sectors:
+    .word KERNEL_SECTORS_DEFAULT
 
 /* Messages */
 msg_stage2:
@@ -580,15 +665,17 @@ kernel_dap_lba:
 kernel_dap_lba_hi:
     .long 0                     /* LBA high */
 
-/* Boot info structure passed to kernel */
+/* Unified 32-byte Stage2BootInfo ABI (matches kernel/src/boot/bootloader.home) */
 .align 8
 boot_info:
-    .long 0x48424F4F            /* Magic 'HBOO' */
-    .long boot_info_end - boot_info  /* Size */
-    .long E820_BUFFER           /* Memory map address */
-    .long MAX_E820_ENTRIES      /* Max entries */
-    .long KERNEL_LOAD_ADDR      /* Kernel load address */
-    .long KERNEL_SECTORS * 512  /* Kernel size */
+    .long BOOT_MAGIC_STAGE2          /* +0:  Magic 'HBOO' (0x4F4F4248 LE) */
+    .long boot_info_end - boot_info  /* +4:  Struct size (32 bytes) */
+    .quad E820_BUFFER + 4            /* +8:  Physical address of E820 entries array */
+boot_info_mmap_entries:
+    .long 0                          /* +16: Actual E820 entry count */
+boot_info_kernel_size:
+    .long KERNEL_SECTORS_DEFAULT * 512 /* +20: Loaded kernel size in bytes */
+    .quad KERNEL_LOAD_ADDR           /* +24: Kernel physical load address */
 boot_info_end:
 
 /* 32-bit GDT */

@@ -3,11 +3,15 @@
 // Based on Home's kernel package: packages/kernel/src/kheap.zig
 
 import serial from "./serial.home"
+import "./sync/spinlock.home" as spinlock
 
-// Heap configuration (placed above the 0..2MB reserved kernel/boot region)
+// Heap configuration (reserved in pmm.home as [0x400000, 0x500000))
 let HEAP_START: usize = 0x400000  // Start at 4MB
 let HEAP_SIZE: usize = 0x100000   // 1MB heap
 let HEAP_END: usize = HEAP_START + HEAP_SIZE
+
+// IRQ-safe spinlock protecting heap metadata and bump pointer
+var heap_lock: spinlock.Spinlock = undefined
 
 // Current heap position (bump allocator)
 var heap_current: usize = HEAP_START
@@ -25,6 +29,7 @@ let BLOCK_HEADER_SIZE: usize = 16  // sizeof(HeapBlock)
 
 // Initialize heap
 export fn init() {
+    spinlock.spinlock_init(&heap_lock)
     serial.writeString("Initializing kernel heap...\n")
     serial.writeString("Heap start: ")
     serial.writeHex(HEAP_START)
@@ -33,14 +38,16 @@ export fn init() {
     serial.writeHex(HEAP_SIZE)
     serial.writeString("\n")
 
+    spinlock.spinlock_acquire_irq(&heap_lock)
     heap_current = HEAP_START
     heap_allocated = 0
+    spinlock.spinlock_release_irq(&heap_lock)
 
     serial.writeString("Kernel heap initialized!\n")
 }
 
-// Allocate memory from heap
-export fn alloc(size: usize): *u8 {
+// Internal unlocked allocator (caller holds heap_lock)
+fn alloc_unlocked(size: usize): *u8 {
     if size == 0 { return @ptrFromInt(0) }
     if size > HEAP_SIZE or size > 0xFFFFFFFFFFFFFFFF - 7 - BLOCK_HEADER_SIZE {
         return @ptrFromInt(0)
@@ -49,14 +56,7 @@ export fn alloc(size: usize): *u8 {
 
     var total_size = BLOCK_HEADER_SIZE + aligned_size
     if total_size > HEAP_END - heap_current {
-        serial.writeString("ERROR: Heap out of memory!\n")
-        serial.writeString("Requested: ")
-        serial.writeHex(total_size)
-        serial.writeString(" bytes\n")
-        serial.writeString("Available: ")
-        serial.writeHex(HEAP_END - heap_current)
-        serial.writeString(" bytes\n")
-        return @ptrFromInt(0)  // Return null
+        return @ptrFromInt(0)  // Out of memory
     }
 
     // Create block header
@@ -73,9 +73,57 @@ export fn alloc(size: usize): *u8 {
     return @ptrFromInt(data_ptr)
 }
 
+// Internal unlocked free (caller holds heap_lock). Returns 0=ok, 1=oob, 2=bad magic, 3=double free.
+fn free_unlocked(ptr: *u8): u32 {
+    let addr: usize = @intFromPtr(ptr)
+    if addr == 0 {
+        return 0
+    }
+    if addr < HEAP_START + BLOCK_HEADER_SIZE or addr >= heap_current or (addr & 7) != 0 {
+        return 1
+    }
+
+    let header_addr = addr - BLOCK_HEADER_SIZE
+    let header: *HeapBlock = @ptrFromInt(header_addr)
+
+    if header.magic != HEAP_MAGIC {
+        return 2
+    }
+    if !header.used {
+        return 3
+    }
+
+    header.used = false
+    if heap_allocated >= header.size {
+        heap_allocated = heap_allocated - header.size
+    } else {
+        heap_allocated = 0
+    }
+    return 0
+}
+
+// Allocate memory from heap
+export fn alloc(size: usize): *u8 {
+    if size == 0 { return @ptrFromInt(0) }
+    spinlock.spinlock_acquire_irq(&heap_lock)
+    let ptr: *u8 = alloc_unlocked(size)
+    let avail: usize = HEAP_END - heap_current
+    spinlock.spinlock_release_irq(&heap_lock)
+    if @intFromPtr(ptr) == 0 {
+        serial.writeString("ERROR: Heap out of memory!\n")
+        serial.writeString("Requested: ")
+        serial.writeHex(size)
+        serial.writeString(" bytes\n")
+        serial.writeString("Available: ")
+        serial.writeHex(avail)
+        serial.writeString(" bytes\n")
+    }
+    return ptr
+}
+
 // Allocate zeroed memory
 export fn calloc(count: usize, size: usize): *u8 {
-    if count == 0 or size == 0 { return alloc(0) }
+    if count == 0 or size == 0 { return @ptrFromInt(0) }
     if size > 0xFFFFFFFFFFFFFFFF / count { return @ptrFromInt(0) }
     let total_size = count * size
     let ptr = alloc(total_size)
@@ -97,36 +145,19 @@ export fn calloc(count: usize, size: usize): *u8 {
 
 // Free memory (marks unused with bounds, alignment, and double-free checks)
 export fn free(ptr: *u8) {
-    let addr: usize = @intFromPtr(ptr)
-    if addr == 0 {
+    if @intFromPtr(ptr) == 0 {
         return
     }
-    if addr < HEAP_START + BLOCK_HEADER_SIZE or addr >= heap_current or (addr & 7) != 0 {
+    spinlock.spinlock_acquire_irq(&heap_lock)
+    let err: u32 = free_unlocked(ptr)
+    spinlock.spinlock_release_irq(&heap_lock)
+
+    if err == 1 {
         serial.writeString("ERROR: Free pointer out of heap bounds!\n")
-        return
-    }
-
-    // Get block header
-    let header_addr = addr - BLOCK_HEADER_SIZE
-    let header: *HeapBlock = @ptrFromInt(header_addr)
-
-    // Validate magic number
-    if header.magic != HEAP_MAGIC {
+    } else if err == 2 {
         serial.writeString("ERROR: Invalid heap block magic!\n")
-        return
-    }
-
-    // Reject double-free
-    if !header.used {
+    } else if err == 3 {
         serial.writeString("ERROR: Double free detected in heap!\n")
-        return
-    }
-
-    header.used = false
-    if heap_allocated >= header.size {
-      heap_allocated = heap_allocated - header.size
-    } else {
-      heap_allocated = 0
     }
 }
 
@@ -136,35 +167,42 @@ export fn realloc(ptr: *u8, new_size: usize): *u8 {
     if addr == 0 {
         return alloc(new_size)
     }
+    // POSIX realloc(ptr, 0): free ptr and return null
+    if new_size == 0 {
+        free(ptr)
+        return @ptrFromInt(0)
+    }
+
+    spinlock.spinlock_acquire_irq(&heap_lock)
     if addr < HEAP_START + BLOCK_HEADER_SIZE or addr >= heap_current or (addr & 7) != 0 {
+        spinlock.spinlock_release_irq(&heap_lock)
         serial.writeString("ERROR: Realloc pointer out of heap bounds!\n")
         return @ptrFromInt(0)
     }
 
-    // Get old block header
     let header_addr = addr - BLOCK_HEADER_SIZE
     let header: *HeapBlock = @ptrFromInt(header_addr)
 
-    // Validate magic number and active state
     if header.magic != HEAP_MAGIC or !header.used {
+        spinlock.spinlock_release_irq(&heap_lock)
         serial.writeString("ERROR: Invalid heap block magic in realloc!\n")
         return @ptrFromInt(0)
     }
 
     let old_size = header.size
 
-    // If new size is smaller or same, just return same pointer
     if new_size <= old_size {
+        spinlock.spinlock_release_irq(&heap_lock)
         return ptr
     }
 
-    // Allocate new block
-    let new_ptr = alloc(new_size)
+    let new_ptr = alloc_unlocked(new_size)
     if @intFromPtr(new_ptr) == 0 {
+        spinlock.spinlock_release_irq(&heap_lock)
         return new_ptr
     }
 
-    // Copy old data to new block
+    // Copy old data to new block before freeing old block
     let src_base: u64 = @intFromPtr(ptr)
     let dst_base: u64 = @intFromPtr(new_ptr)
     var i: usize = 0
@@ -174,8 +212,8 @@ export fn realloc(ptr: *u8, new_size: usize): *u8 {
         i = i + 1
     }
 
-    // Free old block
-    free(ptr)
+    _ = free_unlocked(ptr)
+    spinlock.spinlock_release_irq(&heap_lock)
 
     return new_ptr
 }
@@ -190,11 +228,13 @@ pub struct HeapStats {
 
 // Get heap statistics
 export fn getStats(): HeapStats {
+    spinlock.spinlock_acquire_irq(&heap_lock)
     let stats = HeapStats{
         .allocated = heap_current - HEAP_START,
         .used = heap_allocated,
         .free = HEAP_END - heap_current,
     }
+    spinlock.spinlock_release_irq(&heap_lock)
     return stats
 }
 

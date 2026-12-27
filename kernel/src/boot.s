@@ -172,10 +172,9 @@ _start:
     or $0x00000100, %eax   # LM bit
     wrmsr
 
-    /* Enable paging and ensure WP bit is CLEAR */
+    /* Enable paging and Ring-0 Write-Protect (CR0.WP, bit 16) */
     mov %cr0, %eax
-    and $0xFFFEFFFF, %eax  # Clear WP bit (bit 16)
-    or $0x80000000, %eax   # Set PG bit (bit 31)
+    or $0x80010000, %eax   # Set PG (bit 31) and WP (bit 16)
     mov %eax, %cr0
 
     /* Load 64-bit GDT */
@@ -209,9 +208,9 @@ long_mode_start:
     mov %ax, %gs
     mov %ax, %ss
 
-    /* Ensure WP bit is STILL clear in 64-bit mode */
+    /* Enforce Ring-0 Write-Protect (CR0.WP, bit 16) in 64-bit mode */
     mov %cr0, %rax
-    and $0xFFFFFFFFFFFEFFFF, %rax  # Clear WP bit (bit 16) in 64-bit
+    or $0x0000000000010000, %rax
     mov %rax, %cr0
 
     /* Zero out .bss section */

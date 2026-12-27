@@ -4,6 +4,10 @@
 // Written in Home language
 
 import "drivers/serial.home" as serial
+import "sync/spinlock.home" as spinlock
+
+// IRQ-safe spinlock protecting the PMM bitmap and counters
+var pmm_lock: spinlock.Spinlock = undefined
 
 // Page size constants
 const PAGE_SIZE: u64 = 4096
@@ -133,6 +137,7 @@ var reserved_count: u32 = 0
 
 /// Initialize physical memory manager from Multiboot2 memory map
 export fn init(mboot_info_addr: u32) {
+    spinlock.spinlock_init(&pmm_lock)
     serial.write("[PMM] Initializing Physical Memory Manager...\n")
 
     // Mark all pages as used initially
@@ -164,10 +169,13 @@ export fn init(mboot_info_addr: u32) {
         // Fallback: assume 128MB usable RAM starting at 2MB
         serial.write("[PMM] WARNING: No multiboot info, using fallback memory map\n")
         add_memory_region(0x200000, 128 * 1024 * 1024, MEMORY_AVAILABLE)
+        total_memory = 128 * 1024 * 1024
+        apply_memory_regions()
     }
 
-    // Reserve kernel memory (first 2MB)
+    // Reserve kernel memory (first 2MB) and static kernel heap [0x400000, 0x500000)
     reserve_region(0, 0x200000, "Kernel & Boot")
+    reserve_region(0x400000, 0x100000, "Kernel Heap")
 
     // Apply reserved regions
     apply_reserved_regions()
@@ -439,7 +447,9 @@ fn reserve_region(base: u64, length: u64, name_ptr: *u8) {
     serial.write(")\n")
 }
 
-/// Apply memory regions to bitmap (mark available regions as free)
+/// Apply memory regions to bitmap:
+/// Pass 1 marks available regions free; Pass 2 marks all non-available regions
+/// (RESERVED, ACPI_RECLAIMABLE, NVS, BADRAM) used so overlapping entries stay protected.
 fn apply_memory_regions() {
     var i: u32 = 0
     while i < region_count {
@@ -451,6 +461,17 @@ fn apply_memory_regions() {
             }
         }
         i = i + 1
+    }
+
+    var j: u32 = 0
+    while j < region_count {
+        let idx: u32 = j
+        if idx < memory_regions.len {
+            if memory_regions[idx].type != MEMORY_AVAILABLE {
+                mark_region_used(memory_regions[idx].base, memory_regions[idx].length)
+            }
+        }
+        j = j + 1
     }
 }
 
@@ -608,8 +629,8 @@ fn is_bit_set(page: u64): bool {
 // ALLOCATION
 // ============================================================================
 
-/// Allocate a single physical page frame (scans [hint..end) then wraps [0..hint))
-export fn alloc_page(): u64 {
+/// Internal unlocked single-page allocation (caller holds pmm_lock)
+fn alloc_page_unlocked(): u64 {
     var start_hint: u64 = next_free_byte_hint
     if start_hint >= BITMAP_SIZE { start_hint = 0 }
 
@@ -642,8 +663,18 @@ export fn alloc_page(): u64 {
     }
 
     next_free_byte_hint = 0
-    serial.write("[PMM] ERROR: Out of physical memory!\n")
     return 0
+}
+
+/// Allocate a single physical page frame (scans [hint..end) then wraps [0..hint))
+export fn alloc_page(): u64 {
+    spinlock.spinlock_acquire_irq(&pmm_lock)
+    let addr: u64 = alloc_page_unlocked()
+    spinlock.spinlock_release_irq(&pmm_lock)
+    if addr == 0 {
+        serial.write("[PMM] ERROR: Out of physical memory!\n")
+    }
+    return addr
 }
 
 /// Allocate contiguous physical pages
@@ -655,6 +686,8 @@ export fn alloc_pages(count: u64): u64 {
     if count == 1 {
         return alloc_page()
     }
+
+    spinlock.spinlock_acquire_irq(&pmm_lock)
 
     // Find contiguous free pages (inclusive of final page MAX_PAGES - count)
     var page: u64 = 0
@@ -696,12 +729,14 @@ export fn alloc_pages(count: u64): u64 {
             }
             used_pages = used_pages + count
 
+            spinlock.spinlock_release_irq(&pmm_lock)
             return page << PAGE_SHIFT
         }
 
         page = page + 1
     }
 
+    spinlock.spinlock_release_irq(&pmm_lock)
     serial.write("[PMM] ERROR: Cannot allocate ")
     serial.write_hex(count)
     serial.write(" contiguous pages!\n")
@@ -722,6 +757,8 @@ export fn alloc_pages_aligned(count: u64, alignment: u64): u64 {
     if align_pages == 0 {
         return alloc_pages(count)
     }
+
+    spinlock.spinlock_acquire_irq(&pmm_lock)
 
     var page: u64 = 0
     let max_start: u64 = MAX_PAGES - count
@@ -761,6 +798,7 @@ export fn alloc_pages_aligned(count: u64, alignment: u64): u64 {
             }
             used_pages = used_pages + count
 
+            spinlock.spinlock_release_irq(&pmm_lock)
             return page << PAGE_SHIFT
         }
 
@@ -770,6 +808,7 @@ export fn alloc_pages_aligned(count: u64, alignment: u64): u64 {
         page = page + align_pages
     }
 
+    spinlock.spinlock_release_irq(&pmm_lock)
     return 0
 }
 
@@ -784,7 +823,10 @@ export fn free_page(phys_addr: u64) {
         return
     }
 
+    spinlock.spinlock_acquire_irq(&pmm_lock)
+
     if !is_bit_set(page) {
+        spinlock.spinlock_release_irq(&pmm_lock)
         serial.write("[PMM] WARNING: Double free of page: 0x")
         serial.write_hex(phys_addr)
         serial.write("\n")
@@ -802,13 +844,17 @@ export fn free_page(phys_addr: u64) {
     if freed_byte < next_free_byte_hint {
         next_free_byte_hint = freed_byte
     }
+
+    spinlock.spinlock_release_irq(&pmm_lock)
 }
 
 /// Free contiguous physical pages
 export fn free_pages(phys_addr: u64, count: u64) {
     let page = phys_addr >> PAGE_SHIFT
 
-    let i: u64 = 0
+    spinlock.spinlock_acquire_irq(&pmm_lock)
+
+    var i: u64 = 0
     loop {
         if i >= count {
             break
@@ -830,6 +876,8 @@ export fn free_pages(phys_addr: u64, count: u64) {
     if freed_byte < next_free_byte_hint {
         next_free_byte_hint = freed_byte
     }
+
+    spinlock.spinlock_release_irq(&pmm_lock)
 }
 
 // ============================================================================
@@ -842,17 +890,26 @@ export fn is_page_free(phys_addr: u64): bool {
     if page >= MAX_PAGES {
         return false
     }
-    return !is_bit_set(page)
+    spinlock.spinlock_acquire_irq(&pmm_lock)
+    let free: bool = !is_bit_set(page)
+    spinlock.spinlock_release_irq(&pmm_lock)
+    return free
 }
 
 /// Get free page count
 export fn get_free_pages(): u64 {
-    return free_page_count
+    spinlock.spinlock_acquire_irq(&pmm_lock)
+    let v: u64 = free_page_count
+    spinlock.spinlock_release_irq(&pmm_lock)
+    return v
 }
 
 /// Get used page count
 export fn get_used_pages(): u64 {
-    return used_pages
+    spinlock.spinlock_acquire_irq(&pmm_lock)
+    let v: u64 = used_pages
+    spinlock.spinlock_release_irq(&pmm_lock)
+    return v
 }
 
 /// Get total page count

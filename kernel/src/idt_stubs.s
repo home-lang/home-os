@@ -44,7 +44,7 @@ ISR_NOERRCODE 18  /* Machine Check */
 ISR_NOERRCODE 19  /* SIMD Floating-Point Exception */
 ISR_NOERRCODE 20  /* Virtualization Exception */
 ISR_ERRCODE   21  /* Control Protection Exception */
-ISR_NOERRCODE 30  /* Security Exception */
+ISR_ERRCODE   30  /* Security Exception (#SX pushes an error code on AMD64) */
 ISR_NOERRCODE 31  /* Reserved */
 
 /* Hardware IRQ stubs.
@@ -218,6 +218,33 @@ isr_common_stub:
 /* u64 syscall_entry_addr(void) — the address of the entry below, so the IDT
  * can be built from Home. */
 .set KERNEL_CONTEXT_MAX, 8
+/* Offsets inside PerCPUSyscall (arch/x86_64/syscall_fast.home) and boot_percpu_gs */
+.set PERCPU_SAVED_DEPTH, 32
+.set PERCPU_SAVED_RSP,   40
+
+/* Ensure IA32_GS_BASE points to this CPU's per-CPU storage (using
+ * IA32_KERNEL_GS_BASE if configured, or boot_percpu_gs on early single-CPU boot).
+ * Clobbers %rax, %rcx, %rdx only. */
+.Lensure_kernel_gs:
+    movl $0xC0000101, %ecx      /* IA32_GS_BASE */
+    rdmsr
+    orl %edx, %eax
+    jnz .Lgs_base_ready
+    movl $0xC0000102, %ecx      /* IA32_KERNEL_GS_BASE */
+    rdmsr
+    movl %eax, %ecx
+    orl %edx, %ecx
+    jnz .Lgs_load_from_kgs
+    lea boot_percpu_gs(%rip), %rax
+    movq %rax, %rdx
+    shrq $32, %rdx
+    movl $0xC0000102, %ecx
+    wrmsr
+.Lgs_load_from_kgs:
+    movl $0xC0000101, %ecx
+    wrmsr
+.Lgs_base_ready:
+    ret
 
 .global syscall_entry_addr
 syscall_entry_addr:
@@ -228,20 +255,17 @@ syscall_entry_addr:
 syscall_entry:
     /* Clear DF per System V ABI so ring-3 DF=1 cannot reverse kernel string ops */
     cld
-    /* %rbp first, because this stub uses it as the scratch that holds the
-     * stack pointer across the ABI alignment below. It is callee-saved, so
-     * the handler would have preserved it — but the stub clobbered it before
-     * the handler was ever called, and every syscall returned to userspace
-     * with %rbp pointing into the kernel stack.
-     *
-     * Nothing noticed while the only userspace programs were hand-written
-     * assembly that never used a frame pointer. The first compiled program
-     * to make a syscall faulted on its next local-variable access. */
+    /* Save all SysV callee-saved registers so fork() captures the complete
+     * user register file and child tasks resume with intact rbx/r12-r15. */
+    push %r15
+    push %r14
+    push %r13
+    push %r12
+    push %rbx
     push %rbp
 
-    /* The other callee-saved registers are preserved by the handler; these
-     * are the caller-saved ones the userspace program expects to keep. %rax
-     * is not saved: it carries the return value out. */
+    /* Save caller-saved registers that userspace expects to survive int $0x80.
+     * %rax is pushed last so frame+0 holds the return value slot. */
     push %rcx
     push %r11
     push %rdi
@@ -253,13 +277,14 @@ syscall_entry:
 
     /* syscall_entry_dispatch(nr, a1, a2, a3, frame)
      *
-     * `frame` is where the pushes above ended up, with the iretq frame just
-     * beyond them — the whole user context in one place. fork copies it into
-     * the child, and enter_usermode_resume reads it back in the same order.
-     * Passing the address costs nothing here and saves the dispatcher having
-     * to reconstruct a layout only this stub knows. */
-    push %rax           /* the syscall number's slot becomes the child's
-                         * return value, and keeps the block 16-byte aligned */
+     * Frame layout (20 qwords = 160 bytes, 16-byte aligned):
+     *   frame+0   rax     frame+40  rsi     frame+80  rbx     frame+120 rip
+     *   frame+8   r10     frame+48  rdi     frame+88  r12     frame+128 cs
+     *   frame+16  r9      frame+56  r11     frame+96  r13     frame+136 rflags
+     *   frame+24  r8      frame+64  rcx     frame+104 r14     frame+144 rsp
+     *   frame+32  rdx     frame+72  rbp     frame+112 r15     frame+152 ss
+     */
+    push %rax
     mov %rsp, %r9       /* frame -> 5th argument, before %rax is reused */
 
     mov %rdx, %rcx      /* a3 -> 4th argument */
@@ -273,7 +298,7 @@ syscall_entry:
     call syscall_entry_dispatch
     mov %rbp, %rsp
 
-    add $8, %rsp        /* drop the slot pushed above */
+    add $8, %rsp        /* drop the saved rax slot (return value is in %rax) */
 
     pop %r10
     pop %r9
@@ -284,6 +309,11 @@ syscall_entry:
     pop %r11
     pop %rcx
     pop %rbp
+    pop %rbx
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
     iretq
 
 /* ---------------------------------------------------------------------------
@@ -328,17 +358,15 @@ enter_usermode:
     mov %rdx, %r10          /* argc */
     mov %rcx, %r11          /* argv */
 
-    /* Pushed, not stored. A child runs from inside its parent's wait()
-     * syscall, which is itself inside an enter_usermode — with one global
-     * slot the child's entry would overwrite the parent's context and the
-     * parent would have nowhere to return to. */
-    mov saved_depth(%rip), %rax
+    /* Save the kernel context in per-CPU %gs storage so concurrent SMP cores
+     * never race on a single global stack/depth pair. */
+    call .Lensure_kernel_gs
+    mov %gs:PERCPU_SAVED_DEPTH, %rax
     cmp $KERNEL_CONTEXT_MAX, %rax
     jge enter_usermode_too_deep
-    lea saved_kernel_rsp(%rip), %rcx
-    mov %rsp, (%rcx,%rax,8)
+    mov %rsp, %gs:PERCPU_SAVED_RSP(,%rax,8)
     inc %rax
-    mov %rax, saved_depth(%rip)
+    mov %rax, %gs:PERCPU_SAVED_DEPTH
 
     mov $0x23, %ax          /* user data selector, RPL 3 */
     mov %ax, %ds
@@ -440,12 +468,9 @@ process_first_run:
     mov %ax, %es
     mov %ax, %fs
     mov %ax, %gs
-    /* Scrub non-restored kernel registers so ring-3 cannot observe kernel pointers */
-    xor %rbx, %rbx
-    xor %r12, %r12
-    xor %r13, %r13
-    xor %r14, %r14
-    xor %r15, %r15
+    /* Pop the full 15-register user frame (including rbx, r12-r15). For a
+     * forked child these hold the parent's callee-saved registers; for a fresh
+     * spawn_background frame usermode.home zeroes them beforehand. */
     pop %rax
     pop %r10
     pop %r9
@@ -456,6 +481,11 @@ process_first_run:
     pop %r11
     pop %rcx
     pop %rbp
+    pop %rbx
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
     iretq
 
 /* enter_usermode_resume(frame, cr3) — continue a user context that was saved
@@ -479,13 +509,13 @@ enter_usermode_resume:
     pushfq
     cli
 
-    mov saved_depth(%rip), %rax
+    call .Lensure_kernel_gs
+    mov %gs:PERCPU_SAVED_DEPTH, %rax
     cmp $KERNEL_CONTEXT_MAX, %rax
     jge enter_usermode_too_deep
-    lea saved_kernel_rsp(%rip), %rcx
-    mov %rsp, (%rcx,%rax,8)
+    mov %rsp, %gs:PERCPU_SAVED_RSP(,%rax,8)
     inc %rax
-    mov %rax, saved_depth(%rip)
+    mov %rax, %gs:PERCPU_SAVED_DEPTH
 
     /* The address space first: everything below reads the frame, which the
      * kernel half of every space maps identically. */
@@ -502,30 +532,26 @@ enter_usermode_resume:
     mov %ax, %fs
     mov %ax, %gs
 
-    /* Scrub kernel callee-saved registers not present in the syscall frame so
-     * ring-3 cannot observe kernel pointers across enter_usermode_resume. */
-    xor %rbx, %rbx
-    xor %r12, %r12
-    xor %r13, %r13
-    xor %r14, %r14
-    xor %r15, %r15
-
     /* The frame's lowest slot is the %rax pushed last by syscall_entry, so
      * that comes off first. The order below is the push order reversed, and
-     * it has to stay in step with the stub above — they are two halves of one
-     * layout.
+     * restores all 15 user registers including callee-saved rbx and r12-r15.
      *
-     *   frame+0   rax        <- the value the resumed call returns
-     *   frame+8   r10
-     *   frame+16  r9
-     *   frame+24  r8
-     *   frame+32  rdx
-     *   frame+40  rsi
-     *   frame+48  rdi
-     *   frame+56  r11
-     *   frame+64  rcx
-     *   frame+72  rbp
-     *   frame+80  the iretq frame: rip, cs, rflags, rsp, ss
+     *   frame+0    rax        <- the value the resumed call returns
+     *   frame+8    r10
+     *   frame+16   r9
+     *   frame+24   r8
+     *   frame+32   rdx
+     *   frame+40   rsi
+     *   frame+48   rdi
+     *   frame+56   r11
+     *   frame+64   rcx
+     *   frame+72   rbp
+     *   frame+80   rbx
+     *   frame+88   r12
+     *   frame+96   r13
+     *   frame+104  r14
+     *   frame+112  r15
+     *   frame+120  the iretq frame: rip, cs, rflags, rsp, ss
      */
     pop %rax                /* the value the call returns */
     pop %r10
@@ -537,6 +563,11 @@ enter_usermode_resume:
     pop %r11
     pop %rcx
     pop %rbp
+    pop %rbx
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
     iretq
 
 enter_usermode_too_deep:
@@ -559,15 +590,15 @@ return_to_kernel_underflow:
  */
 .global return_to_kernel
 return_to_kernel:
-    /* Keep interrupts masked while updating saved_depth and switching %rsp */
+    /* Keep interrupts masked while updating per-CPU saved_depth and switching %rsp */
     cli
-    mov saved_depth(%rip), %rax
+    call .Lensure_kernel_gs
+    mov %gs:PERCPU_SAVED_DEPTH, %rax
     test %rax, %rax
     jz return_to_kernel_underflow
     dec %rax
-    mov %rax, saved_depth(%rip)
-    lea saved_kernel_rsp(%rip), %rcx
-    mov (%rcx,%rax,8), %rsp
+    mov %rax, %gs:PERCPU_SAVED_DEPTH
+    mov %gs:PERCPU_SAVED_RSP(,%rax,8), %rsp
     /* Restore caller RFLAGS (including original IF) and callee-saved regs */
     popfq
     pop %r15
@@ -579,10 +610,14 @@ return_to_kernel:
     ret
 
 .section .bss
-.align 8
-saved_kernel_rsp:
-    .space 8 * 8          /* KERNEL_CONTEXT_MAX entries */
-saved_depth:
-    .quad 0
+.align 64
+/* Fallback per-CPU GS block used before syscall_fast_init arms per_cpu_syscall[].
+ * Layout matches PerCPUSyscall:
+ *   0..31:   kernel_stack, user_stack, scratch, current_frame
+ *   32:      saved_depth (u64)
+ *   40..103: saved_kernel_rsp[8] (8 * u64)
+ */
+boot_percpu_gs:
+    .space 128
 
 .section .text

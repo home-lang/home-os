@@ -29,6 +29,74 @@ packed struct IDTPointer {
 // IDT with 256 entries (aligned to 4KB page boundary)
 let idt: [256]IDTEntry align(4096) = undefined
 
+// Dedicated 8KB IST emergency stacks for #DF (IST1), NMI (IST2), and #MC (IST3)
+const IST_STACK_SIZE: usize = 8192
+var idt_ist1_stack: [IST_STACK_SIZE]u8 align(16) = undefined
+var idt_ist2_stack: [IST_STACK_SIZE]u8 align(16) = undefined
+var idt_ist3_stack: [IST_STACK_SIZE]u8 align(16) = undefined
+
+// Install IST1..IST3 stack tops into the currently loaded 64-bit TSS.
+// Returns true if an active 64-bit TSS was found and populated.
+fn installTssIstStacks(): bool {
+    if !@targetIs("x86_64") {
+        return false
+    }
+    var tr_sel: u16 = 0
+    asm volatile ("str %[tr]"
+        : [tr] "=r" (tr_sel)
+    )
+    let tss_off: u64 = @as(u64, tr_sel & 0xFFF8)
+    if tss_off == 0 {
+        return false
+    }
+
+    var gdtr_buf: [10]u8 = undefined
+    let gdtr_ptr: u64 = @intFromPtr(&gdtr_buf)
+    asm volatile ("sgdt (%[p])"
+        :
+        : [p] "r" (gdtr_ptr)
+    )
+    let gdt_limit: u64 = @as(u64, gdtr_buf[0]) | (@as(u64, gdtr_buf[1]) << 8)
+    if tss_off + 15 > gdt_limit {
+        return false
+    }
+    var gdt_base: u64 = 0
+    var b: u32 = 0
+    while b < 8 {
+        gdt_base = gdt_base | (@as(u64, gdtr_buf[2 + b]) << (b * 8))
+        b = b + 1
+    }
+    if gdt_base == 0 {
+        return false
+    }
+
+    let desc_lo: u64 = unsafe { @as(*u64, @ptrFromInt(gdt_base + tss_off)).* }
+    let desc_hi: u64 = unsafe { @as(*u64, @ptrFromInt(gdt_base + tss_off + 8)).* }
+    let present: u64 = (desc_lo >> 47) & 1
+    let dtype: u64 = (desc_lo >> 40) & 0xF
+    if present == 0 or (dtype != 0x9 and dtype != 0xB) {
+        return false
+    }
+
+    let tss_base: u64 = ((desc_lo >> 16) & 0xFFFFFF) |
+                        (((desc_lo >> 56) & 0xFF) << 24) |
+                        ((desc_hi & 0xFFFFFFFF) << 32)
+    if tss_base == 0 {
+        return false
+    }
+
+    // 64-bit TSS IST offsets: IST1=+36, IST2=+44, IST3=+52
+    let ist1_top: u64 = (@intFromPtr(&idt_ist1_stack) + @as(u64, IST_STACK_SIZE)) & ~@as(u64, 15)
+    let ist2_top: u64 = (@intFromPtr(&idt_ist2_stack) + @as(u64, IST_STACK_SIZE)) & ~@as(u64, 15)
+    let ist3_top: u64 = (@intFromPtr(&idt_ist3_stack) + @as(u64, IST_STACK_SIZE)) & ~@as(u64, 15)
+    unsafe {
+        @as(*u64, @ptrFromInt(tss_base + 36)).* = ist1_top
+        @as(*u64, @ptrFromInt(tss_base + 44)).* = ist2_top
+        @as(*u64, @ptrFromInt(tss_base + 52)).* = ist3_top
+    }
+    return true
+}
+
 // Exception names for debugging
 let exception_names = [
     "Division By Zero",
@@ -82,12 +150,17 @@ fn createInterruptGate(handler: usize, selector: u16, dpl: u2, ist: u3): IDTEntr
     }
 }
 
-// Set an IDT entry
-fn setGate(index: u8, handler: u64, selector: u16, dpl: u2) {
+// Set an IDT entry with explicit IST index
+fn setGateIst(index: u8, handler: u64, selector: u16, dpl: u2, ist: u3) {
     let idx: u32 = @as(u32, index)
     if idx < idt.len {
-        idt[idx] = createInterruptGate(handler, selector, dpl, 0)
+        idt[idx] = createInterruptGate(handler, selector, dpl, ist)
     }
+}
+
+// Set an IDT entry (IST 0)
+fn setGate(index: u8, handler: u64, selector: u16, dpl: u2) {
+    setGateIst(index, handler, selector, dpl, 0)
 }
 
 // Generic exception handler
@@ -160,6 +233,8 @@ extern fn isr20()
 extern fn isr21()
 extern fn isr30()
 extern fn isr31()
+extern fn isr_stub_addr(vector: u64): u64
+extern fn syscall_entry_addr(): u64
 
 // Initialize IDT
 export fn init() {
@@ -187,28 +262,34 @@ export fn init() {
         i = i + 1
     }
 
-    // Install a default/spurious handler across ALL 256 IDT vectors first so
-    // vectors 22-29 and 32-255 are present and never trigger #GP -> triple fault
-    // on a stray IRQ or vector.
+    // Install dedicated IST1..IST3 stacks in the active TSS for #DF, NMI, #MC
+    let have_ist: bool = installTssIstStacks()
+    let ist_df: u3 = if have_ist { 1 } else { 0 }
+    let ist_nmi: u3 = if have_ist { 2 } else { 0 }
+    let ist_mc: u3 = if have_ist { 3 } else { 0 }
+
+    // Install real per-vector exception (0..31), hardware IRQ (32..47), and
+    // catch-all (48..255) stubs from idt_stubs.s across all 256 vectors.
     var v: u32 = 0
     while v < idt.len {
-        setGate(v, @intFromPtr(&isr31), 0x08, 0)
+        let stub: u64 = unsafe { isr_stub_addr(@as(u64, v)) }
+        setGate(@as(u8, v), stub, 0x08, 0)
         v = v + 1
     }
 
-    // Set up specific exception handlers (0-21, 30-31)
+    // Set up specific exception handlers (0-21, 30-31) with dedicated ISTs for #DF, NMI, #MC
     // DPL=0 (kernel only), selector=0x08 (kernel code segment)
     serial.writeString("Setting exception handlers...\n")
 
     setGate(0, @intFromPtr(&isr0), 0x08, 0)
     setGate(1, @intFromPtr(&isr1), 0x08, 0)
-    setGate(2, @intFromPtr(&isr2), 0x08, 0)
+    setGateIst(2, @intFromPtr(&isr2), 0x08, 0, ist_nmi)
     setGate(3, @intFromPtr(&isr3), 0x08, 0)
     setGate(4, @intFromPtr(&isr4), 0x08, 0)
     setGate(5, @intFromPtr(&isr5), 0x08, 0)
     setGate(6, @intFromPtr(&isr6), 0x08, 0)
     setGate(7, @intFromPtr(&isr7), 0x08, 0)
-    setGate(8, @intFromPtr(&isr8), 0x08, 0)
+    setGateIst(8, @intFromPtr(&isr8), 0x08, 0, ist_df)
     setGate(9, @intFromPtr(&isr9), 0x08, 0)
     setGate(10, @intFromPtr(&isr10), 0x08, 0)
     setGate(11, @intFromPtr(&isr11), 0x08, 0)
@@ -218,12 +299,16 @@ export fn init() {
     setGate(15, @intFromPtr(&isr15), 0x08, 0)
     setGate(16, @intFromPtr(&isr16), 0x08, 0)
     setGate(17, @intFromPtr(&isr17), 0x08, 0)
-    setGate(18, @intFromPtr(&isr18), 0x08, 0)
+    setGateIst(18, @intFromPtr(&isr18), 0x08, 0, ist_mc)
     setGate(19, @intFromPtr(&isr19), 0x08, 0)
     setGate(20, @intFromPtr(&isr20), 0x08, 0)
     setGate(21, @intFromPtr(&isr21), 0x08, 0)
     setGate(30, @intFromPtr(&isr30), 0x08, 0)
     setGate(31, @intFromPtr(&isr31), 0x08, 0)
+
+    // Install ring-3 accessible syscall gate at vector 0x80 (DPL=3)
+    let sc_entry: u64 = unsafe { syscall_entry_addr() }
+    setGate(0x80, sc_entry, 0x08, 3)
 
     serial.writeString("Exception handlers set\n")
 
