@@ -266,15 +266,51 @@ pub fn parseInterrupts(node: *const dtb.Node, allocator: std.mem.Allocator) ![]I
     return interrupts;
 }
 
-/// Find interrupt parent node
-fn findInterruptParent(node: *const dtb.Node) ?*const dtb.Node {
-    // Check for interrupt-parent property
-    if (node.getProperty("interrupt-parent")) |prop| {
-        _ = prop; // Would need to resolve phandle
-        // For now, search upward for interrupt-controller
+fn findNodeByPhandle(root: *const dtb.Node, target_phandle: u32, depth: usize) ?*const dtb.Node {
+    if (depth >= dtb.MAX_DTB_DEPTH) return null;
+
+    if (root.getProperty("phandle")) |prop| {
+        if (prop.asU32()) |val| {
+            if (val == target_phandle) return root;
+        }
+    }
+    if (root.getProperty("linux,phandle")) |prop| {
+        if (prop.asU32()) |val| {
+            if (val == target_phandle) return root;
+        }
     }
 
-    // Search upward for interrupt-controller
+    for (root.children.items) |child| {
+        if (findNodeByPhandle(child, target_phandle, depth + 1)) |found| {
+            return found;
+        }
+    }
+
+    return null;
+}
+
+/// Find interrupt parent node (resolves interrupt-parent phandle across the tree)
+fn findInterruptParent(node: *const dtb.Node) ?*const dtb.Node {
+    // Walk up to find tree root for phandle resolution
+    var root: *const dtb.Node = node;
+    while (root.parent) |p| {
+        root = p;
+    }
+
+    // Per Devicetree Spec v0.4 §2.4.1, check node and ancestors for interrupt-parent phandle
+    var cur: ?*const dtb.Node = node;
+    while (cur) |n| {
+        if (n.getProperty("interrupt-parent")) |prop| {
+            if (prop.asU32()) |phandle| {
+                if (findNodeByPhandle(root, phandle, 0)) |target| {
+                    return target;
+                }
+            }
+        }
+        cur = n.parent;
+    }
+
+    // Fallback: search upward for enclosing interrupt-controller
     var current = node.parent;
     while (current) |parent_node| {
         if (parent_node.getProperty("interrupt-controller")) |_| {

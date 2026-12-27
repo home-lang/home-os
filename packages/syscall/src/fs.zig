@@ -209,6 +209,25 @@ fn statLinux(path_z: [:0]const u8, follow_symlinks: bool) !PosixMetadata {
     }
 }
 
+fn widenStatUnsigned(val: anytype) u64 {
+    const T = @TypeOf(val);
+    const info = @typeInfo(T);
+    if (info == .int and info.int.signedness == .signed) {
+        const U = std.meta.Int(.unsigned, info.int.bits);
+        return @as(u64, @as(U, @bitCast(val)));
+    }
+    return @intCast(val);
+}
+
+fn clampNonNegativeU64(val: anytype) u64 {
+    const T = @TypeOf(val);
+    const info = @typeInfo(T);
+    if (info == .int and info.int.signedness == .signed) {
+        if (val < 0) return 0;
+    }
+    return @intCast(val);
+}
+
 fn statPosix(path: []const u8, follow_symlinks: bool) !PosixMetadata {
     if (comptime !has_posix_metadata) unreachable;
 
@@ -231,19 +250,19 @@ fn statPosix(path: []const u8, follow_symlinks: bool) !PosixMetadata {
                 const mtime = result.mtime();
                 const ctime = result.ctime();
                 return .{
-                    .mode = @intCast(result.mode),
-                    .size = @intCast(result.size),
-                    .uid = @intCast(result.uid),
-                    .gid = @intCast(result.gid),
+                    .mode = @intCast(widenStatUnsigned(result.mode) & 0xFFFF_FFFF),
+                    .size = clampNonNegativeU64(result.size),
+                    .uid = @intCast(widenStatUnsigned(result.uid) & 0xFFFF_FFFF),
+                    .gid = @intCast(widenStatUnsigned(result.gid) & 0xFFFF_FFFF),
                     .atime = @as(i128, atime.sec) * std.time.ns_per_s + atime.nsec,
                     .mtime = @as(i128, mtime.sec) * std.time.ns_per_s + mtime.nsec,
                     .ctime = @as(i128, ctime.sec) * std.time.ns_per_s + ctime.nsec,
-                    .inode = @intCast(result.ino),
-                    .nlink = @intCast(result.nlink),
-                    .dev = @intCast(result.dev),
-                    .rdev = @intCast(result.rdev),
-                    .blksize = @intCast(result.blksize),
-                    .blocks = @intCast(result.blocks),
+                    .inode = widenStatUnsigned(result.ino),
+                    .nlink = widenStatUnsigned(result.nlink),
+                    .dev = widenStatUnsigned(result.dev),
+                    .rdev = widenStatUnsigned(result.rdev),
+                    .blksize = clampNonNegativeU64(result.blksize),
+                    .blocks = clampNonNegativeU64(result.blocks),
                 };
             },
             .INTR => continue,

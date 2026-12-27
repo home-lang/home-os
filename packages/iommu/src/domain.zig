@@ -285,7 +285,11 @@ pub const DomainAllocator = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        _ = self.domains.remove(domain.id);
+        const removed = self.domains.fetchRemove(domain.id) orelse return;
+        if (removed.value != domain) {
+            self.domains.putAssumeCapacity(removed.key, removed.value);
+            return;
+        }
         domain.deinit();
         self.allocator.destroy(domain);
     }

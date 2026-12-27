@@ -98,24 +98,36 @@ pub const TransferStats = struct {
         };
     }
 
+    fn saturatingFetchAdd(counter: *std.atomic.Value(u64), delta: u64) void {
+        var cur = counter.load(.monotonic);
+        while (true) {
+            const next = cur +| delta;
+            if (counter.cmpxchgWeak(cur, next, .monotonic, .monotonic)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn recordRead(self: *TransferStats, bytes: u64) void {
-        _ = self.bytes_read.fetchAdd(bytes, .monotonic);
-        _ = self.read_operations.fetchAdd(1, .monotonic);
+        saturatingFetchAdd(&self.bytes_read, bytes);
+        saturatingFetchAdd(&self.read_operations, 1);
         self.last_activity.store(compat.nowSeconds(self.io), .release);
     }
 
     pub fn recordWrite(self: *TransferStats, bytes: u64) void {
-        _ = self.bytes_written.fetchAdd(bytes, .monotonic);
-        _ = self.write_operations.fetchAdd(1, .monotonic);
+        saturatingFetchAdd(&self.bytes_written, bytes);
+        saturatingFetchAdd(&self.write_operations, 1);
         self.last_activity.store(compat.nowSeconds(self.io), .release);
     }
 
     pub fn getTotalBytes(self: *const TransferStats) u64 {
-        return self.bytes_read.load(.monotonic) + self.bytes_written.load(.monotonic);
+        return self.bytes_read.load(.monotonic) +| self.bytes_written.load(.monotonic);
     }
 
     pub fn getTotalOperations(self: *const TransferStats) u64 {
-        return self.read_operations.load(.monotonic) + self.write_operations.load(.monotonic);
+        return self.read_operations.load(.monotonic) +| self.write_operations.load(.monotonic);
     }
 
     pub fn getReadThroughput(self: *const TransferStats) f64 {
@@ -169,9 +181,12 @@ pub const MonitorSession = struct {
 
 /// USB monitor
 pub const Monitor = struct {
+    pub const DEFAULT_MAX_SESSIONS: usize = 4096;
+
     events: std.ArrayList(Event),
     sessions: std.AutoHashMap(usb.DeviceID, MonitorSession),
     max_events: usize,
+    max_sessions: usize,
     allocator: std.mem.Allocator,
     io: Io,
     mutex: Io.Mutex,
@@ -189,6 +204,7 @@ pub const Monitor = struct {
             .events = std.ArrayList(Event).empty,
             .sessions = std.AutoHashMap(usb.DeviceID, MonitorSession).init(allocator),
             .max_events = max_events,
+            .max_sessions = DEFAULT_MAX_SESSIONS,
             .allocator = allocator,
             .io = io,
             .mutex = .init,
@@ -224,6 +240,10 @@ pub const Monitor = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        if (!self.sessions.contains(device_id) and self.sessions.count() >= self.max_sessions) {
+            return error.TooManySessions;
+        }
+
         const session = MonitorSession.initWithIo(self.io, device_id);
         const gop = try self.sessions.getOrPut(device_id);
         const previous = if (gop.found_existing) gop.value_ptr.* else null;
@@ -250,8 +270,8 @@ pub const Monitor = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        if (self.sessions.get(device_id.*)) |session| {
-            // Log disconnection event (rotating history if full)
+        if (self.sessions.remove(device_id.*)) {
+            // Session already removed so OOM during event logging cannot leak the session
             const event = Event.initWithIo(
                 self.io,
                 .device_disconnected,
@@ -261,9 +281,6 @@ pub const Monitor = struct {
             );
 
             try self.appendEventLocked(event);
-
-            _ = session;
-            _ = self.sessions.remove(device_id.*);
         }
     }
 

@@ -79,7 +79,9 @@ pub fn loadDump(allocator: std.mem.Allocator, path: []const u8) !encrypt.Encrypt
     const data_len = std.math.cast(usize, data_len_u64) orelse return error.DumpTooLarge;
     if (data_len > MAX_LOAD_DUMP_SIZE) return error.DumpTooLarge;
     const stat = try file.stat(io);
-    if (data_len_u64 > stat.size -| offset) return error.UnexpectedEof;
+    const expected_size = std.math.add(u64, offset, data_len_u64) catch return error.DumpTooLarge;
+    if (stat.size < expected_size) return error.UnexpectedEof;
+    if (stat.size > expected_size) return error.InvalidDumpFile;
 
     // Read encrypted data
     const encrypted_data = try allocator.alloc(u8, data_len);

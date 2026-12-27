@@ -120,12 +120,14 @@ pub const Key = struct {
         @memset(public_key, 0);
 
         var seed: [32]u8 = undefined;
+        defer std.crypto.secureZero(u8, &seed);
         try compat.randomSecure(&seed);
-        const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+        var kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
         const pk_bytes = kp.public_key.toBytes();
         @memcpy(public_key[0..@min(pk_bytes.len, public_key.len)], pk_bytes[0..@min(pk_bytes.len, public_key.len)]);
 
-        return .{
+        var key = Key{
             .handle = handle,
             .key_type = key_type,
             .algorithm = algorithm,
@@ -135,6 +137,8 @@ pub const Key = struct {
             .auth_value = &[_]u8{},
             .allocator = allocator,
         };
+        _ = &key;
+        return key;
     }
 
     pub fn deinit(self: *Key) void {
@@ -212,24 +216,121 @@ pub fn createKey(
     return key;
 }
 
-/// Load key into TPM
+fn verifyKeyAuth(key: *const Key, supplied_auth: ?[]const u8) !void {
+    if (key.auth_value.len == 0) return;
+    const provided = supplied_auth orelse return error.AuthorizationRequired;
+    if (provided.len != key.auth_value.len) return error.AuthorizationFailed;
+    var diff: u8 = 0;
+    for (provided, key.auth_value) |a, b| {
+        diff |= a ^ b;
+    }
+    if (diff != 0) return error.AuthorizationFailed;
+}
+
+/// Wrap child key material under a storage parent key (AEAD AES-256-GCM)
+pub fn wrapKey(
+    allocator: std.mem.Allocator,
+    parent: *const Key,
+    child: *const Key,
+) ![]u8 {
+    if (!parent.attributes.decrypt or !parent.attributes.restricted) {
+        return error.InvalidParentKey;
+    }
+
+    var plain: [34]u8 = undefined;
+    defer std.crypto.secureZero(u8, &plain);
+    plain[0] = @intFromEnum(child.key_type);
+    plain[1] = @intFromEnum(child.algorithm);
+    @memcpy(plain[2..34], &child.private_seed);
+
+    var nonce: [12]u8 = undefined;
+    try compat.randomSecure(&nonce);
+
+    const blob = try allocator.alloc(u8, 12 + 16 + plain.len);
+    errdefer allocator.free(blob);
+
+    @memcpy(blob[0..12], &nonce);
+    var tag: [16]u8 = undefined;
+    var aad: [4]u8 = undefined;
+    std.mem.writeInt(u32, &aad, parent.handle, .little);
+
+    std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(
+        blob[28..],
+        &tag,
+        &plain,
+        &aad,
+        nonce,
+        parent.private_seed,
+    );
+    @memcpy(blob[12..28], &tag);
+    return blob;
+}
+
+/// Load key into TPM by unwrapping an AEAD-protected key blob under parent
 pub fn loadKey(
     allocator: std.mem.Allocator,
     parent: *const Key,
     key_blob: []const u8,
 ) !Key {
-    _ = parent;
-    _ = key_blob;
+    if (!parent.attributes.decrypt or !parent.attributes.restricted) {
+        return error.InvalidParentKey;
+    }
+    // Blob format: nonce(12) || tag(16) || ciphertext(key_type(1) || algorithm(1) || seed(32))
+    if (key_blob.len != 12 + 16 + 34) {
+        return error.InvalidKeyBlob;
+    }
 
-    // In production, would send TPM2_Load command
-    // For now, create a dummy key
-    return Key.init(
-        allocator,
-        0x80000002,
-        .signing,
-        .rsa_2048,
-        KeyAttributes.forSigning(),
-    );
+    const nonce = key_blob[0..12].*;
+    const tag = key_blob[12..28].*;
+    const ciphertext = key_blob[28..];
+
+    var aad: [4]u8 = undefined;
+    std.mem.writeInt(u32, &aad, parent.handle, .little);
+
+    var plain: [34]u8 = undefined;
+    defer std.crypto.secureZero(u8, &plain);
+
+    std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(
+        &plain,
+        ciphertext,
+        tag,
+        &aad,
+        nonce,
+        parent.private_seed,
+    ) catch return error.DecryptionFailed;
+
+    const key_type = std.enums.fromInt(KeyType, plain[0]) orelse return error.InvalidKeyBlob;
+    const algorithm = std.enums.fromInt(Algorithm, plain[1]) orelse return error.InvalidKeyBlob;
+
+    const attributes = switch (key_type) {
+        .storage => KeyAttributes.forStorage(),
+        .signing => KeyAttributes.forSigning(),
+        .encryption => KeyAttributes.forEncryption(),
+        else => KeyAttributes{},
+    };
+
+    const key_size = algorithm.keySize();
+    const public_key = try allocator.alloc(u8, key_size);
+    errdefer allocator.free(public_key);
+    @memset(public_key, 0);
+
+    var seed: [32]u8 = plain[2..34].*;
+    defer std.crypto.secureZero(u8, &seed);
+    var kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const pk_bytes = kp.public_key.toBytes();
+    @memcpy(public_key[0..@min(pk_bytes.len, public_key.len)], pk_bytes[0..@min(pk_bytes.len, public_key.len)]);
+
+    return .{
+        .handle = 0x80000002,
+        .key_type = key_type,
+        .algorithm = algorithm,
+        .attributes = attributes,
+        .public_key = public_key,
+        .private_seed = seed,
+        .auth_value = &[_]u8{},
+        .allocator = allocator,
+    };
 }
 
 /// Flush key from TPM (unload transient key)
@@ -249,15 +350,17 @@ pub fn evictControl(
     // In production, would send TPM2_EvictControl command
 }
 
-/// Sign data with TPM key (zero-initialized signature buffer, no heap leak)
-pub fn sign(
+/// Sign data with TPM key (enforces auth_value when set; zeroes stack secrets)
+pub fn signWithAuth(
     allocator: std.mem.Allocator,
     key: *const Key,
     data: []const u8,
+    auth_value: ?[]const u8,
 ) ![]u8 {
     if (!key.attributes.sign) {
         return error.KeyCannotSign;
     }
+    try verifyKeyAuth(key, auth_value);
 
     const sig_len = @max(key.algorithm.keySize(), std.crypto.sign.Ed25519.Signature.encoded_length);
     const signature = try allocator.alloc(u8, sig_len);
@@ -265,9 +368,11 @@ pub fn sign(
     @memset(signature, 0);
 
     var digest: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digest);
     std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
 
-    const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(key.private_seed);
+    var kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(key.private_seed);
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
     const sig = try kp.sign(&digest, null);
     const sig_bytes = sig.toBytes();
     @memcpy(signature[0..sig_bytes.len], &sig_bytes);
@@ -275,19 +380,97 @@ pub fn sign(
     return signature;
 }
 
-/// Decrypt data with TPM key
-pub fn decrypt(
+/// Sign data with TPM key (fails closed if key has an auth_value configured)
+pub fn sign(
     allocator: std.mem.Allocator,
     key: *const Key,
-    encrypted: []const u8,
+    data: []const u8,
+) ![]u8 {
+    return signWithAuth(allocator, key, data, null);
+}
+
+/// Encrypt data under TPM decryption key using AES-256-GCM (format: nonce(12) || tag(16) || ciphertext)
+pub fn encrypt(
+    allocator: std.mem.Allocator,
+    key: *const Key,
+    plaintext: []const u8,
 ) ![]u8 {
     if (!key.attributes.decrypt) {
         return error.KeyCannotDecrypt;
     }
 
-    // In production, would send TPM2_RSA_Decrypt command
-    // For now, return copy (simulated decryption)
-    return try allocator.dupe(u8, encrypted);
+    var nonce: [12]u8 = undefined;
+    try compat.randomSecure(&nonce);
+
+    const out = try allocator.alloc(u8, 12 + 16 + plaintext.len);
+    errdefer allocator.free(out);
+
+    @memcpy(out[0..12], &nonce);
+    var tag: [16]u8 = undefined;
+    var aad: [4]u8 = undefined;
+    std.mem.writeInt(u32, &aad, key.handle, .little);
+
+    std.crypto.aead.aes_gcm.Aes256Gcm.encrypt(
+        out[28..],
+        &tag,
+        plaintext,
+        &aad,
+        nonce,
+        key.private_seed,
+    );
+    @memcpy(out[12..28], &tag);
+    return out;
+}
+
+/// Decrypt AEAD-encrypted data with TPM key (enforces auth_value when set; fails closed on invalid ciphertext)
+pub fn decryptWithAuth(
+    allocator: std.mem.Allocator,
+    key: *const Key,
+    encrypted: []const u8,
+    auth_value: ?[]const u8,
+) ![]u8 {
+    if (!key.attributes.decrypt) {
+        return error.KeyCannotDecrypt;
+    }
+    try verifyKeyAuth(key, auth_value);
+
+    // Must contain nonce(12) + auth_tag(16)
+    if (encrypted.len < 28) {
+        return error.InvalidCiphertext;
+    }
+
+    const nonce = encrypted[0..12].*;
+    const tag = encrypted[12..28].*;
+    const ciphertext = encrypted[28..];
+
+    var aad: [4]u8 = undefined;
+    std.mem.writeInt(u32, &aad, key.handle, .little);
+
+    const plaintext = try allocator.alloc(u8, ciphertext.len);
+    errdefer {
+        std.crypto.secureZero(u8, plaintext);
+        allocator.free(plaintext);
+    }
+
+    std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(
+        plaintext,
+        ciphertext,
+        tag,
+        &aad,
+        nonce,
+        key.private_seed,
+    ) catch return error.DecryptionFailed;
+
+    return plaintext;
+}
+
+/// Decrypt data with TPM key (fails closed if key has an auth_value configured)
+pub fn decrypt(
+    allocator: std.mem.Allocator,
+    key: *const Key,
+    encrypted: []const u8,
+) ![]u8 {
+    return decryptWithAuth(allocator, key, encrypted, null);
 }
 
 test "create primary key" {

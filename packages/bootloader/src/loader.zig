@@ -149,8 +149,8 @@ pub const KernelLoader = struct {
         }
 
         var min_paddr: ?u64 = null;
-        var min_vaddr: ?u64 = null;
-        var max_vend: u64 = 0;
+        var total_size: usize = 0;
+        var entry_in_segment = false;
 
         var i: usize = 0;
         while (i < ph_count) : (i += 1) {
@@ -174,8 +174,14 @@ pub const KernelLoader = struct {
                 if (file_end > kernel_data.len) {
                     return error.InvalidELF;
                 }
-                const seg_end = std.math.add(u64, ph.vaddr, ph.memsz) catch return error.InvalidELF;
+                const seg_vend = std.math.add(u64, ph.vaddr, ph.memsz) catch return error.InvalidELF;
+                _ = std.math.add(u64, ph.paddr, ph.memsz) catch return error.InvalidELF;
                 const seg_size = std.math.cast(usize, ph.memsz) orelse return error.InvalidELF;
+                total_size = std.math.add(usize, total_size, seg_size) catch return error.InvalidELF;
+
+                if (elf_header.entry >= ph.vaddr and elf_header.entry < seg_vend) {
+                    entry_in_segment = true;
+                }
 
                 const segment = LoadedKernel.Segment{
                     .virtual_addr = ph.vaddr,
@@ -187,16 +193,15 @@ pub const KernelLoader = struct {
                 try loaded.addSegment(segment);
 
                 min_paddr = if (min_paddr) |cur| @min(cur, ph.paddr) else ph.paddr;
-                min_vaddr = if (min_vaddr) |cur| @min(cur, ph.vaddr) else ph.vaddr;
-                if (seg_end > max_vend) {
-                    max_vend = seg_end;
-                }
             }
         }
 
-        if (min_vaddr) |vbase| {
+        if (loaded.segments.items.len > 0) {
+            if (!entry_in_segment) {
+                return error.InvalidEntryPoint;
+            }
             loaded.load_address = min_paddr.?;
-            loaded.size = std.math.cast(usize, max_vend - vbase) orelse return error.InvalidELF;
+            loaded.size = total_size;
         }
 
         return loaded;
@@ -358,10 +363,9 @@ test "kernel loader initialization" {
     var loader = KernelLoader.init(testing.allocator);
 
     // Create minimal valid ELF
-    var kernel_data: [1024]u8 = undefined;
-    @memset(&kernel_data, 0);
+    var kernel_data: [1024]u8 align(@alignOf(ElfHeader)) = @splat(0);
 
-    const header: *ElfHeader = @ptrCast(@alignCast(&kernel_data));
+    const header: *ElfHeader = @ptrCast(&kernel_data);
     header.magic = [_]u8{ 0x7F, 'E', 'L', 'F' };
     header.class = 2;
     header.data = 1;

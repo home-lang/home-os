@@ -239,7 +239,7 @@ pub const Detector = struct {
         keystroke_count: u32,
         time_window: f64,
     ) !void {
-        if (time_window <= 0) return error.InvalidTimeWindow;
+        if (!std.math.isFinite(time_window) or !(time_window > 0)) return error.InvalidTimeWindow;
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

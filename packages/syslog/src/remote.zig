@@ -100,10 +100,10 @@ pub const RemoteClient = struct {
         if (key_copy) |*key| {
             defer std.crypto.secureZero(u8, std.mem.asBytes(key));
             const seq = self.sequence.fetchAdd(1, .monotonic);
-            const auth_log = try auth.authenticateLog(message, key, seq);
+            var auth_log = try auth.authenticateLog(message, key, seq);
+            defer auth_log.deinit();
 
             // In production, would send authenticated log over TLS
-            _ = auth_log;
         }
         // In production, would send formatted message over TLS
     }

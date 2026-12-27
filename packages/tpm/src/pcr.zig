@@ -209,6 +209,9 @@ pub const PcrSelection = struct {
     }
 
     pub fn selectRange(self: *PcrSelection, start: PcrIndex, end: PcrIndex) !void {
+        if (start > end or end >= 24) {
+            return error.InvalidPcrIndex;
+        }
         var i = start;
         while (i <= end) : (i += 1) {
             try self.select(i);

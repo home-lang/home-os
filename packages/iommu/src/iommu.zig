@@ -341,3 +341,10 @@ test "fault recording" {
     try testing.expectEqual(@as(u64, 2), iommu.status.getFaultCount());
     try testing.expectEqual(@as(u64, 1), iommu.status.getTranslationErrors());
 }
+
+test {
+    std.testing.refAllDecls(dmar);
+    std.testing.refAllDecls(iommu_domain);
+    std.testing.refAllDecls(page_table);
+    std.testing.refAllDecls(interrupt);
+}

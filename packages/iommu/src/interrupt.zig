@@ -95,14 +95,14 @@ pub const InterruptRemappingTable = struct {
         self.allocator.free(self.entries);
     }
 
-    pub fn getEntry(self: *InterruptRemappingTable, index: usize) ?*IRTE {
+    pub fn getEntry(self: *InterruptRemappingTable, index: usize) ?IRTE {
         if (index >= self.size) return null;
 
         const io = iommu.io();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        return &self.entries[index];
+        return self.entries[index];
     }
 
     pub fn setEntry(self: *InterruptRemappingTable, index: usize, entry: IRTE) !void {
@@ -202,7 +202,7 @@ pub const MSIData = packed struct {
 /// Interrupt remapping manager
 pub const InterruptRemappingManager = struct {
     table: InterruptRemappingTable,
-    enabled: bool,
+    enabled: std.atomic.Value(bool),
     device_mappings: std.AutoHashMap(iommu.DeviceID, usize), // Device -> IRTE index
     allocator: std.mem.Allocator,
     mutex: std.Io.Mutex,
@@ -210,7 +210,7 @@ pub const InterruptRemappingManager = struct {
     pub fn init(allocator: std.mem.Allocator, table_size: usize) !InterruptRemappingManager {
         return .{
             .table = try InterruptRemappingTable.init(allocator, table_size),
-            .enabled = false,
+            .enabled = std.atomic.Value(bool).init(false),
             .device_mappings = std.AutoHashMap(iommu.DeviceID, usize).init(allocator),
             .allocator = allocator,
             .mutex = .init,
@@ -227,7 +227,7 @@ pub const InterruptRemappingManager = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        self.enabled = true;
+        self.enabled.store(true, .release);
     }
 
     pub fn disable(self: *InterruptRemappingManager) void {
@@ -235,7 +235,7 @@ pub const InterruptRemappingManager = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        self.enabled = false;
+        self.enabled.store(false, .release);
     }
 
     pub fn mapDeviceInterrupt(
@@ -294,7 +294,7 @@ pub const InterruptRemappingManager = struct {
     }
 
     pub fn isEnabled(self: *const InterruptRemappingManager) bool {
-        return self.enabled;
+        return self.enabled.load(.acquire);
     }
 
     pub fn getMappedDeviceCount(self: *InterruptRemappingManager) usize {

@@ -21,7 +21,7 @@ pub const PrivateKey = struct {
         const key_data = try allocator.alloc(u8, key_size);
         errdefer allocator.free(key_data);
 
-        // Generate valid asymmetric secret key material
+        // Generate valid asymmetric secret key material (fail closed for unimplemented RSA)
         switch (algorithm) {
             .ecdsa_p256_sha256 => {
                 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP256Sha256;
@@ -32,11 +32,13 @@ pub const PrivateKey = struct {
                 const sk_bytes = kp.secret_key.toBytes();
                 @memcpy(key_data[0..sk_bytes.len], &sk_bytes);
             },
-            .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
+            .ed25519 => {
                 @memset(key_data, 0);
-                // First 32 bytes hold a real Ed25519 seed; remainder is random private padding
                 try compat.randomSecure(key_data);
                 _ = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(key_data[0..32].*);
+            },
+            .rsa_2048_sha256, .rsa_4096_sha256 => {
+                return error.UnsupportedAlgorithm;
             },
         }
 
@@ -77,11 +79,14 @@ pub const PrivateKey = struct {
                 const pk_sec1 = kp.public_key.toCompressedSec1();
                 @memcpy(out[0..pk_sec1.len], &pk_sec1);
             },
-            .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
+            .ed25519 => {
                 if (self.key_data.len < 32) return error.InvalidKeySize;
                 const kp = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(self.key_data[0..32].*);
                 const pk_bytes = kp.public_key.toBytes();
                 @memcpy(out[0..pk_bytes.len], &pk_bytes);
+            },
+            .rsa_2048_sha256, .rsa_4096_sha256 => {
+                return error.UnsupportedAlgorithm;
             },
         }
     }
@@ -168,22 +173,22 @@ pub const PrivateKey = struct {
             allocator.free(content);
         }
 
-        // Extract content between markers
-        const begin = "-----BEGIN PRIVATE KEY-----\n";
+        // Extract content between markers (handles both LF and CRLF line endings)
+        const begin = "-----BEGIN PRIVATE KEY-----";
         const end = "-----END PRIVATE KEY-----";
 
         const start_idx = std.mem.indexOf(u8, content, begin) orelse return error.InvalidPemFormat;
         const payload_start = start_idx + begin.len;
         const payload_end = std.mem.indexOf(u8, content[payload_start..], end) orelse return error.InvalidPemFormat;
-        var b64_data = content[payload_start .. payload_start + payload_end];
+        var b64_data = std.mem.trim(u8, content[payload_start .. payload_start + payload_end], "\r\n");
 
-        // Parse optional explicit "Algorithm: <name>\n" header to preserve Ed25519 vs ECDSA P-256
+        // Parse optional explicit "Algorithm: <name>" header to preserve Ed25519 vs ECDSA P-256
         var explicit_algorithm: ?modsign.SignatureAlgorithm = null;
         if (std.mem.startsWith(u8, b64_data, "Algorithm:")) {
             const nl = std.mem.indexOfScalar(u8, b64_data, '\n') orelse return error.InvalidPemFormat;
             const alg_name = std.mem.trim(u8, b64_data["Algorithm:".len..nl], " \t\r");
             explicit_algorithm = parseAlgorithmTag(alg_name) orelse return error.InvalidAlgorithm;
-            b64_data = b64_data[nl + 1 ..];
+            b64_data = std.mem.trimStart(u8, b64_data[nl + 1 ..], "\r\n");
         }
 
         // Remove newlines
@@ -313,10 +318,15 @@ pub const KeyPair = struct {
 test "key generation" {
     const testing = std.testing;
 
-    var key = try PrivateKey.generate(testing.allocator, .rsa_2048_sha256, "test_key");
+    try testing.expectError(
+        error.UnsupportedAlgorithm,
+        PrivateKey.generate(testing.allocator, .rsa_2048_sha256, "rsa_unsupported"),
+    );
+
+    var key = try PrivateKey.generate(testing.allocator, .ed25519, "test_key");
     defer key.deinit();
 
-    try testing.expectEqual(@as(usize, 256), key.key_data.len);
+    try testing.expectEqual(@as(usize, 32), key.key_data.len);
     try testing.expectEqualStrings("test_key", key.description);
 
     // Key ID should be non-zero
@@ -333,7 +343,7 @@ test "key generation" {
 test "public key derivation" {
     const testing = std.testing;
 
-    var priv_key = try PrivateKey.generate(testing.allocator, .rsa_2048_sha256, "test");
+    var priv_key = try PrivateKey.generate(testing.allocator, .ed25519, "test");
     defer priv_key.deinit();
 
     var pub_key = try priv_key.getPublicKey(testing.allocator);

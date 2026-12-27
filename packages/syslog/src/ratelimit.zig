@@ -17,7 +17,7 @@ pub const RateLimiter = struct {
             .capacity = capacity,
             .tokens = std.atomic.Value(u32).init(capacity),
             .refill_rate = refill_rate,
-            .last_refill = std.atomic.Value(i64).init(compat.timestamp()),
+            .last_refill = std.atomic.Value(i64).init(compat.monotonicTimestamp()),
             .mutex = .init,
         };
     }
@@ -59,7 +59,7 @@ pub const RateLimiter = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        const now = compat.timestamp();
+        const now = compat.monotonicTimestamp();
         const last = self.last_refill.load(.acquire);
         const elapsed = now - last;
 
@@ -200,13 +200,15 @@ pub const RateLimitStats = struct {
     }
 
     pub fn getTotal(self: *const RateLimitStats) u64 {
-        return self.getAllowed() + self.getDenied();
+        return self.getAllowed() +| self.getDenied();
     }
 
     pub fn getDenyRate(self: *const RateLimitStats) f64 {
-        const total = self.getTotal();
+        const allowed = self.getAllowed();
+        const denied = self.getDenied();
+        const total = allowed +| denied;
         if (total == 0) return 0.0;
-        return @as(f64, @floatFromInt(self.getDenied())) / @as(f64, @floatFromInt(total));
+        return @as(f64, @floatFromInt(denied)) / @as(f64, @floatFromInt(total));
     }
 };
 

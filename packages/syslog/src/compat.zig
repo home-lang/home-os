@@ -8,6 +8,10 @@ pub fn timestamp() i64 {
     return std.Io.Clock.real.now(io()).toSeconds();
 }
 
+pub fn monotonicTimestamp() i64 {
+    return std.Io.Clock.awake.now(io()).toSeconds();
+}
+
 pub fn randomSecure(buffer: []u8) !void {
     try std.Io.randomSecure(io(), buffer);
 }

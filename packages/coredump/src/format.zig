@@ -182,6 +182,7 @@ pub fn verifyDumpIntegrity(path: []const u8) !bool {
 
     const data_len_offset = HEADER_LEN - 8;
     const data_len = std.mem.readInt(u64, header[data_len_offset..HEADER_LEN], .little);
+    if (data_len > decrypt.MAX_LOAD_DUMP_SIZE) return false;
     const expected_size = std.math.add(u64, HEADER_LEN, data_len) catch return false;
     return stat.size == expected_size;
 }

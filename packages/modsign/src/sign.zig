@@ -62,7 +62,7 @@ fn generateSignature(
             const sig_bytes = sig.toBytes();
             @memcpy(sig_out[0..sig_bytes.len], &sig_bytes);
         },
-        .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
+        .ed25519 => {
             const Ed25519 = std.crypto.sign.Ed25519;
             if (key.len < 32) return error.InvalidKeySize;
             const kp = try Ed25519.KeyPair.generateDeterministic(key[0..32].*);
@@ -70,10 +70,13 @@ fn generateSignature(
             const sig_bytes = sig.toBytes();
             @memcpy(sig_out[0..sig_bytes.len], &sig_bytes);
         },
+        .rsa_2048_sha256, .rsa_4096_sha256 => {
+            return error.UnsupportedAlgorithm;
+        },
     }
 }
 
-/// Sign module file and append signature
+/// Sign module file and append signature (strips any prior signature; writes atomically via temp+rename)
 pub fn signModuleFile(
     allocator: std.mem.Allocator,
     module_path: []const u8,
@@ -82,10 +85,17 @@ pub fn signModuleFile(
 ) !void {
     // Read module file
     const io = compat.io();
-    const module_data = try std.Io.Dir.cwd().readFileAlloc(io, module_path, allocator, .limited(100 * 1024 * 1024));
-    defer allocator.free(module_data);
+    const raw_data = try std.Io.Dir.cwd().readFileAlloc(io, module_path, allocator, .limited(100 * 1024 * 1024));
+    defer allocator.free(raw_data);
 
-    // Sign the module
+    // Strip any existing appended signature so re-signing never double-signs
+    var extracted = try extractSignature(allocator, raw_data);
+    if (extracted.signature) |*old_sig| {
+        old_sig.deinit();
+    }
+    const module_data = extracted.module_data;
+
+    // Sign the module payload
     var signature = try signModule(allocator, module_data, private_key);
     defer signature.deinit();
 
@@ -93,25 +103,38 @@ pub fn signModuleFile(
     const sig_bytes = try serializeSignature(allocator, &signature);
     defer allocator.free(sig_bytes);
 
-    // Write signed module
+    // Write signed module to temp file then atomically rename into place
     const out_path = output_path orelse module_path;
-    const out_file = try std.Io.Dir.cwd().createFile(io, out_path, .{});
-    defer out_file.close(io);
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tmp", .{out_path});
+    defer allocator.free(tmp_path);
 
-    // Write original module
-    try out_file.writeStreamingAll(io, module_data);
+    {
+        const out_file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{});
+        errdefer {
+            out_file.close(io);
+            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        }
 
-    // Append signature
-    try out_file.writeStreamingAll(io, sig_bytes);
+        // Write original module
+        try out_file.writeStreamingAll(io, module_data);
 
-    // Write signature magic and length at end
-    const magic = "~Module signature appended~\n";
-    try out_file.writeStreamingAll(io, magic);
+        // Append signature
+        try out_file.writeStreamingAll(io, sig_bytes);
 
-    const sig_bytes_len_u32 = std.math.cast(u32, sig_bytes.len) orelse return error.InvalidSignatureLength;
-    var sig_len_buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &sig_len_buf, sig_bytes_len_u32, .little);
-    try out_file.writeStreamingAll(io, &sig_len_buf);
+        // Write signature magic and length at end
+        const magic = "~Module signature appended~\n";
+        try out_file.writeStreamingAll(io, magic);
+
+        const sig_bytes_len_u32 = std.math.cast(u32, sig_bytes.len) orelse return error.InvalidSignatureLength;
+        var sig_len_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &sig_len_buf, sig_bytes_len_u32, .little);
+        try out_file.writeStreamingAll(io, &sig_len_buf);
+
+        out_file.close(io);
+    }
+
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    try std.Io.Dir.rename(.cwd(), tmp_path, .cwd(), out_path, io);
 }
 
 /// Serialize signature to binary format
@@ -254,7 +277,7 @@ pub fn deserializeSignature(allocator: std.mem.Allocator, bytes: []const u8) !mo
 test "sign module" {
     const testing = std.testing;
 
-    var key = try keys.PrivateKey.generate(testing.allocator, .rsa_2048_sha256, "test");
+    var key = try keys.PrivateKey.generate(testing.allocator, .ed25519, "test");
     defer key.deinit();
 
     const module_data = "fake kernel module data";
@@ -262,7 +285,7 @@ test "sign module" {
     var signature = try signModule(testing.allocator, module_data, &key);
     defer signature.deinit();
 
-    try testing.expectEqual(@as(usize, 256), signature.signature.len);
+    try testing.expectEqual(@as(usize, 64), signature.signature.len);
     try testing.expectEqualSlices(u8, &key.key_id, &signature.key_id);
 }
 
@@ -290,7 +313,7 @@ test "signature serialization" {
 test "extract signature" {
     const testing = std.testing;
 
-    var key = try keys.PrivateKey.generate(testing.allocator, .rsa_2048_sha256, "test");
+    var key = try keys.PrivateKey.generate(testing.allocator, .ed25519, "test");
     defer key.deinit();
 
     const module_data = "original module data";

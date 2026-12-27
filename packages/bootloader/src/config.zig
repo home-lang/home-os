@@ -32,6 +32,16 @@ pub const ConfigParser = struct {
         };
     }
 
+    fn matchDirective(line: []const u8, directive: []const u8, allow_equals: bool) ?[]const u8 {
+        if (!std.mem.startsWith(u8, line, directive)) return null;
+        if (line.len == directive.len) return "";
+        const next = line[directive.len];
+        if (next == ' ' or next == '\t' or (allow_equals and next == '=')) {
+            return line[directive.len..];
+        }
+        return null;
+    }
+
     /// Parse Home OS native format
     fn parseHomeOS(self: *ConfigParser, content: []const u8) !bootloader.BootConfig {
         var config = bootloader.BootConfig.init(self.allocator);
@@ -48,14 +58,14 @@ pub const ConfigParser = struct {
                 continue;
             }
 
-            // Parse directives
-            if (std.mem.startsWith(u8, trimmed, "timeout")) {
-                const timeout_str = std.mem.trim(u8, trimmed[7..], " \t=");
+            // Parse directives (require whitespace or '=' boundary after keyword)
+            if (matchDirective(trimmed, "timeout", true)) |rest| {
+                const timeout_str = std.mem.trim(u8, rest, " \t=");
                 config.timeout_seconds = try std.fmt.parseInt(u32, timeout_str, 10);
-            } else if (std.mem.startsWith(u8, trimmed, "default")) {
-                const default_str = std.mem.trim(u8, trimmed[7..], " \t=");
+            } else if (matchDirective(trimmed, "default", true)) |rest| {
+                const default_str = std.mem.trim(u8, rest, " \t=");
                 config.default_entry = try std.fmt.parseInt(usize, default_str, 10);
-            } else if (std.mem.startsWith(u8, trimmed, "entry")) {
+            } else if (matchDirective(trimmed, "entry", false)) |_| {
                 // Save previous entry and reset before parsing so malformed quotes never duplicate
                 if (current_entry) |entry| {
                     try config.addEntry(entry);
@@ -70,19 +80,19 @@ pub const ConfigParser = struct {
 
                 const name = trimmed[name_start + 1 .. name_end];
                 current_entry = try bootloader.BootEntry.init(name);
-            } else if (std.mem.startsWith(u8, trimmed, "kernel")) {
+            } else if (matchDirective(trimmed, "kernel", true)) |rest| {
                 if (current_entry) |*entry| {
-                    const path = std.mem.trim(u8, trimmed[6..], " \t=");
+                    const path = std.mem.trim(u8, rest, " \t=");
                     try entry.setKernelPath(path);
                 }
-            } else if (std.mem.startsWith(u8, trimmed, "initrd")) {
+            } else if (matchDirective(trimmed, "initrd", true)) |rest| {
                 if (current_entry) |*entry| {
-                    const path = std.mem.trim(u8, trimmed[6..], " \t=");
+                    const path = std.mem.trim(u8, rest, " \t=");
                     try entry.setInitrdPath(path);
                 }
-            } else if (std.mem.startsWith(u8, trimmed, "options")) {
+            } else if (matchDirective(trimmed, "options", true)) |rest| {
                 if (current_entry) |*entry| {
-                    const options = std.mem.trim(u8, trimmed[7..], " \t=");
+                    const options = std.mem.trim(u8, rest, " \t=");
                     try entry.setCmdline(options);
                 }
             }
@@ -230,38 +240,39 @@ pub const ConfigParser = struct {
             }
 
             // Parse timeout
-            if (std.mem.startsWith(u8, trimmed, "timeout")) {
-                const timeout_str = std.mem.trim(u8, trimmed[7..], " \t");
+            if (matchDirective(trimmed, "timeout", false)) |rest| {
+                const timeout_str = std.mem.trim(u8, rest, " \t");
                 config.timeout_seconds = try std.fmt.parseInt(u32, timeout_str, 10);
             }
             // Parse title
-            else if (std.mem.startsWith(u8, trimmed, "title")) {
-                // Save previous entry
+            else if (matchDirective(trimmed, "title", false)) |rest| {
+                // Save previous entry and reset before initializing next
                 if (current_entry) |entry| {
                     try config.addEntry(entry);
+                    current_entry = null;
                 }
 
-                const title = std.mem.trim(u8, trimmed[5..], " \t");
+                const title = std.mem.trim(u8, rest, " \t");
                 current_entry = try bootloader.BootEntry.init(title);
             }
             // Parse linux kernel
-            else if (std.mem.startsWith(u8, trimmed, "linux")) {
+            else if (matchDirective(trimmed, "linux", false)) |rest| {
                 if (current_entry) |*entry| {
-                    const path = std.mem.trim(u8, trimmed[5..], " \t");
+                    const path = std.mem.trim(u8, rest, " \t");
                     try entry.setKernelPath(path);
                 }
             }
             // Parse initrd
-            else if (std.mem.startsWith(u8, trimmed, "initrd")) {
+            else if (matchDirective(trimmed, "initrd", false)) |rest| {
                 if (current_entry) |*entry| {
-                    const path = std.mem.trim(u8, trimmed[6..], " \t");
+                    const path = std.mem.trim(u8, rest, " \t");
                     try entry.setInitrdPath(path);
                 }
             }
             // Parse options
-            else if (std.mem.startsWith(u8, trimmed, "options")) {
+            else if (matchDirective(trimmed, "options", false)) |rest| {
                 if (current_entry) |*entry| {
-                    const options = std.mem.trim(u8, trimmed[7..], " \t");
+                    const options = std.mem.trim(u8, rest, " \t");
                     try entry.setCmdline(options);
                 }
             }
@@ -277,10 +288,10 @@ pub const ConfigParser = struct {
 
     /// Serialize configuration to Home OS format
     pub fn serialize(self: *ConfigParser, config: *const bootloader.BootConfig) ![]u8 {
-        var output = std.ArrayList(u8).empty;
-        errdefer output.deinit(self.allocator);
+        var out = std.Io.Writer.Allocating.init(self.allocator);
+        errdefer out.deinit();
 
-        const writer = output.writer(self.allocator);
+        const writer = &out.writer;
 
         // Write header
         try writer.writeAll("# Home OS Bootloader Configuration\n\n");
@@ -306,7 +317,7 @@ pub const ConfigParser = struct {
             try writer.writeAll("\n");
         }
 
-        return output.toOwnedSlice(self.allocator);
+        return out.toOwnedSlice();
     }
 };
 

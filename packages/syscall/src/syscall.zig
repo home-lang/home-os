@@ -154,7 +154,7 @@ fn toPosixRlimitResource(resource: ResourceLimit) std.posix.rlimit_resource {
         .stack_size => .STACK,
         .core_file => .CORE,
         .open_files => .NOFILE,
-        .virtual_memory => .AS,
+        .virtual_memory => if (comptime builtin.os.tag == .freebsd) .VMEM else .AS,
         .process_count => .NPROC,
     };
 }

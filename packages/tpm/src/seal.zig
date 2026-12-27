@@ -119,7 +119,8 @@ fn sealInternal(
     sealed.policy_digest = computePcrPolicyDigest(sealed.pcr_selection, sealed.expected_pcrs.items, auth_value);
 
     // Encrypt with AES-256-GCM under the TPM-held storage root key, binding policy_digest as AAD
-    const srk = try getStorageRootKey();
+    var srk = try getStorageRootKey();
+    defer std.crypto.secureZero(u8, &srk);
     try compat.randomSecure(&sealed.nonce);
 
     sealed.data = try allocator.alloc(u8, data.len);
@@ -188,9 +189,13 @@ fn unsealInternal(
     }
 
     // Decrypt using TPM-held storage key and verify AEAD tag + live policy AAD
-    const srk = try getStorageRootKey();
+    var srk = try getStorageRootKey();
+    defer std.crypto.secureZero(u8, &srk);
     const unsealed = try allocator.alloc(u8, sealed.data.len);
-    errdefer allocator.free(unsealed);
+    errdefer {
+        std.crypto.secureZero(u8, unsealed);
+        allocator.free(unsealed);
+    }
 
     std.crypto.aead.aes_gcm.Aes256Gcm.decrypt(
         unsealed,

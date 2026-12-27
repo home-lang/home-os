@@ -320,8 +320,8 @@ pub const Compiler = struct {
         }
         self.advance();
 
-        // Parse root node
-        self.root = try self.parseNode(null, "");
+        // Parse root node (depth starts at 0, capped at dtb.MAX_DTB_DEPTH)
+        self.root = try self.parseNode(null, "", 0);
 
         return self.root.?;
     }
@@ -338,7 +338,11 @@ pub const Compiler = struct {
         self.advance();
     }
 
-    fn parseNode(self: *Compiler, parent: ?*dtb.Node, name: []const u8) !*dtb.Node {
+    fn parseNode(self: *Compiler, parent: ?*dtb.Node, name: []const u8, depth: usize) !*dtb.Node {
+        if (depth >= dtb.MAX_DTB_DEPTH) {
+            return error.MaxDepthExceeded;
+        }
+
         const node = try dtb.Node.init(self.allocator, name);
         var attached = false;
         errdefer if (!attached) {
@@ -354,15 +358,23 @@ pub const Compiler = struct {
         // Expect opening brace
         try self.consume(.lbrace, "Expected '{' to start node");
 
-        // Parse properties and child nodes
+        // Parse properties and child nodes (reject unexpected tokens)
         while (self.current_token.type != .rbrace and self.current_token.type != .eof) {
+            // Optional node label before child node name
+            if (self.current_token.type == .node_label) {
+                self.advance();
+                if (self.current_token.type != .identifier) {
+                    return error.ParseError;
+                }
+            }
+
             if (self.current_token.type == .identifier) {
                 const prop_name = self.current_token.lexeme;
                 self.advance();
 
                 if (self.current_token.type == .lbrace) {
                     // Child node
-                    _ = try self.parseNode(node, prop_name);
+                    _ = try self.parseNode(node, prop_name, depth + 1);
                 } else if (self.current_token.type == .equals) {
                     // Property
                     self.advance();
@@ -374,9 +386,11 @@ pub const Compiler = struct {
                     // Empty property
                     try node.addProperty(prop_name, &[_]u8{});
                     self.advance();
+                } else {
+                    return error.ParseError;
                 }
             } else {
-                self.advance();
+                return error.ParseError;
             }
         }
 
@@ -420,10 +434,11 @@ pub const Compiler = struct {
                 // Cell array <...>: encode each numeric cell as big-endian u32
                 self.advance();
                 while (self.current_token.type != .rangle and self.current_token.type != .eof) {
-                    if (self.current_token.type == .number) {
-                        const val = std.fmt.parseInt(u32, self.current_token.lexeme, 0) catch return error.ParseError;
-                        try appendBeU32(self.allocator, &out, val);
+                    if (self.current_token.type != .number) {
+                        return error.ParseError;
                     }
+                    const val = std.fmt.parseInt(u32, self.current_token.lexeme, 0) catch return error.ParseError;
+                    try appendBeU32(self.allocator, &out, val);
                     self.advance();
                 }
                 try self.consume(.rangle, "Expected '>' to close cell array");
@@ -433,15 +448,14 @@ pub const Compiler = struct {
                 self.advance();
                 while (self.current_token.type != .rbracket and self.current_token.type != .eof) {
                     const lex = self.current_token.lexeme;
-                    if (lex.len == 2) {
-                        const b = std.fmt.parseInt(u8, lex, 16) catch return error.ParseError;
-                        try out.append(self.allocator, b);
-                    }
+                    if (lex.len != 2) return error.ParseError;
+                    const b = std.fmt.parseInt(u8, lex, 16) catch return error.ParseError;
+                    try out.append(self.allocator, b);
                     self.advance();
                 }
                 try self.consume(.rbracket, "Expected ']' to close byte array");
             },
-            else => {},
+            else => return error.ParseError,
         }
 
         return out.toOwnedSlice(self.allocator);
@@ -489,7 +503,7 @@ pub fn compileToDTB(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
     defer strings_block.deinit(allocator);
 
     // Serialize node tree and emit FDT_END token
-    try serializeNode(allocator, &struct_block, &strings_block, root);
+    try serializeNode(allocator, &struct_block, &strings_block, root, 0);
     try appendBeU32(allocator, &struct_block, @intFromEnum(dtb.Token.end));
 
     // Layout:
@@ -543,7 +557,12 @@ fn serializeNode(
     struct_block: *std.ArrayList(u8),
     strings_block: *std.ArrayList(u8),
     node: *const dtb.Node,
+    depth: usize,
 ) !void {
+    if (depth >= dtb.MAX_DTB_DEPTH) {
+        return error.MaxDepthExceeded;
+    }
+
     // Write FDT_BEGIN_NODE token (big-endian)
     try appendBeU32(allocator, struct_block, @intFromEnum(dtb.Token.begin_node));
 
@@ -580,7 +599,7 @@ fn serializeNode(
 
     // Write child nodes
     for (node.children.items) |child| {
-        try serializeNode(allocator, struct_block, strings_block, child);
+        try serializeNode(allocator, struct_block, strings_block, child, depth + 1);
     }
 
     // Write FDT_END_NODE token (big-endian)

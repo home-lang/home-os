@@ -61,7 +61,7 @@ pub const InputEvent = struct {
     }
 
     pub fn isEdit(self: InputEvent) bool {
-        return self.key == @intFromEnum(Key.e) or self.key == ('E' - 'A' + 1);
+        return self.key == @intFromEnum(Key.e) or self.key == 'E';
     }
 };
 

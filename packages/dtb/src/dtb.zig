@@ -9,6 +9,9 @@ pub const MAGIC: u32 = 0xd00dfeed;
 /// DTB Version
 pub const VERSION: u32 = 17;
 
+/// Maximum allowed nesting depth for Device Tree nodes (prevents stack exhaustion)
+pub const MAX_DTB_DEPTH: usize = 64;
+
 /// FDT Header (Flattened Device Tree)
 pub const FdtHeader = extern struct {
     magic: u32, // 0xd00dfeed
@@ -150,6 +153,7 @@ pub const Property = struct {
 
     pub fn asStringList(self: Property, allocator: std.mem.Allocator) ![][]const u8 {
         var list = std.ArrayList([]const u8).empty;
+        errdefer list.deinit(allocator);
         var offset: usize = 0;
 
         while (offset < self.value.len) {
@@ -204,7 +208,7 @@ pub const Node = struct {
         return node;
     }
 
-    pub fn deinit(self: *Node) void {
+    fn freeNodeFields(self: *Node) void {
         self.allocator.free(self.name);
         if (self.unit_address) |addr| {
             self.allocator.free(addr);
@@ -216,12 +220,33 @@ pub const Node = struct {
             self.allocator.free(entry.value_ptr.value);
         }
         self.properties.deinit();
-
-        for (self.children.items) |child| {
-            child.deinit();
-            self.allocator.destroy(child);
-        }
         self.children.deinit(self.allocator);
+    }
+
+    pub fn deinit(self: *Node) void {
+        // Iterative post-order teardown using parent pointers (zero recursion, O(1) extra space)
+        const saved_parent = self.parent;
+        self.parent = null;
+
+        var current: *Node = self;
+        while (true) {
+            if (current.children.items.len > 0) {
+                const child = current.children.pop().?;
+                child.parent = current;
+                current = child;
+                continue;
+            }
+
+            const parent = current.parent;
+            const alloc = current.allocator;
+            current.freeNodeFields();
+            if (current == self) {
+                self.parent = saved_parent;
+                break;
+            }
+            alloc.destroy(current);
+            current = parent.?;
+        }
     }
 
     pub fn addProperty(self: *Node, name: []const u8, value: []const u8) !void {
@@ -255,12 +280,30 @@ pub const Node = struct {
     }
 
     pub fn findChild(self: *const Node, name: []const u8) ?*Node {
+        if (std.mem.indexOfScalar(u8, name, '@')) |at_pos| {
+            const base = name[0..at_pos];
+            const unit = name[at_pos + 1 ..];
+            for (self.children.items) |child| {
+                if (std.mem.eql(u8, child.name, base)) {
+                    if (child.unit_address) |child_unit| {
+                        if (std.mem.eql(u8, child_unit, unit)) {
+                            return child;
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        // Exact match without unit_address first; otherwise match first node with matching base name
+        var fallback: ?*Node = null;
         for (self.children.items) |child| {
             if (std.mem.eql(u8, child.name, name)) {
-                return child;
+                if (child.unit_address == null) return child;
+                if (fallback == null) fallback = child;
             }
         }
-        return null;
+        return fallback;
     }
 
     pub fn getFullPath(self: *const Node, allocator: std.mem.Allocator) ![]u8 {
@@ -382,6 +425,9 @@ pub const DeviceTree = struct {
         const strings_block = self.data[strings_off..strings_end];
         var offset: usize = 0;
         var current_node = self.root;
+        var depth: usize = 0;
+        var root_opened = false;
+        var saw_end = false;
 
         while (offset < struct_block.len) {
             if (struct_block.len - offset < 4) return error.TruncatedDeviceTree;
@@ -405,8 +451,12 @@ pub const DeviceTree = struct {
                     if (aligned > struct_block.len) return error.TruncatedDeviceTree;
                     offset = aligned;
 
-                    // Create new node
-                    if (name.len > 0) {
+                    if (!root_opened and name.len == 0) {
+                        root_opened = true;
+                        depth = 1;
+                    } else {
+                        if (!root_opened or name.len == 0) return error.InvalidDeviceTree;
+                        if (depth >= MAX_DTB_DEPTH) return error.MaxDepthExceeded;
                         const new_node = try Node.init(self.allocator, name);
                         errdefer {
                             new_node.deinit();
@@ -414,14 +464,18 @@ pub const DeviceTree = struct {
                         }
                         try current_node.addChild(new_node);
                         current_node = new_node;
+                        depth += 1;
                     }
                 },
                 .end_node => {
+                    if (depth == 0) return error.UnbalancedNodes;
+                    depth -= 1;
                     if (current_node.parent) |parent| {
                         current_node = parent;
                     }
                 },
                 .prop => {
+                    if (depth == 0) return error.InvalidDeviceTree;
                     // Read property length and name offset
                     if (struct_block.len - offset < 8) return error.TruncatedDeviceTree;
                     const len: usize = std.mem.readInt(u32, struct_block[offset..][0..4], .big);
@@ -453,9 +507,14 @@ pub const DeviceTree = struct {
                 },
                 .end => {
                     // End of structure block
+                    saw_end = true;
                     break;
                 },
             }
+        }
+
+        if (!saw_end or depth != 0) {
+            return error.UnbalancedNodes;
         }
     }
 
@@ -502,11 +561,12 @@ pub const DeviceTree = struct {
 test "FDT header parsing" {
     const testing = std.testing;
 
-    // Create minimal valid header
-    var header_bytes: [@sizeOf(FdtHeader)]u8 = undefined;
+    // Create minimal valid header (zero-initialized)
+    var header_bytes: [@sizeOf(FdtHeader)]u8 = @splat(0);
     std.mem.writeInt(u32, header_bytes[0..4], MAGIC, .big);
     std.mem.writeInt(u32, header_bytes[4..8], 256, .big); // totalsize
     std.mem.writeInt(u32, header_bytes[8..12], 40, .big); // off_dt_struct
+    std.mem.writeInt(u32, header_bytes[20..24], VERSION, .big); // version
 
     const header = try FdtHeader.fromBytes(&header_bytes);
     try testing.expectEqual(MAGIC, header.magic);

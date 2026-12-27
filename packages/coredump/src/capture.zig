@@ -32,6 +32,7 @@ pub const MemoryRegion = struct {
         if (end < start) return error.InvalidRange;
         const region_size = end - start;
         const data = try allocator.alloc(u8, region_size);
+        @memset(data, 0);
 
         return .{
             .type = region_type,
@@ -44,6 +45,7 @@ pub const MemoryRegion = struct {
     }
 
     pub fn deinit(self: *MemoryRegion) void {
+        std.crypto.secureZero(u8, self.data);
         self.allocator.free(self.data);
     }
 
@@ -89,6 +91,7 @@ pub const ProcessSnapshot = struct {
             region.deinit();
         }
         self.regions.deinit(self.allocator);
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.registers));
     }
 
     pub fn addRegion(self: *ProcessSnapshot, region: MemoryRegion) !void {
@@ -98,7 +101,7 @@ pub const ProcessSnapshot = struct {
     pub fn totalSize(self: *const ProcessSnapshot) usize {
         var total: usize = 0;
         for (self.regions.items) |*region| {
-            total += region.size();
+            total +|= region.size();
         }
         return total;
     }
@@ -139,7 +142,7 @@ pub const ProcessSnapshot = struct {
             try buffer.appendSlice(allocator, &buf8);
             try buffer.append(allocator, region.permissions);
 
-            const size: u64 = @intCast(region.size());
+            const size: u64 = @intCast(region.data.len);
             std.mem.writeInt(u64, &buf8, size, .little);
             try buffer.appendSlice(allocator, &buf8);
             try buffer.appendSlice(allocator, region.data);

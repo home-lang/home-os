@@ -117,6 +117,12 @@ pub const PolicyEngine = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        for (self.ports.items) |existing| {
+            if (existing.number == port.number) {
+                return error.DuplicatePort;
+            }
+        }
+
         try self.ports.append(self.allocator, port);
     }
 
@@ -213,10 +219,12 @@ pub const PolicyEngine = struct {
             }
         }
 
-        // Enforce device policy (deny if disallowed in enforcing/paranoid modes)
+        // Enforce device policy (deny or require authorization in enforcing/paranoid modes)
         if (self.enforcement != .permissive) {
-            if (self.checkDevicePolicyLocked(device) == .deny) {
-                return error.PolicyDenied;
+            switch (self.checkDevicePolicyLocked(device)) {
+                .deny => return error.PolicyDenied,
+                .prompt => return error.AuthRequired,
+                .allow, .quarantine => {},
             }
         }
 

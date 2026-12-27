@@ -6,26 +6,39 @@ const compat = @import("compat.zig");
 
 const Ed25519 = std.crypto.sign.Ed25519;
 
+var aik_mutex: std.Io.Mutex = .init;
 var aik_seed: [32]u8 = @splat(0);
 var aik_initialized: bool = false;
 
 fn getAikKeyPair() !Ed25519.KeyPair {
+    const io = compat.io();
+    var seed_copy: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed_copy);
+
+    aik_mutex.lockUncancelable(io);
+    defer aik_mutex.unlock(io);
+
     if (!aik_initialized) {
         try compat.randomSecure(&aik_seed);
         aik_initialized = true;
     }
-    return try Ed25519.KeyPair.generateDeterministic(aik_seed);
+    seed_copy = aik_seed;
+    return try Ed25519.KeyPair.generateDeterministic(seed_copy);
 }
 
 /// Export the TPM Attestation Identity Key (AIK) Ed25519 public key
 pub fn getAikPublicKey() ![Ed25519.PublicKey.encoded_length]u8 {
-    const kp = try getAikKeyPair();
+    var kp = try getAikKeyPair();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
     return kp.public_key.toBytes();
 }
 
-fn computeQuoteDigest(nonce: *const [32]u8, pcr_values: []const pcr.PcrValue) [32]u8 {
+fn computeQuoteDigest(nonce: *const [32]u8, timestamp: i64, pcr_values: []const pcr.PcrValue) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(nonce);
+    var ts_buf: [8]u8 = undefined;
+    std.mem.writeInt(i64, &ts_buf, timestamp, .big);
+    hasher.update(&ts_buf);
     var count_buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &count_buf, @intCast(pcr_values.len), .big);
     hasher.update(&count_buf);
@@ -40,6 +53,16 @@ fn computeQuoteDigest(nonce: *const [32]u8, pcr_values: []const pcr.PcrValue) [3
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
     return digest;
+}
+
+fn hasDuplicateOrInvalidPcrs(pcr_values: []const pcr.PcrValue) bool {
+    var seen: [24]bool = @splat(false);
+    for (pcr_values) |pcr_val| {
+        if (pcr_val.index >= 24) return true;
+        if (seen[pcr_val.index]) return true;
+        seen[pcr_val.index] = true;
+    }
+    return false;
 }
 
 /// TPM Quote - signed statement of PCR values
@@ -84,9 +107,13 @@ pub const Quote = struct {
             return false;
         }
 
+        if (hasDuplicateOrInvalidPcrs(self.pcr_values.items)) {
+            return false;
+        }
+
         const pk = Ed25519.PublicKey.fromBytes(public_key[0..Ed25519.PublicKey.encoded_length].*) catch return false;
         const sig = Ed25519.Signature.fromBytes(self.signature[0..Ed25519.Signature.encoded_length].*);
-        const digest = computeQuoteDigest(&self.nonce, self.pcr_values.items);
+        const digest = computeQuoteDigest(&self.nonce, self.timestamp, self.pcr_values.items);
         sig.verify(&digest, pk) catch return false;
         return true;
     }
@@ -120,16 +147,20 @@ pub fn generateQuote(
     const nonce_len = @min(nonce.len, 32);
     @memcpy(quote.nonce[0..nonce_len], nonce[0..nonce_len]);
 
-    // Read current PCR values
+    // Read current PCR values (reject duplicate indices)
     for (pcr_indices) |index| {
+        if (quote.pcr_selection.isSelected(index)) {
+            return error.DuplicatePcrIndex;
+        }
         const pcr_value = try pcr.readPcr(allocator, index);
         try quote.pcr_values.append(allocator, pcr_value);
         try quote.pcr_selection.select(index);
     }
 
-    // Sign canonical quote digest with TPM AIK (Ed25519)
-    const kp = try getAikKeyPair();
-    const digest = computeQuoteDigest(&quote.nonce, quote.pcr_values.items);
+    // Sign canonical quote digest (including timestamp) with TPM AIK (Ed25519)
+    var kp = try getAikKeyPair();
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
+    const digest = computeQuoteDigest(&quote.nonce, quote.timestamp, quote.pcr_values.items);
     const sig = try kp.sign(&digest, null);
     const sig_bytes = sig.toBytes();
 
@@ -168,14 +199,19 @@ pub fn verifyAttestation(
     public_key: []const u8,
 ) !bool {
 
-    // Verify nonce matches
-    if (!std.mem.eql(u8, &challenge.nonce, &quote.nonce)) {
+    // Verify nonce matches in constant time
+    if (!std.crypto.timing_safe.eql([32]u8, challenge.nonce, quote.nonce)) {
         return false;
     }
 
-    // Verify timestamp (quote should be recent)
+    // Reject duplicate or out-of-range PCR indices
+    if (hasDuplicateOrInvalidPcrs(quote.pcr_values.items)) {
+        return false;
+    }
+
+    // Verify timestamp (quote should be recent; guard against i64 overflow)
     const now = compat.timestamp();
-    const age = now - quote.timestamp;
+    const age = std.math.sub(i64, now, quote.timestamp) catch return false;
     if (age < 0 or age > 300) { // 5 minute window
         return false;
     }

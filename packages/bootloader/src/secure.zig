@@ -103,6 +103,9 @@ pub const SecureBootDB = struct {
     }
 
     pub fn deinit(self: *SecureBootDB) void {
+        for (self.allowed_certificates.items) |cert| {
+            self.allocator.free(cert.data);
+        }
         self.allowed_certificates.deinit(self.allocator);
         self.forbidden_hashes.deinit(self.allocator);
     }
@@ -111,7 +114,12 @@ pub const SecureBootDB = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        try self.allowed_certificates.append(self.allocator, cert);
+        var owned_cert = cert;
+        const owned_data = try self.allocator.dupe(u8, cert.data);
+        errdefer self.allocator.free(owned_data);
+        owned_cert.data = owned_data;
+
+        try self.allowed_certificates.append(self.allocator, owned_cert);
     }
 
     pub fn addForbiddenHash(self: *SecureBootDB, hash: [32]u8) !void {

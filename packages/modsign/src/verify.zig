@@ -82,20 +82,16 @@ fn verifySignatureData(
             sig.verify(hash, pk) catch return false;
             return true;
         },
-        .ed25519, .rsa_2048_sha256, .rsa_4096_sha256 => {
+        .ed25519 => {
             const Ed25519 = std.crypto.sign.Ed25519;
-            // Trailing envelope padding in BOTH signature and public key must be strictly zero
-            // to prevent key-ID / signature malleability
-            for (signature[64..]) |b| {
-                if (b != 0) return false;
-            }
-            for (pub_key[32..]) |b| {
-                if (b != 0) return false;
-            }
             const pk = Ed25519.PublicKey.fromBytes(pub_key[0..32].*) catch return false;
             const sig = Ed25519.Signature.fromBytes(signature[0..64].*);
             sig.verify(hash, pk) catch return false;
             return true;
+        },
+        .rsa_2048_sha256, .rsa_4096_sha256 => {
+            // Fail closed until an RSA PKCS#1 v1.5 / PSS verifier is linked
+            return false;
         },
     }
 }
@@ -261,7 +257,7 @@ test "verify valid signature" {
     const testing = std.testing;
 
     // Generate key pair
-    var keypair = try keys.KeyPair.generate(testing.allocator, .rsa_2048_sha256, "test");
+    var keypair = try keys.KeyPair.generate(testing.allocator, .ed25519, "test");
     defer keypair.deinit();
 
     const module_data = "test module data";
@@ -279,7 +275,7 @@ test "verify valid signature" {
 test "verify invalid signature" {
     const testing = std.testing;
 
-    var keypair = try keys.KeyPair.generate(testing.allocator, .rsa_2048_sha256, "test");
+    var keypair = try keys.KeyPair.generate(testing.allocator, .ed25519, "test");
     defer keypair.deinit();
 
     const module_data = "test module";
@@ -314,7 +310,7 @@ test "keyring operations" {
     var keyring = KeyRing.init(testing.allocator);
     defer keyring.deinit();
 
-    var keypair = try keys.KeyPair.generate(testing.allocator, .rsa_2048_sha256, "key1");
+    var keypair = try keys.KeyPair.generate(testing.allocator, .ed25519, "key1");
     defer keypair.deinit();
 
     // Duplicate public key for keyring
@@ -349,7 +345,7 @@ test "signed module file roundtrip" {
     const suffix = try std.fmt.bufPrint(path_buffer[root_len..], "/module.ko", .{});
     const path = path_buffer[0 .. root_len + suffix.len];
 
-    var keypair = try keys.KeyPair.generate(testing.allocator, .rsa_2048_sha256, "signer");
+    var keypair = try keys.KeyPair.generate(testing.allocator, .ed25519, "signer");
     defer keypair.deinit();
     try sign.signModuleFile(testing.allocator, path, &keypair.private_key, null);
     try testing.expectEqual(VerifyResult.valid, try verifyModuleFile(testing.allocator, path, &keypair.public_key));
@@ -365,7 +361,7 @@ test "persisted public key verifies through keyring" {
     const suffix = try std.fmt.bufPrint(path_buffer[root_len..], "/trusted.pub", .{});
     const key_path = path_buffer[0 .. root_len + suffix.len];
 
-    var keypair = try keys.KeyPair.generate(testing.allocator, .rsa_2048_sha256, "trusted");
+    var keypair = try keys.KeyPair.generate(testing.allocator, .ed25519, "trusted");
     defer keypair.deinit();
     try keypair.public_key.savePem(key_path);
 
