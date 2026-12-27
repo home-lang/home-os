@@ -217,6 +217,10 @@ struct AHCIPort {
     // Block device
     block_dev: *BlockDevice
 
+    // Latched IRQ error status & per-port spinlock (W8-233)
+    latched_is_error: u32
+    port_lock: u32
+
     // Statistics
     reads: u64
     writes: u64
@@ -494,10 +498,12 @@ fn ahci_init_port(ctrl: *AHCIController, port_num: u32): void {
     port.present = true
     port.device_type = port_read32(port, PORT_SIG)
 
-    // Identify device
+    // Identify device — only register block device if IDENTIFY succeeds with non-zero sectors (W8-233)
     if port.device_type == SATA_SIG_ATA {
         ahci_identify_device(port)
-        ahci_register_block_device(port)
+        if port.sector_count > 0 and port.sector_size > 0 {
+            ahci_register_block_device(port)
+        }
     }
 }
 
@@ -675,17 +681,32 @@ fn ahci_find_slot(port: *AHCIPort): i32 {
     return -1
 }
 
+fn ahci_port_lock(port: *AHCIPort): void {
+    while unsafe { @cmpxchgStrong(u32, &port.port_lock, 0, 1) } != 0 {
+        basics.cpu_pause()
+    }
+    basics.memory_barrier()
+}
+
+fn ahci_port_unlock(port: *AHCIPort): void {
+    basics.memory_barrier()
+    unsafe { port.port_lock = 0 }
+}
+
 fn ahci_wait_command(port: *AHCIPort, slot: u32): bool {
     var timeout: u32 = 5000
 
     while timeout > 0 {
         let ci = port_read32(port, PORT_CI)
         if (ci & (1 << slot)) == 0 {
-            // Check for errors
+            // Check both live PORT_IS, PORT_TFD.ERR, and latched IRQ error status (W8-233)
             let is = port_read32(port, PORT_IS)
-            if (is & (1 << 30)) != 0 {  // TFES - Task File Error Status
+            let tfd = port_read32(port, PORT_TFD)
+            let latched = port.latched_is_error
+            port.latched_is_error = 0
+            if (is & (1 << 30)) != 0 or (latched & (1 << 30)) != 0 or (tfd & 0x01) != 0 {
                 port.errors = port.errors + 1
-                port_write32(port, PORT_IS, is)
+                if is != 0 { port_write32(port, PORT_IS, is) }
                 return false
             }
             return true
@@ -727,12 +748,19 @@ fn ahci_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
         return -1
     }
     let port = dev.private_data as *AHCIPort
+    // Validate LBA and sector count against port.sector_count (W8-233)
+    if lba >= port.sector_count or (count as u64) > (port.sector_count - lba) {
+        return -1
+    }
     let sec_size: u64 = dev.sector_size as u64
     if sec_size == 0 {
         return -1
     }
     let max_chunk_bytes: u64 = 7 * 4096  // Fits in 8 page-level PRDT entries even if unaligned
     let max_chunk_sectors: u32 = if sec_size >= max_chunk_bytes { 1 } else { (max_chunk_bytes / sec_size) as u32 }
+
+    // Serialize slot allocation, issue, and wait under per-port lock (W8-233)
+    ahci_port_lock(port)
 
     var done: u32 = 0
     while done < count {
@@ -742,12 +770,14 @@ fn ahci_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
 
         let slot = ahci_find_slot(port)
         if slot < 0 or slot >= COMMAND_SLOTS as i32 {
+            ahci_port_unlock(port)
             return -1
         }
         let slot_u32: u32 = slot as u32
         let hdr = &port.cmd_list[slot_u32]
         let tbl = port.cmd_tables[slot_u32]
         if hdr == null or tbl == null {
+            ahci_port_unlock(port)
             return -1
         }
 
@@ -756,12 +786,16 @@ fn ahci_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
         var rem: u64 = chunk_bytes
         var prdt_idx: u32 = 0
         while rem > 0 {
-            if prdt_idx >= tbl.prdt.len { return -1 }
+            if prdt_idx >= tbl.prdt.len {
+                ahci_port_unlock(port)
+                return -1
+            }
             let page_off: u64 = cur_va & 0xFFF
             var seg_len: u64 = 4096 - page_off
             if seg_len > rem { seg_len = rem }
             let seg_phys: u64 = basics.virt_to_phys(cur_va) as u64
             if not port.controller.supports_64bit and (seg_phys >> 32) != 0 {
+                ahci_port_unlock(port)
                 return -1
             }
             tbl.prdt[prdt_idx].dba = seg_phys as u32
@@ -793,10 +827,12 @@ fn ahci_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
         cfis.count_low = (chunk & 0xFF) as u8
         cfis.count_high = ((chunk >> 8) & 0xFF) as u8
 
+        port.latched_is_error = 0
         basics.memory_barrier()
         port_write32(port, PORT_CI, 1 << slot_u32)
 
         if not ahci_wait_command(port, slot_u32) {
+            ahci_port_unlock(port)
             return -1
         }
 
@@ -808,6 +844,7 @@ fn ahci_block_io(dev: *BlockDevice, lba: u64, count: u32, buffer: *void, is_writ
     } else {
         port.reads = port.reads + 1
     }
+    ahci_port_unlock(port)
     return 0
 }
 
@@ -825,8 +862,10 @@ fn ahci_block_flush(dev: *BlockDevice): i32 {
     }
     let port = dev.private_data as *AHCIPort
 
+    ahci_port_lock(port)
     let slot = ahci_find_slot(port)
     if slot < 0 or slot >= COMMAND_SLOTS as i32 {
+        ahci_port_unlock(port)
         return -1
     }
 
@@ -834,6 +873,7 @@ fn ahci_block_flush(dev: *BlockDevice): i32 {
     let hdr = &port.cmd_list[slot_u32]
     let tbl = port.cmd_tables[slot_u32]
     if hdr == null or tbl == null {
+        ahci_port_unlock(port)
         return -1
     }
 
@@ -847,9 +887,13 @@ fn ahci_block_flush(dev: *BlockDevice): i32 {
     cfis.command = ATA_CMD_FLUSH_CACHE_EX
     cfis.device = 0
 
+    port.latched_is_error = 0
+    basics.memory_barrier()
     port_write32(port, PORT_CI, 1 << slot_u32)
 
-    if ahci_wait_command(port, slot_u32) {
+    let ok: bool = ahci_wait_command(port, slot_u32)
+    ahci_port_unlock(port)
+    if ok {
         return 0
     }
 
@@ -891,6 +935,11 @@ export fn ahci_interrupt_handler(): void {
 
 fn ahci_port_interrupt(port: *AHCIPort): void {
     let is = port_read32(port, PORT_IS)
+
+    // Latch TFES error bits BEFORE clearing PORT_IS so ahci_wait_command never misses disk errors (W8-233)
+    if (is & (1 << 30)) != 0 {
+        port.latched_is_error = port.latched_is_error | is
+    }
 
     // Clear interrupt status
     port_write32(port, PORT_IS, is)

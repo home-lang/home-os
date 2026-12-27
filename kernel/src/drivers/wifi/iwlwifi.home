@@ -220,12 +220,16 @@ struct IwlDevice {
     scan_channel: u16
 
     // Connection state
+    associating: bool
     associated: bool
     bssid: [6]u8
     ssid: [32]u8
     ssid_len: u8
     channel: u16
     security: u8
+
+    // TX ring lock (W8-221)
+    tx_lock: u32
 
     // Statistics
     tx_packets: u64
@@ -346,11 +350,19 @@ fn iwl_pci_probe(dev: *pci.PCIDevice): bool {
         return false
     }
 
+    // Program hardware TX/RX ring DMA base registers (W8-221)
+    iwl_program_ring_bases(iwl)
+
     // Register interrupt handler
     foundation.register_irq_handler(@as(u32, iwl.irq_line), @intFromPtr(&iwl_irq_handler))
 
-    // Register network interface
+    // Register network interface and check for failure (W8-221)
     iwl.netif = net.register_interface("wlan", iwl, &iwl_net_ops)
+    if iwl.netif == null {
+        iwl_free_queues(iwl)
+        iwl_print("[IWLWIFI] Failed to register network interface\n")
+        return false
+    }
 
     num_devices = num_devices + 1
 
@@ -400,16 +412,58 @@ fn write32(iwl: *IwlDevice, offset: u32, value: u32): void {
     unsafe { @as(*volatile u32, @ptrFromInt(@intFromPtr(iwl.bar0) + @as(u64, offset))).* = value }
 }
 
+const HBUS_TARG_PRPH_WADDR: u32 = 0x00444
+const HBUS_TARG_PRPH_RADDR: u32 = 0x00448
+const HBUS_TARG_PRPH_WDAT: u32 = 0x0044C
+const HBUS_TARG_PRPH_RDAT: u32 = 0x00450
+const FH_MEM_CBBC_QUEUE0_BASE: u32 = 0x19D0
+const FH_RSCSR_CHNL0_RBDCB_BASE_REG: u32 = 0x1C60
+
+fn iwl_tx_lock_acquire(iwl: *IwlDevice): u64 {
+    let flags: u64 = foundation.irq_save()
+    while foundation.atomic_cas_u32(@intFromPtr(&iwl.tx_lock), 0, 1) == 0 {
+        foundation.cpu_pause()
+    }
+    foundation.memory_barrier_acquire()
+    return flags
+}
+
+fn iwl_tx_lock_release(iwl: *IwlDevice, flags: u64): void {
+    foundation.memory_barrier_release()
+    foundation.atomic_store_u32(@intFromPtr(&iwl.tx_lock), 0)
+    foundation.irq_restore(flags)
+}
+
+fn iwl_program_ring_bases(iwl: *IwlDevice): void {
+    var i: u32 = 0
+    while i < NUM_TX_QUEUES {
+        if iwl.txq[i].tfds_dma != 0 {
+            write_prph(iwl, FH_MEM_CBBC_QUEUE0_BASE + i * 4, @truncate(iwl.txq[i].tfds_dma >> 8, u32))
+        }
+        i = i + 1
+    }
+    if iwl.rxq.bd_dma != 0 {
+        write32(iwl, FH_RSCSR_CHNL0_RBDCB_BASE_REG, @truncate(iwl.rxq.bd_dma >> 8, u32))
+        write32(iwl, FH_RSCSR_CHNL0_WPTR, (RX_QUEUE_SIZE - 8) & ~@as(u32, 7))
+    }
+}
+
+// Peripheral register access via HBUS_TARG_PRPH_* under grab_nic_access (W8-219)
 fn read_prph(iwl: *IwlDevice, addr: u32): u32 {
-    write32(iwl, CSR_DRAM_INT_TBL_REG, addr | 0x00000000)
+    if not grab_nic_access(iwl) { return 0xFFFFFFFF }
+    write32(iwl, HBUS_TARG_PRPH_RADDR, (addr & 0x000FFFFF) | (3 << 24))
     iwl_io_delay(5)
-    return read32(iwl, CSR_DRAM_INT_TBL_REG + 4)
+    let val: u32 = read32(iwl, HBUS_TARG_PRPH_RDAT)
+    release_nic_access(iwl)
+    return val
 }
 
 fn write_prph(iwl: *IwlDevice, addr: u32, value: u32): void {
-    write32(iwl, CSR_DRAM_INT_TBL_REG, addr | 0x80000000)
+    if not grab_nic_access(iwl) { return }
+    write32(iwl, HBUS_TARG_PRPH_WADDR, (addr & 0x000FFFFF) | (3 << 24))
     iwl_io_delay(5)
-    write32(iwl, CSR_DRAM_INT_TBL_REG + 4, value)
+    write32(iwl, HBUS_TARG_PRPH_WDAT, value)
+    release_nic_access(iwl)
 }
 
 fn grab_nic_access(iwl: *IwlDevice): bool {
@@ -715,6 +769,13 @@ fn iwl_rx_handler(iwl: *IwlDevice): void {
         iwl.rxq.read_ptr = ((rptr + 1) & RX_QUEUE_MASK) as u16
         budget = budget + 1
     }
+
+    // Refill hardware RX write/closed pointer so the ring never stalls after 256 frames (W8-220)
+    if budget > 0 {
+        let refill_ptr: u32 = ((@as(u32, iwl.rxq.read_ptr) + RX_QUEUE_SIZE - 1) & RX_QUEUE_MASK) & ~@as(u32, 7)
+        foundation.memory_barrier()
+        write32(iwl, FH_RSCSR_CHNL0_WPTR, refill_ptr)
+    }
 }
 
 fn process_rx_frame(iwl: *IwlDevice, data: *u8, len: u16): void {
@@ -753,17 +814,49 @@ fn process_mgmt_frame(iwl: *IwlDevice, data: *u8, len: u16): void {
 }
 
 fn process_data_frame(iwl: *IwlDevice, data: *u8, len: u16): void {
-    if not iwl.associated or data == null or len <= 24 {
+    if not iwl.associated or data == null or len < 32 {
         return
     }
 
-    // Strip 802.11 header (24 bytes for data frames)
-    let payload = unsafe { data + 24 }
-    let payload_len = len - 24
+    // Parse 802.11 Frame Control for QoS (+2B) and 4-address WDS (+6B) headers (W8-220)
+    let fc: u16 = (@as(u16, read_u8_at(data, 1)) << 8) | @as(u16, read_u8_at(data, 0))
+    let subtype: u16 = (fc >> 4) & 0x0F
+    let to_ds: u16 = (fc >> 8) & 1
+    let from_ds: u16 = (fc >> 9) & 1
+    var hdr_len: u32 = 24
+    if to_ds == 1 and from_ds == 1 { hdr_len = hdr_len + 6 }
+    if (subtype & 0x08) != 0 { hdr_len = hdr_len + 2 }  // QoS Data
 
-    // Pass to network stack
+    // Require 8-byte LLC/SNAP header (AA AA 03 00 00 00 + 2B EtherType)
+    if hdr_len + 8 > @as(u32, len) { return }
+    if read_u8_at(data, hdr_len) != 0xAA or read_u8_at(data, hdr_len + 1) != 0xAA or
+       read_u8_at(data, hdr_len + 2) != 0x03 {
+        return
+    }
+
+    let payload_off: u32 = hdr_len + 8
+    let payload_len: u32 = @as(u32, len) - payload_off
+    if payload_len > 1500 { return }
+
+    // Convert 802.11 + LLC/SNAP into an Ethernet II frame (dst[6], src[6], ethertype[2], payload)
+    var eth_buf: [1518]u8 = [0; 1518]
+    // Dst MAC = Addr1 (offset 4), Src MAC = Addr3 (offset 16) for FromDS=1 STA frames
+    var k: u32 = 0
+    while k < 6 {
+        eth_buf[k] = read_u8_at(data, 4 + k)
+        eth_buf[6 + k] = read_u8_at(data, 16 + k)
+        k = k + 1
+    }
+    eth_buf[12] = read_u8_at(data, hdr_len + 6)
+    eth_buf[13] = read_u8_at(data, hdr_len + 7)
+    var p: u32 = 0
+    while p < payload_len {
+        eth_buf[14 + p] = read_u8_at(data, payload_off + p)
+        p = p + 1
+    }
+
     if iwl.netif != null {
-        net.receive_packet(iwl.netif, payload, payload_len)
+        net.receive_packet(iwl.netif, &eth_buf[0], @as(u16, 14 + payload_len))
     }
 }
 
@@ -815,12 +908,24 @@ fn handle_auth_resp(iwl: *IwlDevice, data: *u8, len: u16): void {
 }
 
 fn handle_assoc_resp(iwl: *IwlDevice, data: *u8, len: u16): void {
-    if data == null or len < 28 {
+    if data == null or len < 30 {
         return
+    }
+    // Only accept AssocResp while actively associating with matching BSSID/SA (W8-220)
+    if not iwl.associating {
+        return
+    }
+    var m: u32 = 0
+    while m < 6 {
+        if read_u8_at(data, 10 + m) != iwl.bssid[m] or read_u8_at(data, 16 + m) != iwl.bssid[m] {
+            return
+        }
+        m = m + 1
     }
     // Check association response status
     let status = (read_u8_at(data, 27) as u16 << 8) | read_u8_at(data, 26) as u16
 
+    iwl.associating = false
     if status == 0 {
         iwl.associated = true
         iwl_print("[IWLWIFI] Association successful\n")
@@ -830,7 +935,8 @@ fn handle_assoc_resp(iwl: *IwlDevice, data: *u8, len: u16): void {
 }
 
 fn iwl_tx_complete(iwl: *IwlDevice): void {
-    // Process TX completions up to each queue's hardware read pointer and unmap DMA
+    // Process TX completions under tx_lock to serialize with iwl_start_xmit (W8-221)
+    let irq_flags: u64 = iwl_tx_lock_acquire(iwl)
     var i: u32 = 0
     while i < NUM_TX_QUEUES {
         let txq = &iwl.txq[i]
@@ -851,6 +957,7 @@ fn iwl_tx_complete(iwl: *IwlDevice): void {
         }
         i = i + 1
     }
+    iwl_tx_lock_release(iwl, irq_flags)
 }
 
 // ============================================
@@ -881,8 +988,27 @@ fn iwl_close(netif: *net.NetworkInterface): i32 {
     // Disable interrupts
     write32(iwl, CSR_INT_MASK, 0)
 
+    // Unmap any in-flight tb1_dma mappings under tx_lock so nothing leaks (W8-221)
+    let irq_flags: u64 = iwl_tx_lock_acquire(iwl)
+    var q: u32 = 0
+    while q < NUM_TX_QUEUES {
+        var s: u32 = 0
+        while s < TFD_QUEUE_SIZE_MAX {
+            if iwl.txq[q].tb1_dma[s] != 0 {
+                dma.unmap_single(iwl.txq[q].tb1_dma[s], iwl.txq[q].tb1_len[s], dma.DMA_TO_DEVICE)
+                iwl.txq[q].tb1_dma[s] = 0
+                iwl.txq[q].tb1_len[s] = 0
+            }
+            s = s + 1
+        }
+        iwl.txq[q].read_ptr = 0
+        iwl.txq[q].write_ptr = 0
+        q = q + 1
+    }
     iwl.started = false
+    iwl.associating = false
     iwl.associated = false
+    iwl_tx_lock_release(iwl, irq_flags)
     return 0
 }
 
@@ -895,23 +1021,26 @@ fn iwl_start_xmit(netif: *net.NetworkInterface, skb: *net.SkBuff): i32 {
     if not iwl.associated or skb.len > (0xFFFF - 24) {
         return -1
     }
+    if skb.data == null or skb.len == 0 {
+        return -1
+    }
+
+    let irq_flags: u64 = iwl_tx_lock_acquire(iwl)
 
     // Use queue 0 for data
     let txq = &iwl.txq[0]
     if txq.tfds == null or txq.cmd == null {
+        iwl_tx_lock_release(iwl, irq_flags)
         return -1
     }
     let next_ptr: u16 = (txq.write_ptr + 1) & (TFD_QUEUE_SIZE_MAX - 1) as u16
     if next_ptr == txq.read_ptr {
         iwl.tx_errors = iwl.tx_errors + 1
+        iwl_tx_lock_release(iwl, irq_flags)
         return -1
     }
 
     // Build TX descriptor: TB0 = IwlTxCmd header, TB1 = packet payload (skb.data).
-    // Never size TB0 to cmd.len (which would DMA adjacent kernel memory over WiFi!).
-    if skb.data == null or skb.len == 0 {
-        return -1
-    }
     let tfd = &txq.tfds[txq.write_ptr]
     let cmd = &txq.cmd[txq.write_ptr]
 
@@ -921,12 +1050,16 @@ fn iwl_start_xmit(netif: *net.NetworkInterface, skb: *net.SkBuff): i32 {
     cmd.sta_id = 0
     cmd.life_time = 0xFFFFFFFF
 
-    // Set up TFD with separate command header TB and skb payload DMA TB
+    // Set up TFD with 36-bit DMA address validation so high bits are never silently truncated (W8-221)
     let cmd_addr: u64 = txq.cmd_dma + txq.write_ptr as u64 * @sizeOf(IwlTxCmd)
     let cmd_hdr_len: u32 = @sizeOf(IwlTxCmd) as u32
     let data_dma: u64 = dma.map_single(skb.data as *void, skb.len as u64, dma.DMA_TO_DEVICE)
-    if data_dma == 0 {
+    if data_dma == 0 or (cmd_addr >> 36) != 0 or (data_dma >> 36) != 0 {
+        if data_dma != 0 {
+            dma.unmap_single(data_dma, skb.len as u64, dma.DMA_TO_DEVICE)
+        }
         iwl.tx_errors = iwl.tx_errors + 1
+        iwl_tx_lock_release(iwl, irq_flags)
         return -1
     }
     tfd.tb_num = 2
@@ -952,6 +1085,7 @@ fn iwl_start_xmit(netif: *net.NetworkInterface, skb: *net.SkBuff): i32 {
     write_prph(iwl, 0x1BC0, txq.write_ptr as u32)
 
     iwl.tx_bytes = iwl.tx_bytes + skb.len as u64
+    iwl_tx_lock_release(iwl, irq_flags)
     return 0
 }
 

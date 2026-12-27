@@ -248,8 +248,11 @@ fn ehci_init_qtd(qtd_addr: u64, pid: u8, toggle: u8, data: u64, length: u32): u3
               (toggle as u32 << 31) |
               0x80                           // Active
 
-  // Populate buffer[0..4] for every 4 KB page spanned by [data, data + length).
-  qtd.buffer[0] = (data & 0xFFFFFFFF) as u32
+  // Populate buffer[0..4] with VMM-translated physical addresses for every 4 KB page spanned (W8-240).
+  var phys0: u64 = memory.vmm_get_kernel_physical(data & ~@as(u64, 0xFFF))
+  if phys0 == 0 { phys0 = data } else { phys0 = phys0 + page_off }
+  if (phys0 >> 32) != 0 { return 1 }
+  qtd.buffer[0] = (phys0 & 0xFFFFFFFF) as u32
   qtd.buffer[1] = 0
   qtd.buffer[2] = 0
   qtd.buffer[3] = 0
@@ -260,7 +263,11 @@ fn ehci_init_qtd(qtd_addr: u64, pid: u8, toggle: u8, data: u64, length: u32): u3
     var p: u32 = 1
     while p < 5 {
       if end_off > (@as(u64, p) * 4096) {
-        qtd.buffer[p] = ((base_page + (@as(u64, p) * 4096)) & 0xFFFFF000) as u32
+        let va_p: u64 = base_page + (@as(u64, p) * 4096)
+        var pa_p: u64 = memory.vmm_get_kernel_physical(va_p)
+        if pa_p == 0 { pa_p = va_p }
+        if (pa_p >> 32) != 0 { return 1 }
+        qtd.buffer[p] = (pa_p & 0xFFFFF000) as u32
       }
       p = p + 1
     }
@@ -350,6 +357,21 @@ export fn ehci_init() {
         // Enable bus mastering and memory space
         var cmd: u16 = pci.pci_read_config16(dev, 0x04)
         pci.pci_write_config16(dev, 0x04, cmd | 0x06)
+
+        // Perform BIOS USBLEGSUP OS ownership handoff via HCCPARAMS.EECP (W8-240)
+        let hccparams: u32 = ehci_cap_read32(EHCI_HCCPARAMS)
+        let eecp: u8 = @truncate((hccparams >> 8) & 0xFF, u8)
+        if eecp >= 0x40 {
+          let legsup: u32 = pci.pci_read_config32(dev, eecp)
+          if (legsup & 0xFF) == 1 and (legsup & (1 << 16)) != 0 {
+            pci.pci_write_config32(dev, eecp, legsup | (1 << 24))
+            var ho_wait: u32 = 1000
+            while ho_wait > 0 {
+              if (pci.pci_read_config32(dev, eecp) & (1 << 16)) == 0 { break }
+              ho_wait = ho_wait - 1
+            }
+          }
+        }
 
         found = 1
         foundation.serial_write_string("[EHCI] Found controller at: 0x")
@@ -492,13 +514,17 @@ export fn ehci_init() {
     i = i + 1
   }
 
-  // Allocate reusable <4 GB physical DMA pages for transfers so we never pass
-  // virtual kmalloc addresses to hardware or leak 4 KB QH pages per transfer.
+  // Allocate reusable <4 GB physical DMA pages for transfers; free all pages on error (W8-240).
   ehci_xfer_qh_page = memory.pmm_alloc_pages(1)
   ehci_xfer_qtd_page = memory.pmm_alloc_pages(1)
   ehci_setup_dma_page = memory.pmm_alloc_pages(1)
   if ehci_xfer_qh_page == 0 or ehci_xfer_qtd_page == 0 or ehci_setup_dma_page == 0 or
      ehci_xfer_qh_page > 0xFFFFFFFF or ehci_xfer_qtd_page > 0xFFFFFFFF or ehci_setup_dma_page > 0xFFFFFFFF {
+    if ehci_xfer_qh_page != 0 { memory.pmm_free_pages(ehci_xfer_qh_page, 1); ehci_xfer_qh_page = 0 }
+    if ehci_xfer_qtd_page != 0 { memory.pmm_free_pages(ehci_xfer_qtd_page, 1); ehci_xfer_qtd_page = 0 }
+    if ehci_setup_dma_page != 0 { memory.pmm_free_pages(ehci_setup_dma_page, 1); ehci_setup_dma_page = 0 }
+    if ehci_async_list_head != 0 { memory.pmm_free_pages(ehci_async_list_head, 1); ehci_async_list_head = 0 }
+    if ehci_periodic_list != 0 { memory.pmm_free_pages(ehci_periodic_list, 1); ehci_periodic_list = 0 }
     foundation.serial_write_string("[EHCI] Failed to allocate <4GB DMA transfer pool\n")
     return
   }
@@ -527,8 +553,9 @@ export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, valu
   let status_qtd: u64 = ehci_xfer_qtd_page + 128
   let setup_data: u64 = ehci_setup_dma_page
 
-  memory.memset(qh, 0, 64)
-  memory.memset(setup_qtd, 0, 192)
+  // Zero full 96-byte 64-bit QH/qTD structures (including ext_buffer[0..4] for AC64=1, W8-240).
+  memory.memset(qh, 0, 96)
+  memory.memset(setup_qtd, 0, 256)
   ehci_init_qh(qh, address, 0, 64, 2)  // EP0, max 64, high speed
 
   // Build 8-byte USB setup packet in identity-mapped <4 GB physical DMA page.
@@ -561,10 +588,11 @@ export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, valu
     return 1
   }
 
-  // Link chain
+  // Link chain: point data_td.alt_next to status_qtd so short-packet control IN advances cleanly (W8-240)
   if data_qtd != 0 {
     var data_td: *EhciQtd = @ptrFromInt(data_qtd)
     data_td.next = (status_qtd & 0xFFFFFFFF) as u32
+    data_td.alt_next = (status_qtd & 0xFFFFFFFF) as u32
   } else {
     var setup: *EhciQtd = @ptrFromInt(setup_qtd)
     setup.next = (status_qtd & 0xFFFFFFFF) as u32
@@ -609,24 +637,43 @@ export fn ehci_control_transfer(address: u8, request_type: u8, request: u8, valu
   return 0
 }
 
+// Per-endpoint data toggle & max packet size tracking (W8-240)
+var ehci_ep_toggles: [u8; 4096] = [0; 4096]
+var ehci_ep_mps: [u16; 4096] = [512; 4096]
+
+export fn ehci_set_endpoint_mps(address: u8, endpoint: u8, direction: u8, mps: u16) {
+  let key: u32 = ((@as(u32, address & 0x7F) << 5) | (@as(u32, endpoint & 0x0F) << 1) | @as(u32, direction & 1)) & 4095
+  if mps > 0 and mps <= 1024 { ehci_ep_mps[key] = mps }
+}
+
 export fn ehci_bulk_transfer(address: u8, endpoint: u8, data: u64, length: u32, direction: u8): u32 {
   if ehci_initialized == 0 { return 1 }
   if length > 20480 { return 1 }
-  if length > 0 and (data == 0 or data > 0xFFFFFFFF) { return 1 }
+  if length > 0 and data == 0 { return 1 }
 
   let irq_flags: u64 = ehci_lock_acquire()
 
+  let key: u32 = ((@as(u32, address & 0x7F) << 5) | (@as(u32, endpoint & 0x0F) << 1) | @as(u32, direction & 1)) & 4095
+  let toggle: u8 = ehci_ep_toggles[key] & 1
+  var mps: u16 = ehci_ep_mps[key]
+  if mps == 0 { mps = 512 }
+
   let qh: u64 = ehci_xfer_qh_page
   let qtd: u64 = ehci_xfer_qtd_page
-  memory.memset(qh, 0, 64)
-  memory.memset(qtd, 0, 64)
+  memory.memset(qh, 0, 96)
+  memory.memset(qtd, 0, 96)
 
-  ehci_init_qh(qh, address, endpoint, 512, 2)
+  ehci_init_qh(qh, address, endpoint, mps, 2)
 
   var pid: u8 = if direction != 0 { PID_IN } else { PID_OUT }
-  if ehci_init_qtd(qtd, pid, 0, data, length) != 0 {
+  if ehci_init_qtd(qtd, pid, toggle, data, length) != 0 {
     ehci_lock_release(irq_flags)
     return 1
+  }
+  // Flip toggle for next transfer based on number of packets transferred
+  let pkts: u32 = if length == 0 { 1 } else { (length + @as(u32, mps) - 1) / @as(u32, mps) }
+  if (pkts & 1) != 0 {
+    ehci_ep_toggles[key] = toggle ^ 1
   }
 
   var qh_ptr: *EhciQh = @ptrFromInt(qh)

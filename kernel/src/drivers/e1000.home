@@ -18,8 +18,10 @@ const E1000_REG_CTRL_EXT: u32 = 0x00018
 const E1000_REG_MDIC: u32 = 0x00020
 const E1000_REG_ICR: u32 = 0x000C0
 const E1000_REG_IMS: u32 = 0x000D0
+const E1000_REG_IMC: u32 = 0x000D8
 const E1000_REG_RCTL: u32 = 0x00100
 const E1000_REG_TCTL: u32 = 0x00400
+const E1000_REG_TIPG: u32 = 0x00410
 const E1000_REG_RDBAL: u32 = 0x02800
 const E1000_REG_RDBAH: u32 = 0x02804
 const E1000_REG_RDLEN: u32 = 0x02808
@@ -30,6 +32,7 @@ const E1000_REG_TDBAH: u32 = 0x03804
 const E1000_REG_TDLEN: u32 = 0x03808
 const E1000_REG_TDH: u32 = 0x03810
 const E1000_REG_TDT: u32 = 0x03818
+const E1000_REG_MTA: u32 = 0x05200
 const E1000_REG_RAL: u32 = 0x05400
 const E1000_REG_RAH: u32 = 0x05404
 
@@ -52,6 +55,9 @@ const E1000_RAH_AV: u32 = 0x80000000
 // Transmit control bits
 const E1000_TCTL_EN: u32 = 0x00000002
 const E1000_TCTL_PSP: u32 = 0x00000008
+const E1000_TCTL_CT_DEFAULT: u32 = 0x00000100    // Collision Threshold = 0x10 (bits 11:4)
+const E1000_TCTL_COLD_DEFAULT: u32 = 0x00040000  // Collision Distance = 0x40 (bits 21:12)
+const E1000_TIPG_DEFAULT: u32 = 0x0060200A       // IPGT=10, IPGR1=8, IPGR2=6 (IEEE 802.3)
 
 const RX_DESC_COUNT: u32 = 32
 const TX_DESC_COUNT: u32 = 32
@@ -123,7 +129,8 @@ fn e1000_write_reg(reg: u32, value: u32) {
 // EEPROM ACCESS
 // ============================================================================
 
-fn e1000_read_eeprom(addr: u8): u16 {
+// Returns 0xFFFFFFFF on EEPROM timeout so callers never program garbage MACs (W8-216)
+fn e1000_read_eeprom_checked(addr: u8): u32 {
   var tmp: u32 = 0
 
   // 82574L (e1000e) puts ADDR at bits [15:2] and DONE at bit 1 (0x02);
@@ -135,16 +142,22 @@ fn e1000_read_eeprom(addr: u8): u16 {
   e1000_write_reg(E1000_REG_EERD, 1 | (@as(u32, addr) << addr_shift))
 
   // Wait for completion
-  var timeout: u32 = 1000
+  var timeout: u32 = 10000
   while timeout > 0 {
     tmp = e1000_read_reg(E1000_REG_EERD)
     if (tmp & done_bit) != 0 {
-      break
+      return (tmp >> 16) & 0xFFFF
     }
     timeout = timeout - 1
   }
 
-  return (tmp >> 16) & 0xFFFF
+  return 0xFFFFFFFF
+}
+
+fn e1000_read_eeprom(addr: u8): u16 {
+  let v: u32 = e1000_read_eeprom_checked(addr)
+  if v == 0xFFFFFFFF { return 0 }
+  return @truncate(v, u16)
 }
 
 // ============================================================================
@@ -166,6 +179,7 @@ const PCI_COMMAND_BUS_MASTER: u16 = 0x0004
 var e1000_pci: u64 = 0
 var e1000_tx_lock: u32 = 0
 var e1000_rx_lock: u32 = 0
+var e1000_in_oversized_frame: u32 = 0
 
 fn e1000_tx_lock_acquire(): u64 {
   let flags: u64 = foundation.irq_save()
@@ -253,7 +267,12 @@ export fn e1000_init(base_addr: u64) {
   if e1000_initialized == 1 { return }
   
   e1000_base = base_addr
-  
+  e1000_in_oversized_frame = 0
+
+  // Mask all interrupts and clear any pending ICR before resetting (W8-216)
+  e1000_write_reg(E1000_REG_IMC, 0xFFFFFFFF)
+  _ = e1000_read_reg(E1000_REG_ICR)
+
   // Reset device and poll CTRL.RST bit until cleared (with bounded timeout)
   e1000_write_reg(E1000_REG_CTRL, E1000_CTRL_RST)
 
@@ -268,19 +287,39 @@ export fn e1000_init(base_addr: u64) {
     foundation.serial_write_string("[E1000] Timeout waiting for CTRL_RST to clear\n")
     return
   }
-  
-  // Read MAC address from EEPROM
-  var mac_low: u16 = e1000_read_eeprom(0)
-  var mac_mid: u16 = e1000_read_eeprom(1)
-  var mac_high: u16 = e1000_read_eeprom(2)
-  
+
+  // Re-mask interrupts and clear pending causes post-reset, and zero 128-entry MTA (W8-216)
+  e1000_write_reg(E1000_REG_IMC, 0xFFFFFFFF)
+  _ = e1000_read_reg(E1000_REG_ICR)
+  var mta_i: u32 = 0
+  while mta_i < 128 {
+    e1000_write_reg(E1000_REG_MTA + mta_i * 4, 0)
+    mta_i = mta_i + 1
+  }
+
+  // Read MAC address from EEPROM; fall back to existing RAL/RAH on EEPROM timeout (W8-216)
+  let mac_low: u32 = e1000_read_eeprom_checked(0)
+  let mac_mid: u32 = e1000_read_eeprom_checked(1)
+  let mac_high: u32 = e1000_read_eeprom_checked(2)
+
   if 5 < mac_address.len {
-    mac_address[0] = mac_low & 0xFF
-    mac_address[1] = (mac_low >> 8) & 0xFF
-    mac_address[2] = mac_mid & 0xFF
-    mac_address[3] = (mac_mid >> 8) & 0xFF
-    mac_address[4] = mac_high & 0xFF
-    mac_address[5] = (mac_high >> 8) & 0xFF
+    if mac_low != 0xFFFFFFFF and mac_mid != 0xFFFFFFFF and mac_high != 0xFFFFFFFF {
+      mac_address[0] = @truncate(mac_low & 0xFF, u8)
+      mac_address[1] = @truncate((mac_low >> 8) & 0xFF, u8)
+      mac_address[2] = @truncate(mac_mid & 0xFF, u8)
+      mac_address[3] = @truncate((mac_mid >> 8) & 0xFF, u8)
+      mac_address[4] = @truncate(mac_high & 0xFF, u8)
+      mac_address[5] = @truncate((mac_high >> 8) & 0xFF, u8)
+    } else {
+      let ral_fb: u32 = e1000_read_reg(E1000_REG_RAL)
+      let rah_fb: u32 = e1000_read_reg(E1000_REG_RAH)
+      mac_address[0] = @truncate(ral_fb & 0xFF, u8)
+      mac_address[1] = @truncate((ral_fb >> 8) & 0xFF, u8)
+      mac_address[2] = @truncate((ral_fb >> 16) & 0xFF, u8)
+      mac_address[3] = @truncate((ral_fb >> 24) & 0xFF, u8)
+      mac_address[4] = @truncate(rah_fb & 0xFF, u8)
+      mac_address[5] = @truncate((rah_fb >> 8) & 0xFF, u8)
+    }
   }
   
   // Packet buffers, from the page allocator rather than the heap.
@@ -396,8 +435,10 @@ export fn e1000_init(base_addr: u64) {
                   E1000_RCTL_EN | E1000_RCTL_BAM | E1000_RCTL_BSIZE_2048 |
                   E1000_RCTL_SECRC)
   
-  // Enable transmit
-  e1000_write_reg(E1000_REG_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP)
+  // Enable transmit with proper collision threshold/distance and IEEE 802.3 TIPG (W8-216)
+  e1000_write_reg(E1000_REG_TCTL,
+                  E1000_TCTL_EN | E1000_TCTL_PSP | E1000_TCTL_CT_DEFAULT | E1000_TCTL_COLD_DEFAULT)
+  e1000_write_reg(E1000_REG_TIPG, E1000_TIPG_DEFAULT)
   
   // Link up
   e1000_write_reg(E1000_REG_CTRL, e1000_read_reg(E1000_REG_CTRL) | E1000_CTRL_SLU)
@@ -505,8 +546,30 @@ export fn e1000_receive_packet(buffer: u64, max_length: u32): u32 {
     return 0  // No packet
   }
 
-  // Drop packets with hardware-reported errors or incomplete multi-descriptor frames (missing EOP).
-  if unsafe { rxd.*.errors } != 0 or (rx_status & 2) == 0 {
+  // Drop multi-descriptor jumbo/oversized frames completely: discard all descriptors until EOP
+  // (including the final EOP tail descriptor) so tails are never delivered as forged frames (W8-217).
+  let is_eop: u32 = if (rx_status & 2) != 0 { 1 } else { 0 }
+  if e1000_in_oversized_frame != 0 {
+    if is_eop == 1 {
+      e1000_in_oversized_frame = 0
+    }
+    unsafe { rxd.*.status = 0 }
+    foundation.memory_barrier()
+    rx_current = (cur + 1) & (RX_DESC_COUNT - 1)
+    e1000_write_reg(E1000_REG_RDT, cur)
+    e1000_rx_lock_release(irq_flags)
+    return 0
+  }
+  if is_eop == 0 {
+    e1000_in_oversized_frame = 1
+    unsafe { rxd.*.status = 0 }
+    foundation.memory_barrier()
+    rx_current = (cur + 1) & (RX_DESC_COUNT - 1)
+    e1000_write_reg(E1000_REG_RDT, cur)
+    e1000_rx_lock_release(irq_flags)
+    return 0
+  }
+  if unsafe { rxd.*.errors } != 0 {
     unsafe { rxd.*.status = 0 }
     foundation.memory_barrier()
     rx_current = (cur + 1) & (RX_DESC_COUNT - 1)
@@ -562,11 +625,11 @@ export fn e1000_mac_byte(index: u32): u8 {
 // A transmit that the driver believes it queued and the card never processed
 // is indistinguishable from a wire with nothing on the other end, unless you
 // can see the head pointer move.
-export fn e1000_debug_tdh(): u32 { return e1000_read_reg(E1000_REG_TDH) }
-export fn e1000_debug_tdt(): u32 { return e1000_read_reg(E1000_REG_TDT) }
-export fn e1000_debug_rdh(): u32 { return e1000_read_reg(E1000_REG_RDH) }
-export fn e1000_debug_rdt(): u32 { return e1000_read_reg(E1000_REG_RDT) }
-export fn e1000_debug_status(): u32 { return e1000_read_reg(E1000_REG_STATUS) }
+export fn e1000_debug_tdh(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_TDH) }
+export fn e1000_debug_tdt(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_TDT) }
+export fn e1000_debug_rdh(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_RDH) }
+export fn e1000_debug_rdt(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_RDT) }
+export fn e1000_debug_status(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_STATUS) }
 export fn e1000_debug_tx_status(index: u32): u32 {
   if tx_desc_phys == 0 or index >= TX_DESC_COUNT { return 0xFF }
   let txd: *TxDescriptor = tx_desc_ptr(index)
@@ -577,17 +640,17 @@ export fn e1000_debug_rx_status(index: u32): u32 {
   let rxd: *RxDescriptor = rx_desc_ptr(index)
   return @as(u32, unsafe { @as(*volatile u8, @ptrFromInt(@intFromPtr(&rxd.*.status))).* })
 }
-export fn e1000_debug_rdbal(): u32 { return e1000_read_reg(E1000_REG_RDBAL) }
+export fn e1000_debug_rdbal(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_RDBAL) }
 export fn e1000_debug_ring_addr(): u64 { return rx_desc_phys }
 export fn e1000_debug_rx_buffers(): u64 { return rx_buffers }
 export fn e1000_debug_tx_buffers(): u64 { return tx_buffers }
-export fn e1000_debug_rctl(): u32 { return e1000_read_reg(E1000_REG_RCTL) }
-export fn e1000_debug_rdlen(): u32 { return e1000_read_reg(E1000_REG_RDLEN) }
-export fn e1000_debug_tdlen(): u32 { return e1000_read_reg(E1000_REG_TDLEN) }
-export fn e1000_debug_rdbah(): u32 { return e1000_read_reg(E1000_REG_RDBAH) }
+export fn e1000_debug_rctl(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_RCTL) }
+export fn e1000_debug_rdlen(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_RDLEN) }
+export fn e1000_debug_tdlen(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_TDLEN) }
+export fn e1000_debug_rdbah(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_RDBAH) }
 export fn e1000_debug_desc_size(): u32 { return @sizeOf(RxDescriptor) }
-export fn e1000_debug_ral(): u32 { return e1000_read_reg(E1000_REG_RAL) }
-export fn e1000_debug_rah(): u32 { return e1000_read_reg(E1000_REG_RAH) }
+export fn e1000_debug_ral(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_RAL) }
+export fn e1000_debug_rah(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_RAH) }
 // A byte of what the card was actually told to transmit, read back from the
 // DMA buffer rather than from the staging frame the driver built.
 export fn e1000_debug_txbuf_byte(index: u32): u8 {
@@ -599,7 +662,7 @@ export fn e1000_debug_tx_length(index: u32): u32 {
   let txd: *TxDescriptor = tx_desc_ptr(index)
   return @as(u32, unsafe { txd.*.length })
 }
-export fn e1000_debug_tctl(): u32 { return e1000_read_reg(E1000_REG_TCTL) }
+export fn e1000_debug_tctl(): u32 { if e1000_base == 0 { return 0 }; return e1000_read_reg(E1000_REG_TCTL) }
 export fn e1000_debug_tx_addr(index: u32): u64 {
   if tx_desc_phys == 0 or index >= TX_DESC_COUNT { return 0 }
   let txd: *TxDescriptor = tx_desc_ptr(index)

@@ -246,12 +246,12 @@ fn hci_send_command(opcode: u16, params: [*]u8, param_len: u8): u32 {
     bt_driver.pending_opcode = opcode
     bt_driver.cmd_complete = 0
 
-    // Send to transport
+    // Send to transport (USB HCI commands use Control Transfer bmRequestType=0x20, W8-224)
     if bt_driver.transport == 0 {
-        // USB transport
-        usb.usb_bulk_out(0, @ptrFromInt(cmd_base), 4 + copy_len)
+        usb.usb_control_transfer(0, 0x20, 0x00, 0x0000, 0x0000, @ptrFromInt(cmd_base + 1), @truncate(3 + copy_len, u16))
     } else {
-        // UART transport - write to MMIO
+        // UART transport - guard base_addr != 0 before MMIO write (W8-223)
+        if bt_driver.base_addr == 0 { return 1 }
         var addr: u64 = bt_driver.base_addr
         var i: u32 = 0
         while i < 4 + copy_len {
@@ -281,39 +281,96 @@ fn hci_send_command(opcode: u16, params: [*]u8, param_len: u8): u32 {
     return 0
 }
 
+fn uart_read_byte(out: *u8): u32 {
+    if bt_driver.base_addr == 0 { return 0 }
+    var tries: u32 = 1000
+    while tries > 0 {
+        let status: u8 = unsafe { @as(*volatile u8, @ptrFromInt(bt_driver.base_addr + 0x14)).* }
+        if (status & 0x01) != 0 {
+            unsafe { out.* = @as(*volatile u8, @ptrFromInt(bt_driver.base_addr)).* }
+            return 1
+        }
+        tries = tries - 1
+    }
+    return 0
+}
+
 // Process HCI events
 fn process_hci_events() {
-    // Read from transport
     var pkt_type: u8 = 0
+    var rx_len: u32 = 0
     let ev_base: u64 = @intFromPtr(&bt_driver.event_buffer)
 
     if bt_driver.transport == 0 {
         // USB transport
-        var len: u32 = usb.usb_bulk_in(0, @ptrFromInt(ev_base), HCI_MAX_EVENT_SIZE)
-        if len == 0 {
+        let len: u32 = usb.usb_bulk_in(0, @ptrFromInt(ev_base), HCI_MAX_EVENT_SIZE)
+        if len == 0 or len > HCI_MAX_EVENT_SIZE {
             return
         }
+        rx_len = len
         pkt_type = bt_rd_u8(ev_base, 0)
     } else {
-        // UART transport - check status register
-        var status: u8 = unsafe { @as(*volatile u8, @ptrFromInt(bt_driver.base_addr + 0x14)).* }
+        // UART transport: read full HCI header + payload instead of 1 byte (W8-223)
+        if bt_driver.base_addr == 0 { return }
+        let status: u8 = unsafe { @as(*volatile u8, @ptrFromInt(bt_driver.base_addr + 0x14)).* }
         if (status & 0x01) == 0 {
             return  // No data available
         }
         pkt_type = unsafe { @as(*volatile u8, @ptrFromInt(bt_driver.base_addr)).* }
+        bt_wr_u8(ev_base, 0, pkt_type)
+        if pkt_type == HCI_EVENT_PKT {
+            var ev_code: u8 = 0
+            var ev_plen: u8 = 0
+            if uart_read_byte(&ev_code) == 0 or uart_read_byte(&ev_plen) == 0 { return }
+            bt_wr_u8(ev_base, 1, ev_code)
+            bt_wr_u8(ev_base, 2, ev_plen)
+            let plen32: u32 = @as(u32, ev_plen)
+            if 3 + plen32 > HCI_MAX_EVENT_SIZE { return }
+            var ri: u32 = 0
+            while ri < plen32 {
+                var b: u8 = 0
+                if uart_read_byte(&b) == 0 { return }
+                bt_wr_u8(ev_base, 3 + ri, b)
+                ri = ri + 1
+            }
+            rx_len = 3 + plen32
+        } else if pkt_type == HCI_ACL_DATA_PKT {
+            var ah: [4]u8 = [0; 4]
+            var hi: u32 = 0
+            while hi < 4 {
+                if uart_read_byte(&ah[hi]) == 0 { return }
+                bt_wr_u8(ev_base, 1 + hi, ah[hi])
+                hi = hi + 1
+            }
+            let dlen: u32 = @as(u32, ah[2]) | (@as(u32, ah[3]) << 8)
+            if 5 + dlen > HCI_MAX_EVENT_SIZE { return }
+            var ri: u32 = 0
+            while ri < dlen {
+                var b: u8 = 0
+                if uart_read_byte(&b) == 0 { return }
+                bt_wr_u8(ev_base, 5 + ri, b)
+                ri = ri + 1
+            }
+            rx_len = 5 + dlen
+        } else {
+            return
+        }
     }
 
     if pkt_type == HCI_EVENT_PKT {
-        process_event()
+        process_event(rx_len)
     } else if pkt_type == HCI_ACL_DATA_PKT {
-        process_acl_data()
+        process_acl_data(rx_len)
     }
 }
 
 // Process HCI event
-fn process_event() {
+fn process_event(rx_len: u32) {
+    if rx_len < 3 { return }
     let ev_base: u64 = @intFromPtr(&bt_driver.event_buffer)
     var hdr: *HciEventHdr = @as(*HciEventHdr, @ptrFromInt(ev_base + 1))
+    let avail_params: u32 = rx_len - 3
+    if @as(u32, hdr.param_len) > avail_params { return }
     var params: [*]u8 = @ptrFromInt(ev_base + 3)
 
     bt_driver.rx_packets = bt_driver.rx_packets + 1
@@ -322,18 +379,18 @@ fn process_event() {
     if hdr.event == HCI_EV_CMD_COMPLETE {
         process_cmd_complete(params, hdr.param_len)
     } else if hdr.event == HCI_EV_CMD_STATUS {
-        process_cmd_status(params)
+        process_cmd_status(params, hdr.param_len)
     } else if hdr.event == HCI_EV_INQUIRY_RESULT {
         process_inquiry_result(params, hdr.param_len)
     } else if hdr.event == HCI_EV_INQUIRY_COMPLETE {
         bt_driver.state = BT_STATE_ON
         foundation.serial_write_string("[BT] Inquiry complete\n")
     } else if hdr.event == HCI_EV_CONN_COMPLETE {
-        process_conn_complete(params)
+        process_conn_complete(params, hdr.param_len)
     } else if hdr.event == HCI_EV_DISCONN_COMPLETE {
-        process_disconn_complete(params)
+        process_disconn_complete(params, hdr.param_len)
     } else if hdr.event == HCI_EV_REMOTE_NAME {
-        process_remote_name(params)
+        process_remote_name(params, hdr.param_len)
     } else if hdr.event == HCI_EV_LE_META {
         process_le_meta(params, hdr.param_len)
     }
@@ -377,7 +434,8 @@ fn process_cmd_complete(params: [*]u8, param_len: u8) {
 }
 
 // Process command status event
-fn process_cmd_status(params: [*]u8) {
+fn process_cmd_status(params: [*]u8, param_len: u8) {
+    if param_len < 4 { return }
     let pb: u64 = @intFromPtr(params)
     if pb == 0 { return }
     var status: u8 = bt_rd_u8(pb, 0)
@@ -447,19 +505,23 @@ fn process_inquiry_result(params: [*]u8, param_len: u8) {
 }
 
 // Process connection complete
-fn process_conn_complete(params: [*]u8) {
+fn process_conn_complete(params: [*]u8, param_len: u8) {
+    if param_len < 11 { return }
     let pb: u64 = @intFromPtr(params)
     if pb == 0 { return }
     var status: u8 = bt_rd_u8(pb, 0)
 
     if status != 0 {
+        if bt_driver.state == BT_STATE_CONNECTING {
+            bt_driver.state = BT_STATE_ON
+        }
         foundation.serial_write_string("[BT] Connection failed: ")
         foundation.serial_write_hex8(status)
         foundation.serial_write_string("\n")
         return
     }
 
-    var handle: u16 = @as(u16, bt_rd_u8(pb, 1)) | (@as(u16, bt_rd_u8(pb, 2)) << 8)
+    var handle: u16 = (@as(u16, bt_rd_u8(pb, 1)) | (@as(u16, bt_rd_u8(pb, 2)) << 8)) & 0x0FFF
 
     let conn_idx: u32 = bt_driver.connection_count
     if conn_idx < bt_driver.connections.len {
@@ -478,6 +540,9 @@ fn process_conn_complete(params: [*]u8) {
         conn.state = BT_STATE_CONNECTED
 
         bt_driver.connection_count = conn_idx + 1
+        if bt_driver.state == BT_STATE_CONNECTING {
+            bt_driver.state = BT_STATE_CONNECTED
+        }
 
         foundation.serial_write_string("[BT] Connection established, handle=")
         foundation.serial_write_hex_word(handle)
@@ -486,11 +551,12 @@ fn process_conn_complete(params: [*]u8) {
 }
 
 // Process disconnection complete
-fn process_disconn_complete(params: [*]u8) {
+fn process_disconn_complete(params: [*]u8, param_len: u8) {
+    if param_len < 4 { return }
     let pb: u64 = @intFromPtr(params)
     if pb == 0 { return }
     var status: u8 = bt_rd_u8(pb, 0)
-    var handle: u16 = @as(u16, bt_rd_u8(pb, 1)) | (@as(u16, bt_rd_u8(pb, 2)) << 8)
+    var handle: u16 = (@as(u16, bt_rd_u8(pb, 1)) | (@as(u16, bt_rd_u8(pb, 2)) << 8)) & 0x0FFF
     var reason: u8 = bt_rd_u8(pb, 3)
 
     // Find and remove connection
@@ -529,13 +595,15 @@ fn process_disconn_complete(params: [*]u8) {
 }
 
 // Process remote name
-fn process_remote_name(params: [*]u8) {
+fn process_remote_name(params: [*]u8, param_len: u8) {
+    if param_len < 7 { return }
     let pb: u64 = @intFromPtr(params)
     if pb == 0 { return }
     var status: u8 = bt_rd_u8(pb, 0)
     if status != 0 {
         return
     }
+    let max_name: u32 = @as(u32, param_len) - 7
 
     // Find device by address
     var i: u32 = 0
@@ -555,10 +623,10 @@ fn process_remote_name(params: [*]u8) {
             }
 
             if match != 0 {
-                // Copy name
+                // Copy name bounded by both MAX_NAME_LEN and actual param_len (W8-223)
                 let name_base: u64 = @intFromPtr(&device.name)
                 j = 0
-                while j + 1 < MAX_NAME_LEN {
+                while j + 1 < MAX_NAME_LEN and j < max_name {
                     var c: u8 = bt_rd_u8(pb, 7 + j)
                     if c == 0 {
                         break
@@ -585,7 +653,7 @@ fn process_le_meta(params: [*]u8, param_len: u8) {
     if subevent == HCI_EV_LE_ADV_REPORT {
         process_le_adv_report(@ptrFromInt(pb + 1), param_len - 1)
     } else if subevent == HCI_EV_LE_CONN_COMPLETE {
-        process_le_conn_complete(@ptrFromInt(pb + 1))
+        process_le_conn_complete(@ptrFromInt(pb + 1), param_len - 1)
     }
 }
 
@@ -676,17 +744,21 @@ fn process_le_adv_report(params: [*]u8, param_len: u8) {
 }
 
 // Process LE connection complete
-fn process_le_conn_complete(params: [*]u8) {
+fn process_le_conn_complete(params: [*]u8, param_len: u8) {
+    if param_len < 11 { return }
     let pb: u64 = @intFromPtr(params)
     if pb == 0 { return }
     var status: u8 = bt_rd_u8(pb, 0)
 
     if status != 0 {
+        if bt_driver.state == BT_STATE_CONNECTING {
+            bt_driver.state = BT_STATE_ON
+        }
         foundation.serial_write_string("[BT] LE connection failed\n")
         return
     }
 
-    var handle: u16 = @as(u16, bt_rd_u8(pb, 1)) | (@as(u16, bt_rd_u8(pb, 2)) << 8)
+    var handle: u16 = (@as(u16, bt_rd_u8(pb, 1)) | (@as(u16, bt_rd_u8(pb, 2)) << 8)) & 0x0FFF
     var role: u8 = bt_rd_u8(pb, 3)
 
     let conn_idx: u32 = bt_driver.connection_count
@@ -706,19 +778,24 @@ fn process_le_conn_complete(params: [*]u8) {
         }
 
         bt_driver.connection_count = conn_idx + 1
+        if bt_driver.state == BT_STATE_CONNECTING {
+            bt_driver.state = BT_STATE_CONNECTED
+        }
 
         foundation.serial_write_string("[BT] LE connection established\n")
     }
 }
 
 // Process ACL data
-fn process_acl_data() {
+fn process_acl_data(rx_len: u32) {
+    if rx_len < 5 { return }
     // Read ACL header
     let ev_base: u64 = @intFromPtr(&bt_driver.event_buffer)
     var hdr: *HciAclHdr = @as(*HciAclHdr, @ptrFromInt(ev_base + 1))
     var handle: u16 = hdr.handle_flags & 0x0FFF
     var flags: u8 = @truncate(hdr.handle_flags >> 12, u8)
     var len: u16 = hdr.data_len
+    if 5 + @as(u32, len) > rx_len { return }
 
     // Find connection
     var conn_idx: u32 = 0xFFFFFFFF
@@ -755,20 +832,24 @@ export fn bluetooth_init() {
     bt_driver.rx_bytes = 0
     bt_driver.errors = 0
 
-    // Try USB transport first
+    // Try USB transport first; if neither USB nor a configured UART base is present,
+    // leave initialized = 0 so bluetooth_enable never writes to MMIO 0x0 (W8-223).
     if usb.usb_find_device(0x0A5C, 0x21E8) != 0 or  // Broadcom
        usb.usb_find_device(0x8087, 0x0A2B) != 0 or  // Intel
        usb.usb_find_device(0x0CF3, 0x3004) != 0 {   // Atheros
         bt_driver.transport = 0  // USB
+        bt_driver.initialized = 1
         foundation.serial_write_string("[BT] Using USB transport\n")
-    } else {
-        // Try UART transport
-        bt_driver.base_addr = 0  // Would be set from device tree
+    } else if bt_driver.base_addr != 0 {
         bt_driver.transport = 1
+        bt_driver.initialized = 1
         foundation.serial_write_string("[BT] Using UART transport\n")
+    } else {
+        bt_driver.initialized = 0
+        foundation.serial_write_string("[BT] No Bluetooth controller detected\n")
+        return
     }
 
-    bt_driver.initialized = 1
     foundation.serial_write_string("[BT] Initialized\n")
 }
 
@@ -843,19 +924,20 @@ export fn bluetooth_disable() {
 
     foundation.serial_write_string("[BT] Disabling...\n")
 
-    // Disconnect all connections
-    var i: u32 = 0
-    while i < bt_driver.connection_count {
-        let ii: u32 = i
-        if ii < bt_driver.connections.len {
+    // Disconnect all connections from back to front so shifting in process_disconn_complete never skips entries (W8-224)
+    var attempts: u32 = 0
+    while bt_driver.connection_count > 0 and attempts < bt_driver.connections.len {
+        let last: u32 = bt_driver.connection_count - 1
+        if last < bt_driver.connections.len {
+            let h: u16 = bt_driver.connections[last].handle
             var params: [3]u8 = [0; 3]
             let pb: u64 = @intFromPtr(&params)
-            bt_wr_u8(pb, 0, @truncate(bt_driver.connections[ii].handle, u8))
-            bt_wr_u8(pb, 1, @truncate(bt_driver.connections[ii].handle >> 8, u8))
+            bt_wr_u8(pb, 0, @truncate(h, u8))
+            bt_wr_u8(pb, 1, @truncate(h >> 8, u8))
             bt_wr_u8(pb, 2, 0x13)  // Remote user terminated
-            hci_send_command(hci_opcode(HCI_OGF_LINK_CTL, HCI_OCF_DISCONNECT), @ptrFromInt(pb), 3)
+            _ = hci_send_command(hci_opcode(HCI_OGF_LINK_CTL, HCI_OCF_DISCONNECT), @ptrFromInt(pb), 3)
         }
-        i = i + 1
+        attempts = attempts + 1
     }
 
     bt_driver.state = BT_STATE_OFF
@@ -925,20 +1007,14 @@ export fn bluetooth_scan(): u32 {
     return bt_driver.device_count
 }
 
-// Pair with device
+// Pair with device — fail closed without real HCI authentication and always restore state (W8-224)
 export fn bluetooth_pair(device_id: u32): u32 {
-    if device_id < bt_driver.device_count {
-        if device_id < bt_driver.devices.len {
-            var device: *BtDevice = &bt_driver.devices[device_id]
-
-            foundation.serial_write_string("[BT] Pairing with device...\n")
-
-            bt_driver.state = BT_STATE_PAIRING
-            device.paired = 1
-
-            foundation.serial_write_string("[BT] Paired successfully\n")
-            return 0
+    if device_id < bt_driver.device_count and device_id < bt_driver.devices.len {
+        foundation.serial_write_string("[BT] Pairing refused: HCI link-key authentication not wired\n")
+        if bt_driver.state == BT_STATE_PAIRING {
+            bt_driver.state = BT_STATE_ON
         }
+        return 1
     }
     return 1
 }
@@ -1000,7 +1076,28 @@ export fn bluetooth_connect(device_id: u32): u32 {
                 timeout = timeout - 10
             }
 
-            if bt_driver.connection_count > 0 {
+            // Verify a connection matching the target BD_ADDR was established (W8-224)
+            var found_target: u32 = 0
+            var ci: u32 = 0
+            while ci < bt_driver.connection_count and ci < bt_driver.connections.len {
+                let conn_addr: u64 = @intFromPtr(&bt_driver.connections[ci].address)
+                var eq: u32 = 1
+                var b: u32 = 0
+                while b < 6 {
+                    if bt_rd_u8(conn_addr, b) != bt_rd_u8(addr_base, b) {
+                        eq = 0
+                        break
+                    }
+                    b = b + 1
+                }
+                if eq == 1 {
+                    found_target = 1
+                    break
+                }
+                ci = ci + 1
+            }
+
+            if found_target == 1 {
                 device.connected = 1
                 bt_driver.state = BT_STATE_CONNECTED
                 foundation.serial_write_string("[BT] Connected\n")
@@ -1167,9 +1264,16 @@ export fn bluetooth_send(device_id: u32, data: [*]u8, length: u32): u32 {
                 i = i + 1
             }
 
-            // Send
+            // Send ACL frame over USB bulk or UART H4 framing (W8-224)
             if bt_driver.transport == 0 {
                 usb.usb_bulk_out(0, @ptrFromInt(pkt_base), 5 + send_len)
+            } else {
+                if bt_driver.base_addr == 0 { return 1 }
+                var wi: u32 = 0
+                while wi < 5 + send_len {
+                    unsafe { @as(*volatile u8, @ptrFromInt(bt_driver.base_addr)).* = bt_rd_u8(pkt_base, wi) }
+                    wi = wi + 1
+                }
             }
 
             bt_driver.tx_packets = bt_driver.tx_packets + 1

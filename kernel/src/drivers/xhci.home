@@ -229,7 +229,26 @@ fn xhci_ring_doorbell(slot: u32, endpoint: u32) {
   xhci_doorbell_write(slot, endpoint)
 }
 
-fn xhci_wait_completion(): u32 {
+var xhci_ring_lock: u32 = 0
+var xhci_last_event_slot_id: u8 = 0
+var xhci_last_event_trb_ptr: u64 = 0
+
+fn xhci_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&xhci_ring_lock), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  foundation.memory_barrier_acquire()
+  return flags
+}
+
+fn xhci_lock_release(flags: u64) {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&xhci_ring_lock), 0)
+  foundation.irq_restore(flags)
+}
+
+fn xhci_wait_completion_for(expected_trb: u64): u32 {
   var timeout: u32 = 100000
 
   while timeout > 0 {
@@ -240,21 +259,29 @@ fn xhci_wait_completion(): u32 {
     var cycle: u8 = (control & 1) as u8
     if cycle == xhci.event_cycle {
       foundation.memory_barrier()
+      // Capture ALL event TRB fields BEFORE advancing ERDP to avoid DMA overwrite race (W8-242)
+      let ev_trb_ptr: u64 = unsafe { @as(*volatile u64, @ptrFromInt(ptr)).* }
       var status_word: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ptr + 8)).* }
       var trb_type: u32 = (control >> 10) & 0x3F
       var completion_code: u32 = (status_word >> 24) & 0xFF
+      let ev_slot_id: u8 = ((control >> 24) & 0xFF) as u8
 
-      // Always advance dequeue pointer and ERDP on every valid event TRB so
-      // unrelated events (e.g. PORT_CHANGE) never deadlock the event ring.
       xhci.event_dequeue = xhci.event_dequeue + 1
       if xhci.event_dequeue >= 64 {
         xhci.event_dequeue = 0
         xhci.event_cycle = xhci.event_cycle ^ 1
       }
+      // Clear EINT/IMAN.IP and advance ERDP with EHB (W8-242)
       xhci_runtime_write64(0x38, (xhci.event_ring + xhci.event_dequeue as u64 * 16) | (1 << 3))
+      xhci_runtime_write32(0x20, xhci_runtime_read32(0x20) | 1)
+      xhci_op_write32(XHCI_USBSTS, 1 << 3)
 
       if trb_type == TRB_TYPE_CMD_COMPLETE or trb_type == TRB_TYPE_TRANSFER {
-        return completion_code
+        if expected_trb == 0 or ev_trb_ptr == expected_trb {
+          xhci_last_event_slot_id = ev_slot_id
+          xhci_last_event_trb_ptr = ev_trb_ptr
+          return completion_code
+        }
       }
       continue
     }
@@ -265,11 +292,17 @@ fn xhci_wait_completion(): u32 {
   return 0xFF  // Timeout
 }
 
+fn xhci_wait_completion(): u32 {
+  return xhci_wait_completion_for(0)
+}
+
 // ============================================================================
 // DEVICE MANAGEMENT
 // ============================================================================
 
 fn xhci_enable_slot(): u8 {
+  let irq_flags: u64 = xhci_lock_acquire()
+  let cmd_trb_ptr: u64 = xhci.command_ring + xhci.cmd_enqueue as u64 * 16
   var trb: XhciTrb = undefined
   trb.param = 0
   trb.status = 0
@@ -278,15 +311,10 @@ fn xhci_enable_slot(): u8 {
   xhci_enqueue_command(&trb)
   xhci_ring_doorbell(0, 0)
 
-  var result: u32 = xhci_wait_completion()
-  if result != 1 {  // Success code is 1
-    return 0
-  }
-
-  // Get slot ID from event TRB (volatile read)
-  var ptr: u64 = xhci.event_ring + ((xhci.event_dequeue + 63) % 64) as u64 * 16
-  let ev_ctrl: u32 = unsafe { @as(*volatile u32, @ptrFromInt(ptr + 12)).* }
-  return ((ev_ctrl >> 24) & 0xFF) as u8
+  var result: u32 = xhci_wait_completion_for(cmd_trb_ptr)
+  let slot_id: u8 = if result == 1 { xhci_last_event_slot_id } else { 0 }
+  xhci_lock_release(irq_flags)
+  return slot_id
 }
 
 fn xhci_address_device(slot_id: u8, port: u8, speed: u8): u32 {
@@ -578,6 +606,24 @@ export fn xhci_init() {
   xhci.event_dequeue = 0
   xhci.event_cycle = 1
 
+  // Allocate Scratchpad Buffers per HCSPARAMS2 into DCBAA[0] before USBCMD.RS (W8-242)
+  let hcsparams2: u32 = xhci_cap_read32(0x08)
+  let max_scratchpads: u32 = (((hcsparams2 >> 21) & 0x1F) << 5) | ((hcsparams2 >> 27) & 0x1F)
+  if max_scratchpads > 0 and max_scratchpads <= 512 {
+    let sp_arr: u64 = memory.pmm_alloc_pages(1)
+    if sp_arr == 0 { return }
+    memory.memset(sp_arr, 0, 4096)
+    var sp: u32 = 0
+    while sp < max_scratchpads {
+      let sp_page: u64 = memory.pmm_alloc_pages(1)
+      if sp_page == 0 { return }
+      memory.memset(sp_page, 0, 4096)
+      @as(*volatile u64, @ptrFromInt(sp_arr + @as(u64, sp) * 8)).* = sp_page
+      sp = sp + 1
+    }
+    @as(*volatile u64, @ptrFromInt(xhci.dcbaa)).* = sp_arr
+  }
+
   // Configure MAX_SLOTS_EN
   xhci_op_write32(XHCI_CONFIG, xhci.max_slots as u32)
 
@@ -592,14 +638,14 @@ export fn xhci_init() {
   xhci_runtime_write64(0x30, xhci.erst)  // ERSTBA
   xhci_runtime_write64(0x38, xhci.event_ring | (1 << 3))  // ERDP
 
-  // Enable interrupts
-  xhci_runtime_write32(0x20, xhci_runtime_read32(0x20) | 2)  // IMAN.IE
+  // Keep interrupts disabled in polled mode (no IRQ storm, W8-242)
+  xhci_runtime_write32(0x20, 0)
 
   // Ensure DCBAA, rings, and ERST writes are visible before starting controller
   foundation.memory_barrier()
 
-  // Start controller
-  xhci_op_write32(XHCI_USBCMD, XHCI_CMD_RUN | XHCI_CMD_INTE)
+  // Start controller (polled mode: no INTE)
+  xhci_op_write32(XHCI_USBCMD, XHCI_CMD_RUN)
 
   // Wait for running
   timeout = 10000
@@ -615,11 +661,14 @@ export fn xhci_init() {
 
   foundation.serial_write_string("[XHCI] Controller started\n")
 
-  // Probe ports
+  // Probe ports — read PortSpeed AFTER xhci_reset_port (USB2 speed is 0 before reset, W8-242)
   i = 0
   while i < xhci.max_ports as u32 {
     var portsc: u32 = xhci_port_read32(i)
     if (portsc & PORT_CCS) != 0 {
+      // Reset port first so USB2 PortSpeed settles before reading speed
+      xhci_reset_port(i as u8)
+      portsc = xhci_port_read32(i)
       var speed: u32 = (portsc & PORT_SPEED_MASK) >> 10
 
       foundation.serial_write_string("[XHCI] Port ")
@@ -627,9 +676,6 @@ export fn xhci_init() {
       foundation.serial_write_string(": Device connected (speed=")
       foundation.serial_write_u64(speed)
       foundation.serial_write_string(")\n")
-
-      // Reset port and enumerate device
-      xhci_reset_port(i as u8)
 
       var slot_id: u8 = xhci_enable_slot()
       if slot_id != 0 {

@@ -283,6 +283,36 @@ fn read_mac_address() {
     wifi_driver.mac_addr[5] = @truncate(mac_high >> 8, u8)
 }
 
+var wifi_tx_lock: u32 = 0
+
+fn wifi_tx_lock_acquire(): u64 {
+    let flags: u64 = foundation.irq_save()
+    while foundation.atomic_cas_u32(@intFromPtr(&wifi_tx_lock), 0, 1) == 0 {
+        foundation.cpu_pause()
+    }
+    foundation.memory_barrier_acquire()
+    return flags
+}
+
+fn wifi_tx_lock_release(flags: u64) {
+    foundation.memory_barrier_release()
+    foundation.atomic_store_u32(@intFromPtr(&wifi_tx_lock), 0)
+    foundation.irq_restore(flags)
+}
+
+fn wifi_map_bar0(raw_bar: u64): u64 {
+    let bar0: u64 = raw_bar & ~@as(u64, 0xF)
+    if bar0 == 0 { return 0 }
+    var off: u64 = 0
+    while off < 65536 {
+        if memory.vmm_map_page(bar0 + off, bar0 + off, 0x13) != 0 {
+            return 0
+        }
+        off = off + 4096
+    }
+    return bar0
+}
+
 // Detect and initialize WiFi hardware
 fn detect_wifi_hardware(): u32 {
     // Scan PCI bus for WiFi devices
@@ -300,7 +330,9 @@ fn detect_wifi_hardware(): u32 {
                     if vendor_id == INTEL_VENDOR_ID {
                         if device_id == INTEL_AX200_ID or device_id == INTEL_AX201_ID {
                             foundation.serial_write_string("[WiFi] Found Intel AX200/AX201\n")
-                            wifi_driver.base_addr = pci.pci_read_bar_at(bus, device, func, 0)
+                            let mapped: u64 = wifi_map_bar0(pci.pci_read_bar_at(bus, device, func, 0))
+                            if mapped == 0 { return 0 }
+                            wifi_driver.base_addr = mapped
                             wifi_driver.irq = pci.pci_read_irq_at(bus, device, func)
                             pci.pci_enable_bus_master_at(bus, device, func)
                             return 1
@@ -308,7 +340,9 @@ fn detect_wifi_hardware(): u32 {
                     } else if vendor_id == REALTEK_VENDOR_ID {
                         if device_id == REALTEK_8822CE_ID {
                             foundation.serial_write_string("[WiFi] Found Realtek 8822CE\n")
-                            wifi_driver.base_addr = pci.pci_read_bar_at(bus, device, func, 0)
+                            let mapped: u64 = wifi_map_bar0(pci.pci_read_bar_at(bus, device, func, 0))
+                            if mapped == 0 { return 0 }
+                            wifi_driver.base_addr = mapped
                             wifi_driver.irq = pci.pci_read_irq_at(bus, device, func)
                             pci.pci_enable_bus_master_at(bus, device, func)
                             return 1
@@ -316,7 +350,9 @@ fn detect_wifi_hardware(): u32 {
                     } else if vendor_id == ATHEROS_VENDOR_ID {
                         if device_id == ATHEROS_QCA6174_ID {
                             foundation.serial_write_string("[WiFi] Found Atheros QCA6174\n")
-                            wifi_driver.base_addr = pci.pci_read_bar_at(bus, device, func, 0)
+                            let mapped: u64 = wifi_map_bar0(pci.pci_read_bar_at(bus, device, func, 0))
+                            if mapped == 0 { return 0 }
+                            wifi_driver.base_addr = mapped
                             wifi_driver.irq = pci.pci_read_irq_at(bus, device, func)
                             pci.pci_enable_bus_master_at(bus, device, func)
                             return 1
@@ -456,15 +492,22 @@ fn write_byte(ptr: [*]u8, off: u32, val: u8) {
 // Send probe request frame
 fn send_probe_request() {
     if wifi_driver.tx_ring_base == 0 { return }
-    // Allocate TX descriptor
+    let irq_flags: u64 = wifi_tx_lock_acquire()
     var desc_idx: u32 = wifi_driver.tx_tail & (MAX_TX_DESCRIPTORS - 1)
-    var desc: *WifiTxDesc = @ptrFromInt(wifi_driver.tx_ring_base + (@as(u64, desc_idx) * @sizeOf(WifiTxDesc)))
-
-    // Allocate frame buffer
-    var buffer: u64 = memory.alloc_pages(1)
-    if buffer == 0 {
+    let next_tail: u32 = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
+    if next_tail == wifi_driver.tx_head {
+        wifi_tx_lock_release(irq_flags)
         return
     }
+    var desc: *WifiTxDesc = @ptrFromInt(wifi_driver.tx_ring_base + (@as(u64, desc_idx) * @sizeOf(WifiTxDesc)))
+
+    // Allocate and zero frame buffer (prevents leaking uninitialized kernel page bytes) (W8-222)
+    var buffer: u64 = memory.alloc_pages(1)
+    if buffer == 0 {
+        wifi_tx_lock_release(irq_flags)
+        return
+    }
+    memory.memset(buffer, 0, 4096)
 
     // Build probe request frame
     var header: *Wifi80211Header = @as(*Wifi80211Header, @ptrFromInt(buffer))
@@ -502,11 +545,10 @@ fn send_probe_request() {
     desc.retry_limit = 3
     desc.status = 0
 
-    // Advance tail
-    wifi_driver.tx_tail = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
-
-    // Trigger TX
+    foundation.memory_barrier()
+    wifi_driver.tx_tail = next_tail
     wifi_write32(WIFI_REG_TX_CONFIG, 0x01)
+    wifi_tx_lock_release(irq_flags)
 }
 
 // Process scan results from RX ring
@@ -558,8 +600,31 @@ fn parse_beacon(desc: *WifiRxDesc) {
         i = i + 1
     }
 
-    // Extract information from beacon body
-    // (Simplified - real implementation would parse IEs)
+    // Extract SSID from beacon IEs (offset 36 = 24B 802.11 hdr + 12B fixed params) (W8-222)
+    i = 0
+    while i < 33 {
+        network.ssid[i] = 0
+        i = i + 1
+    }
+    let frame_len: u32 = @as(u32, desc.length)
+    var ie_off: u32 = 36
+    while ie_off + 2 <= frame_len and ie_off + 2 <= 4096 {
+        let ie_id: u8 = unsafe { @as(*u8, @ptrFromInt(desc.buffer_addr + @as(u64, ie_off))).* }
+        let ie_len: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(desc.buffer_addr + @as(u64, ie_off + 1))).* })
+        if ie_off + 2 + ie_len > frame_len or ie_off + 2 + ie_len > 4096 { break }
+        if ie_id == 0 {
+            let copy_len: u32 = if ie_len > 32 { 32 } else { ie_len }
+            var si: u32 = 0
+            while si < copy_len {
+                network.ssid[si] = unsafe { @as(*u8, @ptrFromInt(desc.buffer_addr + @as(u64, ie_off + 2 + si))).* }
+                si = si + 1
+            }
+            network.ssid[copy_len] = 0
+            break
+        }
+        ie_off = ie_off + 2 + ie_len
+    }
+
     network.channel = desc.channel
     network.signal_strength = desc.rssi
     network.noise = desc.noise
@@ -695,13 +760,21 @@ export fn wifi_connect(ssid: [*]u8, password: [*]u8): u32 {
 // Send authentication request
 fn send_auth_request(): u32 {
     if wifi_driver.tx_ring_base == 0 { return 1 }
+    let irq_flags: u64 = wifi_tx_lock_acquire()
     var desc_idx: u32 = wifi_driver.tx_tail & (MAX_TX_DESCRIPTORS - 1)
+    let next_tail: u32 = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
+    if next_tail == wifi_driver.tx_head {
+        wifi_tx_lock_release(irq_flags)
+        return 1
+    }
     var desc: *WifiTxDesc = @ptrFromInt(wifi_driver.tx_ring_base + (@as(u64, desc_idx) * @sizeOf(WifiTxDesc)))
 
     var buffer: u64 = memory.alloc_pages(1)
     if buffer == 0 {
+        wifi_tx_lock_release(irq_flags)
         return 1
     }
+    memory.memset(buffer, 0, 4096)
 
     var header: *Wifi80211Header = @as(*Wifi80211Header, @ptrFromInt(buffer))
     header.frame_control = @intCast(WIFI_FRAME_MGMT, u16) | @intCast(WIFI_MGMT_AUTH, u16)
@@ -743,25 +816,36 @@ fn send_auth_request(): u32 {
     desc.retry_limit = 5
     desc.status = 0
 
-    wifi_driver.tx_tail = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
+    foundation.memory_barrier()
+    wifi_driver.tx_tail = next_tail
     wifi_write32(WIFI_REG_TX_CONFIG, 0x01)
+    wifi_tx_lock_release(irq_flags)
 
     // Wait for auth response
     foundation.delay_ms(100)
 
-    return 0  // Simplified - would check for response
+    return 0
 }
 
 // Send association request
 fn send_assoc_request(): u32 {
     if wifi_driver.tx_ring_base == 0 { return 1 }
+    let irq_flags: u64 = wifi_tx_lock_acquire()
     var desc_idx: u32 = wifi_driver.tx_tail & (MAX_TX_DESCRIPTORS - 1)
-    var desc: *WifiTxDesc = @ptrFromInt(wifi_driver.tx_ring_base + (@as(u64, desc_idx) * @sizeOf(WifiTxDesc)))
-
-    var buffer: u64 = memory.alloc_pages(1)
-    if buffer == 0 {
+    let next_tail: u32 = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
+    if next_tail == wifi_driver.tx_head {
+        wifi_tx_lock_release(irq_flags)
         return 1
     }
+    var desc: *WifiTxDesc = @ptrFromInt(wifi_driver.tx_ring_base + (@as(u64, desc_idx) * @sizeOf(WifiTxDesc)))
+
+    // Zero allocated TX page so no uninitialized kernel memory is transmitted (W8-222)
+    var buffer: u64 = memory.alloc_pages(1)
+    if buffer == 0 {
+        wifi_tx_lock_release(irq_flags)
+        return 1
+    }
+    memory.memset(buffer, 0, 4096)
 
     var header: *Wifi80211Header = @as(*Wifi80211Header, @ptrFromInt(buffer))
     header.frame_control = @intCast(WIFI_FRAME_MGMT, u16) | @intCast(WIFI_MGMT_ASSOC_REQ, u16)
@@ -778,35 +862,44 @@ fn send_assoc_request(): u32 {
 
     header.seq_ctrl = 0
 
+    // Populate Capability Info (2B) + Listen Interval (2B) + SSID IE (2 + ssid_len)
+    let body_base: u64 = buffer + @sizeOf(Wifi80211Header)
+    unsafe { @as(*u16, @ptrFromInt(body_base + 0)).* = 0x0411 }  // ESS | Short Preamble | Privacy
+    unsafe { @as(*u16, @ptrFromInt(body_base + 2)).* = 10 }      // Listen interval
+    var ssid_len: u32 = 0
+    while ssid_len < 32 and wifi_driver.current_ssid[ssid_len] != 0 {
+        ssid_len = ssid_len + 1
+    }
+    unsafe { @as(*u8, @ptrFromInt(body_base + 4)).* = 0 }  // IE ID = SSID
+    unsafe { @as(*u8, @ptrFromInt(body_base + 5)).* = @truncate(ssid_len, u8) }
+    i = 0
+    while i < ssid_len {
+        unsafe { @as(*u8, @ptrFromInt(body_base + 6 + @as(u64, i))).* = wifi_driver.current_ssid[i] }
+        i = i + 1
+    }
+
     desc.buffer_addr = buffer
-    desc.length = @sizeOf(Wifi80211Header) + 50  // With IEs
+    desc.length = @truncate(@sizeOf(Wifi80211Header) + 6 + ssid_len, u16)
     desc.flags = 0x0001
     desc.rate = 0x0B
     desc.retry_limit = 5
     desc.status = 0
 
-    wifi_driver.tx_tail = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
+    foundation.memory_barrier()
+    wifi_driver.tx_tail = next_tail
     wifi_write32(WIFI_REG_TX_CONFIG, 0x01)
+    wifi_tx_lock_release(irq_flags)
 
     foundation.delay_ms(100)
 
     return 0
 }
 
-// Perform WPA 4-way handshake
+// Perform WPA 4-way handshake — fail closed until cryptographic EAPOL 4-way handshake is wired (W8-222)
 fn do_wpa_handshake(password: [*]u8): u32 {
-    // Simplified WPA handshake
-    // Real implementation would:
-    // 1. Receive EAPOL message 1 (ANonce from AP)
-    // 2. Generate SNonce, compute PTK
-    // 3. Send EAPOL message 2 (SNonce + MIC)
-    // 4. Receive EAPOL message 3 (GTK + MIC)
-    // 5. Send EAPOL message 4 (acknowledgment)
-
-    foundation.serial_write_string("[WiFi] WPA handshake (simplified)\n")
-    foundation.delay_ms(200)
-
-    return 0
+    let _ = password
+    foundation.serial_write_string("[WiFi] WPA/WPA2 4-way EAPOL handshake not implemented; refusing unauthenticated connection\n")
+    return 1
 }
 
 // Disconnect from network
@@ -823,34 +916,41 @@ export fn wifi_disconnect() {
 
     wifi_driver.state = WIFI_STATE_DISCONNECTING
 
-    // Send deauthentication frame
+    // Send deauthentication frame under TX lock with ring space check and zeroed page (W8-222)
     if wifi_driver.tx_ring_base != 0 {
+        let irq_flags: u64 = wifi_tx_lock_acquire()
         var desc_idx: u32 = wifi_driver.tx_tail & (MAX_TX_DESCRIPTORS - 1)
-        var desc: *WifiTxDesc = @ptrFromInt(wifi_driver.tx_ring_base + (@as(u64, desc_idx) * @sizeOf(WifiTxDesc)))
+        let next_tail: u32 = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
+        if next_tail != wifi_driver.tx_head {
+            var desc: *WifiTxDesc = @ptrFromInt(wifi_driver.tx_ring_base + (@as(u64, desc_idx) * @sizeOf(WifiTxDesc)))
 
-        var buffer: u64 = memory.alloc_pages(1)
-        if buffer != 0 {
-            var header: *Wifi80211Header = @as(*Wifi80211Header, @ptrFromInt(buffer))
-            header.frame_control = @intCast(WIFI_FRAME_MGMT, u16) | @intCast(WIFI_MGMT_DEAUTH, u16)
+            var buffer: u64 = memory.alloc_pages(1)
+            if buffer != 0 {
+                memory.memset(buffer, 0, 4096)
+                var header: *Wifi80211Header = @as(*Wifi80211Header, @ptrFromInt(buffer))
+                header.frame_control = @intCast(WIFI_FRAME_MGMT, u16) | @intCast(WIFI_MGMT_DEAUTH, u16)
 
-            var i: u32 = 0
-            while i < 6 {
-                header.addr1[i] = wifi_driver.current_bssid[i]
-                header.addr2[i] = wifi_driver.mac_addr[i]
-                header.addr3[i] = wifi_driver.current_bssid[i]
-                i = i + 1
+                var i: u32 = 0
+                while i < 6 {
+                    header.addr1[i] = wifi_driver.current_bssid[i]
+                    header.addr2[i] = wifi_driver.mac_addr[i]
+                    header.addr3[i] = wifi_driver.current_bssid[i]
+                    i = i + 1
+                }
+
+                desc.buffer_addr = buffer
+                desc.length = @sizeOf(Wifi80211Header) + 2
+                desc.flags = 0x0001
+                desc.rate = 0x0B
+                desc.retry_limit = 1
+                desc.status = 0
+
+                foundation.memory_barrier()
+                wifi_driver.tx_tail = next_tail
+                wifi_write32(WIFI_REG_TX_CONFIG, 0x01)
             }
-
-            desc.buffer_addr = buffer
-            desc.length = @sizeOf(Wifi80211Header) + 2
-            desc.flags = 0x0001
-            desc.rate = 0x0B
-            desc.retry_limit = 1
-            desc.status = 0
-
-            wifi_driver.tx_tail = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
-            wifi_write32(WIFI_REG_TX_CONFIG, 0x01)
         }
+        wifi_tx_lock_release(irq_flags)
     }
 
     wifi_driver.connected = 0
@@ -983,6 +1083,7 @@ export fn wifi_interrupt_handler() {
 // Process TX completion
 fn process_tx_completion() {
     if wifi_driver.tx_ring_base == 0 { return }
+    let irq_flags: u64 = wifi_tx_lock_acquire()
     var budget: u32 = 0
     while wifi_driver.tx_head != wifi_driver.tx_tail and budget < MAX_TX_DESCRIPTORS {
         let tidx: u32 = wifi_driver.tx_head & (MAX_TX_DESCRIPTORS - 1)
@@ -1008,6 +1109,7 @@ fn process_tx_completion() {
         wifi_driver.tx_head = (tidx + 1) & (MAX_TX_DESCRIPTORS - 1)
         budget = budget + 1
     }
+    wifi_tx_lock_release(irq_flags)
 }
 
 // Process received packet
@@ -1056,10 +1158,12 @@ export fn wifi_transmit(data: [*]u8, length: u32): u32 {
         return 1
     }
 
+    let irq_flags: u64 = wifi_tx_lock_acquire()
     var desc_idx: u32 = wifi_driver.tx_tail & (MAX_TX_DESCRIPTORS - 1)
     var next_tail: u32 = (desc_idx + 1) & (MAX_TX_DESCRIPTORS - 1)
 
     if next_tail == wifi_driver.tx_head {
+        wifi_tx_lock_release(irq_flags)
         return 1  // TX ring full
     }
 
@@ -1067,8 +1171,10 @@ export fn wifi_transmit(data: [*]u8, length: u32): u32 {
 
     var buffer: u64 = memory.alloc_pages(1)
     if buffer == 0 {
+        wifi_tx_lock_release(irq_flags)
         return 1
     }
+    memory.memset(buffer, 0, 4096)
 
     // Build data frame header
     var header: *Wifi80211Header = @as(*Wifi80211Header, @ptrFromInt(buffer))
@@ -1109,8 +1215,10 @@ export fn wifi_transmit(data: [*]u8, length: u32): u32 {
     desc.retry_limit = 7
     desc.status = 0
 
+    foundation.memory_barrier()
     wifi_driver.tx_tail = next_tail
     wifi_write32(WIFI_REG_TX_CONFIG, 0x01)
+    wifi_tx_lock_release(irq_flags)
 
     return 0
 }

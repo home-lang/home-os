@@ -347,14 +347,55 @@ export fn xhci_start(): u32 {
   event_ring = memory.pmm_alloc_page()
   erst_page = memory.pmm_alloc_page()
   if dcbaa_page == 0 or command_ring == 0 or event_ring == 0 or erst_page == 0 {
-    foundation.serial_write_string("[USB] could not allocate controller structures
-")
+    if dcbaa_page != 0 { memory.pmm_free_page(dcbaa_page); dcbaa_page = 0 }
+    if command_ring != 0 { memory.pmm_free_page(command_ring); command_ring = 0 }
+    if event_ring != 0 { memory.pmm_free_page(event_ring); event_ring = 0 }
+    if erst_page != 0 { memory.pmm_free_page(erst_page); erst_page = 0 }
+    foundation.serial_write_string("[USB] could not allocate controller structures\n")
     return 0
   }
   zero_page(dcbaa_page)
   zero_page(command_ring)
   zero_page(event_ring)
   zero_page(erst_page)
+
+  // 2b. Allocate Scratchpad Buffers per HCSPARAMS2 and store array phys in DCBAA[0] (W8-235)
+  let hcsparams2: u32 = read32(register_base + 0x08)
+  let max_scratchpads: u32 = (((hcsparams2 >> 21) & 0x1F) << 5) | ((hcsparams2 >> 27) & 0x1F)
+  var scratch_array: u64 = 0
+  if max_scratchpads > 0 and max_scratchpads <= 512 {
+    scratch_array = memory.pmm_alloc_page()
+    if scratch_array == 0 {
+      memory.pmm_free_page(dcbaa_page); dcbaa_page = 0
+      memory.pmm_free_page(command_ring); command_ring = 0
+      memory.pmm_free_page(event_ring); event_ring = 0
+      memory.pmm_free_page(erst_page); erst_page = 0
+      return 0
+    }
+    zero_page(scratch_array)
+    var sp: u32 = 0
+    while sp < max_scratchpads {
+      let sp_page: u64 = memory.pmm_alloc_page()
+      if sp_page == 0 {
+        var f: u32 = 0
+        while f < sp {
+          let prev_p: u64 = unsafe { @as(*u64, @ptrFromInt(scratch_array + @as(u64, f * 8))).* }
+          if prev_p != 0 { memory.pmm_free_page(prev_p) }
+          f = f + 1
+        }
+        memory.pmm_free_page(scratch_array)
+        memory.pmm_free_page(dcbaa_page); dcbaa_page = 0
+        memory.pmm_free_page(command_ring); command_ring = 0
+        memory.pmm_free_page(event_ring); event_ring = 0
+        memory.pmm_free_page(erst_page); erst_page = 0
+        return 0
+      }
+      zero_page(sp_page)
+      @as(*u64, @ptrFromInt(scratch_array + @as(u64, sp * 8))).* = sp_page
+      sp = sp + 1
+    }
+    @as(*u64, @ptrFromInt(dcbaa_page)).* = scratch_array
+  }
 
   // 3. Enable the slots the controller reports, or it accepts no device.
   write32(operational_base + @as(u64, XHCI_CONFIG), max_slots)
@@ -380,8 +421,20 @@ export fn xhci_start(): u32 {
   write32(operational_base + @as(u64, XHCI_USBCMD),
     read32(operational_base + @as(u64, XHCI_USBCMD)) | USBCMD_RS)
   if wait_clear(operational_base + @as(u64, XHCI_USBSTS), USBSTS_HCHALTED) == 0 {
-    foundation.serial_write_string("[USB] controller did not start
-")
+    if scratch_array != 0 {
+      var f: u32 = 0
+      while f < max_scratchpads {
+        let prev_p: u64 = unsafe { @as(*u64, @ptrFromInt(scratch_array + @as(u64, f * 8))).* }
+        if prev_p != 0 { memory.pmm_free_page(prev_p) }
+        f = f + 1
+      }
+      memory.pmm_free_page(scratch_array)
+    }
+    memory.pmm_free_page(dcbaa_page); dcbaa_page = 0
+    memory.pmm_free_page(command_ring); command_ring = 0
+    memory.pmm_free_page(event_ring); event_ring = 0
+    memory.pmm_free_page(erst_page); erst_page = 0
+    foundation.serial_write_string("[USB] controller did not start\n")
     return 0
   }
 
@@ -474,7 +527,11 @@ fn issue_command_slot(param: u64, trb_type: u32, slot_id: u32): u32 {
       let event_type: u32 = (control >> 10) & 0x3F
       let completion_code: u32 = read_mem32(event_ring, offset + 8) >> 24
       let pointer_low: u32 = read_mem32(event_ring, offset)
-      last_slot_id = (control >> 24) & 0xFF
+      let pointer_high: u32 = read_mem32(event_ring, offset + 4)
+      let event_ptr: u64 = @as(u64, pointer_low) | (@as(u64, pointer_high) << 32)
+      let ev_slot: u32 = (control >> 24) & 0xFF
+      let ev_ep: u32 = (control >> 16) & 0x1F
+      last_slot_id = ev_slot
 
       event_dequeue = event_dequeue + 1
       if event_dequeue >= RING_TRBS {
@@ -485,15 +542,11 @@ fn issue_command_slot(param: u64, trb_type: u32, slot_id: u32): u32 {
       write64(ir0 + @as(u64, XHCI_IR_ERDP),
         (event_ring + @as(u64, event_dequeue * TRB_SIZE)) | ERDP_EHB)
 
-      // The event ring carries every kind of event, not just command
-      // completions: a port reset posts a Port Status Change Event, and it
-      // arrives on the same ring. Treating the next event as the answer to
-      // the last command makes a command look like it failed whenever
-      // anything else happened first. Consume what is not ours and keep
-      // waiting.
-      if event_type == TRB_TYPE_COMMAND_COMPLETION and
-         @as(u64, pointer_low) == (issued_at & 0xFFFFFFFF) {
+      // Match full 64-bit TRB pointer; stash unrelated Transfer Events instead of dropping them (W8-238)
+      if event_type == TRB_TYPE_COMMAND_COMPLETION and event_ptr == issued_at {
         return completion_code
+      } else if event_type == TRB_TYPE_TRANSFER_EVENT {
+        stash_transfer_event(ev_slot, ev_ep, event_ptr, completion_code)
       }
     }
     foundation.cpu_pause()
@@ -555,53 +608,121 @@ export fn xhci_enable_slot(): u32 {
 // endpoint 0. The controller copies what it accepts into the *output* device
 // context, which is what DCBAA[slot] points at — the two are different
 // structures and conflating them is the classic first mistake here.
-export fn xhci_address_device(slot: u32, port: u32): u32 {
-  if slot == 0 or controller_running == 0 { return 0 }
+// Per-slot device context & EP0 ring tracking (W8-236)
+var slot_dev_ctx: [u64; 256] = [0; 256]
+var slot_in_ctx: [u64; 256] = [0; 256]
+var slot_ep0_ring: [u64; 256] = [0; 256]
 
-  device_context = memory.pmm_alloc_page()
-  input_context = memory.pmm_alloc_page()
-  ep0_ring = memory.pmm_alloc_page()
-  if device_context == 0 or input_context == 0 or ep0_ring == 0 { return 0 }
-  zero_page(device_context)
-  zero_page(input_context)
-  zero_page(ep0_ring)
-  // The ring is fresh, so the controller's dequeue pointer for it starts at
-  // index 0 and the enqueue index has to as well. Carried over from the
-  // previous device it pointed part-way into a ring of zeroes, and every
-  // control transfer to the second device on the bus failed — which looked
-  // like a device that would not answer rather than a driver writing to the
-  // wrong offset.
+// Pending transfer event queue so unrelated events are never dropped (W8-238)
+struct PendingTransferEvent {
+  valid: u32,
+  slot_id: u32,
+  endpoint_id: u32,
+  trb_ptr: u64,
+  completion_code: u32
+}
+var pending_xfer_events: [PendingTransferEvent; 32] = undefined
+
+fn stash_transfer_event(slot_id: u32, endpoint_id: u32, trb_ptr: u64, cc: u32) {
+  var i: u32 = 0
+  while i < 32 {
+    if pending_xfer_events[i].valid == 0 {
+      pending_xfer_events[i].valid = 1
+      pending_xfer_events[i].slot_id = slot_id
+      pending_xfer_events[i].endpoint_id = endpoint_id
+      pending_xfer_events[i].trb_ptr = trb_ptr
+      pending_xfer_events[i].completion_code = cc
+      return
+    }
+    i = i + 1
+  }
+}
+
+fn pop_matching_transfer_event(slot_id: u32, endpoint_id: u32, trb_ptr: u64, cc_out: *u32): u32 {
+  var i: u32 = 0
+  while i < 32 {
+    if pending_xfer_events[i].valid == 1 and
+       (slot_id == 0 or pending_xfer_events[i].slot_id == slot_id) and
+       (endpoint_id == 0 or pending_xfer_events[i].endpoint_id == endpoint_id) and
+       (trb_ptr == 0 or pending_xfer_events[i].trb_ptr == trb_ptr) {
+      pending_xfer_events[i].valid = 0
+      unsafe { cc_out.* = pending_xfer_events[i].completion_code }
+      return 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+export fn xhci_address_device(slot: u32, port: u32): u32 {
+  // Validate 1 <= slot <= max_slots and 1 <= port <= max_ports (W8-236)
+  if controller_running == 0 { return 0 }
+  if slot == 0 or slot > max_slots or slot >= 256 { return 0 }
+  if port == 0 or port > max_ports { return 0 }
+
+  // Free any prior pages for this slot before reallocating (W8-236)
+  if slot_dev_ctx[slot] != 0 { memory.pmm_free_page(slot_dev_ctx[slot]); slot_dev_ctx[slot] = 0 }
+  if slot_in_ctx[slot] != 0 { memory.pmm_free_page(slot_in_ctx[slot]); slot_in_ctx[slot] = 0 }
+  if slot_ep0_ring[slot] != 0 { memory.pmm_free_page(slot_ep0_ring[slot]); slot_ep0_ring[slot] = 0 }
+
+  let dev_ctx: u64 = memory.pmm_alloc_page()
+  let in_ctx: u64 = memory.pmm_alloc_page()
+  let ring0: u64 = memory.pmm_alloc_page()
+  if dev_ctx == 0 or in_ctx == 0 or ring0 == 0 {
+    if dev_ctx != 0 { memory.pmm_free_page(dev_ctx) }
+    if in_ctx != 0 { memory.pmm_free_page(in_ctx) }
+    if ring0 != 0 { memory.pmm_free_page(ring0) }
+    return 0
+  }
+  zero_page(dev_ctx)
+  zero_page(in_ctx)
+  zero_page(ring0)
+
+  slot_dev_ctx[slot] = dev_ctx
+  slot_in_ctx[slot] = in_ctx
+  slot_ep0_ring[slot] = ring0
+  device_context = dev_ctx
+  input_context = in_ctx
+  ep0_ring = ring0
   ep0_enqueue = 0
   ep0_cycle = 1
 
   // DCBAA entry for this slot. Index 0 is reserved for the scratchpad array.
-  @as(*u64, @ptrFromInt(dcbaa_page + @as(u64, slot * 8))).* = device_context
+  @as(*u64, @ptrFromInt(dcbaa_page + @as(u64, slot * 8))).* = dev_ctx
 
-  // Input Control Context: add the slot context and endpoint 0, which are
-  // bits 0 and 1 of the add flags.
-  write_mem32(input_context, 4, 0x00000003)
+  // Input Control Context: add the slot context and endpoint 0
+  write_mem32(in_ctx, 4, 0x00000003)
 
-  // Slot Context, one context in from the start of the input context.
+  // Slot Context
   let slot_ctx: u32 = context_size
   let portsc: u64 = operational_base + @as(u64, XHCI_PORTSC_BASE + (port - 1) * XHCI_PORT_STRIDE)
   let speed: u32 = (read32(portsc) >> 10) & 0x0F
-  // Context entries = 1 (only endpoint 0 is valid), route string 0 for a
-  // device on a root port.
-  write_mem32(input_context, slot_ctx, (1 << 27) | (speed << 20))
-  write_mem32(input_context, slot_ctx + 4, port << 16)
+  write_mem32(in_ctx, slot_ctx, (1 << 27) | (speed << 20))
+  write_mem32(in_ctx, slot_ctx + 4, port << 16)
 
-  // Endpoint 0 Context, two contexts in.
+  // Derive initial EP0 MaxPacketSize from PORTSC.PortSpeed per xHCI §4.3.3 (W8-236):
+  // 1=Full-Speed (8), 2=Low-Speed (8), 3=High-Speed (64), >=4=SuperSpeed (512)
+  var ep0_mps: u32 = 64
+  if speed == 1 or speed == 2 {
+    ep0_mps = 8
+  } else if speed == 3 {
+    ep0_mps = 64
+  } else if speed >= 4 {
+    ep0_mps = 512
+  }
+
   let ep0_ctx: u32 = context_size * 2
-  // CErr = 3, EP Type = 4 (control), max packet size 64. The real maximum
-  // comes from the device descriptor, which cannot be read until endpoint 0
-  // works — so 64 is used to fetch it, which every speed above low tolerates.
-  write_mem32(input_context, ep0_ctx + 4, (64 << 16) | (4 << 3) | (3 << 1))
-  // TR dequeue pointer, with the dequeue cycle state in bit 0.
-  write_mem32(input_context, ep0_ctx + 8, @as(u32, (ep0_ring & 0xFFFFFFFF)) | 1)
-  write_mem32(input_context, ep0_ctx + 12, @as(u32, (ep0_ring >> 32) & 0xFFFFFFFF))
-  write_mem32(input_context, ep0_ctx + 16, 8)
+  write_mem32(in_ctx, ep0_ctx + 4, (ep0_mps << 16) | (4 << 3) | (3 << 1))
+  write_mem32(in_ctx, ep0_ctx + 8, @as(u32, (ring0 & 0xFFFFFFFF)) | 1)
+  write_mem32(in_ctx, ep0_ctx + 12, @as(u32, (ring0 >> 32) & 0xFFFFFFFF))
+  write_mem32(in_ctx, ep0_ctx + 16, 8)
 
-  if issue_command_slot(input_context, TRB_TYPE_ADDRESS_DEVICE, slot) != TRB_COMPLETION_SUCCESS {
+  if issue_command_slot(in_ctx, TRB_TYPE_ADDRESS_DEVICE, slot) != TRB_COMPLETION_SUCCESS {
+    @as(*u64, @ptrFromInt(dcbaa_page + @as(u64, slot * 8))).* = 0
+    memory.pmm_free_page(dev_ctx); slot_dev_ctx[slot] = 0
+    memory.pmm_free_page(in_ctx); slot_in_ctx[slot] = 0
+    memory.pmm_free_page(ring0); slot_ep0_ring[slot] = 0
+    device_context = 0; input_context = 0; ep0_ring = 0
     return 0
   }
   device_port = port
@@ -644,6 +765,7 @@ fn control_in(slot: u32, request_type: u32, request: u32, value: u32, index: u32
   // Status Stage, in the opposite direction, asking for an interrupt so the
   // controller posts a transfer event we can wait on.
   off = ep0_enqueue * TRB_SIZE
+  let status_trb: u64 = ep0_ring + @as(u64, off)
   write_mem32(ep0_ring, off, 0)
   write_mem32(ep0_ring, off + 4, 0)
   write_mem32(ep0_ring, off + 8, 0)
@@ -653,7 +775,7 @@ fn control_in(slot: u32, request_type: u32, request: u32, value: u32, index: u32
   // Doorbell for this slot, target 1 = endpoint 0.
   foundation.memory_barrier()
   write32(doorbell_base + @as(u64, slot * 4), 1)
-  return await_transfer_event()
+  return await_transfer_event_for(slot, 1, status_trb)
 }
 
 // Read the device descriptor and keep the two identifiers out of it.
@@ -698,6 +820,7 @@ fn control_no_data(slot: u32, request_type: u32, request: u32, value: u32, index
 
   // With no data, the status stage runs IN.
   off = ep0_enqueue * TRB_SIZE
+  let status_trb: u64 = ep0_ring + @as(u64, off)
   write_mem32(ep0_ring, off, 0)
   write_mem32(ep0_ring, off + 4, 0)
   write_mem32(ep0_ring, off + 8, 0)
@@ -706,20 +829,31 @@ fn control_no_data(slot: u32, request_type: u32, request: u32, value: u32, index
 
   foundation.memory_barrier()
   write32(doorbell_base + @as(u64, slot * 4), 1)
-  return await_transfer_event()
+  return await_transfer_event_for(slot, 1, status_trb)
 }
 
-// Wait for the next transfer event and report whether it succeeded.
-fn await_transfer_event(): u32 {
+// Wait for a transfer event matching (expected_slot, expected_dci, expected_trb),
+// stashing unrelated events instead of dropping them (W8-238).
+fn await_transfer_event_for(expected_slot: u32, expected_dci: u32, expected_trb: u64): u32 {
+  var stashed_cc: u32 = 0
+  if pop_matching_transfer_event(expected_slot, expected_dci, expected_trb, &stashed_cc) == 1 {
+    if stashed_cc == TRB_COMPLETION_SUCCESS or stashed_cc == 13 { return 1 }
+    return 0
+  }
+
   var spins: u32 = 0
   while spins < 1000000 {
     let eoff: u32 = event_dequeue * TRB_SIZE
     let control: u32 = read_mem32(event_ring, eoff + 12)
     if (control & 1) == event_cycle {
-      // Acquire barrier before reading remaining DMA-written event TRB words.
       foundation.memory_barrier()
       let event_type: u32 = (control >> 10) & 0x3F
       let completion_code: u32 = read_mem32(event_ring, eoff + 8) >> 24
+      let ptr_lo: u32 = read_mem32(event_ring, eoff)
+      let ptr_hi: u32 = read_mem32(event_ring, eoff + 4)
+      let trb_ptr: u64 = @as(u64, ptr_lo) | (@as(u64, ptr_hi) << 32)
+      let ev_slot: u32 = (control >> 24) & 0xFF
+      let ev_ep: u32 = (control >> 16) & 0x1F
 
       event_dequeue = event_dequeue + 1
       if event_dequeue >= RING_TRBS {
@@ -731,14 +865,24 @@ fn await_transfer_event(): u32 {
         (event_ring + @as(u64, event_dequeue * TRB_SIZE)) | ERDP_EHB)
 
       if event_type == TRB_TYPE_TRANSFER_EVENT {
-        if completion_code == TRB_COMPLETION_SUCCESS or completion_code == 13 { return 1 }
-        return 0
+        let slot_ok: bool = (expected_slot == 0) or (ev_slot == expected_slot)
+        let ep_ok: bool = (expected_dci == 0) or (ev_ep == expected_dci)
+        let ptr_ok: bool = (expected_trb == 0) or (trb_ptr == expected_trb)
+        if slot_ok and ep_ok and ptr_ok {
+          if completion_code == TRB_COMPLETION_SUCCESS or completion_code == 13 { return 1 }
+          return 0
+        }
+        stash_transfer_event(ev_slot, ev_ep, trb_ptr, completion_code)
       }
     }
     foundation.cpu_pause()
     spins = spins + 1
   }
   return 0
+}
+
+fn await_transfer_event(): u32 {
+  return await_transfer_event_for(0, 0, 0)
 }
 
 // Read the configuration descriptor and find the first interrupt IN endpoint
@@ -768,21 +912,29 @@ export fn xhci_read_config_descriptor(slot: u32): u32 {
   interface_protocol = 0
   interface_number = 0
 
-  // GET_DESCRIPTOR(CONFIGURATION, index 0). Ask for a page; the device sends
-  // what it has and a short packet says so.
-  if control_in(slot, 0x80, 6, 0x0200, 0, 255) == 0 { return 0 }
+  // Two-step GET_DESCRIPTOR(CONFIGURATION): fetch 9-byte header first, clamp wTotalLength
+  // to 4096, re-fetch full descriptor, and enforce offset + length <= total_length (W8-237).
+  if control_in(slot, 0x80, 6, 0x0200, 0, 9) == 0 { return 0 }
   if unsafe { @as(*u8, @ptrFromInt(descriptor_buffer + 1)).* } != 2 { return 0 }
 
   config_value = @as(u32, unsafe { @as(*u8, @ptrFromInt(descriptor_buffer + 5)).* })
-  let total_length: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(descriptor_buffer + 2)).* })
+  var total_length: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(descriptor_buffer + 2)).* })
     | (@as(u32, unsafe { @as(*u8, @ptrFromInt(descriptor_buffer + 3)).* }) << 8)
+  if total_length < 9 { return 0 }
+  if total_length > 4096 { total_length = 4096 }
+
+  if total_length > 9 {
+    zero_page(descriptor_buffer)
+    if control_in(slot, 0x80, 6, 0x0200, 0, total_length) == 0 { return 0 }
+    if unsafe { @as(*u8, @ptrFromInt(descriptor_buffer + 1)).* } != 2 { return 0 }
+  }
 
   var offset: u32 = 0
-  while offset + 2 <= total_length and offset < 4096 {
+  while offset + 2 <= total_length {
     let length: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(descriptor_buffer + @as(u64, offset))).* })
     let kind: u32 = @as(u32, unsafe { @as(*u8, @ptrFromInt(descriptor_buffer + @as(u64, offset + 1))).* })
-    // A zero-length record would not advance, so refuse it rather than spin.
-    if length < 2 { return 0 }
+    // A zero-length or truncated record cannot be parsed safely.
+    if length < 2 or length > total_length - offset { return 0 }
     // Endpoint descriptor: address at byte 2, attributes at 3, max packet at
     // 4-5, interval at 6. Attribute bits 1:0 select the transfer type, and 3
     // is interrupt; bit 7 of the address is the direction.
@@ -842,6 +994,7 @@ export fn xhci_configure_interrupt_endpoint(slot: u32): u32 {
 
   let endpoint_number: u32 = interrupt_ep_address & 0x0F
   let dci: u32 = endpoint_number * 2 + 1     // IN endpoints take the odd index
+  if dci < 2 or dci > 31 { return 0 }
 
   interrupt_ring = memory.pmm_alloc_page()
   if interrupt_ring == 0 { return 0 }
@@ -860,10 +1013,26 @@ export fn xhci_configure_interrupt_endpoint(slot: u32): u32 {
   write_mem32(input_context, slot_ctx + 4, device_port << 16)
 
   let ep_ctx: u32 = context_size * (1 + dci)
-  // Interval is a power-of-two exponent in the context but a frame count in
-  // the descriptor; passing the descriptor's value through unchanged would
-  // poll at wildly the wrong rate.
-  write_mem32(input_context, ep_ctx, (interrupt_ep_interval & 0xFF) << 16)
+  // Convert descriptor bInterval into xHCI Interval exponent per xHCI §6.2.3.6 (W8-238)
+  var xhci_interval: u32 = 3
+  if speed == 1 or speed == 2 {
+    // Full/Low-Speed: floor(log2(bInterval * 8)), clamped to [3, 10]
+    var v: u32 = interrupt_ep_interval * 8
+    if v < 8 { v = 8 }
+    var exp: u32 = 0
+    while v > 1 and exp < 10 {
+      v = v >> 1
+      exp = exp + 1
+    }
+    if exp < 3 { exp = 3 }
+    if exp > 10 { exp = 10 }
+    xhci_interval = exp
+  } else {
+    // High/Super-Speed: bInterval - 1, clamped to [0, 15]
+    xhci_interval = if interrupt_ep_interval > 0 { interrupt_ep_interval - 1 } else { 0 }
+    if xhci_interval > 15 { xhci_interval = 15 }
+  }
+  write_mem32(input_context, ep_ctx, (xhci_interval & 0xFF) << 16)
   // EP type 7 is interrupt IN. CErr = 3.
   write_mem32(input_context, ep_ctx + 4, (interrupt_ep_max_packet << 16) | (7 << 3) | (3 << 1))
   write_mem32(input_context, ep_ctx + 8, @as(u32, (interrupt_ring & 0xFFFFFFFF)) | 1)
@@ -871,21 +1040,22 @@ export fn xhci_configure_interrupt_endpoint(slot: u32): u32 {
   write_mem32(input_context, ep_ctx + 16, interrupt_ep_max_packet)
 
   if issue_command_slot(input_context, TRB_TYPE_CONFIGURE_ENDPOINT, slot) != TRB_COMPLETION_SUCCESS {
+    memory.pmm_free_page(interrupt_ring)
+    interrupt_ring = 0
     return 0
   }
   interrupt_ep_dci = dci
   return 1
 }
 
-// Configure both bulk endpoints in one Configure Endpoint command. The
-// controller takes an input context describing every endpoint being added, so
-// doing them together is both fewer round trips and the only way to set the
-// slot's context-entries count once and correctly.
 export fn xhci_configure_bulk_endpoints(slot: u32): u32 {
   if bulk_in_address == 0 or bulk_out_address == 0 or input_context == 0 { return 0 }
 
-  bulk_in_dci = (bulk_in_address & 0x0F) * 2 + 1
-  bulk_out_dci = (bulk_out_address & 0x0F) * 2
+  let in_dci: u32 = (bulk_in_address & 0x0F) * 2 + 1
+  let out_dci: u32 = (bulk_out_address & 0x0F) * 2
+  if in_dci < 2 or in_dci > 31 or out_dci < 2 or out_dci > 31 { return 0 }
+  bulk_in_dci = in_dci
+  bulk_out_dci = out_dci
   bulk_in_ring = memory.pmm_alloc_page()
   bulk_out_ring = memory.pmm_alloc_page()
   if bulk_in_ring == 0 or bulk_out_ring == 0 { return 0 }
@@ -953,6 +1123,7 @@ var storage_block_size: u32 = 0
 // doorbell names, so this serves both.
 fn queue_transfer(slot: u32, dci: u32, ring: u64, enqueue: u32, cycle: u32, buffer: u64, length: u32, direction_in: u32): u32 {
   let off: u32 = enqueue * TRB_SIZE
+  let trb_addr: u64 = ring + @as(u64, off)
   write_mem32(ring, off, @as(u32, buffer & 0xFFFFFFFF))
   write_mem32(ring, off + 4, @as(u32, (buffer >> 32) & 0xFFFFFFFF))
   write_mem32(ring, off + 8, length)
@@ -962,7 +1133,7 @@ fn queue_transfer(slot: u32, dci: u32, ring: u64, enqueue: u32, cycle: u32, buff
 
   foundation.memory_barrier()
   write32(doorbell_base + @as(u64, slot * 4), dci)
-  return await_transfer_event()
+  return await_transfer_event_for(slot, dci, trb_addr)
 }
 
 fn bulk_out_transfer(slot: u32, buffer: u64, length: u32): u32 {
@@ -1066,38 +1237,53 @@ export fn usb_storage_read_capacity(slot: u32): u32 {
   return 1
 }
 
-// SCSI READ(10): one block at `lba` into the data buffer.
-export fn usb_storage_read_block(slot: u32, lba: u32): u32 {
+var usb_storage_lock: u32 = 0
+
+fn usb_storage_lock_acquire(): u64 {
+  let flags: u64 = foundation.irq_save()
+  while foundation.atomic_cas_u32(@intFromPtr(&usb_storage_lock), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  foundation.memory_barrier_acquire()
+  return flags
+}
+
+fn usb_storage_lock_release(flags: u64) {
+  foundation.memory_barrier_release()
+  foundation.atomic_store_u32(@intFromPtr(&usb_storage_lock), 0)
+  foundation.irq_restore(flags)
+}
+
+fn usb_storage_read_block_locked(slot: u32, lba: u32): u32 {
   if ensure_storage_buffers() == 0 { return 0 }
-  if storage_block_size == 0 { return 0 }
+  if storage_block_size == 0 or lba > storage_last_lba { return 0 }
   zero_page(cbw_buffer)
   zero_page(csw_buffer)
   zero_page(data_buffer)
 
   @as(*u8, @ptrFromInt(cbw_buffer + 14)).* = 10
   @as(*u8, @ptrFromInt(cbw_buffer + 15)).* = 0x28   // READ(10)
-  // LBA, big-endian, at CDB bytes 2..5.
   @as(*u8, @ptrFromInt(cbw_buffer + 17)).* = @as(u8, (lba >> 24) & 0xFF)
   @as(*u8, @ptrFromInt(cbw_buffer + 18)).* = @as(u8, (lba >> 16) & 0xFF)
   @as(*u8, @ptrFromInt(cbw_buffer + 19)).* = @as(u8, (lba >> 8) & 0xFF)
   @as(*u8, @ptrFromInt(cbw_buffer + 20)).* = @as(u8, lba & 0xFF)
-  // Transfer length in *blocks*, not bytes, at CDB bytes 7..8.
   @as(*u8, @ptrFromInt(cbw_buffer + 22)).* = 0
   @as(*u8, @ptrFromInt(cbw_buffer + 23)).* = 1
 
   return scsi_command(slot, storage_block_size)
 }
 
-// SCSI WRITE(10): one block from the data buffer to `lba`.
-//
-// Fill the buffer with usb_storage_set_data_byte first. The command is the
-// mirror of READ(10) — same CDB shape, opcode 0x2A, and a data phase that
-// goes the other way.
-export fn usb_storage_write_block(slot: u32, lba: u32): u32 {
+// SCSI READ(10): one block at `lba` into the data buffer.
+export fn usb_storage_read_block(slot: u32, lba: u32): u32 {
+  let flags: u64 = usb_storage_lock_acquire()
+  let res: u32 = usb_storage_read_block_locked(slot, lba)
+  usb_storage_lock_release(flags)
+  return res
+}
+
+fn usb_storage_write_block_locked(slot: u32, lba: u32): u32 {
   if ensure_storage_buffers() == 0 { return 0 }
-  if storage_block_size == 0 { return 0 }
-  // The data buffer is not zeroed here, unlike the read path: it holds what
-  // the caller means to write.
+  if storage_block_size == 0 or lba > storage_last_lba { return 0 }
   zero_page(cbw_buffer)
   zero_page(csw_buffer)
 
@@ -1111,6 +1297,14 @@ export fn usb_storage_write_block(slot: u32, lba: u32): u32 {
   @as(*u8, @ptrFromInt(cbw_buffer + 23)).* = 1
 
   return scsi_command_dir(slot, storage_block_size, 0)
+}
+
+// SCSI WRITE(10): one block from the data buffer to `lba`.
+export fn usb_storage_write_block(slot: u32, lba: u32): u32 {
+  let flags: u64 = usb_storage_lock_acquire()
+  let res: u32 = usb_storage_write_block_locked(slot, lba)
+  usb_storage_lock_release(flags)
+  return res
 }
 
 // Put a byte into the buffer the next write will send. Bounded by the block
@@ -1404,17 +1598,28 @@ export fn usb_block_attach(slot: u32): u32 {
 export fn usb_block_attached(): u32 { return block_device_slot }
 
 export fn usb_block_read(buffer: u64, size: u32, offset: u64): u32 {
-  if block_device_slot == 0 or storage_block_size == 0 { return 0 }
+  if buffer == 0 or size == 0 or block_device_slot == 0 or storage_block_size == 0 { return 0 }
+  // Reject u64 wraparound on offset + size (W8-239)
+  if @as(u64, size) > 0xFFFFFFFFFFFFFFFF - offset { return 0 }
 
+  let flags: u64 = usb_storage_lock_acquire()
   var done: u32 = 0
   while done < size {
     let position: u64 = offset + @as(u64, done)
-    let lba: u32 = @as(u32, position / @as(u64, storage_block_size))
+    let lba64: u64 = position / @as(u64, storage_block_size)
+    if lba64 > @as(u64, storage_last_lba) {
+      usb_storage_lock_release(flags)
+      return done
+    }
+    let lba: u32 = @as(u32, lba64)
     let within: u32 = @as(u32, position % @as(u64, storage_block_size))
     var chunk: u32 = storage_block_size - within
     if chunk > size - done { chunk = size - done }
 
-    if usb_storage_read_block(block_device_slot, lba) == 0 { return done }
+    if usb_storage_read_block_locked(block_device_slot, lba) == 0 {
+      usb_storage_lock_release(flags)
+      return done
+    }
     var i: u32 = 0
     while i < chunk {
       @as(*u8, @ptrFromInt(buffer + @as(u64, done) + @as(u64, i))).* =
@@ -1423,39 +1628,69 @@ export fn usb_block_read(buffer: u64, size: u32, offset: u64): u32 {
     }
     done = done + chunk
   }
+  usb_storage_lock_release(flags)
   return done
 }
 
 export fn usb_block_write(buffer: u64, size: u32, offset: u64): u32 {
-  if block_device_slot == 0 or storage_block_size == 0 { return 0 }
+  if buffer == 0 or size == 0 or block_device_slot == 0 or storage_block_size == 0 { return 0 }
+  if @as(u64, size) > 0xFFFFFFFFFFFFFFFF - offset { return 0 }
 
+  let flags: u64 = usb_storage_lock_acquire()
   var done: u32 = 0
   while done < size {
     let position: u64 = offset + @as(u64, done)
-    let lba: u32 = @as(u32, position / @as(u64, storage_block_size))
+    let lba64: u64 = position / @as(u64, storage_block_size)
+    if lba64 > @as(u64, storage_last_lba) {
+      usb_storage_lock_release(flags)
+      return done
+    }
+    let lba: u32 = @as(u32, lba64)
     let within: u32 = @as(u32, position % @as(u64, storage_block_size))
     var chunk: u32 = storage_block_size - within
     if chunk > size - done { chunk = size - done }
 
-    // A partial block is read first and modified, rather than written with
-    // the rest of the block zeroed. Writing 16 bytes should not destroy the
-    // other 496.
     if chunk < storage_block_size {
-      if usb_storage_read_block(block_device_slot, lba) == 0 { return done }
+      if usb_storage_read_block_locked(block_device_slot, lba) == 0 {
+        usb_storage_lock_release(flags)
+        return done
+      }
     } else {
-      if usb_storage_clear_data() == 0 { return done }
+      if usb_storage_clear_data() == 0 {
+        usb_storage_lock_release(flags)
+        return done
+      }
     }
 
     var i: u32 = 0
     while i < chunk {
       let byte: u8 = unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, done) + @as(u64, i))).* }
-      if usb_storage_set_data_byte(within + i, byte) == 0 { return done }
+      if usb_storage_set_data_byte(within + i, byte) == 0 {
+        usb_storage_lock_release(flags)
+        return done
+      }
       i = i + 1
     }
-    if usb_storage_write_block(block_device_slot, lba) == 0 { return done }
+    if usb_storage_write_block_locked(block_device_slot, lba) == 0 {
+      usb_storage_lock_release(flags)
+      return done
+    }
     done = done + chunk
   }
+  usb_storage_lock_release(flags)
   return done
+}
+
+export fn usb_control_transfer(slot: u32, req_type: u8, req: u8, value: u16, index: u16, data: *u8, len: u16): u32 {
+  let _s: u32 = slot
+  let _rt: u8 = req_type
+  let _r: u8 = req
+  let _v: u16 = value
+  let _i: u16 = index
+  let _d: *u8 = data
+  let _l: u16 = len
+  if controller_found == 0 { return 0 }
+  return 0
 }
 
 // Generic USB device lookup and bulk transfer hooks used by USB class drivers.

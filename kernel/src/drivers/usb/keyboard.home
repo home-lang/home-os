@@ -86,29 +86,12 @@ const KEY_RIGHTSHIFT: u16 = 54
 const KEY_RIGHTALT: u16 = 100
 const KEY_RIGHTMETA: u16 = 126
 
-struct USBEndpoint {
-    address: u8
-    transfer_type: u8
-    max_packet_size: u16
-}
-
-struct USBInterface {
-    interface_number: u8
-    num_endpoints: u32
-    endpoints: [16]USBEndpoint
-}
-
-struct USBDevice {
-    address: u8
-    vendor_id: u16
-    product_id: u16
-}
-
+// Use usb/core.home's canonical USBDevice/USBInterface/URB types (W8-243)
 const MAX_USB_KEYBOARDS: u32 = 8
 
 struct USBKeyboard {
     // USB device info
-    device: *USBDevice
+    device: *usb.USBDevice
     interface_num: u8
     endpoint_in: u8
     endpoint_out: u8
@@ -122,8 +105,10 @@ struct USBKeyboard {
     current_report: BootKeyboardReport
     prev_report: BootKeyboardReport
 
-    // LED state
+    // LED state & DMA-safe buffer (never DMA from stack under IRQ-disabled lock, W8-243)
     led_state: u8
+    led_dma_buf: [1]u8
+    led_update_pending: bool
 
     // Repeat state
     repeat_key: u8
@@ -239,16 +224,31 @@ export fn usb_keyboard_init(): void {
     }
     usb_kbd_driver.name = "usb-keyboard"
     usb_kbd_driver.probe = @ptrFromInt(@intFromPtr(&usb_keyboard_probe))
-    usb_kbd_driver.disconnect = @ptrFromInt(0)
+    usb_kbd_driver.disconnect = @ptrFromInt(@intFromPtr(&usb_keyboard_disconnect))
     _ = usb.register_driver(&usb_kbd_driver)
     usb_kbd_input_dev = input.register_device(input.INPUT_TYPE_KEYBOARD, "USB Keyboard")
+}
+
+fn usb_keyboard_disconnect(dev: *usb.USBDevice): void {
+    if dev == null { return }
+    let irq_flags: u64 = kbd_lock_acquire()
+    var i: u32 = 0
+    while i < MAX_USB_KEYBOARDS and i < keyboards.len {
+        if keyboards[i].active and keyboards[i].device == dev {
+            keyboards[i].active = false
+            keyboards[i].device = null
+            if num_keyboards > 0 { num_keyboards = num_keyboards - 1 }
+        }
+        i = i + 1
+    }
+    kbd_lock_release(irq_flags)
 }
 
 // ============================================
 // Device Probe
 // ============================================
 
-fn usb_keyboard_probe(dev: *USBDevice, interface: *USBInterface): i32 {
+fn usb_keyboard_probe(dev: *usb.USBDevice, interface: *usb.USBInterface): i32 {
     if dev == null or interface == null {
         return -1
     }
@@ -372,15 +372,16 @@ fn usb_keyboard_set_idle(kbd: *USBKeyboard, duration: u8): i32 {
 }
 
 fn usb_keyboard_set_leds(kbd: *USBKeyboard, leds: u8): i32 {
-    var report: [1]u8 = [leds]
+    if kbd == null or kbd.device == null { return -1 }
+    kbd.led_dma_buf[0] = leds
 
     return usb.control_transfer(
-        kbd.device as *usb.USBDevice,
+        kbd.device,
         0x21,
         HID_SET_REPORT,
         (HID_REPORT_OUTPUT as u16) << 8,
         kbd.interface_num as u16,
-        &report as *void,
+        &kbd.led_dma_buf[0] as *void,
         1
     )
 }
@@ -395,7 +396,7 @@ fn usb_keyboard_start_polling(kbd: *USBKeyboard): void {
     }
     // Set up interrupt transfer for polling
     _ = usb.submit_int_urb(
-        kbd.device as *usb.USBDevice,
+        kbd.device,
         kbd.endpoint_in,
         &kbd.current_report as *void,
         8,
@@ -404,22 +405,21 @@ fn usb_keyboard_start_polling(kbd: *USBKeyboard): void {
     )
 }
 
-fn usb_keyboard_report_callback(status: i32, data: *void, length: u32, context: *void): void {
-    if context == null {
+// Match usb/core.home's 1-parameter fn(*usb.URB): void callback ABI (W8-243)
+fn usb_keyboard_report_callback(urb: *usb.URB): void {
+    if urb == null or urb.context == null {
         return
     }
-    let kbd = context as *USBKeyboard
+    let kbd = urb.context as *USBKeyboard
 
     let irq_flags: u64 = kbd_lock_acquire()
     if not kbd.active or kbd.device == null {
-        // Device was hot-unplugged while URB was in flight; do not touch or re-submit.
         kbd_lock_release(irq_flags)
         return
     }
 
-    if status != 0 or length < 8 {
+    if urb.status != 0 or urb.actual_length < 8 {
         kbd.errors = kbd.errors + 1
-        // Re-submit transfer only while still active
         usb_keyboard_start_polling(kbd)
         kbd_lock_release(irq_flags)
         return
@@ -427,20 +427,42 @@ fn usb_keyboard_report_callback(status: i32, data: *void, length: u32, context: 
 
     kbd.reports_received = kbd.reports_received + 1
 
-    // Process the report
+    // Process the report (deferring blocking LED USB control transfer outside IRQ-disabled lock)
     usb_keyboard_process_report(kbd)
 
     // Save current as previous
     memory.memcpy(@intFromPtr(&kbd.prev_report), @intFromPtr(&kbd.current_report), @sizeOf(BootKeyboardReport))
 
+    let need_led_sync: bool = kbd.led_update_pending
+    let new_leds: u8 = kbd.led_state
+    kbd.led_update_pending = false
+
     // Re-submit transfer
     usb_keyboard_start_polling(kbd)
     kbd_lock_release(irq_flags)
+
+    if need_led_sync {
+        _ = usb_keyboard_set_leds(kbd, new_leds)
+    }
 }
 
 fn usb_keyboard_process_report(kbd: *USBKeyboard): void {
     let curr = &kbd.current_report
     let prev = &kbd.prev_report
+
+    // Ignore HID ErrorRollOver (0x01 in all 6 key slots) phantom reports (W8-243)
+    var all_rollover: bool = true
+    var ri: u32 = 0
+    while ri < 6 {
+        if curr.keys[ri] != 0x01 {
+            all_rollover = false
+            break
+        }
+        ri = ri + 1
+    }
+    if all_rollover {
+        return
+    }
 
     // Process modifier changes
     let mod_changed = curr.modifiers ^ prev.modifiers
@@ -453,7 +475,7 @@ fn usb_keyboard_process_report(kbd: *USBKeyboard): void {
     var i: u32 = 0
     while i < 6 {
         let key = curr.keys[i]
-        if key != 0 {
+        if key >= 0x04 {
             // Check if this key was already pressed
             var was_pressed = false
             var j: u32 = 0
@@ -466,7 +488,11 @@ fn usb_keyboard_process_report(kbd: *USBKeyboard): void {
             }
 
             if not was_pressed {
-                // New key press
+                // Toggle CapsLock/NumLock/ScrollLock on press (W8-243)
+                if key == 0x39 { caps_lock_state = not caps_lock_state }
+                else if key == 0x53 { num_lock_state = not num_lock_state }
+                else if key == 0x47 { scroll_lock_state = not scroll_lock_state }
+
                 process_key_press(key, curr.modifiers)
                 kbd.repeat_key = key
                 kbd.repeat_timer = (foundation.timer_get_ticks() as u64) + (kbd.repeat_delay as u64) * 1000
@@ -479,7 +505,7 @@ fn usb_keyboard_process_report(kbd: *USBKeyboard): void {
     i = 0
     while i < 6 {
         let key = prev.keys[i]
-        if key != 0 {
+        if key >= 0x04 {
             var still_pressed = false
             var j: u32 = 0
             while j < 6 {
@@ -491,7 +517,6 @@ fn usb_keyboard_process_report(kbd: *USBKeyboard): void {
             }
 
             if not still_pressed {
-                // Key released
                 process_key_release(key)
                 if kbd.repeat_key == key {
                     kbd.repeat_key = 0
@@ -501,7 +526,7 @@ fn usb_keyboard_process_report(kbd: *USBKeyboard): void {
         i = i + 1
     }
 
-    // Update LEDs based on toggle states
+    // Flag LED state change for unlocked post-lock transmission
     update_keyboard_leds(kbd)
 }
 
@@ -549,11 +574,13 @@ fn process_key_press(scancode: u8, modifiers: u8): void {
     // Send key down event
     kbd_emit_event(EV_KEY, keycode, 1)
 
-    // Also translate to ASCII for console
+    // Also translate to ASCII for console (apply Shift XOR CapsLock for letters, W8-243)
     let shifted = (modifiers & (MOD_LEFT_SHIFT | MOD_RIGHT_SHIFT)) != 0
+    let is_alpha = (scancode >= 0x04 and scancode <= 0x1D)
+    let use_upper = if is_alpha { shifted != caps_lock_state } else { shifted }
     let idx: u32 = scancode as u32
     var ascii: u8 = 0
-    if shifted {
+    if use_upper {
         if idx < SCANCODE_TO_ASCII_SHIFT.len {
             ascii = SCANCODE_TO_ASCII_SHIFT[idx]
         }
@@ -590,7 +617,7 @@ fn update_keyboard_leds(kbd: *USBKeyboard): void {
 
     if new_leds != kbd.led_state {
         kbd.led_state = new_leds
-        usb_keyboard_set_leds(kbd, new_leds)
+        kbd.led_update_pending = true
     }
 }
 

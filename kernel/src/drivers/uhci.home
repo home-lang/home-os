@@ -359,8 +359,8 @@ export fn uhci_init() {
   // Set frame number to 0
   uhci_write16(UHCI_FRNUM, 0)
 
-  // Enable interrupts
-  uhci_write16(UHCI_USBINTR, 0x000F)
+  // Keep interrupts disabled in polled mode to prevent permanent PCI IRQ storms (W8-241)
+  uhci_write16(UHCI_USBINTR, 0x0000)
 
   // Start controller
   uhci_write16(UHCI_USBCMD, UHCI_CMD_RUN | UHCI_CMD_CF | UHCI_CMD_MAXP)
@@ -472,12 +472,16 @@ export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, valu
   var prev_tail: *UhciTd = @ptrFromInt(prev_td)
   prev_tail.link = (status_td & 0xFFFFFFFF) as u32 | TD_PTR_DEPTH
 
-  // Link QH to TD chain and insert into frame list with barrier
+  // Link QH into all 1024 frame list entries so transfer executes on the next 1 ms frame (W8-241)
   q.element = (setup_td & 0xFFFFFFFF) as u32
-  var old_frame: u32 = unsafe { @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* }
-  q.head = old_frame
+  q.head = TD_PTR_TERMINATE
+  let qh_entry: u32 = (qh & 0xFFFFFFFF) as u32 | TD_PTR_QH
   foundation.memory_barrier()
-  @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = (qh & 0xFFFFFFFF) as u32 | TD_PTR_QH
+  var fi: u32 = 0
+  while fi < 1024 {
+    @as(*volatile u32, @ptrFromInt(uhci_frame_list + @as(u64, fi) * 4)).* = qh_entry
+    fi = fi + 1
+  }
   foundation.memory_barrier()
 
   // Poll status TD status field (offset 4) via volatile read
@@ -496,8 +500,12 @@ export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, valu
   }
   foundation.memory_barrier()
 
-  // Remove QH from frame list and wait for frame advance before reusing DMA descriptors
-  @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = old_frame
+  // Unlink QH from all 1024 frame list entries and wait for frame advance
+  fi = 0
+  while fi < 1024 {
+    @as(*volatile u32, @ptrFromInt(uhci_frame_list + @as(u64, fi) * 4)).* = TD_PTR_TERMINATE
+    fi = fi + 1
+  }
   foundation.memory_barrier()
   uhci_wait_frame_advance()
 
@@ -509,52 +517,97 @@ export fn uhci_control_transfer(address: u8, request_type: u8, request: u8, valu
   return 0
 }
 
+// Per-endpoint data toggle tracking for USB 1.1 bulk transfers (W8-241)
+var uhci_ep_toggles: [u8; 4096] = [0; 4096]
+
 export fn uhci_bulk_transfer(address: u8, endpoint: u8, data: u64, length: u32, direction: u8): u32 {
   if uhci_initialized == 0 or uhci_io_base == 0 { return 1 }
-  if length > 1280 { return 1 }
+  // 128 x 32-byte TDs in pool * 64-byte USB 1.1 full-speed max packet = 8192 bytes max
+  if length > 8192 { return 1 }
   if length > 0 and (data == 0 or data > 0xFFFFFFFF) { return 1 }
 
   let irq_flags: u64 = uhci_lock_acquire()
 
-  let qh: u64 = uhci_xfer_qh_page
-  let td: u64 = uhci_xfer_td_page
-  memory.memset(qh, 0, 16)
-  memory.memset(td, 0, 32)
+  let key: u32 = ((@as(u32, address & 0x7F) << 5) | (@as(u32, endpoint & 0x0F) << 1) | @as(u32, direction & 1)) & 4095
+  var toggle: u8 = uhci_ep_toggles[key] & 1
+  let pid: u8 = if direction != 0 { PID_IN } else { PID_OUT }
 
-  var pid: u8 = if direction != 0 { PID_IN } else { PID_OUT }
-  if uhci_init_td(td, pid, address, endpoint, 0, data, length, 0) != 0 {
-    uhci_lock_release(irq_flags)
-    return 1
+  let qh: u64 = uhci_xfer_qh_page
+  memory.memset(qh, 0, 16)
+
+  // Split transfer into <= 64-byte USB 1.1 full-speed TDs with alternating data toggle (W8-241)
+  var td_count: u32 = 0
+  var offset: u32 = 0
+  var prev_td: u64 = 0
+  var last_td: u64 = uhci_xfer_td_page
+  loop {
+    if td_count >= 128 {
+      uhci_lock_release(irq_flags)
+      return 1
+    }
+    let td: u64 = uhci_xfer_td_page + (@as(u64, td_count) * 32)
+    memory.memset(td, 0, 32)
+    var chunk: u32 = if length > offset { length - offset } else { 0 }
+    if chunk > 64 { chunk = 64 }
+    let buf_addr: u64 = if chunk > 0 { data + @as(u64, offset) } else { 0 }
+    if uhci_init_td(td, pid, address, endpoint, toggle, buf_addr, chunk, 0) != 0 {
+      uhci_lock_release(irq_flags)
+      return 1
+    }
+    if prev_td != 0 {
+      var prev: *UhciTd = @ptrFromInt(prev_td)
+      prev.link = (td & 0xFFFFFFFF) as u32 | TD_PTR_DEPTH
+    }
+    prev_td = td
+    last_td = td
+    toggle = toggle ^ 1
+    td_count = td_count + 1
+    offset = offset + chunk
+    if offset >= length { break }
   }
 
-  var t: *UhciTd = @ptrFromInt(td)
-  t.status = t.status | (1 << 24)
-
   var q: *UhciQh = @ptrFromInt(qh)
-  var old_frame: u32 = unsafe { @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* }
-  q.head = old_frame
-  q.element = (td & 0xFFFFFFFF) as u32
+  q.head = TD_PTR_TERMINATE
+  q.element = (uhci_xfer_td_page & 0xFFFFFFFF) as u32
+  let qh_entry: u32 = (qh & 0xFFFFFFFF) as u32 | TD_PTR_QH
   foundation.memory_barrier()
-  @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = (qh & 0xFFFFFFFF) as u32 | TD_PTR_QH
+  var fi: u32 = 0
+  while fi < 1024 {
+    @as(*volatile u32, @ptrFromInt(uhci_frame_list + @as(u64, fi) * 4)).* = qh_entry
+    fi = fi + 1
+  }
   foundation.memory_barrier()
 
   let err_mask: u32 = TD_STS_STALLED | TD_STS_DBERR | TD_STS_BABBLE | TD_STS_CRCTMO | TD_STS_BITSTUFF
   var timeout: u32 = 100000
   var final_status: u32 = TD_STS_ACTIVE
   while timeout > 0 {
-    final_status = unsafe { @as(*volatile u32, @ptrFromInt(td + 4)).* }
+    final_status = unsafe { @as(*volatile u32, @ptrFromInt(last_td + 4)).* }
     if (final_status & TD_STS_ACTIVE) == 0 { break }
+    let elem: u32 = unsafe { @as(*volatile u32, @ptrFromInt(qh + 4)).* }
+    if (elem & TD_PTR_TERMINATE) != 0 {
+      final_status = unsafe { @as(*volatile u32, @ptrFromInt(last_td + 4)).* }
+      break
+    }
     timeout = timeout - 1
   }
   foundation.memory_barrier()
 
-  @as(*volatile u32, @ptrFromInt(uhci_frame_list)).* = old_frame
+  fi = 0
+  while fi < 1024 {
+    @as(*volatile u32, @ptrFromInt(uhci_frame_list + @as(u64, fi) * 4)).* = TD_PTR_TERMINATE
+    fi = fi + 1
+  }
   foundation.memory_barrier()
   uhci_wait_frame_advance()
 
+  let ok: bool = timeout > 0 and (final_status & (TD_STS_ACTIVE | err_mask)) == 0
+  if ok {
+    uhci_ep_toggles[key] = toggle
+  }
   uhci_lock_release(irq_flags)
 
-  if timeout == 0 or (final_status & (TD_STS_ACTIVE | err_mask)) != 0 { return 1 }
+  if !ok { return 1 }
   return 0
 }
 
