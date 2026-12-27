@@ -127,6 +127,10 @@ pub const RootTable = struct {
 
     pub fn deinit(self: *RootTable) void {
         for (self.entries) |entry| {
+            if (entry.context_table_ptr) |ctx_table| {
+                ctx_table.deinit();
+                entry.context_table_ptr = null;
+            }
             self.allocator.destroy(entry);
         }
         self.allocator.destroy(self);
@@ -235,7 +239,11 @@ pub const ContextEntry = struct {
         };
     }
 
-    pub fn setDomain(self: *ContextEntry, domain_id: u16, page_table_addr: u64) void {
+    pub fn setDomain(self: *ContextEntry, domain_id: u16, page_table_addr: u64) !void {
+        if (domain_id == 0) return error.InvalidDomainId;
+        if (page_table_addr == 0 or (page_table_addr & 0xFFF) != 0) {
+            return error.UnalignedPageTable;
+        }
         self.present = true;
         self.translation_type = .translated_all;
         self.domain_id = domain_id;
@@ -273,6 +281,12 @@ pub const DMARManager = struct {
     }
 
     pub fn deinit(self: *DMARManager) void {
+        // Disable translation on every active DMAR engine before tearing down tables
+        for (self.engines.items) |*engine| {
+            if (engine.isEnabled()) {
+                engine.disable() catch {};
+            }
+        }
         self.engines.deinit(self.allocator);
         self.device_mappings.deinit();
     }
@@ -346,8 +360,7 @@ test "root and context tables" {
     const bus0_entry = root_table.getEntry(0);
     try testing.expect(!bus0_entry.isPresent());
 
-    var context_table = try ContextTable.init(testing.allocator);
-    defer context_table.deinit();
+    const context_table = try ContextTable.init(testing.allocator);
 
     bus0_entry.setContextTable(context_table);
     try testing.expect(bus0_entry.isPresent());
@@ -365,7 +378,7 @@ test "context entry" {
     try testing.expect(entry.isPresent());
     try testing.expect(entry.isPassthrough());
 
-    entry.setDomain(42, 0x1000);
+    try entry.setDomain(42, 0x1000);
     try testing.expect(entry.isPresent());
     try testing.expect(!entry.isPassthrough());
     try testing.expectEqual(@as(u16, 42), entry.domain_id);

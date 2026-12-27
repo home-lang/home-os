@@ -95,48 +95,59 @@ pub fn encryptDump(
     return encryptDumpInternal(allocator, dump_data, metadata, key, false);
 }
 
-/// Save encrypted dump to file
+/// Save encrypted dump to file atomically (0600 temp file -> sync -> rename)
 pub fn saveDump(dump: *const EncryptedDump, path: []const u8) !void {
     const io = compat.io();
     const private_permissions: std.Io.File.Permissions = if (@bitSizeOf(std.Io.File.Permissions) == 0)
         .default_file
     else
         @enumFromInt(0o600);
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = private_permissions });
-    defer file.close(io);
 
-    // Write file header
-    try file.writeStreamingAll(io, "HOMECORE");
+    var tmp_buf: [512]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path});
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
 
-    // Version (1 = raw plaintext, 2 = RLE-compressed plaintext)
-    var encoded_u16: [2]u8 = undefined;
-    const version: u16 = if (dump.compressed) 2 else 1;
-    std.mem.writeInt(u16, &encoded_u16, version, .little);
-    try file.writeStreamingAll(io, &encoded_u16);
+    {
+        const file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .permissions = private_permissions });
+        defer file.close(io);
 
-    // Algorithm
-    try file.writeStreamingAll(io, &.{@intFromEnum(dump.metadata.algorithm)});
+        // Write file header
+        try file.writeStreamingAll(io, "HOMECORE");
 
-    // Key ID
-    try file.writeStreamingAll(io, &dump.key_id);
+        // Version (1 = raw plaintext, 2 = RLE-compressed plaintext)
+        var encoded_u16: [2]u8 = undefined;
+        const version: u16 = if (dump.compressed) 2 else 1;
+        std.mem.writeInt(u16, &encoded_u16, version, .little);
+        try file.writeStreamingAll(io, &encoded_u16);
 
-    // Nonce
-    try file.writeStreamingAll(io, &dump.nonce);
+        // Algorithm
+        try file.writeStreamingAll(io, &.{@intFromEnum(dump.metadata.algorithm)});
 
-    // Auth tag
-    try file.writeStreamingAll(io, &dump.auth_tag);
+        // Key ID
+        try file.writeStreamingAll(io, &dump.key_id);
 
-    // Metadata (explicit little-endian wire format, no stack padding leakage)
-    const serialized_meta = dump.metadata.serialize();
-    try file.writeStreamingAll(io, &serialized_meta);
+        // Nonce
+        try file.writeStreamingAll(io, &dump.nonce);
 
-    // Data length
-    var encoded_u64: [8]u8 = undefined;
-    std.mem.writeInt(u64, &encoded_u64, dump.encrypted_data.len, .little);
-    try file.writeStreamingAll(io, &encoded_u64);
+        // Auth tag
+        try file.writeStreamingAll(io, &dump.auth_tag);
 
-    // Encrypted data
-    try file.writeStreamingAll(io, dump.encrypted_data);
+        // Metadata (explicit little-endian wire format, no stack padding leakage)
+        const serialized_meta = dump.metadata.serialize();
+        try file.writeStreamingAll(io, &serialized_meta);
+
+        // Data length
+        var encoded_u64: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded_u64, dump.encrypted_data.len, .little);
+        try file.writeStreamingAll(io, &encoded_u64);
+
+        // Encrypted data
+        try file.writeStreamingAll(io, dump.encrypted_data);
+
+        try file.sync(io);
+    }
+
+    try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, io);
 }
 
 /// Compress and encrypt dump (authenticated version-2 compressed envelope).
@@ -166,6 +177,7 @@ fn compress(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
 
     var compressed = std.ArrayList(u8).empty;
     defer compressed.deinit(allocator);
+    errdefer std.crypto.secureZero(u8, compressed.items);
 
     var i: usize = 0;
     while (i < data.len) {
@@ -193,7 +205,18 @@ fn compress(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
     return compressed.toOwnedSlice(allocator);
 }
 
-/// Redact sensitive data from dump (case-insensitive, unbounded value length, and PEM private keys)
+fn indexOfIgnoreCasePos(haystack: []const u8, start_index: usize, needle: []const u8) ?usize {
+    if (needle.len == 0 or start_index + needle.len > haystack.len) return null;
+    var pos = start_index;
+    while (pos + needle.len <= haystack.len) : (pos += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[pos..][0..needle.len], needle)) {
+            return pos;
+        }
+    }
+    return null;
+}
+
+/// Redact sensitive data from dump (case-insensitive, unbounded value length, JSON/YAML ':', and PEM private keys)
 pub fn redactSensitive(allocator: std.mem.Allocator, dump_data: []const u8) ![]u8 {
     const redacted = try allocator.dupe(u8, dump_data);
 
@@ -206,6 +229,18 @@ pub fn redactSensitive(allocator: std.mem.Allocator, dump_data: []const u8) ![]u
         "token=",
         "secret=",
         "bearer ",
+        "password:",
+        "passwd:",
+        "api_key:",
+        "apikey:",
+        "token:",
+        "secret:",
+        "\"password\":",
+        "\"passwd\":",
+        "\"api_key\":",
+        "\"apikey\":",
+        "\"token\":",
+        "\"secret\":",
     };
 
     const pem_begin = "-----BEGIN ";
@@ -214,22 +249,14 @@ pub fn redactSensitive(allocator: std.mem.Allocator, dump_data: []const u8) ![]u
 
     var i: usize = 0;
     while (i < redacted.len) {
-        // Redact PEM private key blocks end-to-end
+        // Redact PEM private key blocks end-to-end (case-insensitive BEGIN and END matching)
         if (i + pem_begin.len <= redacted.len and std.ascii.eqlIgnoreCase(redacted[i..][0..pem_begin.len], pem_begin)) {
             const line_end = std.mem.indexOfScalarPos(u8, redacted, i, '\n') orelse redacted.len;
             const header_line = redacted[i..line_end];
-            var is_private_key = false;
-            var h: usize = 0;
-            while (h + pem_priv_marker.len <= header_line.len) : (h += 1) {
-                if (std.ascii.eqlIgnoreCase(header_line[h..][0..pem_priv_marker.len], pem_priv_marker)) {
-                    is_private_key = true;
-                    break;
-                }
-            }
-            if (is_private_key) {
+            if (indexOfIgnoreCasePos(header_line, 0, pem_priv_marker) != null) {
                 const body_start = if (line_end < redacted.len) line_end + 1 else redacted.len;
                 var block_end = redacted.len;
-                if (std.mem.indexOfPos(u8, redacted, body_start, pem_end)) |end_pos| {
+                if (indexOfIgnoreCasePos(redacted, body_start, pem_end)) |end_pos| {
                     block_end = std.mem.indexOfScalarPos(u8, redacted, end_pos, '\n') orelse redacted.len;
                 }
                 @memset(redacted[i..block_end], 'X');

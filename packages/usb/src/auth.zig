@@ -147,6 +147,11 @@ pub const Authenticator = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        // Always check blacklist FIRST so revoking/blacklisting a compromised whitelisted device blocks it
+        for (self.blacklist.items) |*dev| {
+            if (dev.eql(device)) return false;
+        }
+
         return switch (self.mode) {
             .allow_all => true,
             .deny_all => false,
@@ -156,12 +161,7 @@ pub const Authenticator = struct {
                 }
                 break :blk false;
             },
-            .blacklist => blk: {
-                for (self.blacklist.items) |*dev| {
-                    if (dev.eql(device)) break :blk false;
-                }
-                break :blk true;
-            },
+            .blacklist => true,
         };
     }
 

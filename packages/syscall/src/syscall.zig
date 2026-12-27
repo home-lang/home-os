@@ -21,6 +21,10 @@ pub const Error = error{
     PathTooLong,
     NotADirectory,
     IsADirectory,
+    BadFileDescriptor,
+    InputOutput,
+    BadAddress,
+    FileTooBig,
     InvalidArgument,
     TooManyOpenFiles,
     NoSpaceLeft,
@@ -64,16 +68,20 @@ pub const FileDescriptor = struct {
 
     pub fn read(self: FileDescriptor, buffer: []u8) !usize {
         if (comptime isUnix()) {
-            if (!self.isValid()) return error.InvalidArgument;
+            if (!self.isValid()) return error.BadFileDescriptor;
             while (true) {
                 const rc = std.posix.system.read(self.fd, buffer.ptr, buffer.len);
                 switch (std.posix.errno(rc)) {
                     .SUCCESS => return @intCast(rc),
                     .INTR => continue,
                     .AGAIN => return error.WouldBlock,
+                    .BADF => return error.BadFileDescriptor,
+                    .IO => return error.InputOutput,
+                    .FAULT => return error.BadAddress,
                     .ACCES => return error.PermissionDenied,
                     .ISDIR => return error.IsADirectory,
-                    else => return error.InvalidArgument,
+                    .INVAL => return error.InvalidArgument,
+                    else => return error.InputOutput,
                 }
             }
         }
@@ -82,17 +90,22 @@ pub const FileDescriptor = struct {
 
     pub fn write(self: FileDescriptor, data: []const u8) !usize {
         if (comptime isUnix()) {
-            if (!self.isValid()) return error.InvalidArgument;
+            if (!self.isValid()) return error.BadFileDescriptor;
             while (true) {
                 const rc = std.posix.system.write(self.fd, data.ptr, data.len);
                 switch (std.posix.errno(rc)) {
                     .SUCCESS => return @intCast(rc),
                     .INTR => continue,
                     .AGAIN => return error.WouldBlock,
+                    .BADF => return error.BadFileDescriptor,
+                    .IO => return error.InputOutput,
+                    .FAULT => return error.BadAddress,
+                    .FBIG => return error.FileTooBig,
                     .PIPE => return error.BrokenPipe,
                     .NOSPC => return error.NoSpaceLeft,
                     .ACCES => return error.PermissionDenied,
-                    else => return error.InvalidArgument,
+                    .INVAL => return error.InvalidArgument,
+                    else => return error.InputOutput,
                 }
             }
         }

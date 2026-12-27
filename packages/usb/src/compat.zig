@@ -7,3 +7,8 @@ pub fn io() std.Io {
 pub fn nowSeconds(io_context: std.Io) i64 {
     return std.Io.Clock.real.now(io_context).toSeconds();
 }
+
+/// Monotonic clock in seconds (immune to backward NTP/wall-clock adjustments)
+pub fn nowMonotonicSeconds(io_context: std.Io) i64 {
+    return std.Io.Clock.awake.now(io_context).toSeconds();
+}

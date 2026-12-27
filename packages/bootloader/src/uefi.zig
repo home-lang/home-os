@@ -143,9 +143,9 @@ pub const RuntimeServices = extern struct {
     convert_pointer: *const fn (usize, **anyopaque) callconv(std.os.uefi.cc) Status,
 
     // Variable Services (offsets 0x48..0x58)
-    get_variable: *const fn (*u16, *Guid, ?*u32, *usize, *anyopaque) callconv(std.os.uefi.cc) Status,
+    get_variable: *const fn (*u16, *Guid, ?*u32, *usize, ?*anyopaque) callconv(std.os.uefi.cc) Status,
     get_next_variable_name: *const fn (*usize, *u16, *Guid) callconv(std.os.uefi.cc) Status,
-    set_variable: *const fn (*u16, *Guid, u32, usize, *anyopaque) callconv(std.os.uefi.cc) Status,
+    set_variable: *const fn (*u16, *Guid, u32, usize, ?*const anyopaque) callconv(std.os.uefi.cc) Status,
 
     // Miscellaneous Services (offsets 0x60..0x68)
     get_next_high_monotonic_count: *const fn (*u32) callconv(std.os.uefi.cc) Status,

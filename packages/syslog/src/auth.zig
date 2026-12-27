@@ -18,19 +18,33 @@ pub const AuthKey = struct {
         return key;
     }
 
+    pub fn deinit(self: *AuthKey) void {
+        std.crypto.secureZero(u8, &self.key_data);
+    }
+
     pub fn fromBytes(data: []const u8) !AuthKey {
         if (data.len < 32) return error.InvalidKeyLength;
 
         var key: AuthKey = undefined;
         @memcpy(&key.key_data, data[0..32]);
 
-        // Generate key ID from key data
-        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        hasher.update(&key.key_data);
-        var hash: [32]u8 = undefined;
-        hasher.final(&hash);
-        @memcpy(&key.key_id, hash[0..16]);
+        // Derive key_id using a domain-separated HMAC-SHA256 instead of raw unsalted SHA-256(key)
+        var mac: [32]u8 = undefined;
+        std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, "home-os:syslog:auth-key-id:v1", &key.key_data);
+        @memcpy(&key.key_id, mac[0..16]);
+        std.crypto.secureZero(u8, &mac);
 
+        key.created_at = compat.timestamp();
+
+        return key;
+    }
+
+    pub fn fromBytesWithId(data: []const u8, key_id: [16]u8) !AuthKey {
+        if (data.len < 32) return error.InvalidKeyLength;
+
+        var key: AuthKey = undefined;
+        @memcpy(&key.key_data, data[0..32]);
+        key.key_id = key_id;
         key.created_at = compat.timestamp();
 
         return key;

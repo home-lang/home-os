@@ -157,15 +157,23 @@ pub fn dup2(old_fd: std.posix.fd_t, new_fd: std.posix.fd_t) !std.posix.fd_t {
     }
 }
 
-// I/O control
+// I/O control (zero-extends u32 request codes so high-bit _IOR/_IOW/_IOWR codes never sign-extend)
 pub fn ioctl(fd: std.posix.fd_t, request: u32, arg: usize) !void {
     if (comptime !has_posix_descriptor_controls) return error.OperationNotSupported;
 
-    while (true) {
-        const result = if (comptime builtin.os.tag == .linux and !builtin.link_libc)
-            std.posix.system.ioctl(fd, request, arg)
+    const ReqType = @typeInfo(@TypeOf(std.posix.system.ioctl)).@"fn".params[1].type.?;
+    const req_arg: ReqType = switch (@typeInfo(ReqType)) {
+        .int => |info| if (info.signedness == .unsigned)
+            @as(ReqType, request)
+        else if (info.bits == 32)
+            @bitCast(request)
         else
-            std.posix.system.ioctl(fd, @bitCast(request), arg);
+            @intCast(@as(u64, request)),
+        else => @intCast(request),
+    };
+
+    while (true) {
+        const result = std.posix.system.ioctl(fd, req_arg, arg);
         switch (std.posix.errno(result)) {
             .SUCCESS => return,
             .INTR => continue,

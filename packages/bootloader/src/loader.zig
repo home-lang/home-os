@@ -137,6 +137,18 @@ pub const KernelLoader = struct {
             return error.UnsupportedEndianness;
         }
 
+        // Validate ELF type (ET_EXEC=2 or ET_DYN=3) and target machine (EM_X86_64=62 or EM_AARCH64=183)
+        const ET_EXEC: u16 = 2;
+        const ET_DYN: u16 = 3;
+        const EM_X86_64: u16 = 62;
+        const EM_AARCH64: u16 = 183;
+        if (elf_header.type != ET_EXEC and elf_header.type != ET_DYN) {
+            return error.InvalidELF;
+        }
+        if (elf_header.machine != EM_X86_64 and elf_header.machine != EM_AARCH64) {
+            return error.InvalidELF;
+        }
+
         loaded.entry_point = elf_header.entry;
 
         // Parse program headers with strict bounds and overflow checks
@@ -144,7 +156,7 @@ pub const KernelLoader = struct {
         const ph_count: usize = elf_header.phnum;
         const ph_size: usize = elf_header.phentsize;
 
-        if (ph_count > 0 and ph_size < @sizeOf(ElfProgramHeader)) {
+        if (ph_count == 0 or ph_size < @sizeOf(ElfProgramHeader)) {
             return error.InvalidELF;
         }
 
@@ -175,9 +187,17 @@ pub const KernelLoader = struct {
                     return error.InvalidELF;
                 }
                 const seg_vend = std.math.add(u64, ph.vaddr, ph.memsz) catch return error.InvalidELF;
-                _ = std.math.add(u64, ph.paddr, ph.memsz) catch return error.InvalidELF;
+                const seg_pend = std.math.add(u64, ph.paddr, ph.memsz) catch return error.InvalidELF;
                 const seg_size = std.math.cast(usize, ph.memsz) orelse return error.InvalidELF;
                 total_size = std.math.add(usize, total_size, seg_size) catch return error.InvalidELF;
+
+                // Reject overlapping PT_LOAD physical address ranges
+                for (loaded.segments.items) |existing| {
+                    const ex_end = existing.physical_addr +| @as(u64, existing.size);
+                    if (ph.paddr < ex_end and seg_pend > existing.physical_addr) {
+                        return error.OverlappingSegments;
+                    }
+                }
 
                 if (elf_header.entry >= ph.vaddr and elf_header.entry < seg_vend) {
                     entry_in_segment = true;
@@ -196,13 +216,15 @@ pub const KernelLoader = struct {
             }
         }
 
-        if (loaded.segments.items.len > 0) {
-            if (!entry_in_segment) {
-                return error.InvalidEntryPoint;
-            }
-            loaded.load_address = min_paddr.?;
-            loaded.size = total_size;
+        // Require at least one PT_LOAD segment and a valid entry point inside a loadable segment
+        if (loaded.segments.items.len == 0) {
+            return error.InvalidELF;
         }
+        if (!entry_in_segment) {
+            return error.InvalidEntryPoint;
+        }
+        loaded.load_address = min_paddr.?;
+        loaded.size = total_size;
 
         return loaded;
     }

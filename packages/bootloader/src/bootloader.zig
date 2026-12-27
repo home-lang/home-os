@@ -2,6 +2,7 @@
 // UEFI-based bootloader with secure boot support
 
 const std = @import("std");
+const compat = @import("compat.zig");
 
 pub const uefi = @import("uefi.zig");
 pub const config = @import("config.zig");
@@ -177,12 +178,18 @@ pub const BootConfig = struct {
 pub const Bootloader = struct {
     config: BootConfig,
     status: BootStatus,
+    verifier: ?*secure.SecureBootVerifier = null,
+    kernel_data: ?[]const u8 = null,
+    kernel_signature: ?*const secure.Signature = null,
     allocator: std.mem.Allocator,
 
     pub fn init(allocator: std.mem.Allocator) Bootloader {
         return .{
             .config = BootConfig.init(allocator),
             .status = BootStatus.init(),
+            .verifier = null,
+            .kernel_data = null,
+            .kernel_signature = null,
             .allocator = allocator,
         };
     }
@@ -192,10 +199,24 @@ pub const Bootloader = struct {
     }
 
     pub fn loadConfig(self: *Bootloader, config_path: []const u8) !void {
-        _ = config_path;
-        // In production, would parse configuration file
-        // For now, create default entries
+        // Attempt to read and parse the actual configuration file at `config_path`
+        if (config_path.len > 0) {
+            if (std.Io.Dir.cwd().readFileAlloc(compat.io(), config_path, self.allocator, .limited(64 * 1024))) |content| {
+                defer self.allocator.free(content);
+                const fmt = config.detectFormat(config_path);
+                var parser = config.ConfigParser.init(self.allocator, fmt);
+                const parsed = try parser.parse(content);
+                self.config.deinit();
+                self.config = parsed;
+                return;
+            } else |err| {
+                if (err != error.FileNotFound) {
+                    return err;
+                }
+            }
+        }
 
+        // Fallback default entries when config file is absent
         var entry = try BootEntry.init("Home OS");
         try entry.setKernelPath("/boot/home-kernel");
         try entry.setInitrdPath("/boot/initrd.img");
@@ -214,16 +235,40 @@ pub const Bootloader = struct {
 
     pub fn boot(self: *Bootloader, entry_index: usize) !void {
         const entry = self.config.getEntry(entry_index) orelse return error.InvalidEntry;
+        _ = entry;
 
         self.status.stage = .bootloader;
 
-        // In production, would:
-        // 1. Verify signature if secure boot enabled
-        // 2. Load kernel into memory
-        // 3. Setup boot protocol
-        // 4. Transfer control to kernel
+        // Enforce Secure Boot signature verification whenever enabled (fail-closed)
+        if (self.status.secure_boot_enabled) {
+            const verifier = self.verifier orelse {
+                self.status.stage = .panic;
+                self.status.last_error = BootError.SecureBootRequired;
+                return BootError.SecureBootRequired;
+            };
+            const kdata = self.kernel_data orelse {
+                self.status.stage = .panic;
+                self.status.last_error = BootError.KernelNotFound;
+                return BootError.KernelNotFound;
+            };
+            const ksig = self.kernel_signature orelse {
+                self.status.stage = .panic;
+                self.status.last_error = BootError.VerificationFailed;
+                return BootError.VerificationFailed;
+            };
 
-        _ = entry;
+            const verified = verifier.verifyBinary(kdata, ksig) catch {
+                self.status.stage = .panic;
+                self.status.last_error = BootError.VerificationFailed;
+                return BootError.VerificationFailed;
+            };
+            if (!verified) {
+                self.status.stage = .panic;
+                self.status.last_error = BootError.VerificationFailed;
+                return BootError.VerificationFailed;
+            }
+        }
+
         self.status.stage = .kernel;
     }
 };

@@ -42,6 +42,24 @@ pub const ConfigParser = struct {
         return null;
     }
 
+    /// Extract value after directive keyword: strip leading whitespace, optional single '=',
+    /// then trim only horizontal whitespace (preserves trailing '=' in base64 cmdline tokens).
+    fn extractDirectiveValue(rest: []const u8) []const u8 {
+        var s = std.mem.trimStart(u8, rest, " \t");
+        if (s.len > 0 and s[0] == '=') {
+            s = s[1..];
+        }
+        return std.mem.trim(u8, s, " \t");
+    }
+
+    /// Reject control characters (newlines/NUL) and optionally quotes to prevent config injection
+    fn validateConfigField(value: []const u8, allow_quotes: bool) !void {
+        for (value) |c| {
+            if (c < 0x20 or c == 0x7F) return error.InvalidConfigValue;
+            if (!allow_quotes and c == '"') return error.InvalidConfigValue;
+        }
+    }
+
     /// Parse Home OS native format
     fn parseHomeOS(self: *ConfigParser, content: []const u8) !bootloader.BootConfig {
         var config = bootloader.BootConfig.init(self.allocator);
@@ -60,10 +78,10 @@ pub const ConfigParser = struct {
 
             // Parse directives (require whitespace or '=' boundary after keyword)
             if (matchDirective(trimmed, "timeout", true)) |rest| {
-                const timeout_str = std.mem.trim(u8, rest, " \t=");
+                const timeout_str = extractDirectiveValue(rest);
                 config.timeout_seconds = try std.fmt.parseInt(u32, timeout_str, 10);
             } else if (matchDirective(trimmed, "default", true)) |rest| {
-                const default_str = std.mem.trim(u8, rest, " \t=");
+                const default_str = extractDirectiveValue(rest);
                 config.default_entry = try std.fmt.parseInt(usize, default_str, 10);
             } else if (matchDirective(trimmed, "entry", false)) |_| {
                 // Save previous entry and reset before parsing so malformed quotes never duplicate
@@ -82,17 +100,17 @@ pub const ConfigParser = struct {
                 current_entry = try bootloader.BootEntry.init(name);
             } else if (matchDirective(trimmed, "kernel", true)) |rest| {
                 if (current_entry) |*entry| {
-                    const path = std.mem.trim(u8, rest, " \t=");
+                    const path = extractDirectiveValue(rest);
                     try entry.setKernelPath(path);
                 }
             } else if (matchDirective(trimmed, "initrd", true)) |rest| {
                 if (current_entry) |*entry| {
-                    const path = std.mem.trim(u8, rest, " \t=");
+                    const path = extractDirectiveValue(rest);
                     try entry.setInitrdPath(path);
                 }
             } else if (matchDirective(trimmed, "options", true)) |rest| {
                 if (current_entry) |*entry| {
-                    const options = std.mem.trim(u8, rest, " \t=");
+                    const options = extractDirectiveValue(rest);
                     try entry.setCmdline(options);
                 }
             }
@@ -300,8 +318,13 @@ pub const ConfigParser = struct {
         try writer.print("timeout = {d}\n", .{config.timeout_seconds});
         try writer.print("default = {d}\n\n", .{config.default_entry});
 
-        // Write entries
+        // Write entries (validate all fields against directive/newline/quote injection)
         for (config.entries.items, 0..) |*entry, i| {
+            try validateConfigField(entry.getName(), false);
+            try validateConfigField(entry.getKernelPath(), false);
+            try validateConfigField(entry.getInitrdPath(), false);
+            try validateConfigField(entry.getCmdline(), true);
+
             try writer.print("# Entry {d}\n", .{i});
             try writer.print("entry \"{s}\"\n", .{entry.getName()});
             try writer.print("  kernel = {s}\n", .{entry.getKernelPath()});

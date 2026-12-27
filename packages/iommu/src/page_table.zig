@@ -11,8 +11,8 @@ pub const PageLevel = enum(u3) {
     level_4 = 4, // 512GB (top level)
 };
 
-/// Page size for each level
-pub fn pageSizeForLevel(level: PageLevel) usize {
+/// Page size for each level (returns u64 to avoid 32-bit usize overflow on level_4 = 512 GiB)
+pub fn pageSizeForLevel(level: PageLevel) u64 {
     return switch (level) {
         .level_1 => 4 * 1024, // 4KB
         .level_2 => 2 * 1024 * 1024, // 2MB
@@ -94,14 +94,16 @@ pub const PageTableEntry = struct {
     }
 };
 
-/// Page table (512 entries)
+/// Page table (512 entries + optional child sub-tables for levels 2..4)
 pub const PageTable = struct {
     entries: [512]PageTableEntry,
+    children: [512]?*PageTable,
     level: PageLevel,
 
     pub fn init(level: PageLevel) PageTable {
         var table: PageTable = undefined;
         table.level = level;
+        table.children = @splat(null);
 
         // Initialize all entries as not present
         for (&table.entries) |*entry| {
@@ -158,9 +160,29 @@ pub const PageTableWalker = struct {
         };
     }
 
+    fn freeRecursive(allocator: std.mem.Allocator, table: *PageTable) void {
+        for (&table.children) |*child_opt| {
+            if (child_opt.*) |child| {
+                freeRecursive(allocator, child);
+                child_opt.* = null;
+            }
+        }
+        allocator.destroy(table);
+    }
+
     pub fn deinit(self: *PageTableWalker) void {
-        // In production, would recursively free all page tables
-        self.allocator.destroy(self.root_table);
+        freeRecursive(self.allocator, self.root_table);
+    }
+
+    fn getOrCreateChild(self: *PageTableWalker, parent: *PageTable, idx: u9, child_level: PageLevel) !*PageTable {
+        if (parent.children[idx]) |child| {
+            return child;
+        }
+        const child = try self.allocator.create(PageTable);
+        child.* = PageTable.init(child_level);
+        parent.children[idx] = child;
+        parent.entries[idx] = PageTableEntry.init(@intFromPtr(child), PTEFlags.readWrite());
+        return child;
     }
 
     pub fn map(
@@ -169,35 +191,53 @@ pub const PageTableWalker = struct {
         physical_addr: u64,
         flags: PTEFlags,
     ) !void {
-        _ = self;
-        _ = virtual_addr;
-        _ = physical_addr;
-        _ = flags;
+        if ((virtual_addr >> 48) != 0) return error.InvalidAddress;
 
-        // In production, would:
-        // 1. Walk the page table hierarchy
-        // 2. Allocate intermediate tables as needed
-        // 3. Set the final PTE
-        // 4. Flush TLBs
+        const l4_idx = AddressTranslation.extractLevel4Index(virtual_addr);
+        const l3_idx = AddressTranslation.extractLevel3Index(virtual_addr);
+        const l2_idx = AddressTranslation.extractLevel2Index(virtual_addr);
+        const l1_idx = AddressTranslation.extractLevel1Index(virtual_addr);
+
+        const l3 = try self.getOrCreateChild(self.root_table, l4_idx, .level_3);
+        const l2 = try self.getOrCreateChild(l3, l3_idx, .level_2);
+        const l1 = try self.getOrCreateChild(l2, l2_idx, .level_1);
+
+        l1.entries[l1_idx] = PageTableEntry.init(physical_addr, flags);
     }
 
     pub fn unmap(self: *PageTableWalker, virtual_addr: u64) !void {
-        _ = self;
-        _ = virtual_addr;
+        if ((virtual_addr >> 48) != 0) return error.InvalidAddress;
 
-        // In production, would:
-        // 1. Walk to the PTE
-        // 2. Clear the present bit
-        // 3. Free physical page if needed
-        // 4. Flush TLBs
+        const l4_idx = AddressTranslation.extractLevel4Index(virtual_addr);
+        const l3_idx = AddressTranslation.extractLevel3Index(virtual_addr);
+        const l2_idx = AddressTranslation.extractLevel2Index(virtual_addr);
+        const l1_idx = AddressTranslation.extractLevel1Index(virtual_addr);
+
+        const l3 = self.root_table.children[l4_idx] orelse return error.NotMapped;
+        const l2 = l3.children[l3_idx] orelse return error.NotMapped;
+        const l1 = l2.children[l2_idx] orelse return error.NotMapped;
+
+        if (!l1.entries[l1_idx].isPresent()) return error.NotMapped;
+        l1.entries[l1_idx].flags.present = false;
+        l1.entries[l1_idx].physical_addr = 0;
     }
 
     pub fn translate(self: *const PageTableWalker, virtual_addr: u64) ?u64 {
-        _ = self;
-        _ = virtual_addr;
+        if ((virtual_addr >> 48) != 0) return null;
 
-        // In production, would walk page tables to translate address
-        return null;
+        const l4_idx = AddressTranslation.extractLevel4Index(virtual_addr);
+        const l3_idx = AddressTranslation.extractLevel3Index(virtual_addr);
+        const l2_idx = AddressTranslation.extractLevel2Index(virtual_addr);
+        const l1_idx = AddressTranslation.extractLevel1Index(virtual_addr);
+
+        const l3 = self.root_table.children[l4_idx] orelse return null;
+        const l2 = l3.children[l3_idx] orelse return null;
+        const l1 = l2.children[l2_idx] orelse return null;
+
+        const entry = l1.entries[l1_idx];
+        if (!entry.isPresent()) return null;
+
+        return entry.getPhysicalAddr() | @as(u64, AddressTranslation.extractPageOffset(virtual_addr));
     }
 };
 
@@ -255,11 +295,11 @@ pub const AddressTranslation = struct {
         return addr & ~(page_size - 1);
     }
 
-    pub fn alignUp(addr: u64, level: PageLevel) u64 {
-        const page_size: u64 = @intCast(pageSizeForLevel(level));
+    pub fn alignUp(addr: u64, level: PageLevel) !u64 {
+        const page_size: u64 = pageSizeForLevel(level);
         const mask = page_size - 1;
         if (addr > std.math.maxInt(u64) - mask) {
-            return std.math.maxInt(u64) & ~mask;
+            return error.Overflow;
         }
         return (addr + mask) & ~mask;
     }
@@ -268,9 +308,9 @@ pub const AddressTranslation = struct {
 test "page size calculation" {
     const testing = std.testing;
 
-    try testing.expectEqual(@as(usize, 4096), pageSizeForLevel(.level_1));
-    try testing.expectEqual(@as(usize, 2 * 1024 * 1024), pageSizeForLevel(.level_2));
-    try testing.expectEqual(@as(usize, 1024 * 1024 * 1024), pageSizeForLevel(.level_3));
+    try testing.expectEqual(@as(u64, 4096), pageSizeForLevel(.level_1));
+    try testing.expectEqual(@as(u64, 2 * 1024 * 1024), pageSizeForLevel(.level_2));
+    try testing.expectEqual(@as(u64, 1024 * 1024 * 1024), pageSizeForLevel(.level_3));
 }
 
 test "page table entry" {
@@ -334,7 +374,7 @@ test "page alignment" {
     try testing.expect(!AddressTranslation.isPageAligned(0x1001, .level_1));
 
     try testing.expectEqual(@as(u64, 0x1000), AddressTranslation.alignDown(0x1234, .level_1));
-    try testing.expectEqual(@as(u64, 0x2000), AddressTranslation.alignUp(0x1234, .level_1));
+    try testing.expectEqual(@as(u64, 0x2000), try AddressTranslation.alignUp(0x1234, .level_1));
 }
 
 test "page table walker" {

@@ -204,32 +204,62 @@ pub const BootMenu = struct {
         }
     }
 
-    /// Run the boot menu loop
+    /// Run the boot menu loop (polls optional input callback and counts down timeout per second)
     pub fn run(self: *BootMenu, con_out: *uefi.SimpleTextOutput) !MenuResult {
+        return self.runWithInput(con_out, null);
+    }
+
+    /// Run the boot menu loop with a console input poller
+    pub fn runWithInput(
+        self: *BootMenu,
+        con_out: *uefi.SimpleTextOutput,
+        poll_input: ?*const fn () ?InputEvent,
+    ) !MenuResult {
         while (true) {
             // Display menu
             try self.display(con_out);
 
-            // Check timeout
-            if (self.timeout_remaining > 0) {
-                // Wait 1 second
-                // In production, would use UEFI timer events
-                self.timeout_remaining -= 1;
+            // Poll keyboard input if a console input source is attached
+            if (poll_input) |poller| {
+                if (poller()) |event| {
+                    if (event.isEnter()) {
+                        return MenuResult{
+                            .action = .boot,
+                            .entry_index = self.selected_index,
+                        };
+                    } else if (event.isEscape()) {
+                        return MenuResult{
+                            .action = .reboot,
+                            .entry_index = self.selected_index,
+                        };
+                    } else if (event.isEdit()) {
+                        return MenuResult{
+                            .action = .edit,
+                            .entry_index = self.selected_index,
+                        };
+                    } else {
+                        self.handleInput(event);
+                        continue;
+                    }
+                }
+            }
 
+            // Count down timeout_remaining one second at a time; boot only when it reaches 0
+            if (self.timeout_remaining > 0) {
+                self.timeout_remaining -= 1;
                 if (self.timeout_remaining == 0) {
                     return MenuResult{
                         .action = .boot,
                         .entry_index = self.selected_index,
                     };
                 }
+            } else if (poll_input == null) {
+                // Non-interactive timeout=0 boots default entry immediately
+                return MenuResult{
+                    .action = .boot,
+                    .entry_index = self.selected_index,
+                };
             }
-
-            // In production, would poll for keyboard input
-            // For now, just return boot action
-            return MenuResult{
-                .action = .boot,
-                .entry_index = self.selected_index,
-            };
         }
     }
 

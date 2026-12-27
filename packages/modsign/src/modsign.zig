@@ -44,11 +44,21 @@ pub const SignatureAlgorithm = enum(u8) {
         };
     }
 
+    /// Parse explicit algorithm metadata by name/OID label
+    pub fn fromName(algo_name: []const u8) ?SignatureAlgorithm {
+        if (std.ascii.eqlIgnoreCase(algo_name, "RSA-2048-SHA256")) return .rsa_2048_sha256;
+        if (std.ascii.eqlIgnoreCase(algo_name, "RSA-4096-SHA256")) return .rsa_4096_sha256;
+        if (std.ascii.eqlIgnoreCase(algo_name, "ECDSA-P256-SHA256")) return .ecdsa_p256_sha256;
+        if (std.ascii.eqlIgnoreCase(algo_name, "ED25519")) return .ed25519;
+        return null;
+    }
+
+    /// Infer algorithm from key size ONLY when unambiguous.
+    /// 32-byte keys are shared by ECDSA P-256 and Ed25519 and require explicit algorithm metadata.
     pub fn fromKeySize(size: usize) ?SignatureAlgorithm {
         return switch (size) {
             2048 / 8 => .rsa_2048_sha256,
             4096 / 8 => .rsa_4096_sha256,
-            32 => .ecdsa_p256_sha256,
             else => null,
         };
     }

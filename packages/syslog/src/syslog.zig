@@ -146,11 +146,11 @@ pub const LogMessage = struct {
     }
 
     pub fn getHostname(self: *const LogMessage) []const u8 {
-        return self.hostname[0..self.hostname_len];
+        return self.hostname[0..@min(self.hostname_len, self.hostname.len)];
     }
 
     pub fn getAppName(self: *const LogMessage) []const u8 {
-        return self.app_name[0..self.app_name_len];
+        return self.app_name[0..@min(self.app_name_len, self.app_name.len)];
     }
 
     /// Get priority (facility * 8 + severity)
@@ -207,8 +207,26 @@ pub const LogMessage = struct {
 };
 
 fn formatISO8601(allocator: std.mem.Allocator, timestamp: i64) ![]u8 {
-    // Simplified ISO 8601 formatting
-    return try std.fmt.allocPrint(allocator, "{d}Z", .{timestamp});
+    // Format Unix timestamp as RFC 5424 / RFC 3339 "YYYY-MM-DDTHH:MM:SSZ"
+    const secs: u64 = if (timestamp > 0) @intCast(timestamp) else 0;
+    const epoch_secs = std.time.epoch.EpochSeconds{ .secs = secs };
+    const epoch_day = epoch_secs.getEpochDay();
+    const year_day = epoch_day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_secs = epoch_secs.getDaySeconds();
+
+    return try std.fmt.allocPrint(
+        allocator,
+        "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z",
+        .{
+            year_day.year,
+            month_day.month.numeric(),
+            month_day.day_index + 1,
+            day_secs.getHoursIntoDay(),
+            day_secs.getMinutesIntoHour(),
+            day_secs.getSecondsIntoMinute(),
+        },
+    );
 }
 
 /// Syslog configuration

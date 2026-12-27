@@ -242,6 +242,13 @@ pub const KeyRing = struct {
     }
 
     pub fn addKey(self: *KeyRing, key: EncryptionKey) !void {
+        // Reject duplicate key_ids to prevent key shadowing
+        for (self.keys.items) |*existing| {
+            if (std.crypto.timing_safe.eql([16]u8, existing.key_id, key.key_id)) {
+                return error.DuplicateKeyId;
+            }
+        }
+
         try self.keys.append(self.allocator, key);
 
         // Set as active if first key or no active key
@@ -254,7 +261,7 @@ pub const KeyRing = struct {
         const active_id = self.active_key_id orelse return null;
 
         for (self.keys.items) |*key| {
-            if (std.mem.eql(u8, &key.key_id, &active_id)) {
+            if (std.crypto.timing_safe.eql([16]u8, key.key_id, active_id)) {
                 if (key.isExpired()) return null;
                 return key;
             }
@@ -264,8 +271,10 @@ pub const KeyRing = struct {
     }
 
     pub fn findKey(self: *const KeyRing, key_id: []const u8) ?*const EncryptionKey {
+        if (key_id.len != 16) return null;
+        const target: [16]u8 = key_id[0..16].*;
         for (self.keys.items) |*key| {
-            if (std.mem.eql(u8, &key.key_id, key_id)) {
+            if (std.crypto.timing_safe.eql([16]u8, key.key_id, target)) {
                 return key;
             }
         }

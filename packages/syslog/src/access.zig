@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const syslog = @import("syslog.zig");
+const compat = @import("compat.zig");
 
 /// Access control permission
 pub const Permission = enum {
@@ -38,15 +39,17 @@ pub const ACL = struct {
     }
 };
 
-/// Access control list manager
+/// Access control list manager (thread-safe via Mutex)
 pub const AccessControl = struct {
     acls: std.ArrayList(ACL),
     allocator: std.mem.Allocator,
+    mutex: std.Io.Mutex,
 
     pub fn init(allocator: std.mem.Allocator) AccessControl {
         return .{
             .acls = std.ArrayList(ACL).empty,
             .allocator = allocator,
+            .mutex = .init,
         };
     }
 
@@ -55,14 +58,22 @@ pub const AccessControl = struct {
     }
 
     pub fn addACL(self: *AccessControl, acl: ACL) !void {
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
         try self.acls.append(self.allocator, acl);
     }
 
     pub fn checkPermission(
-        self: *const AccessControl,
+        self: *AccessControl,
         user_id: u32,
         perm: Permission,
     ) bool {
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
         for (self.acls.items) |*acl| {
             if (acl.user_id == user_id and acl.allows(perm)) {
                 return true;
@@ -71,7 +82,7 @@ pub const AccessControl = struct {
         return false;
     }
 
-    pub fn canReadLog(
+    fn canReadLogLocked(
         self: *const AccessControl,
         user_id: u32,
         message: *const syslog.LogMessage,
@@ -86,12 +97,28 @@ pub const AccessControl = struct {
         return false;
     }
 
+    pub fn canReadLog(
+        self: *AccessControl,
+        user_id: u32,
+        message: *const syslog.LogMessage,
+    ) bool {
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        return self.canReadLogLocked(user_id, message);
+    }
+
     pub fn filterLogs(
-        self: *const AccessControl,
+        self: *AccessControl,
         user_id: u32,
         messages: []const syslog.LogMessage,
         allocator: std.mem.Allocator,
     ) ![]syslog.LogMessage {
+        const io = compat.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
         var filtered = std.ArrayList(syslog.LogMessage).empty;
         errdefer {
             for (filtered.items) |*item| {
@@ -101,7 +128,7 @@ pub const AccessControl = struct {
         }
 
         for (messages) |*msg| {
-            if (self.canReadLog(user_id, msg)) {
+            if (self.canReadLogLocked(user_id, msg)) {
                 // Deep-clone message payload so returned slice owns independent memory
                 const cloned_text = try allocator.dupe(u8, msg.message);
                 errdefer allocator.free(cloned_text);

@@ -67,11 +67,11 @@ pub const DeviceProfile = struct {
     }
 
     pub fn recordConnection(self: *DeviceProfile) void {
-        self.recordConnectionAt(compat.nowSeconds(compat.io()));
+        self.recordConnectionAt(compat.nowMonotonicSeconds(compat.io()));
     }
 
     pub fn recordConnectionWithIo(self: *DeviceProfile, io: Io) void {
-        self.recordConnectionAt(compat.nowSeconds(io));
+        self.recordConnectionAt(compat.nowMonotonicSeconds(io));
     }
 
     pub fn recordConnectionAt(self: *DeviceProfile, current_time: i64) void {
@@ -148,7 +148,8 @@ pub const Detector = struct {
             profile = gop.value_ptr;
         }
 
-        const current_time = compat.nowSeconds(self.io);
+        // Use monotonic clock so backward NTP wall-clock steps never trigger false rapid_enumeration alerts
+        const current_time = compat.nowMonotonicSeconds(self.io);
         const previous_connection = profile.?.last_connection;
         profile.?.recordConnectionAt(current_time);
 
@@ -263,7 +264,7 @@ pub const Detector = struct {
 
         var iter = self.profiles.iterator();
         while (iter.next()) |entry| {
-            if (entry.key_ptr.eql(device_id)) {
+            if (entry.key_ptr.eqlPhysicalIdentity(device_id)) {
                 const key = entry.key_ptr.*;
                 _ = self.profiles.remove(key);
                 return;
@@ -274,7 +275,7 @@ pub const Detector = struct {
     fn findProfile(self: *Detector, device_id: *const usb.DeviceID) ?*DeviceProfile {
         var iter = self.profiles.iterator();
         while (iter.next()) |entry| {
-            if (entry.key_ptr.eql(device_id)) return entry.value_ptr;
+            if (entry.key_ptr.eqlPhysicalIdentity(device_id)) return entry.value_ptr;
         }
         return null;
     }

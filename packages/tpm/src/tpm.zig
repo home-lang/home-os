@@ -25,12 +25,14 @@ pub const Quote = attestation.Quote;
 
 /// TPM version
 pub const Version = enum {
+    none,
     tpm_1_2,
     tpm_2_0,
     software, // Software TPM emulation
 
     pub fn toString(self: Version) []const u8 {
         return switch (self) {
+            .none => "None",
             .tpm_1_2 => "TPM 1.2",
             .tpm_2_0 => "TPM 2.0",
             .software => "Software TPM",
@@ -47,16 +49,52 @@ pub const Capabilities = struct {
     pcr_count: u8,
     max_sealed_data_size: usize,
 
+    fn probeTpmDevice(path: []const u8) bool {
+        const io = compat.io();
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .read_write }) catch return false;
+        defer file.close(io);
+
+        // Minimal TPM2_GetCapability (TPM_CAP_TPM_PROPERTIES, propertyCount=1)
+        const cmd = [_]u8{
+            0x80, 0x01, // TPM_ST_NO_SESSIONS
+            0x00, 0x00, 0x00, 0x16, // commandSize = 22 bytes
+            0x00, 0x00, 0x01, 0x7A, // TPM_CC_GetCapability
+            0x00, 0x00, 0x00, 0x06, // TPM_CAP_TPM_PROPERTIES
+            0x00, 0x00, 0x01, 0x00, // TPM_PT_FAMILY_INDICATOR
+            0x00, 0x00, 0x00, 0x01, // propertyCount = 1
+        };
+        file.writeStreamingAll(io, &cmd) catch return false;
+
+        var resp: [64]u8 = @splat(0);
+        const n = file.readStreaming(io, &.{&resp}) catch return false;
+        // Valid TPM 2.0 response header is >= 10 bytes with tag 0x8001 and responseCode == 0
+        if (n < 10) return false;
+        const tag = std.mem.readInt(u16, resp[0..2], .big);
+        const rc = std.mem.readInt(u32, resp[6..10], .big);
+        return tag == 0x8001 and rc == 0;
+    }
+
+    /// Probe hardware TPM devices (/dev/tpmrm0, fallback /dev/tpm0) via TPM2_GetCapability.
+    /// Returns `version = .none` when no hardware TPM is accessible (never fabricates hardware TPM).
     pub fn detect() !Capabilities {
-        // In production, would communicate with actual TPM
-        // For now, return capabilities for TPM 2.0
+        if (probeTpmDevice("/dev/tpmrm0") or probeTpmDevice("/dev/tpm0")) {
+            return .{
+                .version = .tpm_2_0,
+                .has_rng = true,
+                .has_nvram = true,
+                .has_endorsement_key = true,
+                .pcr_count = 24,
+                .max_sealed_data_size = 1024,
+            };
+        }
+
         return .{
-            .version = .tpm_2_0,
-            .has_rng = true,
-            .has_nvram = true,
-            .has_endorsement_key = true,
-            .pcr_count = 24,
-            .max_sealed_data_size = 1024,
+            .version = .none,
+            .has_rng = false,
+            .has_nvram = false,
+            .has_endorsement_key = false,
+            .pcr_count = 0,
+            .max_sealed_data_size = 0,
         };
     }
 };

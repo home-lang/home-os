@@ -137,21 +137,31 @@ pub fn decryptLog(
     encrypted: *const EncryptedLog,
     key: *const EncryptionKey,
 ) !syslog.LogMessage {
-    // Rebuild length-prefixed associated data
+    // Reject out-of-bounds metadata lengths BEFORE AEAD verification so raw lengths match AAD
+    if (encrypted.hostname_len > encrypted.hostname.len or
+        encrypted.app_name_len > encrypted.app_name.len)
+    {
+        return error.InvalidMetadata;
+    }
+
+    // Rebuild length-prefixed associated data over validated raw lengths
     var ad_buf: [512]u8 = undefined;
     const ad = try buildLogAad(
         &ad_buf,
         encrypted.facility,
         encrypted.severity,
         encrypted.timestamp,
-        encrypted.getHostname(),
-        encrypted.getAppName(),
+        encrypted.hostname[0..encrypted.hostname_len],
+        encrypted.app_name[0..encrypted.app_name_len],
         encrypted.process_id,
     );
 
-    // Decrypt message
+    // Decrypt message (zeroize buffer on error so partial plaintext never leaks to heap)
     const decrypted = try allocator.alloc(u8, encrypted.encrypted_message.len);
-    errdefer allocator.free(decrypted);
+    errdefer {
+        std.crypto.secureZero(u8, decrypted);
+        allocator.free(decrypted);
+    }
 
     try std.crypto.aead.chacha_poly.ChaCha20Poly1305.decrypt(
         decrypted,

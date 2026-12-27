@@ -4,10 +4,36 @@ const std = @import("std");
 const pcr = @import("pcr.zig");
 const compat = @import("compat.zig");
 
-/// Internal TPM-held Storage Root Key (SRK) - never exported in SealedData
+/// Distinguishes persistent/hardware-backed SRK from ephemeral software-emulated sealing
+pub const SrkMode = enum {
+    software_ephemeral,
+    persistent_configured,
+};
+
+/// Internal Storage Root Key (SRK) - never exported in SealedData
 var srk_mutex: std.Io.Mutex = .init;
 var storage_root_key: [32]u8 = @splat(0);
 var srk_initialized: bool = false;
+var srk_mode: SrkMode = .software_ephemeral;
+
+/// Configure an explicit persistent / hardware-backed SRK so sealed blobs survive restarts
+pub fn setPersistentSrk(srk: [32]u8) void {
+    const io = compat.io();
+    srk_mutex.lockUncancelable(io);
+    defer srk_mutex.unlock(io);
+
+    storage_root_key = srk;
+    srk_initialized = true;
+    srk_mode = .persistent_configured;
+}
+
+/// Query whether sealing is backed by a persistent SRK or ephemeral software emulation
+pub fn getSrkMode() SrkMode {
+    const io = compat.io();
+    srk_mutex.lockUncancelable(io);
+    defer srk_mutex.unlock(io);
+    return srk_mode;
+}
 
 fn getStorageRootKey() ![32]u8 {
     const io = compat.io();
@@ -17,8 +43,21 @@ fn getStorageRootKey() ![32]u8 {
     if (!srk_initialized) {
         try compat.randomSecure(&storage_root_key);
         srk_initialized = true;
+        srk_mode = .software_ephemeral;
     }
     return storage_root_key;
+}
+
+fn constantTimeSliceEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (a.len == 32) {
+        return std.crypto.timing_safe.eql([32]u8, a[0..32].*, b[0..32].*);
+    }
+    var diff: u8 = 0;
+    for (a, b) |x, y| {
+        diff |= x ^ y;
+    }
+    return diff == 0;
 }
 
 /// Sealed data structure
@@ -27,7 +66,7 @@ pub const SealedData = struct {
     pcr_selection: pcr.PcrSelection,
     /// Expected PCR values
     expected_pcrs: std.ArrayList(pcr.PcrValue),
-    /// AEAD-encrypted ciphertext (encrypted under TPM-held SRK)
+    /// AEAD-encrypted ciphertext (encrypted under SRK)
     data: []u8,
     /// AEAD nonce
     nonce: [12]u8,
@@ -35,6 +74,8 @@ pub const SealedData = struct {
     auth_tag: [16]u8,
     /// Authorization policy digest (bound as AAD, never used as encryption key)
     policy_digest: [32]u8,
+    /// True when sealed under an ephemeral software SRK (not hardware-persistent)
+    software_emulated: bool = true,
     /// Allocator
     allocator: std.mem.Allocator,
 
@@ -46,6 +87,7 @@ pub const SealedData = struct {
             .nonce = @splat(0),
             .auth_tag = @splat(0),
             .policy_digest = @splat(0),
+            .software_emulated = (getSrkMode() == .software_ephemeral),
             .allocator = allocator,
         };
     }
@@ -161,14 +203,14 @@ fn unsealInternal(
     var current_pcrs = std.ArrayList(pcr.PcrValue).empty;
     defer current_pcrs.deinit(allocator);
 
-    // Read live PCRs and verify every selected PCR matches expected values
+    // Read live PCRs and verify every selected PCR matches expected values in constant time
     for (indices) |index| {
         const current = try pcr.readPcr(allocator, index);
 
         var found = false;
         for (sealed.expected_pcrs.items) |expected| {
             if (expected.index == index) {
-                if (!std.mem.eql(u8, current.getValue(), expected.getValue())) {
+                if (!constantTimeSliceEql(current.getValue(), expected.getValue())) {
                     return error.PcrMismatch;
                 }
                 found = true;

@@ -90,7 +90,26 @@ pub const DeviceID = struct {
         return self.product[0..self.product_len];
     }
 
+    /// Strict device identity equality for authorization: requires matching device_class
+    /// and non-empty serial numbers (prevents BadUSB class-reprogramming and empty-serial wildcard bypass).
     pub fn eql(self: *const DeviceID, other: *const DeviceID) bool {
+        if (self.serial_len == 0 or other.serial_len == 0) return false;
+        return self.vendor_id == other.vendor_id and
+            self.product_id == other.product_id and
+            self.device_class == other.device_class and
+            std.mem.eql(u8, self.getSerial(), other.getSerial());
+    }
+
+    /// Explicit policy opt-in equality allowing empty serial numbers (still requires matching device_class)
+    pub fn eqlAllowEmptySerial(self: *const DeviceID, other: *const DeviceID) bool {
+        return self.vendor_id == other.vendor_id and
+            self.product_id == other.product_id and
+            self.device_class == other.device_class and
+            std.mem.eql(u8, self.getSerial(), other.getSerial());
+    }
+
+    /// Physical device identity ignoring device_class (used by BadUSB detector to catch class switching)
+    pub fn eqlPhysicalIdentity(self: *const DeviceID, other: *const DeviceID) bool {
         return self.vendor_id == other.vendor_id and
             self.product_id == other.product_id and
             std.mem.eql(u8, self.getSerial(), other.getSerial());

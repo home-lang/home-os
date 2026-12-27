@@ -119,16 +119,17 @@ pub const ModuleInfo = struct {
     key_id: ?[32]u8,
 
     pub fn inspect(allocator: std.mem.Allocator, data: []const u8) !ModuleInfo {
+        _ = allocator;
+
         var info = ModuleInfo{
-            .has_signature = hasSignature(data),
-            .module_size = 0,
+            .has_signature = false,
+            .module_size = data.len,
             .signature_size = null,
             .algorithm = null,
             .key_id = null,
         };
 
-        if (!info.has_signature) {
-            info.module_size = data.len;
+        if (!hasSignature(data)) {
             return info;
         }
 
@@ -136,21 +137,30 @@ pub const ModuleInfo = struct {
         const sig_len = std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little);
 
         const magic_start = data.len - magic.len - 4;
-        info.module_size = magic_start - sig_len;
-        info.signature_size = sig_len;
+        if (sig_len > magic_start) {
+            return info;
+        }
 
-        // Try to parse signature to get algorithm and key ID
         const sig_start = magic_start - sig_len;
         const sig_bytes = data[sig_start..magic_start];
 
-        if (sig_bytes.len > 33) {
-            info.algorithm = std.enums.fromInt(modsign.SignatureAlgorithm, sig_bytes[0]);
-            var key_id: [32]u8 = undefined;
-            @memcpy(&key_id, sig_bytes[1..33]);
-            info.key_id = key_id;
+        // Require minimum valid payload length (> 33 bytes) and a valid SignatureAlgorithm tag
+        // before reporting `has_signature = true`.
+        if (sig_bytes.len <= 33) {
+            return info;
         }
+        const algo = std.enums.fromInt(modsign.SignatureAlgorithm, sig_bytes[0]) orelse {
+            return info;
+        };
 
-        _ = allocator;
+        var key_id: [32]u8 = undefined;
+        @memcpy(&key_id, sig_bytes[1..33]);
+
+        info.has_signature = true;
+        info.module_size = magic_start - sig_len;
+        info.signature_size = sig_len;
+        info.algorithm = algo;
+        info.key_id = key_id;
         return info;
     }
 
