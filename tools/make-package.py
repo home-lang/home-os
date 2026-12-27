@@ -233,7 +233,7 @@ def load_pubkey(keydir):
     raw_path = os.path.join(keydir, "default.pub")
     if os.path.isfile(raw_path):
         with open(raw_path, "rb") as f:
-            pub = f.read()
+            pub = f.read(ED25519_KEY_BYTES + 1)
         if len(pub) == ED25519_KEY_BYTES:
             return pub
     with open(os.path.join(keydir, "signing.pub")) as f:
@@ -249,7 +249,7 @@ def load_pubkey(keydir):
 def verify(keydir, pkg_path):
     pub = load_pubkey(keydir)
     with open(pkg_path, "rb") as f:
-        blob = f.read()
+        blob = f.read(PKG_MAX_BYTES + 1)
     if len(blob) < 16 or len(blob) > PKG_MAX_BYTES:
         raise SystemExit(f"FAIL: invalid package size {len(blob)}")
     if blob[:8] != MAGIC:

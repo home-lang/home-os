@@ -91,25 +91,31 @@ echo ""
 # Test helper functions
 test_pass() {
     local test_name="$1"
-    local detail="$2"
+    local detail="${2:-}"
     TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
-    [ -n "$detail" ] && echo "        $detail"
+    if [ -n "$detail" ]; then
+        echo "        $detail"
+    fi
 }
 
 test_fail() {
     local test_name="$1"
-    local detail="$2"
+    local detail="${2:-}"
     TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
-    [ -n "$detail" ] && echo "        $detail"
+    if [ -n "$detail" ]; then
+        echo "        $detail"
+    fi
 }
 
 test_skip() {
     local test_name="$1"
-    local reason="$2"
+    local reason="${2:-}"
     echo -e "  ${YELLOW}[SKIP]${NC} $test_name"
-    [ -n "$reason" ] && echo "        Reason: $reason"
+    if [ -n "$reason" ]; then
+        echo "        Reason: $reason"
+    fi
 }
 
 # ============================================================================
@@ -461,12 +467,16 @@ JSONEOF
 fi
 
 if [ $TESTS_FAILED -eq 0 ]; then
-    [ -n "$OUTPUT_DIR" ] && touch "$OUTPUT_DIR/PASSED"
+    if [ -n "$OUTPUT_DIR" ]; then
+        touch "$OUTPUT_DIR/PASSED"
+    fi
     echo ""
     echo -e "${GREEN}*** ALL TESTS PASSED ***${NC}"
     exit 0
 else
-    [ -n "$OUTPUT_DIR" ] && touch "$OUTPUT_DIR/FAILED"
+    if [ -n "$OUTPUT_DIR" ]; then
+        touch "$OUTPUT_DIR/FAILED"
+    fi
     echo ""
     echo -e "${RED}*** SOME TESTS FAILED ***${NC}"
     exit 1

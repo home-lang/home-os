@@ -59,18 +59,22 @@ echo ""
 # Test helper functions
 test_pass() {
     local test_name="$1"
-    local details="$2"
+    local details="${2:-}"
     TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
-    [ -n "$details" ] && echo -e "        $details"
+    if [ -n "$details" ]; then
+        echo -e "        $details"
+    fi
 }
 
 test_fail() {
     local test_name="$1"
-    local details="$2"
+    local details="${2:-}"
     TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
-    [ -n "$details" ] && echo -e "        $details"
+    if [ -n "$details" ]; then
+        echo -e "        $details"
+    fi
 }
 
 test_skip() {

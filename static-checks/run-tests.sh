@@ -52,6 +52,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+export ARCH
+
 # Create output directory and clear stale artifacts from previous runs
 mkdir -p "$OUTPUT_DIR"
 rm -f "$OUTPUT_DIR"/*.status "$OUTPUT_DIR"/*.log "$OUTPUT_DIR/junit-report.xml"
@@ -118,6 +120,7 @@ script, out_path, secs = sys.argv[1], sys.argv[2], int(sys.argv[3])
 with open(out_path, "wb") as out:
     proc = subprocess.Popen(
         ["bash", script],
+        stdin=subprocess.DEVNULL,
         stdout=out,
         stderr=subprocess.STDOUT,
         start_new_session=True,
@@ -319,26 +322,34 @@ recount_results
 END_TIME=$(date +%s)
 DURATION=$((END_TIME - START_TIME))
 
+# XML-escape attribute values
+xml_escape_attr() {
+  printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"
+}
+
 # Generate JUnit XML report
 generate_junit_report() {
   local xml_file="$OUTPUT_DIR/junit-report.xml"
+  local esc_suite
+  esc_suite="$(xml_escape_attr "$TEST_SUITE")"
 
   cat > "$xml_file" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <testsuites name="home-os" tests="$TOTAL_TESTS" failures="$FAILED_TESTS" skipped="$SKIPPED_TESTS" time="$DURATION">
-  <testsuite name="$TEST_SUITE" tests="$TOTAL_TESTS" failures="$FAILED_TESTS" skipped="$SKIPPED_TESTS" time="$DURATION">
+  <testsuite name="$esc_suite" tests="$TOTAL_TESTS" failures="$FAILED_TESTS" skipped="$SKIPPED_TESTS" time="$DURATION">
 EOF
 
   for status_file in "$OUTPUT_DIR"/*.status; do
     if [ -f "$status_file" ]; then
-      local test_name
+      local test_name esc_name
       test_name=$(basename "$status_file" .status)
+      esc_name="$(xml_escape_attr "$test_name")"
       local log_file="$OUTPUT_DIR/${test_name}.log"
       local status_val
       status_val="$(cat "$status_file")"
 
       if [ "$status_val" != "PASS" ]; then
-        echo "    <testcase name=\"$test_name\" time=\"0\">" >> "$xml_file"
+        echo "    <testcase name=\"$esc_name\" time=\"0\">" >> "$xml_file"
         echo "      <failure message=\"Test failed\">" >> "$xml_file"
         if [ -f "$log_file" ]; then
           # Strip ANSI escape sequences and non-XML 1.0 control chars before XML escaping
@@ -349,7 +360,7 @@ EOF
         echo "      </failure>" >> "$xml_file"
         echo "    </testcase>" >> "$xml_file"
       else
-        echo "    <testcase name=\"$test_name\" time=\"0\"/>" >> "$xml_file"
+        echo "    <testcase name=\"$esc_name\" time=\"0\"/>" >> "$xml_file"
       fi
     fi
   done

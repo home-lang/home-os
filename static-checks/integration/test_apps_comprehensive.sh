@@ -45,18 +45,22 @@ echo ""
 # Test helper functions
 test_pass() {
     local test_name="$1"
-    local details="$2"
+    local details="${2:-}"
     TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
-    [ -n "$details" ] && echo -e "        $details"
+    if [ -n "$details" ]; then
+        echo -e "        $details"
+    fi
 }
 
 test_fail() {
     local test_name="$1"
-    local details="$2"
+    local details="${2:-}"
     TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
-    [ -n "$details" ] && echo -e "        $details"
+    if [ -n "$details" ]; then
+        echo -e "        $details"
+    fi
 }
 
 test_skip() {
@@ -312,7 +316,7 @@ TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$APPS_DIR/games/snake.home" ]; then
     test_pass "Snake game"
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn snake_init\|fn game_init" "$APPS_DIR/games/snake.home" 2>/dev/null; then
+    if grep -qE "fn snake_init|fn game_init" "$APPS_DIR/games/snake.home" 2>/dev/null; then
         test_pass "Snake init function"
     else
         test_fail "Snake init function" "Not found"
@@ -326,7 +330,7 @@ TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$APPS_DIR/games/tetris.home" ]; then
     test_pass "Tetris game"
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn tetris_init\|fn game_init" "$APPS_DIR/games/tetris.home" 2>/dev/null; then
+    if grep -qE "fn tetris_init|fn game_init" "$APPS_DIR/games/tetris.home" 2>/dev/null; then
         test_pass "Tetris init function"
     else
         test_fail "Tetris init function" "Not found"
@@ -340,7 +344,7 @@ TESTS_TOTAL=$((TESTS_TOTAL + 1))
 if [ -f "$APPS_DIR/games/pong.home" ]; then
     test_pass "Pong game"
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn pong_init\|fn game_init" "$APPS_DIR/games/pong.home" 2>/dev/null; then
+    if grep -qE "fn pong_init|fn game_init" "$APPS_DIR/games/pong.home" 2>/dev/null; then
         test_pass "Pong init function"
     else
         test_fail "Pong init function" "Not found"
@@ -364,49 +368,49 @@ if [ -f "$APPS_DIR/lib/syscalls.home" ]; then
     SYSCALLS_FILE="$APPS_DIR/lib/syscalls.home"
 
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn sys_read\|export fn sys_read" "$SYSCALLS_FILE" 2>/dev/null; then
+    if grep -qE "fn sys_read|export fn sys_read" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_read syscall"
     else
         test_fail "sys_read syscall" "Not defined"
     fi
 
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn sys_write\|export fn sys_write" "$SYSCALLS_FILE" 2>/dev/null; then
+    if grep -qE "fn sys_write|export fn sys_write" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_write syscall"
     else
         test_fail "sys_write syscall" "Not defined"
     fi
 
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn sys_open\|export fn sys_open" "$SYSCALLS_FILE" 2>/dev/null; then
+    if grep -qE "fn sys_open|export fn sys_open" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_open syscall"
     else
         test_fail "sys_open syscall" "Not defined"
     fi
 
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn sys_close\|export fn sys_close" "$SYSCALLS_FILE" 2>/dev/null; then
+    if grep -qE "fn sys_close|export fn sys_close" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_close syscall"
     else
         test_fail "sys_close syscall" "Not defined"
     fi
 
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn sys_exit\|export fn sys_exit" "$SYSCALLS_FILE" 2>/dev/null; then
+    if grep -qE "fn sys_exit|export fn sys_exit" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_exit syscall"
     else
         test_fail "sys_exit syscall" "Not defined"
     fi
 
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn sys_fork\|export fn sys_fork" "$SYSCALLS_FILE" 2>/dev/null; then
+    if grep -qE "fn sys_fork|export fn sys_fork" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_fork syscall"
     else
         test_fail "sys_fork syscall" "Not defined"
     fi
 
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if grep -q "fn sys_exec\|export fn sys_exec" "$SYSCALLS_FILE" 2>/dev/null; then
+    if grep -qE "fn sys_exec|export fn sys_exec" "$SYSCALLS_FILE" 2>/dev/null; then
         test_pass "sys_exec syscall"
     else
         test_fail "sys_exec syscall" "Not defined"
@@ -486,7 +490,7 @@ for app in "$APPS_DIR"/*.home; do
 
         if [ "$OPEN_BRACES" -ne "$CLOSE_BRACES" ]; then
             SYNTAX_ERRORS=$((SYNTAX_ERRORS + 1))
-            echo -e "    ${RED}Warning:${NC} $(basename $app) has mismatched braces ({:$OPEN_BRACES, }:$CLOSE_BRACES)"
+            echo -e "    ${RED}Warning:${NC} $(basename "$app") has mismatched braces ({:$OPEN_BRACES, }:$CLOSE_BRACES)"
         fi
     fi
 done

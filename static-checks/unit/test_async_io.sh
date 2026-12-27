@@ -99,7 +99,7 @@ fi
 
 # Test 10: Check syscall integration
 echo "[10/10] Checking syscall integration..."
-if grep -q "SYS_IO_URING_SETUP\|io_uring" "$KERNEL_SRC/sys/syscall.home"; then
+if grep -qE "SYS_IO_URING_SETUP|io_uring" "$KERNEL_SRC/sys/syscall.home"; then
   pass "io_uring syscalls integrated"
 else
   fail "io_uring syscalls not found in syscall.home"

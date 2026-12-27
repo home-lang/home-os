@@ -55,6 +55,17 @@ log_fail() { echo -e "${RED}[FAIL]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 
 mkdir -p "$RESULTS_DIR"
+EXPORTED_PINS=()
+cleanup_gpio() {
+    local pin
+    for pin in "${EXPORTED_PINS[@]+"${EXPORTED_PINS[@]}"}"; do
+        if [ -d "/sys/class/gpio/gpio$pin" ]; then
+            echo "$pin" > /sys/class/gpio/unexport 2>/dev/null || true
+        fi
+    done
+    EXPORTED_PINS=()
+}
+trap cleanup_gpio EXIT INT TERM
 
 echo ""
 echo -e "${BLUE}========================================${NC}"
@@ -177,7 +188,13 @@ test_gpio_output() {
     local gpio=$TEST_PIN_OUT
 
     # Export and configure
-    [ ! -d "/sys/class/gpio/gpio$gpio" ] && echo $gpio > /sys/class/gpio/export 2>/dev/null
+    if [ ! -d "/sys/class/gpio/gpio$gpio" ]; then
+        echo "$gpio" > /sys/class/gpio/export 2>/dev/null || {
+            log_warn "Cannot export GPIO$gpio (may need root)"
+            return 0
+        }
+        EXPORTED_PINS+=("$gpio")
+    fi
     echo "out" > "/sys/class/gpio/gpio$gpio/direction" 2>/dev/null || {
         log_warn "Cannot configure GPIO$gpio"
         return 0
@@ -210,7 +227,13 @@ test_gpio_input() {
     local gpio=$TEST_PIN_IN
 
     # Export and configure
-    [ ! -d "/sys/class/gpio/gpio$gpio" ] && echo $gpio > /sys/class/gpio/export 2>/dev/null
+    if [ ! -d "/sys/class/gpio/gpio$gpio" ]; then
+        echo "$gpio" > /sys/class/gpio/export 2>/dev/null || {
+            log_warn "Cannot export GPIO$gpio (may need root)"
+            return 0
+        }
+        EXPORTED_PINS+=("$gpio")
+    fi
     echo "in" > "/sys/class/gpio/gpio$gpio/direction" 2>/dev/null || {
         log_warn "Cannot configure GPIO$gpio"
         return 0
@@ -241,13 +264,31 @@ test_gpio_loopback() {
 
     log_info "Testing GPIO loopback (GPIO$TEST_PIN_OUT -> GPIO$TEST_PIN_IN)..."
 
-    # Export both pins
-    [ ! -d "/sys/class/gpio/gpio$TEST_PIN_OUT" ] && echo $TEST_PIN_OUT > /sys/class/gpio/export 2>/dev/null
-    [ ! -d "/sys/class/gpio/gpio$TEST_PIN_IN" ] && echo $TEST_PIN_IN > /sys/class/gpio/export 2>/dev/null
+    # Export both pins (tracked in EXPORTED_PINS so EXIT/INT/TERM trap unexports them)
+    if [ ! -d "/sys/class/gpio/gpio$TEST_PIN_OUT" ]; then
+        echo "$TEST_PIN_OUT" > /sys/class/gpio/export 2>/dev/null || {
+            log_warn "Cannot export GPIO$TEST_PIN_OUT for loopback test"
+            return 0
+        }
+        EXPORTED_PINS+=("$TEST_PIN_OUT")
+    fi
+    if [ ! -d "/sys/class/gpio/gpio$TEST_PIN_IN" ]; then
+        echo "$TEST_PIN_IN" > /sys/class/gpio/export 2>/dev/null || {
+            log_warn "Cannot export GPIO$TEST_PIN_IN for loopback test"
+            return 0
+        }
+        EXPORTED_PINS+=("$TEST_PIN_IN")
+    fi
 
     # Configure
-    echo "out" > "/sys/class/gpio/gpio$TEST_PIN_OUT/direction" 2>/dev/null
-    echo "in" > "/sys/class/gpio/gpio$TEST_PIN_IN/direction" 2>/dev/null
+    echo "out" > "/sys/class/gpio/gpio$TEST_PIN_OUT/direction" 2>/dev/null || {
+        log_warn "Cannot configure GPIO$TEST_PIN_OUT direction"
+        return 0
+    }
+    echo "in" > "/sys/class/gpio/gpio$TEST_PIN_IN/direction" 2>/dev/null || {
+        log_warn "Cannot configure GPIO$TEST_PIN_IN direction"
+        return 0
+    }
 
     local errors=0
 

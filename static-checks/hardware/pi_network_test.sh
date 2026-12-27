@@ -53,7 +53,7 @@ test_ethernet_device() {
 
     # Pi 4/5 uses eth0 or end0
     local eth_devs
-    eth_devs=$(ip link show 2>/dev/null | grep -E "eth[0-9]|end[0-9]" | cut -d: -f2 | tr -d ' ')
+    eth_devs=$(ip link show 2>/dev/null | grep -E "eth[0-9]|end[0-9]" | cut -d: -f2 | tr -d ' ' || true)
 
     if [ -n "$eth_devs" ]; then
         for dev in $eth_devs; do
@@ -61,14 +61,18 @@ test_ethernet_device() {
 
             # Check link status
             local state
-            state=$(cat "/sys/class/net/$dev/operstate" 2>/dev/null)
+            state=$(cat "/sys/class/net/$dev/operstate" 2>/dev/null || echo "unknown")
             log_info "  State: $state"
 
-            # Check speed if available
+            # Check speed if available (unplugged NICs return EINVAL from sysfs speed)
             if [ -f "/sys/class/net/$dev/speed" ]; then
                 local speed
-                speed=$(cat "/sys/class/net/$dev/speed" 2>/dev/null)
-                log_info "  Speed: ${speed}Mbps"
+                speed=$(cat "/sys/class/net/$dev/speed" 2>/dev/null || echo "")
+                if [ -n "$speed" ]; then
+                    log_info "  Speed: ${speed}Mbps"
+                else
+                    log_info "  Speed: unavailable (link down)"
+                fi
             fi
         done
         return 0
@@ -229,25 +233,42 @@ test_loopback() {
 test_socket_creation() {
     log_info "Testing socket creation..."
 
-    # Try to create a simple socket
-    if command -v nc &>/dev/null; then
-        # Start a listener
-        nc -l -p 54321 &>/dev/null &
-        NC_PID=$!
-        sleep 0.5
-
-        # Try to connect
-        if echo "test" | nc -w 1 localhost 54321 &>/dev/null; then
+    # Portable ephemeral loopback socket round-trip via Python (works on Linux & BSD/macOS)
+    if command -v python3 >/dev/null 2>&1; then
+        if python3 - <<'PYSOCK' 2>/dev/null
+import socket, threading
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+srv.listen(1)
+srv.settimeout(3.0)
+received = []
+def accept_once():
+    try:
+        conn, _ = srv.accept()
+        conn.settimeout(3.0)
+        received.append(conn.recv(16))
+        conn.close()
+    finally:
+        srv.close()
+t = threading.Thread(target=accept_once, daemon=True)
+t.start()
+cli = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+cli.sendall(b"test")
+cli.close()
+t.join(timeout=3.0)
+assert received == [b"test"]
+PYSOCK
+        then
             log_pass "Socket creation works"
+            return 0
         else
-            log_info "Socket test inconclusive"
+            log_fail "Loopback socket round-trip failed"
+            return 1
         fi
-
-        kill $NC_PID 2>/dev/null || true
-        return 0
     fi
 
-    log_info "netcat not available for socket test"
+    log_info "python3 not available for socket test"
     return 0
 }
 

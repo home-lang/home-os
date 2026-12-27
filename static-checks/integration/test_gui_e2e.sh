@@ -52,11 +52,10 @@ check_file_exists() {
 
     if [[ -f "$PROJECT_ROOT/$file" ]]; then
         log_pass "$desc exists: $file"
-        return 0
     else
         log_fail "$desc missing: $file"
-        return 1
     fi
+    return 0
 }
 
 check_function_exists() {
@@ -64,13 +63,12 @@ check_function_exists() {
     local func="$2"
     local desc="$3"
 
-    if grep -q "fn $func\|export fn $func" "$PROJECT_ROOT/$file" 2>/dev/null; then
+    if grep -qE "fn $func|export fn $func" "$PROJECT_ROOT/$file" 2>/dev/null; then
         log_pass "$desc: $func found in $file"
-        return 0
     else
         log_fail "$desc: $func NOT found in $file"
-        return 1
     fi
+    return 0
 }
 
 run_static_checks() {
@@ -131,7 +129,7 @@ run_dependency_checks() {
     # Check compositor dependencies
     local compositor_file="$PROJECT_ROOT/kernel/src/video/compositor.home"
     if [[ -f "$compositor_file" ]]; then
-        if grep -q "import\|@import" "$compositor_file"; then
+        if grep -qE "import|@import" "$compositor_file"; then
             log_pass "Compositor has import statements"
         else
             log_skip "Compositor has no imports (standalone)"
@@ -151,7 +149,7 @@ run_dependency_checks() {
     # Check Craft UI dependencies
     local craft_file="$PROJECT_ROOT/kernel/src/gui/craft_integration.home"
     if [[ -f "$craft_file" ]]; then
-        if grep -q "serial\|framebuffer\|compositor" "$craft_file"; then
+        if grep -qE "serial|framebuffer|compositor" "$craft_file"; then
             log_pass "Craft UI has expected dependencies"
         else
             log_skip "Craft UI dependencies not verified"
@@ -182,7 +180,7 @@ run_boot_chain_checks() {
         log_info "Checking kernel initialization order..."
 
         # Check for GUI initialization in main
-        if grep -q "compositor\|window_manager\|craft\|gui" "$main_file"; then
+        if grep -qE "compositor|window_manager|craft|gui" "$main_file"; then
             log_pass "Kernel main references GUI components"
         else
             log_skip "GUI initialization may be elsewhere"
@@ -240,14 +238,14 @@ run_integration_checks() {
     # Check for event handling
     log_info "Checking event system..."
 
-    if grep -q "event\|Event\|EVENT" "$PROJECT_ROOT/kernel/src/gui/craft_integration.home" 2>/dev/null; then
+    if grep -qE "event|Event|EVENT" "$PROJECT_ROOT/kernel/src/gui/craft_integration.home" 2>/dev/null; then
         log_pass "Event system found in Craft UI"
     else
         log_skip "Event system not verified"
     fi
 
     # Check for input handling
-    if grep -q "mouse\|keyboard\|input" "$PROJECT_ROOT/kernel/src/video/compositor.home" 2>/dev/null; then
+    if grep -qE "mouse|keyboard|input" "$PROJECT_ROOT/kernel/src/video/compositor.home" 2>/dev/null; then
         log_pass "Input handling found in compositor"
     else
         log_skip "Input handling not verified"
@@ -272,21 +270,21 @@ run_pi_specific_checks() {
     check_file_exists "kernel/src/arch/arm64/rpi4.home" "Pi 4 support"
 
     # Check for BCM2711 (Pi 4) support
-    if grep -rq "BCM2711\|bcm2711\|0xFE" "$PROJECT_ROOT/kernel/src/" 2>/dev/null; then
+    if grep -rqE "BCM2711|bcm2711|0xFE" "$PROJECT_ROOT/kernel/src/" 2>/dev/null; then
         log_pass "BCM2711 (Pi 4) MMIO references found"
     else
         log_skip "BCM2711 specific code not verified"
     fi
 
     # Check for VideoCore IV/GPU
-    if grep -rq "mailbox\|GPU\|VideoCore\|framebuffer" "$PROJECT_ROOT/kernel/src/" 2>/dev/null; then
+    if grep -rqE "mailbox|GPU|VideoCore|framebuffer" "$PROJECT_ROOT/kernel/src/" 2>/dev/null; then
         log_pass "GPU/VideoCore references found"
     else
         log_skip "GPU references not verified"
     fi
 
     # Check for HDMI output
-    if grep -rq "HDMI\|hdmi\|display" "$PROJECT_ROOT/kernel/src/" 2>/dev/null; then
+    if grep -rqE "HDMI|hdmi|display" "$PROJECT_ROOT/kernel/src/" 2>/dev/null; then
         log_pass "HDMI/display references found"
     else
         log_skip "HDMI references not verified"

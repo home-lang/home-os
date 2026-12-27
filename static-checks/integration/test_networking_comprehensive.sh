@@ -47,18 +47,22 @@ echo ""
 # Test helper functions
 test_pass() {
     local test_name="$1"
-    local details="$2"
+    local details="${2:-}"
     TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
-    [ -n "$details" ] && echo -e "        $details"
+    if [ -n "$details" ]; then
+        echo -e "        $details"
+    fi
 }
 
 test_fail() {
     local test_name="$1"
-    local details="$2"
+    local details="${2:-}"
     TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
-    [ -n "$details" ] && echo -e "        $details"
+    if [ -n "$details" ]; then
+        echo -e "        $details"
+    fi
 }
 
 test_skip() {
@@ -385,14 +389,21 @@ done
 
 echo -e "\n${YELLOW}--- Live Network Tests ---${NC}"
 
+# Portable ping timeout (-W is ms on macOS/Darwin, seconds on Linux)
+if [ "$(uname -s)" = "Darwin" ]; then
+    PING_W=2000
+else
+    PING_W=2
+fi
+
 # Check network connectivity
-if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
+if ping -c 1 -W "$PING_W" 8.8.8.8 >/dev/null 2>&1; then
     echo "  Network connectivity detected, running live tests..."
 
     # Ping test
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if ping -c 3 -W 2 8.8.8.8 >/dev/null 2>&1; then
-        RTT=$(ping -c 3 -W 2 8.8.8.8 2>/dev/null | tail -1 | cut -d'/' -f5 || echo "N/A")
+    if ping -c 3 -W "$PING_W" 8.8.8.8 >/dev/null 2>&1; then
+        RTT=$(ping -c 3 -W "$PING_W" 8.8.8.8 2>/dev/null | tail -1 | cut -d'/' -f5 || echo "N/A")
         test_pass "ICMP ping to 8.8.8.8" "RTT: ${RTT}ms"
     else
         test_fail "ICMP ping to 8.8.8.8"
@@ -430,9 +441,19 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
         test_fail "TCP connect to port 80"
     fi
 
-    # IPv6 test (if available; prefer ping -6 over deprecated ping6)
+    # IPv6 test (branch by OS: macOS uses ping6, Linux uses ping -6)
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if ping -6 -c 1 -W 2 2001:4860:4860::8888 >/dev/null 2>&1; then
+    ipv6_ok=0
+    if [ "$(uname -s)" = "Darwin" ]; then
+        if command -v ping6 >/dev/null 2>&1 && ping6 -c 1 2001:4860:4860::8888 >/dev/null 2>&1; then
+            ipv6_ok=1
+        fi
+    else
+        if ping -6 -c 1 -W 2 2001:4860:4860::8888 >/dev/null 2>&1; then
+            ipv6_ok=1
+        fi
+    fi
+    if [ "$ipv6_ok" -eq 1 ]; then
         test_pass "IPv6 connectivity"
     else
         test_skip "IPv6 connectivity" "Not available"

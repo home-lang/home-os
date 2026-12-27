@@ -43,25 +43,31 @@ echo ""
 # Test helper functions
 test_pass() {
     local test_name="$1"
-    local detail="$2"
+    local detail="${2:-}"
     TESTS_PASSED=$((TESTS_PASSED + 1))
     echo -e "  ${GREEN}[PASS]${NC} $test_name"
-    [ -n "$detail" ] && echo "        $detail"
+    if [ -n "$detail" ]; then
+        echo "        $detail"
+    fi
 }
 
 test_fail() {
     local test_name="$1"
-    local detail="$2"
+    local detail="${2:-}"
     TESTS_FAILED=$((TESTS_FAILED + 1))
     echo -e "  ${RED}[FAIL]${NC} $test_name"
-    [ -n "$detail" ] && echo "        $detail"
+    if [ -n "$detail" ]; then
+        echo "        $detail"
+    fi
 }
 
 test_skip() {
     local test_name="$1"
-    local reason="$2"
+    local reason="${2:-}"
     echo -e "  ${YELLOW}[SKIP]${NC} $test_name"
-    [ -n "$reason" ] && echo "        Reason: $reason"
+    if [ -n "$reason" ]; then
+        echo "        Reason: $reason"
+    fi
 }
 
 # ============================================================================
@@ -253,8 +259,15 @@ verify_const "$VERIFY_FILE" "TEST_CAT_TCP"
 
 echo -e "\n${YELLOW}--- Live Network Tests (Optional) ---${NC}"
 
+# Portable ping timeout (-W is ms on macOS/Darwin, seconds on Linux)
+if [ "$(uname -s)" = "Darwin" ]; then
+    PING_W=2000
+else
+    PING_W=2
+fi
+
 # Check if we have network connectivity
-if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
+if ping -c 1 -W "$PING_W" 8.8.8.8 >/dev/null 2>&1; then
     echo "Network connectivity detected, running live tests..."
 
     # DNS resolution test
@@ -267,7 +280,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
 
     # HTTP test
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if curl -s -o /dev/null -w "%{http_code}" http://example.com/ | grep -q "200\|301\|302"; then
+    if curl -s --max-time 10 -o /dev/null -w "%{http_code}" http://example.com/ | grep -qE "200|301|302"; then
         test_pass "Live HTTP GET"
     else
         test_fail "Live HTTP GET"
@@ -275,7 +288,7 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
 
     # HTTPS test
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if curl -s -o /dev/null -w "%{http_code}" https://example.com/ | grep -q "200\|301\|302"; then
+    if curl -s --max-time 10 -o /dev/null -w "%{http_code}" https://example.com/ | grep -qE "200|301|302"; then
         test_pass "Live HTTPS GET"
     else
         test_fail "Live HTTPS GET"
@@ -283,8 +296,8 @@ if ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
 
     # Ping test
     TESTS_TOTAL=$((TESTS_TOTAL + 1))
-    if ping -c 3 -W 2 8.8.8.8 >/dev/null 2>&1; then
-        RTT=$(ping -c 3 -W 2 8.8.8.8 2>/dev/null | tail -1 | cut -d'/' -f5 || echo "N/A")
+    if ping -c 3 -W "$PING_W" 8.8.8.8 >/dev/null 2>&1; then
+        RTT=$(ping -c 3 -W "$PING_W" 8.8.8.8 2>/dev/null | tail -1 | cut -d'/' -f5 || echo "N/A")
         test_pass "Live ICMP ping" "RTT: ${RTT}ms"
     else
         test_fail "Live ICMP ping"

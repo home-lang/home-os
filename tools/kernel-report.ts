@@ -142,7 +142,8 @@ export function buildKernelReport(repoRoot: string): KernelReport {
 
 const entryArg = process.argv[1];
 if (entryArg !== undefined && path.basename(entryArg) === "kernel-report.ts") {
-  const report = buildKernelReport(process.cwd());
+  const repoRoot = path.resolve(path.dirname(path.resolve(entryArg)), "..");
+  const report = buildKernelReport(repoRoot);
   process.stdout.write(`${JSON.stringify(report, undefined, 2)}\n`);
   if (!report.ok) {
     process.exit(1);

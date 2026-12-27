@@ -243,8 +243,7 @@ You can manually trigger hardware tests:
 
 ```bash
 gh workflow run pi-hardware-test.yml \
-  -f test_suite=full \
-  -f pi_model=pi4
+  -f test_suite=full
 ```
 
 ### Test Suite Options
@@ -279,7 +278,7 @@ gh workflow run pi-hardware-test.yml \
 
 ## Adding New Tests
 
-1. Create a new script in `tests/hardware/`
+1. Create a new script in `static-checks/hardware/`
 2. Follow the existing naming convention: `pi_<category>_test.sh`
 3. Use the common logging functions
 4. Write results to `$RESULTS_DIR`

@@ -70,11 +70,12 @@ SECTIONS
     /* One 64 KiB stack, growing down from __stack_top. The architecture
        requires sp to be 16-byte aligned at every instruction, not just at
        call boundaries, so the top is aligned rather than merely placed. */
-    . = ALIGN(16);
-    __stack_bottom = .;
-    . += 64K;
-    . = ALIGN(16);
-    __stack_top = .;
+    .stack (NOLOAD) : ALIGN(16) {
+        __stack_bottom = .;
+        . += 64K;
+        . = ALIGN(16);
+        __stack_top = .;
+    } :data
 
     __kernel_end = .;
 
@@ -85,3 +86,6 @@ SECTIONS
         *(.eh_frame_hdr)
     }
 }
+
+ASSERT(_start == 0x40080000, "virt kernel must start at 0x40080000")
+ASSERT(__stack_top % 16 == 0, "AArch64 requires a 16-byte-aligned stack")

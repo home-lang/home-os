@@ -58,13 +58,14 @@ test_sd_card() {
 
         # Get SD card info
         local size
-        size=$(lsblk -b -d -n -o SIZE /dev/mmcblk0 2>/dev/null)
+        size=$(lsblk -b -d -n -o SIZE /dev/mmcblk0 2>/dev/null || true)
+        size="${size:-0}"
         local size_gb=$((size / 1024 / 1024 / 1024))
         log_info "Size: ${size_gb}GB"
 
         # List partitions
         local parts
-        parts=$(lsblk -n /dev/mmcblk0 | wc -l)
+        parts=$(lsblk -n /dev/mmcblk0 2>/dev/null | wc -l || echo 1)
         log_info "Partitions: $((parts - 1))"
 
         return 0
@@ -112,9 +113,9 @@ test_root_filesystem() {
     log_info "Checking root filesystem..."
 
     local root_dev
-    root_dev=$(findmnt -n -o SOURCE / 2>/dev/null)
+    root_dev=$(findmnt -n -o SOURCE / 2>/dev/null || df / 2>/dev/null | awk 'NR==2 {print $1}' || true)
     local root_fs
-    root_fs=$(findmnt -n -o FSTYPE / 2>/dev/null)
+    root_fs=$(findmnt -n -o FSTYPE / 2>/dev/null || echo "unknown")
 
     if [ -n "$root_dev" ]; then
         log_pass "Root: $root_dev ($root_fs)"
@@ -135,14 +136,15 @@ test_usb_storage() {
     log_info "Checking USB storage..."
 
     local usb_devs
-    usb_devs=$(lsblk -d -n -o NAME,TRAN 2>/dev/null | grep usb | awk '{print $1}')
+    usb_devs=$(lsblk -d -n -o NAME,TRAN 2>/dev/null | awk '$2 == "usb" {print $1}' || true)
 
     if [ -n "$usb_devs" ]; then
         for dev in $usb_devs; do
             log_pass "USB storage: /dev/$dev"
 
             local size
-            size=$(lsblk -b -d -n -o SIZE "/dev/$dev" 2>/dev/null)
+            size=$(lsblk -b -d -n -o SIZE "/dev/$dev" 2>/dev/null || true)
+            size="${size:-0}"
             local size_gb=$((size / 1024 / 1024 / 1024))
             log_info "  Size: ${size_gb}GB"
         done
@@ -172,20 +174,29 @@ test_nvme() {
     fi
 }
 
+now_ms() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'
+    else
+        echo $(( $(date +%s) * 1000 ))
+    fi
+}
+
 test_disk_io() {
     log_info "Testing disk I/O performance..."
 
     local test_file="$WORK_DIR/io-test"
 
-    # Write test
+    # Write test (portable bs=1048576 + sync works on Linux & BSD/macOS)
     log_info "Write test (1MB)..."
     local write_start write_end
-    write_start=$(date +%s%N)
-    dd if=/dev/zero of="$test_file" bs=1M count=1 conv=fdatasync 2>/dev/null
-    write_end=$(date +%s%N)
+    write_start=$(now_ms)
+    dd if=/dev/zero of="$test_file" bs=1048576 count=1 2>/dev/null
+    sync
+    write_end=$(now_ms)
 
-    local write_time=$(( (write_end - write_start) / 1000000 ))
-    if [ $write_time -gt 0 ]; then
+    local write_time=$(( write_end - write_start ))
+    if [ "$write_time" -gt 0 ]; then
         local write_speed=$((1000 / write_time))
         log_info "Write: ${write_speed}MB/s (${write_time}ms)"
     fi
@@ -196,12 +207,12 @@ test_disk_io() {
     echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
 
     local read_start read_end
-    read_start=$(date +%s%N)
-    dd if="$test_file" of=/dev/null bs=1M count=1 2>/dev/null
-    read_end=$(date +%s%N)
+    read_start=$(now_ms)
+    dd if="$test_file" of=/dev/null bs=1048576 count=1 2>/dev/null
+    read_end=$(now_ms)
 
-    local read_time=$(( (read_end - read_start) / 1000000 ))
-    if [ $read_time -gt 0 ]; then
+    local read_time=$(( read_end - read_start ))
+    if [ "$read_time" -gt 0 ]; then
         local read_speed=$((1000 / read_time))
         log_info "Read: ${read_speed}MB/s (${read_time}ms)"
     fi
@@ -298,7 +309,7 @@ test_tmpfs() {
 
     if mountpoint -q /tmp 2>/dev/null; then
         local fs_type
-        fs_type=$(findmnt -n -o FSTYPE /tmp 2>/dev/null)
+        fs_type=$(findmnt -n -o FSTYPE /tmp 2>/dev/null || echo "unknown")
         if [ "$fs_type" == "tmpfs" ]; then
             log_pass "/tmp is tmpfs"
         else

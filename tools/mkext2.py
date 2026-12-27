@@ -211,9 +211,15 @@ def read_inode(data, it_block, ino):
     return data[off:off + INODE_SIZE]
 
 
+MAX_CHECK_IMAGE_BYTES = 9 * 1024 * 1024
+
+
 def check(path, expect):
     with open(path, 'rb') as f:
-        data = f.read()
+        data = f.read(MAX_CHECK_IMAGE_BYTES + 1)
+    if len(data) > MAX_CHECK_IMAGE_BYTES:
+        print(f'FAIL: image exceeds maximum supported single-group size ({MAX_CHECK_IMAGE_BYTES} bytes)')
+        return 1
     problems = []
 
     if len(data) < 3 * BLOCK_SIZE:
@@ -372,6 +378,11 @@ def check(path, expect):
                             problems.append(f'{ename} (inode {eino}): indirect entry {bp} not marked in bitmap')
                         else:
                             claim_block(bp, f'{ename} (inode {eino})')
+        dind_blk, tind_blk = struct.unpack_from('<2I', raw_ino, 40 + 13 * 4)
+        if dind_blk != 0:
+            problems.append(f'{ename} (inode {eino}): unsupported doubly-indirect block {dind_blk}')
+        if tind_blk != 0:
+            problems.append(f'{ename} (inode {eino}): unsupported triply-indirect block {tind_blk}')
 
     for spec in expect:
         if '=' not in spec:
@@ -387,6 +398,13 @@ def check(path, expect):
         raw = read_inode(data, it, eino)
         size = struct.unpack_from('<I', raw, 4)[0]
         needed_blocks = (size + BLOCK_SIZE - 1) // BLOCK_SIZE
+        max_supported_blocks = 12 + BLOCK_SIZE // 4
+        if needed_blocks > max_supported_blocks:
+            problems.append(
+                f'{name}: file size {size} requires {needed_blocks} blocks, '
+                f'exceeding checker limit of {max_supported_blocks} blocks'
+            )
+            continue
         chunks = []
         # Read 12 direct blocks (treating b == 0 as sparse zero blocks)
         for i in range(min(12, needed_blocks)):

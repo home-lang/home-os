@@ -58,12 +58,25 @@ case "$ARCH" in
 esac
 echo "PASS: Kernel architecture matches $ARCH"
 
+# Resolve ELF reader portably (GNU readelf or LLVM llvm-readelf on macOS)
+READELF=""
+for cand in readelf llvm-readelf /opt/homebrew/opt/llvm/bin/llvm-readelf /usr/local/opt/llvm/bin/llvm-readelf aarch64-linux-gnu-readelf; do
+  if command -v "$cand" >/dev/null 2>&1; then
+    READELF="$cand"
+    break
+  fi
+done
+if [ -z "$READELF" ]; then
+  echo "FAIL: readelf or llvm-readelf not found in PATH" >&2
+  exit 1
+fi
+
 # Test 3: Kernel has required sections
 echo "[3/4] Checking ELF sections..."
 required_sections=(".text" ".rodata" ".data" ".bss")
 
 for section in "${required_sections[@]}"; do
-  if ! readelf -S "$KERNEL_ELF" | grep -q "$section"; then
+  if ! "$READELF" -S "$KERNEL_ELF" | grep -qF "$section"; then
     echo "FAIL: Missing section: $section"
     exit 1
   fi
@@ -72,10 +85,10 @@ echo "PASS: All required sections present"
 
 # Test 4: Kernel entry point is valid
 echo "[4/4] Checking entry point..."
-entry_point=$(readelf -h "$KERNEL_ELF" | grep "Entry point" | awk '{print $4}')
+entry_point=$("$READELF" -h "$KERNEL_ELF" | awk '/Entry point address:/ {print $4; exit}')
 
-if [ "$entry_point" == "0x0" ]; then
-  echo "FAIL: Invalid entry point (0x0)"
+if [ -z "$entry_point" ] || [ "$entry_point" = "0x0" ] || [ "$entry_point" = "0x00000000" ] || [ "$entry_point" = "0x0000000000000000" ]; then
+  echo "FAIL: Invalid or missing entry point ('${entry_point:-empty}')"
   exit 1
 fi
 echo "PASS: Entry point is valid: $entry_point"

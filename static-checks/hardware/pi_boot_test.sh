@@ -52,6 +52,22 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ ! "$TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: --timeout must be a positive integer (got '$TIMEOUT')" >&2
+    exit 1
+fi
+
+CAPTURE_PID=""
+cleanup_boot_test() {
+    if [ -n "${CAPTURE_PID:-}" ] && kill -0 "$CAPTURE_PID" 2>/dev/null; then
+        kill "$CAPTURE_PID" 2>/dev/null || true
+        sleep 0.1
+        kill -9 "$CAPTURE_PID" 2>/dev/null || true
+        wait "$CAPTURE_PID" 2>/dev/null || true
+    fi
+}
+trap cleanup_boot_test EXIT INT TERM
+
 log_info() {
     echo -e "${BLUE}[INFO]${NC} $1"
 }
@@ -90,7 +106,7 @@ log_info "Running pre-boot checks..."
 
 # Check if we're running on Pi hardware
 if [ -f /proc/device-tree/model ]; then
-    ACTUAL_MODEL=$(cat /proc/device-tree/model)
+    ACTUAL_MODEL=$(tr -d '\0' < /proc/device-tree/model)
     log_info "Running on: $ACTUAL_MODEL"
 
     if [[ "$PI_MODEL" == "pi4" && "$ACTUAL_MODEL" != *"Pi 4"* ]]; then
@@ -259,7 +275,7 @@ test_serial_output() {
 
         : > "$LOG_FILE"
         cat "$SERIAL_DEVICE" > "$LOG_FILE" 2>&1 &
-        local capture_pid=$!
+        CAPTURE_PID=$!
 
         local waited=0
         local max_wait=$(( TIMEOUT < 30 ? TIMEOUT : 30 ))
@@ -273,10 +289,11 @@ test_serial_output() {
             waited=$((waited + 1))
         done
 
-        kill "$capture_pid" 2>/dev/null || true
+        kill "$CAPTURE_PID" 2>/dev/null || true
         sleep 0.1
-        kill -9 "$capture_pid" 2>/dev/null || true
-        wait "$capture_pid" 2>/dev/null || true
+        kill -9 "$CAPTURE_PID" 2>/dev/null || true
+        wait "$CAPTURE_PID" 2>/dev/null || true
+        CAPTURE_PID=""
 
         if [ "$found" -eq 1 ]; then
             log_pass "HomeOS boot messages detected in serial output"

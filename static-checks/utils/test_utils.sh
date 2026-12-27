@@ -61,7 +61,7 @@ check_util_syntax() {
     local util="$1"
     if util_exists "$util"; then
         # Check for export fn main or basic structure
-        if grep -q "export fn\|fn main" "$UTILS_DIR/$util.home" 2>/dev/null; then
+        if grep -qE "export fn|fn main" "$UTILS_DIR/$util.home" 2>/dev/null; then
             return 0
         fi
     fi
@@ -87,7 +87,7 @@ test_ls() {
     fi
 
     # Check for required functions
-    if grep -q "fn list_directory\|fn ls_main" "$UTILS_DIR/ls.home" 2>/dev/null; then
+    if grep -qE "fn list_directory|fn ls_main" "$UTILS_DIR/ls.home" 2>/dev/null; then
         log_pass "ls.home - has list function"
     else
         log_fail "ls.home - has list function" "list_directory/ls_main" "not found"
@@ -109,7 +109,7 @@ test_cat() {
     fi
 
     # Check for file reading
-    if grep -q "read\|vfs_read\|file" "$UTILS_DIR/cat.home" 2>/dev/null; then
+    if grep -qE "read|vfs_read|file" "$UTILS_DIR/cat.home" 2>/dev/null; then
         log_pass "cat.home - has file reading"
     else
         log_fail "cat.home - has file reading" "read function" "not found"
@@ -131,7 +131,7 @@ test_cp() {
     fi
 
     # Check for copy functionality
-    if grep -q "copy\|read.*write\|vfs" "$UTILS_DIR/cp.home" 2>/dev/null; then
+    if grep -qE "copy|read.*write|vfs" "$UTILS_DIR/cp.home" 2>/dev/null; then
         log_pass "cp.home - has copy function"
     else
         log_fail "cp.home - has copy function" "copy function" "not found"
@@ -153,7 +153,7 @@ test_mkdir() {
     fi
 
     # Check for directory creation
-    if grep -q "mkdir\|create.*dir\|vfs_mkdir" "$UTILS_DIR/mkdir.home" 2>/dev/null; then
+    if grep -qE "mkdir|create.*dir|vfs_mkdir" "$UTILS_DIR/mkdir.home" 2>/dev/null; then
         log_pass "mkdir.home - has mkdir function"
     else
         log_fail "mkdir.home - has mkdir function" "mkdir function" "not found"
@@ -190,7 +190,7 @@ test_ps() {
     fi
 
     # Check for process listing
-    if grep -q "process\|pid\|task" "$UTILS_DIR/ps.home" 2>/dev/null; then
+    if grep -qE "process|pid|task" "$UTILS_DIR/ps.home" 2>/dev/null; then
         log_pass "ps.home - has process functions"
     else
         log_fail "ps.home - has process functions" "process listing" "not found"
@@ -227,7 +227,7 @@ test_echo() {
     fi
 
     # Check for print functionality
-    if grep -q "print\|write\|output" "$UTILS_DIR/echo.home" 2>/dev/null; then
+    if grep -qE "print|write|output" "$UTILS_DIR/echo.home" 2>/dev/null; then
         log_pass "echo.home - has output function"
     else
         log_fail "echo.home - has output function" "print function" "not found"
@@ -249,7 +249,7 @@ test_grep() {
     fi
 
     # Check for pattern matching
-    if grep -q "pattern\|match\|search\|regex" "$UTILS_DIR/grep.home" 2>/dev/null; then
+    if grep -qE "pattern|match|search|regex" "$UTILS_DIR/grep.home" 2>/dev/null; then
         log_pass "grep.home - has pattern matching"
     else
         log_fail "grep.home - has pattern matching" "pattern matching" "not found"
@@ -271,7 +271,7 @@ test_chmod() {
     fi
 
     # Check for permission handling
-    if grep -q "mode\|permission\|chmod\|0[0-7][0-7][0-7]" "$UTILS_DIR/chmod.home" 2>/dev/null; then
+    if grep -qE "mode|permission|chmod|0[0-7][0-7][0-7]" "$UTILS_DIR/chmod.home" 2>/dev/null; then
         log_pass "chmod.home - has permission handling"
     else
         log_fail "chmod.home - has permission handling" "permission handling" "not found"
@@ -293,19 +293,19 @@ test_shell() {
     fi
 
     # Check for essential shell features
-    if grep -q "fn main\|export fn" "$shell_file"; then
+    if grep -qE "fn main|export fn" "$shell_file"; then
         log_pass "shell.home - has entry point"
     else
         log_fail "shell.home - has entry point" "main function" "not found"
     fi
 
-    if grep -q "history\|command.*history" "$shell_file"; then
+    if grep -qE "history|command.*history" "$shell_file"; then
         log_pass "shell.home - has history support"
     else
         log_fail "shell.home - has history support" "history" "not found"
     fi
 
-    if grep -q "builtin\|cd\|pwd\|exit" "$shell_file"; then
+    if grep -qE "builtin|cd|pwd|exit" "$shell_file"; then
         log_pass "shell.home - has builtins"
     else
         log_fail "shell.home - has builtins" "builtins" "not found"
@@ -332,19 +332,19 @@ test_init() {
         return
     fi
 
-    if grep -q "fn main\|export fn" "$init_file"; then
+    if grep -qE "fn main|export fn" "$init_file"; then
         log_pass "init.home - has entry point"
     else
         log_fail "init.home - has entry point" "main function" "not found"
     fi
 
-    if grep -q "service\|daemon" "$init_file"; then
+    if grep -qE "service|daemon" "$init_file"; then
         log_pass "init.home - has service management"
     else
         log_fail "init.home - has service management" "service management" "not found"
     fi
 
-    if grep -q "runlevel\|target" "$init_file"; then
+    if grep -qE "runlevel|target" "$init_file"; then
         log_pass "init.home - has runlevel support"
     else
         log_skip "init.home - has runlevel support" "not implemented"

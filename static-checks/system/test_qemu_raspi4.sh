@@ -5,7 +5,7 @@ set -euo pipefail
 
 TEST_NAME="QEMU Raspberry Pi 4 Boot Test"
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-KERNEL="${KERNEL:-$REPO_ROOT/build/rpi4/home-kernel.elf}"
+KERNEL="${KERNEL:-$REPO_ROOT/build/rpi5/bin/home-kernel.elf}"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-raspi4.XXXXXX")"
 SERIAL_LOG="$WORK_DIR/serial.log"
 QEMU_PID=""
@@ -65,7 +65,7 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     cat "$SERIAL_LOG"
     exit 1
   fi
-  if [ "$elapsed" -ge 5 ] && grep -qi "home-os" "$SERIAL_LOG" && grep -qi "kernel" "$SERIAL_LOG"; then
+  if [ "$elapsed" -ge 5 ] && grep -qai "home-os" "$SERIAL_LOG" && grep -qai "kernel" "$SERIAL_LOG"; then
     boot_ready=1
     break
   fi
@@ -96,7 +96,7 @@ required_messages=(
 )
 
 for msg in "${required_messages[@]}"; do
-  if ! grep -qi "$msg" "$SERIAL_LOG"; then
+  if ! grep -qai "$msg" "$SERIAL_LOG"; then
     echo "FAIL: Missing boot message: $msg"
     echo "--- Serial log ---"
     cat "$SERIAL_LOG"
@@ -107,7 +107,7 @@ echo "PASS: Boot messages present"
 
 # Check for panics
 echo "[3/3] Checking for kernel panics..."
-if grep -qi "panic" "$SERIAL_LOG"; then
+if grep -qai "panic" "$SERIAL_LOG"; then
   echo "FAIL: Kernel panic detected"
   cat "$SERIAL_LOG"
   exit 1

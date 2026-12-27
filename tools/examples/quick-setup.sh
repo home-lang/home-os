@@ -19,11 +19,16 @@ fi
 # Step 1: List available devices
 echo "Step 1: Available storage devices"
 echo "----------------------------------"
-lsblk -d -o NAME,SIZE,TYPE,VENDOR,MODEL | grep -E "disk|mmc"
+DEVICES="$(lsblk -d -o NAME,SIZE,TYPE,VENDOR,MODEL 2>/dev/null | grep -E "disk|mmc" || true)"
+if [[ -n "$DEVICES" ]]; then
+    printf '%s\n' "$DEVICES"
+else
+    echo "No storage devices detected."
+fi
 echo ""
 
 # Step 2: Get device from user
-read -p "Enter the target device (e.g., /dev/sdb): " DEVICE
+read -r -p "Enter the target device (e.g., /dev/sdb): " DEVICE
 
 if [[ ! -b "$DEVICE" ]]; then
     echo "Error: $DEVICE is not a valid block device"
@@ -38,7 +43,7 @@ echo ""
 
 # Step 3: Confirm
 echo "⚠️  WARNING: All data on $DEVICE will be destroyed!"
-read -p "Type 'yes' to continue: " CONFIRM
+read -r -p "Type 'yes' to continue: " CONFIRM
 
 if [[ "$CONFIRM" != "yes" ]]; then
     echo "Setup cancelled"

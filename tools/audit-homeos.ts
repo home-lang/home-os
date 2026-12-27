@@ -235,11 +235,77 @@ export function runAudit(repoRoot: string): AuditReport {
     }
   }
 
+  function stripBlockCommentsPreserveLines(src: string): string {
+    let out = "";
+    let i = 0;
+    const len = src.length;
+    let inString = false;
+    let inLineComment = false;
+    let inBlockComment = false;
+    while (i < len) {
+      const ch = src[i] ?? "";
+      const next = i + 1 < len ? (src[i + 1] ?? "") : "";
+      if (inBlockComment) {
+        if (ch === "*" && next === "/") {
+          inBlockComment = false;
+          i += 2;
+          continue;
+        }
+        if (ch === "\n") {
+          out += "\n";
+        }
+        i += 1;
+        continue;
+      }
+      if (inLineComment) {
+        out += ch;
+        if (ch === "\n") {
+          inLineComment = false;
+        }
+        i += 1;
+        continue;
+      }
+      if (inString) {
+        out += ch;
+        if (ch === "\\" && i + 1 < len) {
+          out += next;
+          i += 2;
+          continue;
+        }
+        if (ch === "\"") {
+          inString = false;
+        }
+        i += 1;
+        continue;
+      }
+      if (ch === "\"") {
+        inString = true;
+        out += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        inLineComment = true;
+        out += "//";
+        i += 2;
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+    }
+    return out;
+  }
+
   for (const kf of allHomePaths) {
     const seenImports = new Set<string>();
     const seenExports = new Set<string>();
     const isKernelFile = kf.startsWith(path.join(repoRoot, "kernel", "src") + path.sep);
-    const lines = fs.readFileSync(kf, "utf8").split("\n");
+    const lines = stripBlockCommentsPreserveLines(fs.readFileSync(kf, "utf8")).split("\n");
     for (let idx = 0; idx < lines.length; idx += 1) {
       const trimmed = (lines[idx] ?? "").trim();
       if (trimmed.startsWith("import ")) {
@@ -488,7 +554,7 @@ export function runAudit(repoRoot: string): AuditReport {
 
 const entryArg = process.argv[1];
 if (entryArg !== undefined && path.basename(entryArg) === "audit-homeos.ts") {
-  const repoRoot = process.cwd();
+  const repoRoot = path.resolve(path.dirname(path.resolve(entryArg)), "..");
   const report = runAudit(repoRoot);
   process.stdout.write(`${JSON.stringify(report, undefined, 2)}\n`);
   if (!report.ok) {

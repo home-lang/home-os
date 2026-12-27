@@ -41,11 +41,26 @@ log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 mkdir -p "$RESULTS_DIR"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/home-os-stress.XXXXXX")"
 MONITOR_PID=""
-cleanup_stress() {
-    if [ -n "${MONITOR_PID:-}" ]; then
-        kill "$MONITOR_PID" 2>/dev/null || true
-        wait "$MONITOR_PID" 2>/dev/null || true
+WORKER_PIDS=()
+reap_pid() {
+    local p="${1:-}"
+    [ -n "$p" ] || return 0
+    if kill -0 "$p" 2>/dev/null; then
+        pkill -TERM -P "$p" 2>/dev/null || true
+        kill "$p" 2>/dev/null || true
+        sleep 0.1
+        pkill -KILL -P "$p" 2>/dev/null || true
+        kill -9 "$p" 2>/dev/null || true
     fi
+    wait "$p" 2>/dev/null || true
+}
+cleanup_stress() {
+    local p
+    reap_pid "${MONITOR_PID:-}"
+    for p in "${WORKER_PIDS[@]+"${WORKER_PIDS[@]}"}"; do
+        reap_pid "$p"
+    done
+    WORKER_PIDS=()
     rm -rf "$WORK_DIR"
 }
 trap cleanup_stress EXIT INT TERM
@@ -125,29 +140,54 @@ stress_cpu() {
     log_info "Starting CPU stress test..."
 
     local num_cores
-    num_cores=$(nproc)
+    num_cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+    local has_bc=0
+    if command -v bc >/dev/null 2>&1; then
+        has_bc=1
+    elif ! command -v python3 >/dev/null 2>&1; then
+        log_fail "Neither 'bc' nor 'python3' available for CPU stress workload"
+        return 1
+    fi
     local pids=()
     local i
 
     # Start CPU stress processes
     for ((i = 1; i <= num_cores; i++)); do
-        (
-            end_time=$(($(date +%s) + DURATION))
-            while [ "$(date +%s)" -lt "$end_time" ]; do
-                # CPU-intensive calculation
-                echo "scale=1000; 4*a(1)" | bc -l > /dev/null 2>&1 || true
-            done
-        ) &
-        pids+=($!)
+        if [ "$has_bc" -eq 1 ]; then
+            (
+                end_time=$(($(date +%s) + DURATION))
+                while [ "$(date +%s)" -lt "$end_time" ]; do
+                    echo "scale=1000; 4*a(1)" | bc -l > /dev/null 2>&1 || exit 1
+                done
+            ) &
+        else
+            python3 - "$DURATION" <<'PYCPU' &
+import math, sys, time
+end = time.monotonic() + float(sys.argv[1])
+acc = 0.0
+while time.monotonic() < end:
+    for k in range(1, 5000):
+        acc += math.sqrt(k)
+PYCPU
+        fi
+        local wpid=$!
+        pids+=("$wpid")
+        WORKER_PIDS+=("$wpid")
     done
 
     log_info "Running $num_cores CPU stress processes for ${DURATION}s..."
 
-    # Wait for all processes
+    local failed=0
     for pid in "${pids[@]}"; do
-        wait "$pid" 2>/dev/null || true
+        if ! wait "$pid"; then
+            failed=1
+        fi
     done
 
+    if [ "$failed" -ne 0 ]; then
+        log_fail "CPU stress worker exited with an error"
+        return 1
+    fi
     log_pass "CPU stress completed"
 }
 
@@ -155,33 +195,33 @@ stress_memory() {
     log_info "Starting memory stress test..."
 
     local mem_total
-    mem_total=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+    mem_total=$(grep MemTotal /proc/meminfo 2>/dev/null | awk '{print $2}' || true)
+    mem_total="${mem_total:-262144}"
     local test_size=$((mem_total / 4))  # Use 25% of RAM
     local test_mb=$((test_size / 1024))
+    [ "$test_mb" -lt 1 ] && test_mb=1
 
     log_info "Allocating ${test_mb}MB..."
 
     local file="$WORK_DIR/stress_mem_$$"
     (
         trap 'kill "$inner_dd" 2>/dev/null || true; rm -f "$file"; exit 0' TERM INT
-        dd if=/dev/zero of=/dev/null bs=1M count="$test_mb" 2>/dev/null &
+        dd if=/dev/zero of=/dev/null bs=1048576 count="$test_mb" 2>/dev/null &
         inner_dd=$!
-        dd if=/dev/zero of="$file" bs=1M count="$test_mb" 2>/dev/null || true
+        dd if=/dev/zero of="$file" bs=1048576 count="$test_mb" 2>/dev/null || exit 1
         sync
-        dd if="$file" of=/dev/null bs=1M 2>/dev/null || true
+        dd if="$file" of=/dev/null bs=1048576 2>/dev/null || exit 1
         rm -f "$file"
         kill "$inner_dd" 2>/dev/null || true
         wait "$inner_dd" 2>/dev/null || true
     ) &
-    MEM_PID=$!
+    local mem_pid=$!
+    WORKER_PIDS+=("$mem_pid")
 
     local wait_secs=$(( DURATION / 2 ))
     [ "$wait_secs" -lt 1 ] && wait_secs=1
     sleep "$wait_secs"
-    kill -TERM "$MEM_PID" 2>/dev/null || true
-    sleep 0.2
-    kill -KILL "$MEM_PID" 2>/dev/null || true
-    wait "$MEM_PID" 2>/dev/null || true
+    reap_pid "$mem_pid"
     rm -f "$file"
 
     log_pass "Memory stress completed"
@@ -196,63 +236,89 @@ stress_io() {
     (
         end_time=$(($(date +%s) + DURATION / 2))
         while [ "$(date +%s)" -lt "$end_time" ]; do
-            # Write
-            dd if=/dev/zero of="$test_dir/test_$$" bs=1M count=10 2>/dev/null || true
+            dd if=/dev/zero of="$test_dir/test_$$" bs=1048576 count=10 2>/dev/null || exit 1
             sync
-            # Read
-            dd if="$test_dir/test_$$" of=/dev/null bs=1M 2>/dev/null || true
+            dd if="$test_dir/test_$$" of=/dev/null bs=1048576 2>/dev/null || exit 1
             rm -f "$test_dir/test_$$"
         done
     ) &
-    IO_PID=$!
+    local io_pid=$!
+    WORKER_PIDS+=("$io_pid")
 
-    wait "$IO_PID" 2>/dev/null || true
+    local rc=0
+    wait "$io_pid" || rc=$?
     rm -rf "$test_dir"
 
+    if [ "$rc" -ne 0 ]; then
+        log_fail "I/O stress worker failed (rc=$rc)"
+        return 1
+    fi
     log_pass "I/O stress completed"
 }
 
 stress_mixed() {
     log_info "Starting mixed workload stress test..."
 
-    # Run all stresses simultaneously for half the duration
     local half_duration=$((DURATION / 2))
+    [ "$half_duration" -lt 1 ] && half_duration=1
+
+    local has_bc=0
+    command -v bc >/dev/null 2>&1 && has_bc=1
 
     # CPU stress (background)
-    (
-        end_time=$(($(date +%s) + half_duration))
-        while [ "$(date +%s)" -lt "$end_time" ]; do
-            echo "scale=500; 4*a(1)" | bc -l > /dev/null 2>&1 || true
-        done
-    ) &
-    CPU_PID=$!
+    if [ "$has_bc" -eq 1 ]; then
+        (
+            end_time=$(($(date +%s) + half_duration))
+            while [ "$(date +%s)" -lt "$end_time" ]; do
+                echo "scale=500; 4*a(1)" | bc -l > /dev/null 2>&1 || exit 1
+            done
+        ) &
+    else
+        python3 - "$half_duration" <<'PYMIX' &
+import math, sys, time
+end = time.monotonic() + float(sys.argv[1])
+acc = 0.0
+while time.monotonic() < end:
+    for k in range(1, 5000):
+        acc += math.sqrt(k)
+PYMIX
+    fi
+    local cpu_pid=$!
+    WORKER_PIDS+=("$cpu_pid")
 
     # Memory operations (background)
     (
         for ((i = 1; i <= 10; i++)); do
-            dd if=/dev/zero of="$WORK_DIR/mem_test_$i" bs=1M count=10 2>/dev/null || true
+            dd if=/dev/zero of="$WORK_DIR/mem_test_$i" bs=1048576 count=10 2>/dev/null || exit 1
             sleep 1
         done
         rm -f "$WORK_DIR"/mem_test_* 2>/dev/null
     ) &
-    MEM_PID=$!
+    local mem_pid=$!
+    WORKER_PIDS+=("$mem_pid")
 
     # I/O operations (background)
     (
         for ((i = 1; i <= 10; i++)); do
-            dd if=/dev/urandom of="$WORK_DIR/io_test" bs=1M count=1 2>/dev/null || true
+            dd if=/dev/urandom of="$WORK_DIR/io_test" bs=1048576 count=1 2>/dev/null || exit 1
             sync
-            cat "$WORK_DIR/io_test" > /dev/null 2>/dev/null || true
+            cat "$WORK_DIR/io_test" > /dev/null 2>/dev/null || exit 1
             rm -f "$WORK_DIR/io_test" 2>/dev/null
             sleep 1
         done
     ) &
-    IO_PID=$!
+    local io_pid=$!
+    WORKER_PIDS+=("$io_pid")
 
-    wait $CPU_PID 2>/dev/null || true
-    wait $MEM_PID 2>/dev/null || true
-    wait $IO_PID 2>/dev/null || true
+    local failed=0
+    wait "$cpu_pid" || failed=1
+    wait "$mem_pid" || failed=1
+    wait "$io_pid" || failed=1
 
+    if [ "$failed" -ne 0 ]; then
+        log_fail "Mixed stress workload encountered worker failure"
+        return 1
+    fi
     log_pass "Mixed stress completed"
 }
 
@@ -276,29 +342,42 @@ echo ""
 TESTS_PASSED=0
 TESTS_FAILED=0
 
-stress_cpu
-TESTS_PASSED=$((TESTS_PASSED + 1))
+if stress_cpu; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
 
-# Check for thermal throttling
+# Check for thermal throttling / overheat
 TEMP=$(get_temp)
-if [ "$TEMP" != "N/A" ] && [ $TEMP -gt 85 ]; then
-    log_warn "High temperature detected: ${TEMP}°C"
+if [[ "$TEMP" =~ ^[0-9]+$ ]] && [ "$TEMP" -gt 85 ]; then
+    log_fail "Critical overheat detected after CPU stress: ${TEMP}°C (>85°C)"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
     log_info "Cooling down..."
     sleep 30
 fi
 
-stress_memory
-TESTS_PASSED=$((TESTS_PASSED + 1))
+if stress_memory; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
 
-stress_io
-TESTS_PASSED=$((TESTS_PASSED + 1))
+if stress_io; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
 
-stress_mixed
-TESTS_PASSED=$((TESTS_PASSED + 1))
+if stress_mixed; then
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
 
 # Stop monitor
-kill $MONITOR_PID 2>/dev/null || true
-wait $MONITOR_PID 2>/dev/null || true
+reap_pid "$MONITOR_PID"
+MONITOR_PID=""
 
 # ============================================================================
 # Analysis
@@ -315,24 +394,28 @@ log_info "  Throttle: $(get_throttle_status)"
 
 # Check for throttling
 THROTTLE=$(get_throttle_status)
-if [ "$THROTTLE" != "N/A" ] && [ "$THROTTLE" != "0x0" ]; then
-    log_warn "Throttling detected: $THROTTLE"
+if [ "$THROTTLE" != "N/A" ] && [ "$THROTTLE" != "0x0" ] && [ -n "$THROTTLE" ]; then
+    log_fail "Hardware throttling detected: $THROTTLE"
     log_warn "  0x1 = Under-voltage"
     log_warn "  0x2 = Arm frequency capped"
     log_warn "  0x4 = Currently throttled"
     log_warn "  0x8 = Soft temperature limit"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 
 # Analyze monitor log
 if [ -f "$RESULTS_DIR/stress_monitor.log" ]; then
-    max_temp=$(tail -n +2 "$RESULTS_DIR/stress_monitor.log" | cut -d, -f2 | sort -n | tail -1)
-    min_freq=$(tail -n +2 "$RESULTS_DIR/stress_monitor.log" | cut -d, -f3 | sort -n | head -1)
+    max_temp=$(tail -n +2 "$RESULTS_DIR/stress_monitor.log" | cut -d, -f2 | sort -n | tail -1 || true)
+    min_freq=$(tail -n +2 "$RESULTS_DIR/stress_monitor.log" | cut -d, -f3 | sort -n | head -1 || true)
 
     log_info "Peak temperature: ${max_temp}°C"
     log_info "Minimum frequency: ${min_freq}MHz"
 
     if [[ "$max_temp" =~ ^[0-9]+$ ]] && [ "$max_temp" -lt 80 ]; then
         log_pass "Temperature stayed below 80°C"
+    elif [[ "$max_temp" =~ ^[0-9]+$ ]] && [ "$max_temp" -ge 85 ]; then
+        log_fail "Peak temperature exceeded critical threshold: ${max_temp}°C (>=85°C)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
     elif [[ "$max_temp" =~ ^[0-9]+$ ]]; then
         log_warn "Temperature exceeded 80°C (${max_temp}°C)"
     fi

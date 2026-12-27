@@ -25,7 +25,7 @@ echo ""
 # Step 2: Get source device (SD card)
 echo "Step 2: Select source device (SD card)"
 echo "---------------------------------------"
-read -p "Enter the source device (e.g., /dev/mmcblk0): " SOURCE
+read -r -p "Enter the source device (e.g., /dev/mmcblk0): " SOURCE
 
 if [[ ! -b "$SOURCE" ]]; then
     echo "Error: $SOURCE is not a valid block device"
@@ -39,7 +39,7 @@ echo ""
 # Step 3: Get target device (NVMe)
 echo "Step 3: Select target device (NVMe SSD)"
 echo "----------------------------------------"
-read -p "Enter the target device (e.g., /dev/nvme0n1): " TARGET
+read -r -p "Enter the target device (e.g., /dev/nvme0n1): " TARGET
 
 if [[ ! -b "$TARGET" ]]; then
     echo "Error: $TARGET is not a valid block device"
@@ -53,7 +53,7 @@ echo ""
 # Step 4: Verify NVMe is detected
 if [[ ! "$TARGET" =~ nvme ]]; then
     echo "⚠️  Warning: Target device doesn't appear to be an NVMe drive"
-    read -p "Continue anyway? (yes/no): " CONTINUE
+    read -r -p "Continue anyway? (yes/no): " CONTINUE
     if [[ "$CONTINUE" != "yes" ]]; then
         echo "Migration cancelled"
         exit 0
@@ -67,7 +67,7 @@ echo "Source: $SOURCE (SD card)"
 echo "Target: $TARGET (NVMe SSD)"
 echo ""
 echo "⚠️  WARNING: All data on $TARGET will be destroyed!"
-read -p "Type 'yes' to continue: " CONFIRM
+read -r -p "Type 'yes' to continue: " CONFIRM
 
 if [[ "$CONFIRM" != "yes" ]]; then
     echo "Migration cancelled"

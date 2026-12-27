@@ -33,7 +33,7 @@ echo ""
 
 # Test 1: Async I/O integrates with VFS
 echo "[1/12] Checking VFS integration..."
-if grep -q "filesystem.vfs_read\|vfs_read" "$KERNEL_SRC/perf/async_io.home"; then
+if grep -qE "filesystem\.vfs_read|vfs_read" "$KERNEL_SRC/perf/async_io.home"; then
   pass "Async I/O calls VFS read"
 else
   fail "Async I/O does not integrate with VFS read"
@@ -41,7 +41,7 @@ fi
 
 # Test 2: Async write integrates with VFS
 echo "[2/12] Checking VFS write integration..."
-if grep -q "filesystem.vfs_write\|vfs_write" "$KERNEL_SRC/perf/async_io.home"; then
+if grep -qE "filesystem\.vfs_write|vfs_write" "$KERNEL_SRC/perf/async_io.home"; then
   pass "Async I/O calls VFS write"
 else
   fail "Async I/O does not integrate with VFS write"
@@ -49,7 +49,7 @@ fi
 
 # Test 3: Async fsync integrates with VFS
 echo "[3/12] Checking VFS fsync integration..."
-if grep -q "filesystem.vfs_fsync\|vfs_fsync" "$KERNEL_SRC/perf/async_io.home"; then
+if grep -qE "filesystem\.vfs_fsync|vfs_fsync" "$KERNEL_SRC/perf/async_io.home"; then
   pass "Async I/O calls VFS fsync"
 else
   fail "Async I/O does not integrate with VFS fsync"
@@ -75,7 +75,7 @@ fi
 
 # Test 6: Ring buffer uses circular queue
 echo "[6/12] Checking circular queue implementation..."
-if grep -q "% SQ_SIZE\|% CQ_SIZE" "$KERNEL_SRC/perf/async_io.home"; then
+if grep -qE "% SQ_SIZE|% CQ_SIZE" "$KERNEL_SRC/perf/async_io.home"; then
   pass "Ring buffer uses modulo for circular queue"
 else
   fail "Ring buffer does not use circular queue"
@@ -131,7 +131,7 @@ echo ""
 
 # Test 11: io_uring_setup syscall exists
 echo "[11/12] Checking io_uring_setup syscall..."
-if grep -q "SYS_IO_URING_SETUP\|io_uring_setup" "$KERNEL_SRC/sys/syscall.home"; then
+if grep -qE "SYS_IO_URING_SETUP|io_uring_setup" "$KERNEL_SRC/sys/syscall.home"; then
   pass "io_uring_setup syscall exists"
 else
   fail "io_uring_setup syscall not found"
@@ -139,7 +139,7 @@ fi
 
 # Test 12: io_uring_enter syscall exists
 echo "[12/12] Checking io_uring_enter syscall..."
-if grep -q "SYS_IO_URING_ENTER\|io_uring_enter" "$KERNEL_SRC/sys/syscall.home"; then
+if grep -qE "SYS_IO_URING_ENTER|io_uring_enter" "$KERNEL_SRC/sys/syscall.home"; then
   pass "io_uring_enter syscall exists"
 else
   fail "io_uring_enter syscall not found"

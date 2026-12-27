@@ -151,15 +151,16 @@ test_hdmi_status() {
 
     if command -v tvservice &> /dev/null; then
         local status
-        status=$(tvservice -s 2>/dev/null)
-        log_info "HDMI: $status"
-
-        if echo "$status" | grep -q "HDMI"; then
-            log_pass "HDMI connected"
-        else
-            log_info "HDMI not connected or not detected"
+        status=$(tvservice -s 2>/dev/null || true)
+        if [ -n "$status" ]; then
+            log_info "HDMI: $status"
+            if echo "$status" | grep -q "HDMI"; then
+                log_pass "HDMI connected"
+            else
+                log_info "HDMI not connected or not detected"
+            fi
+            return 0
         fi
-        return 0
     fi
 
     # Check via sysfs
@@ -167,8 +168,8 @@ test_hdmi_status() {
         for connector in /sys/class/drm/card*-HDMI-*; do
             if [ -f "$connector/status" ]; then
                 local status
-                status=$(cat "$connector/status")
-                log_info "$(basename "$connector"): $status"
+                status=$(cat "$connector/status" 2>/dev/null || true)
+                [ -n "$status" ] && log_info "$(basename "$connector"): $status"
             fi
         done
     fi
@@ -181,7 +182,7 @@ test_display_resolution() {
 
     if command -v fbset &> /dev/null; then
         local res
-        res=$(fbset 2>/dev/null | grep "geometry" | head -1)
+        res=$(fbset 2>/dev/null | grep "geometry" | head -1 || true)
         if [ -n "$res" ]; then
             log_info "Geometry: $res"
             log_pass "Resolution info available"
@@ -192,8 +193,8 @@ test_display_resolution() {
     # Try vcgencmd
     if command -v vcgencmd &> /dev/null; then
         local hdmi0
-        hdmi0=$(vcgencmd get_lcd_info 2>/dev/null)
-        log_info "Display info: $hdmi0"
+        hdmi0=$(vcgencmd get_lcd_info 2>/dev/null || true)
+        [ -n "$hdmi0" ] && log_info "Display info: $hdmi0"
     fi
 
     return 0
@@ -204,18 +205,22 @@ test_gpu_info() {
 
     if command -v vcgencmd &> /dev/null; then
         local gpu_mem
-        gpu_mem=$(vcgencmd get_mem gpu 2>/dev/null)
-        log_info "GPU memory: $gpu_mem"
+        gpu_mem=$(vcgencmd get_mem gpu 2>/dev/null || true)
+        [ -n "$gpu_mem" ] && log_info "GPU memory: $gpu_mem"
 
         local gpu_temp
-        gpu_temp=$(vcgencmd measure_temp 2>/dev/null)
-        log_info "GPU temp: $gpu_temp"
+        gpu_temp=$(vcgencmd measure_temp 2>/dev/null || true)
+        [ -n "$gpu_temp" ] && log_info "GPU temp: $gpu_temp"
 
         local codec_h264
-        codec_h264=$(vcgencmd codec_enabled H264 2>/dev/null)
-        log_info "H.264 codec: $codec_h264"
+        codec_h264=$(vcgencmd codec_enabled H264 2>/dev/null || true)
+        [ -n "$codec_h264" ] && log_info "H.264 codec: $codec_h264"
 
-        log_pass "GPU info retrieved"
+        if [ -n "$gpu_mem" ] || [ -n "$gpu_temp" ]; then
+            log_pass "GPU info retrieved"
+        else
+            log_warn "vcgencmd returned no GPU info (KMS/headless)"
+        fi
         return 0
     fi
 
@@ -260,12 +265,14 @@ test_compositor_ready() {
     # Need some GPU memory
     if command -v vcgencmd &> /dev/null; then
         local gpu_mem
-        gpu_mem=$(vcgencmd get_mem gpu 2>/dev/null | grep -o '[0-9]*')
+        gpu_mem=$(vcgencmd get_mem gpu 2>/dev/null | grep -o '[0-9]*' || true)
         if [ -n "$gpu_mem" ] && [ "$gpu_mem" -ge 64 ]; then
             log_pass "Sufficient GPU memory (${gpu_mem}MB)"
-        else
+        elif [ -n "$gpu_mem" ]; then
             log_warn "Low GPU memory: ${gpu_mem}MB"
             ready=0
+        else
+            log_info "vcgencmd GPU memory unavailable (KMS/headless)"
         fi
     fi
 
