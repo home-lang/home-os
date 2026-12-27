@@ -6,12 +6,14 @@ import "../core/memory.home" as memory
 import "../sync/spinlock.home" as spinlock
 
 const MAX_SHM_SEGMENTS: u32 = 32
+const IPC_PRIVATE: u32 = 0
 
 struct ShmSegment {
   key: u32,
   size: u32,
   addr: u64,
   ref_count: u32,
+  marked_for_removal: u32,
   in_use: u32
 }
 
@@ -29,6 +31,7 @@ export fn shm_init() {
       shm_segments[idx].size = 0
       shm_segments[idx].addr = 0
       shm_segments[idx].ref_count = 0
+      shm_segments[idx].marked_for_removal = 0
       shm_segments[idx].in_use = 0
     }
     i = i + 1
@@ -41,27 +44,67 @@ export fn shm_init() {
 export fn shm_create(key: u32, size: u32): u32 {
   if size == 0 { return 0xFFFFFFFF }
   ensure_shm_lock()
+
+  // Fast path: if key != IPC_PRIVATE, check if a live segment already exists
+  if key != IPC_PRIVATE {
+    spinlock.spinlock_acquire(&shm_lock)
+    var j: u32 = 0
+    while j < MAX_SHM_SEGMENTS {
+      let idx: u32 = j
+      if idx < shm_segments.len {
+        if shm_segments[idx].in_use == 1 and shm_segments[idx].marked_for_removal == 0 and shm_segments[idx].key == key {
+          if size > shm_segments[idx].size or shm_segments[idx].ref_count == 0xFFFFFFFF {
+            spinlock.spinlock_release(&shm_lock)
+            return 0xFFFFFFFF
+          }
+          shm_segments[idx].ref_count = shm_segments[idx].ref_count + 1
+          spinlock.spinlock_release(&shm_lock)
+          return idx
+        }
+      }
+      j = j + 1
+    }
+    if shm_count >= MAX_SHM_SEGMENTS {
+      spinlock.spinlock_release(&shm_lock)
+      return 0xFFFFFFFF
+    }
+    spinlock.spinlock_release(&shm_lock)
+  }
+
+  // Allocate and zero backing memory OUTSIDE shm_lock to avoid blocking CPUs/IRQs.
+  var new_addr: u64 = memory.kmalloc(size)
+  if new_addr == 0 {
+    return 0xFFFFFFFF
+  }
+  memory.memset(new_addr, 0, @as(u64, size))
+
   spinlock.spinlock_acquire(&shm_lock)
 
-  var j: u32 = 0
-  while j < MAX_SHM_SEGMENTS {
-    let idx: u32 = j
-    if idx < shm_segments.len {
-      if shm_segments[idx].in_use == 1 and shm_segments[idx].key == key {
-        if size > shm_segments[idx].size or shm_segments[idx].ref_count == 0xFFFFFFFF {
+  // Re-check for concurrent creation of the same non-private key
+  if key != IPC_PRIVATE {
+    var k: u32 = 0
+    while k < MAX_SHM_SEGMENTS {
+      let idx: u32 = k
+      if idx < shm_segments.len {
+        if shm_segments[idx].in_use == 1 and shm_segments[idx].marked_for_removal == 0 and shm_segments[idx].key == key {
+          if size > shm_segments[idx].size or shm_segments[idx].ref_count == 0xFFFFFFFF {
+            spinlock.spinlock_release(&shm_lock)
+            memory.kfree(new_addr)
+            return 0xFFFFFFFF
+          }
+          shm_segments[idx].ref_count = shm_segments[idx].ref_count + 1
           spinlock.spinlock_release(&shm_lock)
-          return 0xFFFFFFFF
+          memory.kfree(new_addr)
+          return idx
         }
-        shm_segments[idx].ref_count = shm_segments[idx].ref_count + 1
-        spinlock.spinlock_release(&shm_lock)
-        return idx
       }
+      k = k + 1
     }
-    j = j + 1
   }
 
   if shm_count >= MAX_SHM_SEGMENTS {
     spinlock.spinlock_release(&shm_lock)
+    memory.kfree(new_addr)
     return 0xFFFFFFFF
   }
 
@@ -70,17 +113,11 @@ export fn shm_create(key: u32, size: u32): u32 {
     let idx: u32 = i
     if idx < shm_segments.len {
       if shm_segments[idx].in_use == 0 {
-        var addr: u64 = memory.kmalloc(size)
-        if addr == 0 {
-          spinlock.spinlock_release(&shm_lock)
-          return 0xFFFFFFFF
-        }
-        memory.memset(addr, 0, @as(u64, size))
-
         shm_segments[idx].key = key
         shm_segments[idx].size = size
-        shm_segments[idx].addr = addr
+        shm_segments[idx].addr = new_addr
         shm_segments[idx].ref_count = 1
+        shm_segments[idx].marked_for_removal = 0
         shm_segments[idx].in_use = 1
         shm_count = shm_count + 1
 
@@ -92,6 +129,7 @@ export fn shm_create(key: u32, size: u32): u32 {
   }
 
   spinlock.spinlock_release(&shm_lock)
+  memory.kfree(new_addr)
   return 0xFFFFFFFF
 }
 
@@ -160,6 +198,7 @@ export fn shm_detach(shm_id: u32) {
     shm_segments[shm_id].addr = 0
     shm_segments[shm_id].size = 0
     shm_segments[shm_id].key = 0
+    shm_segments[shm_id].marked_for_removal = 0
     shm_segments[shm_id].in_use = 0
     if shm_count > 0 {
       shm_count = shm_count - 1
@@ -175,14 +214,60 @@ export fn shm_detach(shm_id: u32) {
   spinlock.spinlock_release(&shm_lock)
 }
 
+export fn shm_rmid(shm_id: u32): u32 {
+  if shm_id >= MAX_SHM_SEGMENTS or shm_id >= shm_segments.len { return 1 }
+
+  ensure_shm_lock()
+  spinlock.spinlock_acquire(&shm_lock)
+
+  if shm_segments[shm_id].in_use == 0 or shm_segments[shm_id].marked_for_removal != 0 {
+    spinlock.spinlock_release(&shm_lock)
+    return 1
+  }
+
+  shm_segments[shm_id].marked_for_removal = 1
+  shm_segments[shm_id].key = 0
+
+  // Release the creator's baseline reference so segment is freed immediately if
+  // unattached, or deferred until the last shm_detach drops ref_count to 0.
+  if shm_segments[shm_id].ref_count > 0 {
+    shm_segments[shm_id].ref_count = shm_segments[shm_id].ref_count - 1
+  }
+
+  if shm_segments[shm_id].ref_count == 0 {
+    var doomed_addr: u64 = shm_segments[shm_id].addr
+    shm_segments[shm_id].addr = 0
+    shm_segments[shm_id].size = 0
+    shm_segments[shm_id].marked_for_removal = 0
+    shm_segments[shm_id].in_use = 0
+    if shm_count > 0 {
+      shm_count = shm_count - 1
+    }
+    spinlock.spinlock_release(&shm_lock)
+    if doomed_addr != 0 {
+      memory.kfree(doomed_addr)
+    }
+    return 0
+  }
+
+  spinlock.spinlock_release(&shm_lock)
+  return 0
+}
+
 export fn shm_get(key: u32): u32 {
+  if key == IPC_PRIVATE { return 0xFFFFFFFF }
   ensure_shm_lock()
   spinlock.spinlock_acquire(&shm_lock)
   var i: u32 = 0
   while i < MAX_SHM_SEGMENTS {
     let idx: u32 = i
     if idx < shm_segments.len {
-      if shm_segments[idx].in_use == 1 and shm_segments[idx].key == key {
+      if shm_segments[idx].in_use == 1 and shm_segments[idx].marked_for_removal == 0 and shm_segments[idx].key == key {
+        if shm_segments[idx].ref_count == 0xFFFFFFFF {
+          spinlock.spinlock_release(&shm_lock)
+          return 0xFFFFFFFF
+        }
+        shm_segments[idx].ref_count = shm_segments[idx].ref_count + 1
         spinlock.spinlock_release(&shm_lock)
         return idx
       }

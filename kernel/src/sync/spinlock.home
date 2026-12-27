@@ -32,7 +32,7 @@ export struct TicketSpinlock {
 
 // Read-write spinlock
 export struct RWSpinlock {
-    lock: u32,                // Bit 31 = write lock, bits 0-30 = reader count
+    lock: u32,                // Bit 31 = write lock, Bit 30 = writer waiting, bits 0-29 = reader count
     writer_cpu: u32,
     irq_flags: u64
 }
@@ -40,7 +40,8 @@ export struct RWSpinlock {
 const SPINLOCK_UNLOCKED: u32 = 0
 const SPINLOCK_LOCKED: u32 = 1
 const RWLOCK_WRITER_BIT: u32 = 0x80000000
-const RWLOCK_READER_MASK: u32 = 0x7FFFFFFF
+const RWLOCK_WRITER_WAIT_BIT: u32 = 0x40000000
+const RWLOCK_READER_MASK: u32 = 0x3FFFFFFF
 
 // Atomic compare-and-swap
 //
@@ -284,8 +285,8 @@ export fn ticket_spinlock_try_acquire(lock: *TicketSpinlock): u32 {
     var serving: u32 = atomic_load(&lock.now_serving)
 
     if ticket == serving {
-        // Try to get ticket atomically
-        var old: u32 = atomic_cmpxchg(&lock.next_ticket, ticket, ticket + 1)
+        // Try to get ticket atomically (wrapping addition to match atomic_fetch_add)
+        var old: u32 = atomic_cmpxchg(&lock.next_ticket, ticket, ticket +% 1)
         if old == ticket {
             memory_barrier()
             lock.owner_cpu = get_cpu_id()
@@ -323,13 +324,13 @@ export fn rwspinlock_read_acquire(lock: *RWSpinlock) {
     loop {
         var old: u32 = atomic_load(&lock.lock)
 
-        // If writer is holding, wait
-        if (old & RWLOCK_WRITER_BIT) != 0 {
+        // If writer is holding or waiting, spin so writers are not starved
+        if (old & (RWLOCK_WRITER_BIT | RWLOCK_WRITER_WAIT_BIT)) != 0 {
             cpu_pause()
             continue
         }
 
-        // Guard against reader count overflow into the writer bit.
+        // Guard against reader count overflow into the writer bits.
         if (old & RWLOCK_READER_MASK) >= RWLOCK_READER_MASK {
             cpu_pause()
             continue
@@ -364,8 +365,8 @@ export fn rwspinlock_read_release(lock: *RWSpinlock) {
 export fn rwspinlock_read_try_acquire(lock: *RWSpinlock): u32 {
     var old: u32 = atomic_load(&lock.lock)
 
-    // If writer is holding or reader count would overflow into writer bit, fail
-    if (old & RWLOCK_WRITER_BIT) != 0 {
+    // If writer is holding/waiting or reader count would overflow, fail
+    if (old & (RWLOCK_WRITER_BIT | RWLOCK_WRITER_WAIT_BIT)) != 0 {
         return 0
     }
     if (old & RWLOCK_READER_MASK) >= RWLOCK_READER_MASK {
@@ -382,15 +383,22 @@ export fn rwspinlock_read_try_acquire(lock: *RWSpinlock): u32 {
     return 0
 }
 
-// Acquire write lock (exclusive)
+// Acquire write lock (exclusive) with writer-pending bit to prevent starvation
 export fn rwspinlock_write_acquire(lock: *RWSpinlock) {
     loop {
-        // Try to set writer bit when no readers or writers
-        var old: u32 = atomic_cmpxchg(&lock.lock, 0, RWLOCK_WRITER_BIT)
-        if old == 0 {
-            memory_barrier()
-            lock.writer_cpu = get_cpu_id()
-            return
+        var cur: u32 = atomic_load(&lock.lock)
+        // If no readers and no active writer, take the write lock directly
+        if (cur & (RWLOCK_WRITER_BIT | RWLOCK_READER_MASK)) == 0 {
+            if atomic_cmpxchg(&lock.lock, cur, RWLOCK_WRITER_BIT) == cur {
+                memory_barrier()
+                lock.writer_cpu = get_cpu_id()
+                return
+            }
+            continue
+        }
+        // Otherwise publish RWLOCK_WRITER_WAIT_BIT so new readers yield to us
+        if (cur & RWLOCK_WRITER_WAIT_BIT) == 0 {
+            _ = atomic_cmpxchg(&lock.lock, cur, cur | RWLOCK_WRITER_WAIT_BIT)
         }
         cpu_pause()
     }
@@ -400,7 +408,14 @@ export fn rwspinlock_write_acquire(lock: *RWSpinlock) {
 export fn rwspinlock_write_release(lock: *RWSpinlock) {
     lock.writer_cpu = 0xFFFFFFFF
     memory_barrier()
-    atomic_store(&lock.lock, 0)
+    loop {
+        var cur: u32 = atomic_load(&lock.lock)
+        var next: u32 = cur & ~RWLOCK_WRITER_BIT
+        if atomic_cmpxchg(&lock.lock, cur, next) == cur {
+            return
+        }
+        cpu_pause()
+    }
 }
 
 // Try acquire write lock
@@ -512,6 +527,18 @@ export fn spinlock_debug_acquire(lock: *SpinlockDebug, file: [*]u8, line: u32) {
 
     lock.acquire_time = foundation.get_ticks()
     lock.last_owner = get_cpu_id()
+    lock.line = line
+    let file_addr: u64 = @intFromPtr(file)
+    var fi: u32 = 0
+    if file_addr != 0 {
+        while fi < 63 {
+            let ch: u8 = unsafe { @as(*u8, @ptrFromInt(file_addr + @as(u64, fi))).* }
+            if ch == 0 { break }
+            lock.file[fi] = ch
+            fi = fi + 1
+        }
+    }
+    lock.file[fi] = 0
 
     // Warn if lock took too long
     var elapsed: u64 = lock.acquire_time - start_time

@@ -57,10 +57,17 @@ struct RunQueueEntry {
   vruntime: u64,        // Virtual runtime for CFS (only valid while on_rq == 1)
   priority: u32,        // Static priority
   sched_class: u32,     // Scheduling class
-  time_slice: u32,      // Remaining time slice (for RR)
+  time_slice: u32,      // Remaining time slice (for RR, in ms)
   cpu_affinity: u32,    // CPU affinity mask
+  pending_migrate: u32, // Deferred target CPU (0xFFFFFFFF = none)
   on_rq: u32,           // On run queue?
   next_free: u32        // Free-list link (used only when on_rq == 0)
+}
+
+struct SleepTimerEntry {
+  pid: u32,
+  wakeup_tick: u64,
+  active: u32
 }
 
 // PID → slot hash table. MAX_PROCESSES is a power of two, so a
@@ -107,6 +114,50 @@ var scheduling_decisions: u64 = 0
 
 // Nice to weight mapping (simplified)
 var nice_to_weight: [u32; 40] = undefined
+var sleep_timers: [SleepTimerEntry; 256] = undefined
+var sleep_timer_lock: spinlock.Spinlock = undefined
+
+fn cancel_sleep_timer(pid: u32) {
+  if scheduler_initialized == 0 or pid == 0 { return }
+  spinlock.spinlock_acquire_irq(&sleep_timer_lock)
+  var i: u32 = 0
+  while i < MAX_PROCESSES and i < sleep_timers.len {
+    if sleep_timers[i].active == 1 and sleep_timers[i].pid == pid {
+      sleep_timers[i].active = 0
+      sleep_timers[i].pid = 0
+      sleep_timers[i].wakeup_tick = 0
+    }
+    i = i + 1
+  }
+  spinlock.spinlock_release_irq(&sleep_timer_lock)
+}
+
+fn process_expired_sleep_timers() {
+  if scheduler_initialized == 0 { return }
+  let now_ticks: u64 = foundation.get_ticks()
+  var expired: [u32; 32] = [0; 32]
+  var exp_count: u32 = 0
+
+  spinlock.spinlock_acquire_irq(&sleep_timer_lock)
+  var i: u32 = 0
+  while i < MAX_PROCESSES and i < sleep_timers.len and exp_count < 32 {
+    if sleep_timers[i].active == 1 and now_ticks >= sleep_timers[i].wakeup_tick {
+      expired[exp_count] = sleep_timers[i].pid
+      exp_count = exp_count + 1
+      sleep_timers[i].active = 0
+      sleep_timers[i].pid = 0
+      sleep_timers[i].wakeup_tick = 0
+    }
+    i = i + 1
+  }
+  spinlock.spinlock_release_irq(&sleep_timer_lock)
+
+  var k: u32 = 0
+  while k < exp_count {
+    scheduler_wake(expired[k])
+    k = k + 1
+  }
+}
 
 // ============================================================================
 // INITIALIZATION
@@ -163,6 +214,9 @@ export fn scheduler_init() {
         cpu_rq[cidx].rq[j].pid = 0
         cpu_rq[cidx].rq[j].on_rq = 0
         cpu_rq[cidx].rq[j].vruntime = 0  // Meaningless while slot is free
+        cpu_rq[cidx].rq[j].sched_class = SCHED_NORMAL
+        cpu_rq[cidx].rq[j].cpu_affinity = 0xFFFFFFFF
+        cpu_rq[cidx].rq[j].pending_migrate = 0xFFFFFFFF
         if j + 1 < MAX_PROCESSES {
           cpu_rq[cidx].rq[j].next_free = j + 1
         } else {
@@ -178,6 +232,16 @@ export fn scheduler_init() {
         j = j + 1
       }
     }
+    i = i + 1
+  }
+
+  // Initialize sleep timer wheel
+  spinlock.spinlock_init(&sleep_timer_lock)
+  i = 0
+  while i < MAX_PROCESSES and i < sleep_timers.len {
+    sleep_timers[i].pid = 0
+    sleep_timers[i].wakeup_tick = 0
+    sleep_timers[i].active = 0
     i = i + 1
   }
 
@@ -342,9 +406,14 @@ export fn scheduler_enqueue(pid: u32, cpu_arg: u32) {
 
   cpu_rq[cpu].rq[slot].pid = pid
   cpu_rq[cpu].rq[slot].priority = prio
-  cpu_rq[cpu].rq[slot].sched_class = SCHED_NORMAL
+  // Preserve previously configured sched_class and cpu_affinity on re-enqueue;
+  // only initialize defaults when the slot has no affinity set yet.
+  if was_on_rq == 0 and cpu_rq[cpu].rq[slot].cpu_affinity == 0 {
+    cpu_rq[cpu].rq[slot].sched_class = SCHED_NORMAL
+    cpu_rq[cpu].rq[slot].cpu_affinity = 0xFFFFFFFF
+  }
+  cpu_rq[cpu].rq[slot].pending_migrate = 0xFFFFFFFF
   cpu_rq[cpu].rq[slot].time_slice = TIME_SLICE_MS
-  cpu_rq[cpu].rq[slot].cpu_affinity = 0xFFFFFFFF
   cpu_rq[cpu].rq[slot].on_rq = 1
 
   // Set vruntime to min_vruntime to be fair to new tasks
@@ -512,6 +581,10 @@ export fn scheduler_tick() {
   let cpu: u32 = cpu_v
   if cpu >= cpu_rq.len or cpu >= need_resched.len { return }
 
+  // Poll timed sleep wakeups before scheduling decisions
+  process_expired_sleep_timers()
+
+  var is_rt_curr: u32 = 0
   spinlock.spinlock_acquire_irq(&cpu_rq[cpu].lock)
 
   // Update CPU clock (100 Hz = 10ms = 10_000_000 ns)
@@ -519,30 +592,43 @@ export fn scheduler_tick() {
   cpu_rq[cpu].clock = cpu_rq[cpu].clock + tick_ns
   let cur_pid: u32 = cpu_rq[cpu].current
 
-  // Update current task's vruntime
   if cur_pid != 0 {
-    update_curr_vruntime(cpu, tick_ns)
-
-    // Decrement time slice for RR tasks
     var slot: u32 = find_rq_entry(cpu, cur_pid)
+    var cur_class: u32 = SCHED_NORMAL
     if slot != 0xFFFFFFFF and slot < MAX_PROCESSES {
-      if cpu_rq[cpu].rq[slot].sched_class == SCHED_RR {
-        if cpu_rq[cpu].rq[slot].time_slice > 0 {
-          cpu_rq[cpu].rq[slot].time_slice = cpu_rq[cpu].rq[slot].time_slice - 1
-        }
-        if cpu_rq[cpu].rq[slot].time_slice == 0 {
-          // Time slice expired, need resched
+      cur_class = cpu_rq[cpu].rq[slot].sched_class
+    }
+
+    if cur_class == SCHED_FIFO or cur_class == SCHED_RR or cur_class == SCHED_DEADLINE or rt_classes.rt_is_rt_task(cur_pid) {
+      is_rt_curr = 1
+      if slot != 0xFFFFFFFF and slot < MAX_PROCESSES and cur_class == SCHED_RR {
+        if cpu_rq[cpu].rq[slot].time_slice > 10 {
+          cpu_rq[cpu].rq[slot].time_slice = cpu_rq[cpu].rq[slot].time_slice - 10
+        } else {
           cpu_rq[cpu].rq[slot].time_slice = TIME_SLICE_MS
           need_resched[cpu] = 1
         }
       }
-
-      // Check if we should preempt (CFS: if another task has lower vruntime)
-      var next: u32 = pick_next_task_cfs(cpu)
-      if next != 0 and next != cur_pid {
-        var next_slot: u32 = find_rq_entry(cpu, next)
-        if next_slot != 0xFFFFFFFF and next_slot < MAX_PROCESSES {
-          if cpu_rq[cpu].rq[next_slot].vruntime + MIN_GRANULARITY_NS < cpu_rq[cpu].rq[slot].vruntime {
+      // If a higher-priority RT task became runnable, request resched
+      var next_rt: u32 = pick_next_task_cfs(cpu)
+      if next_rt != 0 and next_rt != cur_pid {
+        need_resched[cpu] = 1
+      }
+    } else {
+      // CFS class: update vruntime and check CFS preemption
+      update_curr_vruntime(cpu, tick_ns)
+      if slot != 0xFFFFFFFF and slot < MAX_PROCESSES {
+        var next: u32 = pick_next_task_cfs(cpu)
+        if next != 0 and next != cur_pid {
+          var next_slot: u32 = find_rq_entry(cpu, next)
+          if next_slot != 0xFFFFFFFF and next_slot < MAX_PROCESSES {
+            let next_cls: u32 = cpu_rq[cpu].rq[next_slot].sched_class
+            if next_cls == SCHED_FIFO or next_cls == SCHED_RR or next_cls == SCHED_DEADLINE or
+               cpu_rq[cpu].rq[next_slot].vruntime + MIN_GRANULARITY_NS < cpu_rq[cpu].rq[slot].vruntime {
+              need_resched[cpu] = 1
+            }
+          } else {
+            // Next task is from rt_classes (higher priority than CFS)
             need_resched[cpu] = 1
           }
         }
@@ -554,6 +640,11 @@ export fn scheduler_tick() {
   }
 
   spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
+
+  // Dispatch RT class tick outside runqueue lock
+  if is_rt_curr != 0 {
+    rt_classes.rt_tick()
+  }
 
   // Update accounting outside runqueue lock
   process.process_tick(cur_pid)
@@ -568,6 +659,9 @@ export fn schedule() {
   if cpu_v >= nr_cpus or cpu_v >= MAX_CPUS { cpu_v = 0 }
   let cpu: u32 = cpu_v
   if cpu >= cpu_rq.len or cpu >= need_resched.len { return }
+
+  var deferred_migrate_pid: u32 = 0
+  var deferred_migrate_dst: u32 = 0xFFFFFFFF
 
   spinlock.spinlock_acquire_irq(&cpu_rq[cpu].lock)
 
@@ -594,6 +688,14 @@ export fn schedule() {
     if process.process_get_state(prev) == 2 {
       process.process_set_state(prev, 1)  // READY
     }
+    let prev_slot: u32 = find_rq_entry(cpu, prev)
+    if prev_slot != 0xFFFFFFFF and prev_slot < MAX_PROCESSES {
+      if cpu_rq[cpu].rq[prev_slot].pending_migrate != 0xFFFFFFFF {
+        deferred_migrate_pid = prev
+        deferred_migrate_dst = cpu_rq[cpu].rq[prev_slot].pending_migrate
+        cpu_rq[cpu].rq[prev_slot].pending_migrate = 0xFFFFFFFF
+      }
+    }
   }
   process.process_set_state(next, 2)  // RUNNING
   cpu_rq[cpu].current = next
@@ -601,6 +703,16 @@ export fn schedule() {
   scheduling_decisions = scheduling_decisions + 1
 
   spinlock.spinlock_release_irq(&cpu_rq[cpu].lock)
+
+  // Notify RT scheduler class if next is an RT/DL task
+  if rt_classes.rt_is_rt_task(next) {
+    rt_classes.rt_task_running(next)
+  }
+
+  // Complete any deferred affinity migration now that prev is no longer running on cpu
+  if deferred_migrate_pid != 0 and deferred_migrate_dst < nr_cpus and deferred_migrate_dst != cpu {
+    migrate_task_locked(deferred_migrate_pid, cpu, deferred_migrate_dst)
+  }
 
   // Deliver pending signals outside runqueue lock before returning to userspace
   signal.signal_deliver(next)
@@ -654,6 +766,12 @@ export fn scheduler_exec(pid: u32) {
 }
 
 export fn scheduler_exit(pid: u32) {
+  // Cancel any pending timed sleep wakeup
+  cancel_sleep_timer(pid)
+
+  // Notify RT scheduler class
+  rt_classes.rt_task_exit(pid)
+
   // Clean up signal state
   signal.signal_exit(pid)
 
@@ -666,6 +784,9 @@ export fn scheduler_exit(pid: u32) {
 }
 
 export fn scheduler_wake(pid: u32) {
+  cancel_sleep_timer(pid)
+  rt_classes.rt_task_wake(pid)
+
   // Find which CPU the task is on
   var cpu_v: u32 = 0
   var found: u32 = 0
@@ -719,6 +840,7 @@ export fn scheduler_wake(pid: u32) {
 
 export fn scheduler_sleep(pid: u32) {
   process.process_set_state(pid, 3)  // BLOCKED
+  rt_classes.rt_task_blocked(pid)
 
   // If this was the current task, schedule another
   let cpu: u32 = get_current_cpu()
@@ -920,31 +1042,100 @@ export fn scheduler_set_priority(pid: u32, prio: u32) {
   }
 }
 
+// Atomically migrate a non-running task between CPUs using canonical lock ordering
+fn migrate_task_locked(pid: u32, src_cpu: u32, dst_cpu: u32) {
+  if src_cpu == dst_cpu or src_cpu >= cpu_rq.len or dst_cpu >= cpu_rq.len { return }
+  let first_cpu: u32 = if src_cpu < dst_cpu { src_cpu } else { dst_cpu }
+  let second_cpu: u32 = if src_cpu < dst_cpu { dst_cpu } else { src_cpu }
+  spinlock.spinlock_acquire_irq(&cpu_rq[first_cpu].lock)
+  spinlock.spinlock_acquire_irq(&cpu_rq[second_cpu].lock)
+
+  let src_slot: u32 = find_rq_entry(src_cpu, pid)
+  if src_slot != 0xFFFFFFFF and src_slot < MAX_PROCESSES and cpu_rq[src_cpu].current != pid {
+    let dst_slot: u32 = find_free_rq_slot(dst_cpu)
+    if dst_slot != 0xFFFFFFFF and dst_slot < MAX_PROCESSES {
+      let prio: u32 = cpu_rq[src_cpu].rq[src_slot].priority
+      let sclass: u32 = cpu_rq[src_cpu].rq[src_slot].sched_class
+      let tslice: u32 = cpu_rq[src_cpu].rq[src_slot].time_slice
+      let affinity: u32 = cpu_rq[src_cpu].rq[src_slot].cpu_affinity
+
+      if cpu_rq[src_cpu].rq[src_slot].on_rq == 1 {
+        if prio < nice_to_weight.len {
+          if cpu_rq[src_cpu].load_weight >= nice_to_weight[prio] {
+            cpu_rq[src_cpu].load_weight = cpu_rq[src_cpu].load_weight - nice_to_weight[prio]
+          } else {
+            cpu_rq[src_cpu].load_weight = 0
+          }
+        }
+        if cpu_rq[src_cpu].nr_running > 0 {
+          cpu_rq[src_cpu].nr_running = cpu_rq[src_cpu].nr_running - 1
+        }
+      }
+      hash_remove(src_cpu, pid)
+      free_rq_slot(src_cpu, src_slot)
+
+      hash_insert(dst_cpu, pid, dst_slot)
+      cpu_rq[dst_cpu].rq[dst_slot].pid = pid
+      cpu_rq[dst_cpu].rq[dst_slot].priority = prio
+      cpu_rq[dst_cpu].rq[dst_slot].sched_class = sclass
+      cpu_rq[dst_cpu].rq[dst_slot].time_slice = tslice
+      cpu_rq[dst_cpu].rq[dst_slot].cpu_affinity = affinity
+      cpu_rq[dst_cpu].rq[dst_slot].pending_migrate = 0xFFFFFFFF
+      cpu_rq[dst_cpu].rq[dst_slot].vruntime = cpu_rq[dst_cpu].min_vruntime
+      cpu_rq[dst_cpu].rq[dst_slot].on_rq = 1
+      cpu_rq[dst_cpu].nr_running = cpu_rq[dst_cpu].nr_running + 1
+      if prio < nice_to_weight.len {
+        cpu_rq[dst_cpu].load_weight = cpu_rq[dst_cpu].load_weight + nice_to_weight[prio]
+      }
+    }
+  }
+
+  spinlock.spinlock_release_irq(&cpu_rq[second_cpu].lock)
+  spinlock.spinlock_release_irq(&cpu_rq[first_cpu].lock)
+}
+
 export fn scheduler_set_affinity(pid: u32, mask: u32) {
+  if mask == 0 { return }
   var cpu: u32 = 0
   while cpu < nr_cpus {
     let cidx: u32 = cpu
     if cidx < cpu_rq.len {
+      spinlock.spinlock_acquire_irq(&cpu_rq[cidx].lock)
       var slot: u32 = find_rq_entry(cidx, pid)
       if slot != 0xFFFFFFFF and slot < MAX_PROCESSES {
         cpu_rq[cidx].rq[slot].cpu_affinity = mask
 
-        // If current CPU not in affinity, migrate
-        if (mask & (1 << cidx)) == 0 {
-          // Find a CPU in the mask
+        if (mask & (@as(u32, 1) << cidx)) == 0 {
+          // Find a target CPU in mask
+          var target_cpu: u32 = 0xFFFFFFFF
           var new_cpu: u32 = 0
           while new_cpu < nr_cpus {
-            if (mask & (1 << new_cpu)) != 0 {
-              scheduler_dequeue(pid, cidx)
-              scheduler_enqueue(pid, new_cpu)
-              return
+            if (mask & (@as(u32, 1) << new_cpu)) != 0 {
+              target_cpu = new_cpu
+              break
             }
             new_cpu = new_cpu + 1
           }
+          if target_cpu != 0xFFFFFFFF {
+            if cpu_rq[cidx].current == pid {
+              // Defer migration until schedule() switches this task off cidx
+              cpu_rq[cidx].rq[slot].pending_migrate = target_cpu
+              if cidx < need_resched.len {
+                need_resched[cidx] = 1
+              }
+              spinlock.spinlock_release_irq(&cpu_rq[cidx].lock)
+              return
+            }
+            spinlock.spinlock_release_irq(&cpu_rq[cidx].lock)
+            migrate_task_locked(pid, cidx, target_cpu)
+            return
+          }
         }
 
+        spinlock.spinlock_release_irq(&cpu_rq[cidx].lock)
         return
       }
+      spinlock.spinlock_release_irq(&cpu_rq[cidx].lock)
     }
     cpu = cpu + 1
   }
@@ -988,7 +1179,34 @@ export fn block_current() {
 }
 
 export fn block_current_timeout(ms: u32) {
-  scheduler_sleep(get_current_pid())
+  let pid: u32 = get_current_pid()
+  if pid == 0 { return }
+  if scheduler_initialized != 0 {
+    let wait_ticks: u64 = if ms == 0 { 1 } else { (@as(u64, ms) + 9) / 10 }
+    let deadline: u64 = foundation.get_ticks() + wait_ticks
+
+    spinlock.spinlock_acquire_irq(&sleep_timer_lock)
+    // Reuse existing entry for pid if present, otherwise allocate a free slot
+    var slot: u32 = 0xFFFFFFFF
+    var i: u32 = 0
+    while i < MAX_PROCESSES and i < sleep_timers.len {
+      if sleep_timers[i].active == 1 and sleep_timers[i].pid == pid {
+        slot = i
+        break
+      }
+      if slot == 0xFFFFFFFF and sleep_timers[i].active == 0 {
+        slot = i
+      }
+      i = i + 1
+    }
+    if slot != 0xFFFFFFFF and slot < sleep_timers.len {
+      sleep_timers[slot].pid = pid
+      sleep_timers[slot].wakeup_tick = deadline
+      sleep_timers[slot].active = 1
+    }
+    spinlock.spinlock_release_irq(&sleep_timer_lock)
+  }
+  scheduler_sleep(pid)
 }
 
 export fn wake_process(pid: u32) {

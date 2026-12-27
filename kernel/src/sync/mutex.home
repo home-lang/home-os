@@ -10,6 +10,13 @@ import "spinlock.home" as spinlock
 const MUTEX_UNLOCKED: u32 = 0
 const MUTEX_LOCKED: u32 = 1
 const MUTEX_CONTENDED: u32 = 2  // Locked with waiters
+const INVALID_PID: u32 = 0xFFFFFFFF
+const MUTEX_TICK_MS: u64 = 10   // 100 Hz system timer (10 ms per tick)
+
+fn mutex_ms_to_ticks(ms: u32): u64 {
+    if ms == 0 { return 0 }
+    return (@intCast(ms, u64) + MUTEX_TICK_MS - 1) / MUTEX_TICK_MS
+}
 
 // Wait queue entry
 struct WaitQueueEntry {
@@ -248,7 +255,7 @@ fn waitqueue_highest_priority(wq: *WaitQueue): u32 {
 // Initialize mutex
 export fn mutex_init(mutex: *Mutex) {
     mutex.state = MUTEX_UNLOCKED
-    mutex.owner = 0
+    mutex.owner = INVALID_PID
     mutex.owner_cpu = 0xFFFFFFFF
     mutex.recursion_count = 0
     mutex.flags = 0
@@ -376,12 +383,12 @@ export fn mutex_lock(mutex: *Mutex) {
 
     // Priority inheritance: serialize owner read and single original_priority capture
     // under waiters.lock so multiple priority boosts never clobber original_priority,
-    // and re-verify owner is still active (non-zero and mutex still locked).
+    // and re-verify owner is still active (valid PID and mutex still locked).
     if (mutex.flags & MUTEX_FLAG_PI) != 0 {
         spinlock.spinlock_acquire(&mutex.waiters.lock)
         let cur_owner: u32 = foundation.atomic_load_u32(@intFromPtr(&mutex.owner))
         let cur_state: u32 = foundation.atomic_load_u32(@intFromPtr(&mutex.state))
-        if cur_owner != 0 and cur_owner != current_pid and cur_state != MUTEX_UNLOCKED {
+        if cur_owner != INVALID_PID and cur_owner != current_pid and cur_state != MUTEX_UNLOCKED {
             var waiter_prio: u32 = 0
             var w: *WaitQueueEntry = mutex.waiters.head
             while w != null {
@@ -433,38 +440,83 @@ export fn mutex_unlock(mutex: *Mutex) {
         }
     }
 
-    // Restore priority if PI was used — clear owner and read/clear original_priority
-    // atomically under waiters.lock so mutex_lock PI cannot boost an exiting owner.
+    // Restore priority if PI was used — read/clear original_priority under waiters.lock
+    // before handing off or releasing ownership.
+    var orig_prio: u32 = 0
     if (mutex.flags & MUTEX_FLAG_PI) != 0 {
         spinlock.spinlock_acquire(&mutex.waiters.lock)
-        let orig_prio: u32 = mutex.original_priority
+        orig_prio = mutex.original_priority
         mutex.original_priority = 0
-        foundation.atomic_store_u32(@intFromPtr(&mutex.owner), 0)
+        spinlock.spinlock_release(&mutex.waiters.lock)
+    }
+
+    // Atomic fast path: transition LOCKED -> UNLOCKED only if no waiter transitioned us to CONTENDED
+    foundation.atomic_store_u32(@intFromPtr(&mutex.owner), INVALID_PID)
+    foundation.memory_barrier_release()
+    if spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_LOCKED, MUTEX_UNLOCKED) == MUTEX_LOCKED {
+        if orig_prio != 0 {
+            process.process_set_priority(current_pid, orig_prio)
+        }
+        return
+    }
+
+    // Contended path: assign ownership directly to the next waiter under waiters.lock
+    // so priority inheritance boosts immediately target the handed-off owner.
+    spinlock.spinlock_acquire(&mutex.waiters.lock)
+    if mutex.waiters.head != null {
+        var next_entry: *WaitQueueEntry = mutex.waiters.head
+        mutex.waiters.head = next_entry.next
+        if mutex.waiters.head != null {
+            mutex.waiters.head.prev = null
+        } else {
+            mutex.waiters.tail = null
+        }
+        next_entry.next = null
+        next_entry.prev = null
+        if mutex.waiters.count > 0 { mutex.waiters.count = mutex.waiters.count - 1 }
+        let next_pid: u32 = next_entry.pid
+        foundation.atomic_store_u32(@intFromPtr(&mutex.owner), next_pid)
+        foundation.memory_barrier_release()
+        foundation.atomic_store_u32(@intFromPtr(&next_entry.woken), 1)
         spinlock.spinlock_release(&mutex.waiters.lock)
         if orig_prio != 0 {
             process.process_set_priority(current_pid, orig_prio)
         }
-    } else {
-        // Clear owner with release ordering before dropping lock state
-        foundation.atomic_store_u32(@intFromPtr(&mutex.owner), 0)
-    }
-    foundation.memory_barrier_release()
-
-    // Atomic fast path: transition LOCKED -> UNLOCKED only if no waiter transitioned us to CONTENDED
-    if spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_LOCKED, MUTEX_UNLOCKED) == MUTEX_LOCKED {
+        scheduler.wake_process(next_pid)
         return
     }
+    spinlock.spinlock_release(&mutex.waiters.lock)
 
-    // Contended path: wake one waiter; if queue is empty, transition CONTENDED -> UNLOCKED
-    if waitqueue_wake_one(&mutex.waiters) == 0 {
-        foundation.atomic_store_u32(@intFromPtr(&mutex.state), MUTEX_UNLOCKED)
-        foundation.memory_barrier()
-        // Re-check in case a waiter enqueued between wake_one and setting UNLOCKED
-        if mutex.waiters.count > 0 {
-            if spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_UNLOCKED, MUTEX_CONTENDED) == MUTEX_UNLOCKED {
-                if waitqueue_wake_one(&mutex.waiters) == 0 {
-                    foundation.atomic_store_u32(@intFromPtr(&mutex.state), MUTEX_UNLOCKED)
+    if orig_prio != 0 {
+        process.process_set_priority(current_pid, orig_prio)
+    }
+
+    // Queue was empty: transition CONTENDED -> UNLOCKED and re-check for late waiter
+    foundation.atomic_store_u32(@intFromPtr(&mutex.state), MUTEX_UNLOCKED)
+    foundation.memory_barrier()
+    if mutex.waiters.count > 0 {
+        if spinlock.atomic_cmpxchg_u32(&mutex.state, MUTEX_UNLOCKED, MUTEX_CONTENDED) == MUTEX_UNLOCKED {
+            spinlock.spinlock_acquire(&mutex.waiters.lock)
+            if mutex.waiters.head != null {
+                var late_entry: *WaitQueueEntry = mutex.waiters.head
+                mutex.waiters.head = late_entry.next
+                if mutex.waiters.head != null {
+                    mutex.waiters.head.prev = null
+                } else {
+                    mutex.waiters.tail = null
                 }
+                late_entry.next = null
+                late_entry.prev = null
+                if mutex.waiters.count > 0 { mutex.waiters.count = mutex.waiters.count - 1 }
+                let late_pid: u32 = late_entry.pid
+                foundation.atomic_store_u32(@intFromPtr(&mutex.owner), late_pid)
+                foundation.memory_barrier_release()
+                foundation.atomic_store_u32(@intFromPtr(&late_entry.woken), 1)
+                spinlock.spinlock_release(&mutex.waiters.lock)
+                scheduler.wake_process(late_pid)
+            } else {
+                spinlock.spinlock_release(&mutex.waiters.lock)
+                foundation.atomic_store_u32(@intFromPtr(&mutex.state), MUTEX_UNLOCKED)
             }
         }
     }
@@ -539,7 +591,7 @@ export fn mutex_lock_timeout(mutex: *Mutex, timeout_ms: u32): u32 {
     }
 
     // Wait with timeout
-    var deadline: u64 = foundation.get_ticks() + @intCast(timeout_ms, u64) * 1000
+    var deadline: u64 = foundation.get_ticks() + mutex_ms_to_ticks(timeout_ms)
 
     while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
         foundation.memory_barrier_acquire()
@@ -604,7 +656,7 @@ export fn mutex_get_waiter_count(mutex: *Mutex): u32 {
 // Initialize RW mutex
 export fn rwmutex_init(rw: *RWMutex) {
     rw.state = 0
-    rw.writer_pid = 0
+    rw.writer_pid = INVALID_PID
     rw.flags = 0
     waitqueue_init(&rw.writer_queue)
     waitqueue_init(&rw.reader_queue)
@@ -669,6 +721,12 @@ export fn rwmutex_read_lock(rw: *RWMutex) {
             continue
         }
 
+        // Prevent i32 reader overflow (0x7FFFFFFF -> negative)
+        if state >= 0x7FFFFFFE {
+            scheduler.block_current_timeout(1)
+            continue
+        }
+
         // Try to increment reader count
         var new_state: i32 = state + 1
         var old: i32 = spinlock.atomic_cmpxchg_i32(&rw.state, state, new_state)
@@ -678,14 +736,20 @@ export fn rwmutex_read_lock(rw: *RWMutex) {
     }
 }
 
-// Release read lock
+// Release read lock (CAS-guarded so unbalanced unlock never underflows 0 -> -1)
 export fn rwmutex_read_unlock(rw: *RWMutex) {
-    var old: i32 = spinlock.atomic_fetch_sub_i32(&rw.state, 1)
-    foundation.memory_barrier_seq_cst()
-
-    // If we were last reader and writers waiting, wake one
-    if old == 1 and foundation.atomic_load_u32(@intFromPtr(&rw.writer_queue.count)) > 0 {
-        waitqueue_wake_one(&rw.writer_queue)
+    loop {
+        var cur: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&rw.state)))
+        if cur <= 0 {
+            return
+        }
+        if spinlock.atomic_cmpxchg_i32(&rw.state, cur, cur - 1) == cur {
+            foundation.memory_barrier_seq_cst()
+            if cur == 1 and foundation.atomic_load_u32(@intFromPtr(&rw.writer_queue.count)) > 0 {
+                waitqueue_wake_one(&rw.writer_queue)
+            }
+            return
+        }
     }
 }
 
@@ -693,7 +757,7 @@ export fn rwmutex_read_unlock(rw: *RWMutex) {
 export fn rwmutex_try_read_lock(rw: *RWMutex): u32 {
     var state: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&rw.state)))
 
-    if state < 0 {
+    if state < 0 or state >= 0x7FFFFFFE {
         return 0
     }
 
@@ -769,7 +833,7 @@ export fn rwmutex_write_lock(rw: *RWMutex) {
 
 // Release write lock
 export fn rwmutex_write_unlock(rw: *RWMutex) {
-    rw.writer_pid = 0
+    rw.writer_pid = INVALID_PID
     foundation.memory_barrier_release()
 
     // Set to unlocked, then full barrier before reading waiter counts (ARM64 lost-wakeup fix)
@@ -794,15 +858,20 @@ export fn rwmutex_try_write_lock(rw: *RWMutex): u32 {
     return 0
 }
 
-// Upgrade read to write lock
-export fn rwmutex_upgrade(rw: *RWMutex) {
-    rwmutex_read_unlock(rw)
-    rwmutex_write_lock(rw)
+// Atomically upgrade a sole-reader hold (state == 1) into a write lock (state == -1).
+// Returns 1 on success, 0 on failure (caller retains its read lock).
+export fn rwmutex_upgrade(rw: *RWMutex): u32 {
+    var old: i32 = spinlock.atomic_cmpxchg_i32(&rw.state, 1, -1)
+    if old == 1 {
+        rw.writer_pid = get_current_pid()
+        return 1
+    }
+    return 0
 }
 
 // Downgrade write to read lock
 export fn rwmutex_downgrade(rw: *RWMutex) {
-    rw.writer_pid = 0
+    rw.writer_pid = INVALID_PID
     foundation.memory_barrier_release()
     spinlock.atomic_store_i32(&rw.state, 1)  // Single reader
     foundation.memory_barrier_seq_cst()
@@ -879,7 +948,7 @@ export fn condvar_wait_timeout(cv: *CondVar, mutex: *Mutex, timeout_ms: u32): u3
     waitqueue_add(&cv.waiters, entry)
     mutex_unlock(mutex)
 
-    var deadline: u64 = foundation.get_ticks() + @intCast(timeout_ms, u64) * 1000
+    var deadline: u64 = foundation.get_ticks() + mutex_ms_to_ticks(timeout_ms)
 
     while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
         foundation.memory_barrier_acquire()

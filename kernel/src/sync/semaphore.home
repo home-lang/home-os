@@ -243,9 +243,18 @@ fn get_current_pid(): u32 {
 
 // ============= Counting Semaphore =============
 
+const SEM_TICK_MS: u64 = 10  // 100 Hz system timer (10 ms per tick)
+
+fn sem_ms_to_ticks(ms: u32): u64 {
+    if ms == 0 { return 0 }
+    return (@intCast(ms, u64) + SEM_TICK_MS - 1) / SEM_TICK_MS
+}
+
 // Initialize semaphore
 export fn semaphore_init(sem: *Semaphore, initial: u32) {
-    sem.count = @intCast(initial, i32)
+    var clamped: u32 = initial
+    if clamped > 0x7FFFFFFF { clamped = 0x7FFFFFFF }
+    sem.count = @intCast(clamped, i32)
     sem.max_count = 0  // Unlimited
     semqueue_init(&sem.waiters)
 
@@ -258,8 +267,15 @@ export fn semaphore_init(sem: *Semaphore, initial: u32) {
 
 // Initialize with max count
 export fn semaphore_init_bounded(sem: *Semaphore, initial: u32, max: u32) {
-    sem.count = @intCast(initial, i32)
-    sem.max_count = max
+    var clamped_max: u32 = max
+    if clamped_max > 0x7FFFFFFF { clamped_max = 0x7FFFFFFF }
+    var clamped_init: u32 = initial
+    if clamped_init > 0x7FFFFFFF { clamped_init = 0x7FFFFFFF }
+    if clamped_max > 0 and clamped_init > clamped_max {
+        clamped_init = clamped_max
+    }
+    sem.count = @intCast(clamped_init, i32)
+    sem.max_count = clamped_max
     semqueue_init(&sem.waiters)
 
     var i: u32 = 0
@@ -522,7 +538,7 @@ export fn semaphore_wait_timeout(sem: *Semaphore, timeout_ms: u32): u32 {
         _ = semqueue_wake_eligible(&sem.waiters, sem)
     }
 
-    var deadline: u64 = foundation.get_ticks() + @intCast(timeout_ms, u64) * 1000
+    var deadline: u64 = foundation.get_ticks() + sem_ms_to_ticks(timeout_ms)
 
     while foundation.atomic_load_u32(@intFromPtr(&entry.woken)) == 0 {
         if foundation.get_ticks() >= deadline {
@@ -754,10 +770,26 @@ export fn rwsemaphore_read_lock(sem: *RWSemaphore) {
     }
 }
 
-// Release read (up_read)
+// Release read (up_read) with CAS underflow guards on count and active_readers
 export fn rwsemaphore_read_unlock(sem: *RWSemaphore) {
-    _ = spinlock.atomic_fetch_sub_u32(&sem.active_readers, 1)
-    var old_count: i32 = spinlock.atomic_fetch_sub_i32(&sem.count, 1)
+    var old_count: i32 = 0
+    loop {
+        var cur: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&sem.count)))
+        if cur <= 0 {
+            return
+        }
+        if spinlock.atomic_cmpxchg_i32(&sem.count, cur, cur - 1) == cur {
+            old_count = cur
+            break
+        }
+    }
+    loop {
+        var ar: u32 = foundation.atomic_load_u32(@intFromPtr(&sem.active_readers))
+        if ar == 0 { break }
+        if spinlock.atomic_cmpxchg_u32(&sem.active_readers, ar, ar - 1) == ar {
+            break
+        }
+    }
     foundation.memory_barrier_seq_cst()
 
     // If we were last reader and writers waiting (waiter frees its own entry)
@@ -1089,12 +1121,38 @@ export fn barrier_wait(barrier: *Barrier): u32 {
     return 0
 }
 
-// Reset barrier
+// Reset barrier (wakes any currently blocked waiters so they never deadlock or leak entries)
 export fn barrier_reset(barrier: *Barrier) {
+    var wake_pids: [MAX_SEM_WAITERS]u32 = [0; MAX_SEM_WAITERS]
+    var wake_count: u32 = 0
+
     spinlock.spinlock_acquire(&barrier.lock)
     barrier.waiting = 0
-    barrier.generation = barrier.generation + 1
+    barrier.generation = barrier.generation +% 1
+
+    while barrier.waiters.head != null {
+        var entry: *SemWaitEntry = barrier.waiters.head
+        barrier.waiters.head = entry.next
+        entry.next = null
+        entry.prev = null
+        if barrier.waiters.count > 0 { barrier.waiters.count = barrier.waiters.count - 1 }
+
+        let wake_pid: u32 = entry.pid
+        foundation.memory_barrier_release()
+        foundation.atomic_store_u32(@intFromPtr(&entry.woken), 1)
+        if wake_count < MAX_SEM_WAITERS {
+            wake_pids[wake_count] = wake_pid
+            wake_count = wake_count + 1
+        }
+    }
+    barrier.waiters.tail = null
     spinlock.spinlock_release(&barrier.lock)
+
+    var i: u32 = 0
+    while i < wake_count {
+        scheduler.wake_process(wake_pids[i])
+        i = i + 1
+    }
 }
 
 // ============= Latch (One-shot barrier) =============
@@ -1107,14 +1165,26 @@ export struct Latch {
 
 // Initialize latch
 export fn latch_init(latch: *Latch, count: u32) {
-    latch.count = @intCast(count, i32)
+    var clamped: u32 = count
+    if clamped > 0x7FFFFFFF { clamped = 0x7FFFFFFF }
+    latch.count = @intCast(clamped, i32)
     semqueue_init(&latch.waiters)
     spinlock.spinlock_init(&latch.lock)
 }
 
-// Count down
+// Count down (saturating at 0 via CAS loop so over-decrement never wraps i32)
 export fn latch_count_down(latch: *Latch) {
-    var old: i32 = spinlock.atomic_fetch_sub_i32(&latch.count, 1)
+    var old: i32 = 0
+    loop {
+        var cur: i32 = @as(i32, foundation.atomic_load_u32(@intFromPtr(&latch.count)))
+        if cur <= 0 {
+            return
+        }
+        if spinlock.atomic_cmpxchg_i32(&latch.count, cur, cur - 1) == cur {
+            old = cur
+            break
+        }
+    }
 
     if old == 1 {
         // We reached zero - wake all (snapshot pid BEFORE publishing woken = 1; no UAF)
@@ -1152,16 +1222,18 @@ export fn latch_count_down(latch: *Latch) {
 
 // Wait for latch
 export fn latch_wait(latch: *Latch) {
-    if latch.count <= 0 {
+    if @as(i32, foundation.atomic_load_u32(@intFromPtr(&latch.count))) <= 0 {
+        foundation.memory_barrier_acquire()
         return  // Already released
     }
 
     var entry: *SemWaitEntry = alloc_sem_entry()
     if entry == null {
         // Busy wait fallback
-        while latch.count > 0 {
+        while @as(i32, foundation.atomic_load_u32(@intFromPtr(&latch.count))) > 0 {
             foundation.hlt()
         }
+        foundation.memory_barrier_acquire()
         return
     }
 
@@ -1171,8 +1243,9 @@ export fn latch_wait(latch: *Latch) {
     spinlock.spinlock_acquire(&latch.lock)
 
     // Double check
-    if latch.count <= 0 {
+    if @as(i32, foundation.atomic_load_u32(@intFromPtr(&latch.count))) <= 0 {
         spinlock.spinlock_release(&latch.lock)
+        foundation.memory_barrier_acquire()
         free_sem_entry(entry)
         return
     }

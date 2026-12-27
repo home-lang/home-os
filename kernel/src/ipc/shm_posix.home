@@ -100,6 +100,7 @@ pub const ShmHandle = struct {
     flags: u32,             // Open flags
     offset: u64,            // Current offset (for read/write)
     pid: u32,               // Owner process
+    generation: u64,        // Monotonic generation to prevent FD-reuse mismatch
     valid: bool,
 }
 
@@ -109,6 +110,7 @@ pub const ShmMapping = struct {
     object_id: u32,
     pid: u32,
     fd: i32,
+    handle_gen: u64,
     phys_addr: u64,
     length: u64,
     valid: bool,
@@ -133,6 +135,7 @@ var total_objects_created: u64 = 0
 var total_bytes_allocated: u64 = 0
 var peak_objects: u32 = 0
 var current_objects: u32 = 0
+var next_handle_gen: u64 = 1
 
 // ============================================================================
 // Initialization
@@ -197,6 +200,7 @@ export fn shm_posix_init() void {
             handles[ii].flags = 0
             handles[ii].offset = 0
             handles[ii].pid = 0
+            handles[ii].generation = 0
         }
         i += 1
     }
@@ -210,6 +214,7 @@ export fn shm_posix_init() void {
             mappings[ii].object_id = 0
             mappings[ii].pid = 0
             mappings[ii].fd = -1
+            mappings[ii].handle_gen = 0
             mappings[ii].phys_addr = 0
             mappings[ii].length = 0
         }
@@ -378,15 +383,23 @@ fn allocate_shm_memory(size: u64) u64 {
     return addr
 }
 
-fn free_shm_memory(addr: u64, size: u64) void {
+fn free_shm_memory_pages(addr: u64, size: u64) void {
     if (addr == 0 or size == 0) { return }
     var pages: u64 = (size + 4095) / 4096
     memory.pmm_free_pages(addr, pages)
+}
+
+fn free_shm_memory(addr: u64, size: u64) void {
+    if (addr == 0 or size == 0) { return }
+    free_shm_memory_pages(addr, size)
+    ensure_shm_posix_lock()
+    spinlock.spinlock_acquire(&shm_posix_lock)
     if (total_bytes_allocated >= size) {
         total_bytes_allocated -= size
     } else {
         total_bytes_allocated = 0
     }
+    spinlock.spinlock_release(&shm_posix_lock)
 }
 
 fn check_shm_perms(obj_idx: u32, flags: u32, caller_uid: u32, caller_gid: u32) bool {
@@ -547,29 +560,60 @@ export fn shm_open(name: [*]const u8, name_len: u32, flags: u32, mode: u32) i32 
             handles[handle].flags = flags
             handles[handle].offset = 0
             handles[handle].pid = caller_pid
+            handles[handle].generation = next_handle_gen
+            next_handle_gen += 1
             handles[handle].valid = true
         }
 
         shm_objects[obj_idx].ref_count += 1
         shm_objects[obj_idx].atime = get_current_time()
 
+        var trunc_free_addr: u64 = 0
+        var trunc_free_size: u64 = 0
+        var trunc_zero_addr: u64 = 0
+        var trunc_zero_size: u64 = 0
         if ((flags & O_TRUNC) != 0 and ((flags & 3) == O_RDWR or (flags & 3) == O_WRONLY) and shm_objects[obj_idx].size > 0) {
             if (shm_objects[obj_idx].map_count > 0) {
-                if (shm_objects[obj_idx].address != 0) {
-                    memory.memset(shm_objects[obj_idx].address, 0, shm_objects[obj_idx].size)
-                }
+                trunc_zero_addr = shm_objects[obj_idx].address
+                trunc_zero_size = shm_objects[obj_idx].size
                 shm_objects[obj_idx].size = 0
-            } else {
-                if (shm_objects[obj_idx].address != 0) {
-                    free_shm_memory(shm_objects[obj_idx].address, shm_objects[obj_idx].allocated_size)
-                    shm_objects[obj_idx].address = 0
-                    shm_objects[obj_idx].physical = 0
+                shm_objects[obj_idx].resizing = 1
+                // Clamp existing mappings to 0 length
+                var mi: u32 = 0
+                while (mi < MAX_MAPPINGS and mi < mappings.len) {
+                    if (mappings[mi].valid and mappings[mi].object_id == obj_idx) {
+                        mappings[mi].length = 0
+                    }
+                    mi += 1
                 }
+            } else {
+                trunc_free_addr = shm_objects[obj_idx].address
+                trunc_free_size = shm_objects[obj_idx].allocated_size
+                shm_objects[obj_idx].address = 0
+                shm_objects[obj_idx].physical = 0
                 shm_objects[obj_idx].size = 0
                 shm_objects[obj_idx].allocated_size = 0
+                if (total_bytes_allocated >= trunc_free_size) {
+                    total_bytes_allocated -= trunc_free_size
+                } else {
+                    total_bytes_allocated = 0
+                }
             }
             shm_objects[obj_idx].mtime = get_current_time()
         }
+
+        spinlock.spinlock_release(&shm_posix_lock)
+
+        if (trunc_free_addr != 0 and trunc_free_size != 0) {
+            free_shm_memory_pages(trunc_free_addr, trunc_free_size)
+        }
+        if (trunc_zero_addr != 0 and trunc_zero_size != 0) {
+            memory.memset(trunc_zero_addr, 0, trunc_zero_size)
+            spinlock.spinlock_acquire(&shm_posix_lock)
+            shm_objects[obj_idx].resizing = 0
+            spinlock.spinlock_release(&shm_posix_lock)
+        }
+        return @as(i32, @intCast(handle))
     }
 
     spinlock.spinlock_release(&shm_posix_lock)
@@ -616,9 +660,16 @@ export fn shm_unlink(name: [*]const u8, name_len: u32) i32 {
 
         shm_objects[obj_idx].state = SHM_UNLINKED
 
+        var doomed_addr: u64 = 0
+        var doomed_size: u64 = 0
         if (shm_objects[obj_idx].ref_count == 0 and shm_objects[obj_idx].map_count == 0) {
-            free_object(obj_idx)
+            detach_object_locked(obj_idx, &doomed_addr, &doomed_size)
         }
+        spinlock.spinlock_release(&shm_posix_lock)
+        if (doomed_addr != 0 and doomed_size != 0) {
+            free_shm_memory_pages(doomed_addr, doomed_size)
+        }
+        return 0
     }
 
     spinlock.spinlock_release(&shm_posix_lock)
@@ -666,11 +717,18 @@ export fn shm_close(fd: i32) i32 {
 
             handles[handle].valid = false
 
+            var doomed_addr: u64 = 0
+            var doomed_size: u64 = 0
             if (shm_objects[obj_idx].state == SHM_UNLINKED and
                 shm_objects[obj_idx].ref_count == 0 and
                 shm_objects[obj_idx].map_count == 0) {
-                free_object(obj_idx)
+                detach_object_locked(obj_idx, &doomed_addr, &doomed_size)
             }
+            spinlock.spinlock_release(&shm_posix_lock)
+            if (doomed_addr != 0 and doomed_size != 0) {
+                free_shm_memory_pages(doomed_addr, doomed_size)
+            }
+            return 0
         }
     }
 
@@ -732,6 +790,10 @@ export fn shm_ftruncate(fd: i32, length: u64) i32 {
                     spinlock.spinlock_release(&shm_posix_lock)
                     return EBUSY
                 }
+                if (shm_objects[obj_idx].ref_count == 0xFFFFFFFF) {
+                    spinlock.spinlock_release(&shm_posix_lock)
+                    return EMFILE
+                }
 
                 // Mark object resizing and pin ref_count so we can perform large
                 // allocation + memcpy outside shm_posix_lock without blocking CPUs/IRQs.
@@ -744,15 +806,20 @@ export fn shm_ftruncate(fd: i32, length: u64) i32 {
 
                 var new_addr: u64 = allocate_shm_memory(length)
                 if (new_addr == 0) {
+                    var fail_addr: u64 = 0
+                    var fail_size: u64 = 0
                     spinlock.spinlock_acquire(&shm_posix_lock)
                     shm_objects[obj_idx].resizing = 0
                     if (shm_objects[obj_idx].ref_count > 0) { shm_objects[obj_idx].ref_count -= 1 }
                     if (shm_objects[obj_idx].state == SHM_UNLINKED and
                         shm_objects[obj_idx].ref_count == 0 and
                         shm_objects[obj_idx].map_count == 0) {
-                        free_object(obj_idx)
+                        detach_object_locked(obj_idx, &fail_addr, &fail_size)
                     }
                     spinlock.spinlock_release(&shm_posix_lock)
+                    if (fail_addr != 0 and fail_size != 0) {
+                        free_shm_memory_pages(fail_addr, fail_size)
+                    }
                     return ENOMEM
                 }
 
@@ -764,6 +831,8 @@ export fn shm_ftruncate(fd: i32, length: u64) i32 {
                     }
                 }
 
+                var doomed_addr: u64 = 0
+                var doomed_size: u64 = 0
                 spinlock.spinlock_acquire(&shm_posix_lock)
                 shm_objects[obj_idx].address = new_addr
                 shm_objects[obj_idx].physical = new_addr
@@ -775,16 +844,67 @@ export fn shm_ftruncate(fd: i32, length: u64) i32 {
                 if (shm_objects[obj_idx].state == SHM_UNLINKED and
                     shm_objects[obj_idx].ref_count == 0 and
                     shm_objects[obj_idx].map_count == 0) {
-                    free_object(obj_idx)
+                    detach_object_locked(obj_idx, &doomed_addr, &doomed_size)
                 }
                 spinlock.spinlock_release(&shm_posix_lock)
 
                 if (old_addr != 0) {
                     free_shm_memory(old_addr, old_alloc)
                 }
+                if (doomed_addr != 0 and doomed_size != 0) {
+                    free_shm_memory_pages(doomed_addr, doomed_size)
+                }
                 return 0
             } else if (length < shm_objects[obj_idx].size and shm_objects[obj_idx].address != 0) {
-                memory.memset(shm_objects[obj_idx].address + length, 0, shm_objects[obj_idx].size - length)
+                if (shm_objects[obj_idx].ref_count == 0xFFFFFFFF) {
+                    spinlock.spinlock_release(&shm_posix_lock)
+                    return EMFILE
+                }
+                let shrink_base: u64 = shm_objects[obj_idx].address
+                let shrink_old_size: u64 = shm_objects[obj_idx].size
+                let obj_phys: u64 = shm_objects[obj_idx].physical
+
+                // Clamp any active mappings whose range extends past the new truncated length
+                var mi: u32 = 0
+                while (mi < MAX_MAPPINGS and mi < mappings.len) {
+                    if (mappings[mi].valid and mappings[mi].object_id == obj_idx) {
+                        var map_off: u64 = 0
+                        if (mappings[mi].phys_addr >= obj_phys) {
+                            map_off = mappings[mi].phys_addr - obj_phys
+                        }
+                        if (map_off >= length) {
+                            mappings[mi].length = 0
+                        } else if (map_off + mappings[mi].length > length) {
+                            mappings[mi].length = length - map_off
+                        }
+                    }
+                    mi += 1
+                }
+
+                shm_objects[obj_idx].size = length
+                shm_objects[obj_idx].mtime = get_current_time()
+                shm_objects[obj_idx].resizing = 1
+                shm_objects[obj_idx].ref_count += 1
+                spinlock.spinlock_release(&shm_posix_lock)
+
+                // Zero truncated tail OUTSIDE shm_posix_lock
+                memory.memset(shrink_base + length, 0, shrink_old_size - length)
+
+                var doomed_addr: u64 = 0
+                var doomed_size: u64 = 0
+                spinlock.spinlock_acquire(&shm_posix_lock)
+                shm_objects[obj_idx].resizing = 0
+                if (shm_objects[obj_idx].ref_count > 0) { shm_objects[obj_idx].ref_count -= 1 }
+                if (shm_objects[obj_idx].state == SHM_UNLINKED and
+                    shm_objects[obj_idx].ref_count == 0 and
+                    shm_objects[obj_idx].map_count == 0) {
+                    detach_object_locked(obj_idx, &doomed_addr, &doomed_size)
+                }
+                spinlock.spinlock_release(&shm_posix_lock)
+                if (doomed_addr != 0 and doomed_size != 0) {
+                    free_shm_memory_pages(doomed_addr, doomed_size)
+                }
+                return 0
             }
 
             shm_objects[obj_idx].size = length
@@ -940,6 +1060,7 @@ export fn shm_get_physical(fd: i32, offset: u64, length: u64, prot: u32 = 1) u64
             mappings[map_slot].object_id = obj_idx
             mappings[map_slot].pid = process.sys_getpid()
             mappings[map_slot].fd = fd
+            mappings[map_slot].handle_gen = handles[handle].generation
             mappings[map_slot].phys_addr = phys
             mappings[map_slot].length = length
             mappings[map_slot].valid = true
@@ -961,6 +1082,8 @@ export fn shm_munmap_addr(phys_addr: u64) void {
     ensure_shm_posix_lock()
     spinlock.spinlock_acquire(&shm_posix_lock)
 
+    var doomed_addr: u64 = 0
+    var doomed_size: u64 = 0
     var mi: u32 = 0
     while (mi < MAX_MAPPINGS and mi < mappings.len) {
         if (mappings[mi].valid and mappings[mi].pid == caller_pid and mappings[mi].phys_addr == phys_addr) {
@@ -973,7 +1096,7 @@ export fn shm_munmap_addr(phys_addr: u64) void {
                 if (shm_objects[obj_idx].state == SHM_UNLINKED and
                     shm_objects[obj_idx].ref_count == 0 and
                     shm_objects[obj_idx].map_count == 0) {
-                    free_object(obj_idx)
+                    detach_object_locked(obj_idx, &doomed_addr, &doomed_size)
                 }
             }
             break
@@ -982,6 +1105,9 @@ export fn shm_munmap_addr(phys_addr: u64) void {
     }
 
     spinlock.spinlock_release(&shm_posix_lock)
+    if (doomed_addr != 0 and doomed_size != 0) {
+        free_shm_memory_pages(doomed_addr, doomed_size)
+    }
 }
 
 export fn shm_munmap(fd: i32) void {
@@ -989,16 +1115,31 @@ export fn shm_munmap(fd: i32) void {
         return
     }
     let caller_pid: u32 = process.sys_getpid()
+    let handle: u32 = @as(u32, @intCast(fd))
 
     ensure_shm_posix_lock()
     spinlock.spinlock_acquire(&shm_posix_lock)
 
-    // Locate an actual active mapping created by caller_pid for this fd —
-    // works even if shm_close(fd) was already called (POSIX semantics) and
-    // rejects repeated munmap calls with no active mapping.
+    // If the handle is currently open for caller_pid, bind lookup to its exact
+    // generation and object_id so recycling an FD never unmaps a stale mapping.
+    var filter_gen: u64 = 0
+    var filter_obj: u32 = 0xFFFFFFFF
+    if (handle < MAX_HANDLES and handle < handles.len) {
+        if (handles[handle].valid and handles[handle].pid == caller_pid) {
+            filter_gen = handles[handle].generation
+            filter_obj = handles[handle].object_id
+        }
+    }
+
+    var doomed_addr: u64 = 0
+    var doomed_size: u64 = 0
     var mi: u32 = 0
     while (mi < MAX_MAPPINGS and mi < mappings.len) {
         if (mappings[mi].valid and mappings[mi].pid == caller_pid and mappings[mi].fd == fd) {
+            if (filter_gen != 0 and (mappings[mi].handle_gen != filter_gen or mappings[mi].object_id != filter_obj)) {
+                mi += 1
+                continue
+            }
             let obj_idx: u32 = mappings[mi].object_id
             mappings[mi].valid = false
             if (obj_idx < MAX_SHM_OBJECTS and obj_idx < shm_objects.len) {
@@ -1008,7 +1149,7 @@ export fn shm_munmap(fd: i32) void {
                 if (shm_objects[obj_idx].state == SHM_UNLINKED and
                     shm_objects[obj_idx].ref_count == 0 and
                     shm_objects[obj_idx].map_count == 0) {
-                    free_object(obj_idx)
+                    detach_object_locked(obj_idx, &doomed_addr, &doomed_size)
                 }
             }
             break
@@ -1017,19 +1158,30 @@ export fn shm_munmap(fd: i32) void {
     }
 
     spinlock.spinlock_release(&shm_posix_lock)
+    if (doomed_addr != 0 and doomed_size != 0) {
+        free_shm_memory_pages(doomed_addr, doomed_size)
+    }
 }
 
 // ============================================================================
 // Internal Helpers
 // ============================================================================
 
-fn free_object(obj_idx: u32) void {
+// Detach backing memory from an unlinked object under shm_posix_lock; caller
+// MUST invoke free_shm_memory_pages(*out_addr, *out_size) AFTER releasing lock.
+fn detach_object_locked(obj_idx: u32, out_addr: *u64, out_size: *u64) void {
+    out_addr.* = 0
+    out_size.* = 0
     if (obj_idx >= MAX_SHM_OBJECTS or obj_idx >= shm_objects.len) {
         return
     }
     if (obj_idx < shm_objects.len) {
-        if (shm_objects[obj_idx].address != 0) {
-            free_shm_memory(shm_objects[obj_idx].address, shm_objects[obj_idx].allocated_size)
+        out_addr.* = shm_objects[obj_idx].address
+        out_size.* = shm_objects[obj_idx].allocated_size
+        if (total_bytes_allocated >= shm_objects[obj_idx].allocated_size) {
+            total_bytes_allocated -= shm_objects[obj_idx].allocated_size
+        } else {
+            total_bytes_allocated = 0
         }
 
         shm_objects[obj_idx].state = SHM_FREE
@@ -1043,8 +1195,6 @@ fn free_object(obj_idx: u32) void {
     if (current_objects > 0) {
         current_objects -= 1
     }
-
-    serial.write_string("[SHM-POSIX] Object freed\n")
 }
 
 fn write_name(obj_idx: u32) void {
@@ -1065,6 +1215,10 @@ fn write_name(obj_idx: u32) void {
 // ============================================================================
 
 export fn shm_list() void {
+    if (!initialized) { return }
+    ensure_shm_posix_lock()
+    spinlock.spinlock_acquire(&shm_posix_lock)
+
     serial.write_string("\n[SHM-POSIX] Named Shared Memory Objects:\n")
     serial.write_string("Name                     Size        Refs  Maps  Mode\n")
     serial.write_string("--------------------------------------------------------\n")
@@ -1105,26 +1259,41 @@ export fn shm_list() void {
     if (count == 0) {
         serial.write_string("  (no objects)\n")
     }
+    spinlock.spinlock_release(&shm_posix_lock)
 }
 
 export fn shm_stats() void {
+    if (!initialized) { return }
+    ensure_shm_posix_lock()
+    spinlock.spinlock_acquire(&shm_posix_lock)
+    let cur_objs: u32 = current_objects
+    let pk_objs: u32 = peak_objects
+    let tot_created: u64 = total_objects_created
+    let tot_bytes: u64 = total_bytes_allocated
+    spinlock.spinlock_release(&shm_posix_lock)
+
     serial.write_string("\n[SHM-POSIX] Statistics:\n")
     serial.write_string("  Current objects: ")
-    serial.write_u32(current_objects)
+    serial.write_u32(cur_objs)
     serial.write_string("\n")
     serial.write_string("  Peak objects: ")
-    serial.write_u32(peak_objects)
+    serial.write_u32(pk_objs)
     serial.write_string("\n")
     serial.write_string("  Total created: ")
-    serial.write_u64(total_objects_created)
+    serial.write_u64(tot_created)
     serial.write_string("\n")
     serial.write_string("  Total allocated: ")
-    serial.write_u64(total_bytes_allocated)
+    serial.write_u64(tot_bytes)
     serial.write_string(" bytes\n")
 }
 
 export fn shm_get_count() u32 {
-    return current_objects
+    if (!initialized) { return 0 }
+    ensure_shm_posix_lock()
+    spinlock.spinlock_acquire(&shm_posix_lock)
+    let cnt: u32 = current_objects
+    spinlock.spinlock_release(&shm_posix_lock)
+    return cnt
 }
 
 export fn shm_exists(name: [*]const u8, name_len: u32) bool {
