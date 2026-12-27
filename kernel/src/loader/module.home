@@ -4,6 +4,7 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/process.home" as process
+import "../mm/vmalloc.home" as vmalloc
 import "../security/capabilities.home" as capabilities
 import "../security/hardened_usercopy.home" as usercopy
 import "../crypto/ed25519.home" as ed25519
@@ -36,11 +37,12 @@ fn module_lock_acquire() {
   spinlock.spinlock_acquire(&module_lock)
 }
 
-// Copy `len` bytes from user or kernel source into kernel destination using
-// SMAP-safe copy_from_user when the source lies in userspace.
-fn copy_input_bytes(dst: u64, src: u64, len: u64): u32 {
+// Copy `len` bytes into kernel destination. When `from_user != 0` (syscall caller),
+// strictly require a validated userspace pointer and reject kernel addresses.
+fn copy_input_bytes(dst: u64, src: u64, len: u64, from_user: u32): u32 {
   if dst == 0 or src == 0 or len == 0 { return 1 }
-  if usercopy.is_user_address(src) {
+  if from_user != 0 {
+    if !usercopy.is_user_address(src) { return 1 }
     let copied: i64 = usercopy.copy_from_user(dst, src, len)
     if copied < 0 or @as(u64, copied) != len { return 1 }
     return 0
@@ -49,10 +51,12 @@ fn copy_input_bytes(dst: u64, src: u64, len: u64): u32 {
   return 0
 }
 
-// Copy NUL-terminated string from user or kernel source into kernel buffer.
-fn copy_input_cstr(dst: u64, src: u64, max_len: u64): u32 {
+// Copy NUL-terminated string into kernel buffer. Strictly requires user pointer
+// when `from_user != 0` so syscall callers cannot read arbitrary kernel memory.
+fn copy_input_cstr(dst: u64, src: u64, max_len: u64, from_user: u32): u32 {
   if dst == 0 or src == 0 or max_len == 0 { return 1 }
-  if usercopy.is_user_address(src) {
+  if from_user != 0 {
+    if !usercopy.is_user_address(src) { return 1 }
     let copied: i64 = usercopy.strncpy_from_user(dst, src, max_len)
     if copied < 0 { return 1 }
     unsafe { @as(*u8, @ptrFromInt(dst + max_len - 1)).* = 0 }
@@ -69,6 +73,51 @@ fn copy_input_cstr(dst: u64, src: u64, max_len: u64): u32 {
   return 0
 }
 
+fn mod_names_equal(a: *u8, b: *u8): u32 {
+  let pa: u64 = @intFromPtr(a)
+  let pb: u64 = @intFromPtr(b)
+  var i: u64 = 0
+  while i < 64 {
+    let ca: u8 = unsafe { @as(*u8, @ptrFromInt(pa + i)).* }
+    let cb: u8 = unsafe { @as(*u8, @ptrFromInt(pb + i)).* }
+    if ca != cb { return 0 }
+    if ca == 0 { return 1 }
+    i = i + 1
+  }
+  return 1
+}
+
+// Transition vmalloc module pages from RW-NX (load phase) to RX (W^X execution phase).
+fn module_protect_rx(base: u64, size: u32): u32 {
+  let pages: u64 = (@as(u64, size) + 4095) >> 12
+  let rx_flags: u64 = if @targetIs("aarch64") {
+    // ARM64: Valid | Page | RO | Inner-Shareable | AF | UXN (kernel-executable, non-writable)
+    (1 << 0) | (1 << 1) | (1 << 7) | (3 << 8) | (1 << 10) | (1 << 54)
+  } else {
+    // x86_64: Present (RO, executable: WRITE=0, NX=0)
+    1 << 0
+  }
+  var i: u64 = 0
+  while i < pages {
+    let va: u64 = base + (i * 4096)
+    let pa: u64 = memory.vmm_get_kernel_physical(va)
+    if pa == 0 { return 1 }
+    if memory.vmm_map_page(va, pa, rx_flags) != 0 { return 1 }
+    if @targetIs("aarch64") {
+      let va_arg: u64 = va >> 12
+      unsafe { asm!("tlbi vaae1is, {}", in(reg) va_arg) }
+    } else {
+      foundation.invlpg(va)
+    }
+    i = i + 1
+  }
+  if @targetIs("aarch64") {
+    unsafe { asm!("dsb ish") }
+    unsafe { asm!("isb") }
+  }
+  return 0
+}
+
 export fn module_add_trusted_key(pubkey: u64): u32 {
   if pubkey == 0 { return 1 }
   let caller_pid: u32 = process.sys_getpid()
@@ -76,8 +125,9 @@ export fn module_add_trusted_key(pubkey: u64): u32 {
     foundation.serial_write_string("[Module] DENIED: caller lacks CAP_SYS_MODULE for key install\n")
     return 1
   }
+  let from_user: u32 = if caller_pid != 0 { 1 } else { 0 }
   var key_buf: [32]u8 = [0; 32]
-  if copy_input_bytes(@intFromPtr(&key_buf[0]), pubkey, 32) != 0 {
+  if copy_input_bytes(@intFromPtr(&key_buf[0]), pubkey, 32, from_user) != 0 {
     foundation.serial_write_string("[Module] DENIED: invalid pubkey pointer\n")
     return 1
   }
@@ -142,6 +192,7 @@ struct Module {
   name: [u8; 64],
   base: u64,
   size: u32,
+  alloc_size: u32,
   init: u64,
   exit: u64,
   loaded: u32
@@ -158,6 +209,7 @@ export fn module_init() {
     if idx < modules.len {
       modules[idx].base = 0
       modules[idx].size = 0
+      modules[idx].alloc_size = 0
       modules[idx].init = 0
       modules[idx].exit = 0
       modules[idx].loaded = 0
@@ -179,23 +231,24 @@ export fn module_load(name: u64, data: u64, size: u32): u32 {
     foundation.serial_write_string("[Module] DENIED: caller lacks CAP_SYS_MODULE\n")
     return 0xFFFFFFFF
   }
+  let from_user: u32 = if caller_pid != 0 { 1 } else { 0 }
 
   // Copy module name via SMAP-safe usercopy outside module_lock.
   var name_buf: [64]u8 = [0; 64]
-  if copy_input_cstr(@intFromPtr(&name_buf[0]), name, 64) != 0 {
+  if copy_input_cstr(@intFromPtr(&name_buf[0]), name, 64, from_user) != 0 {
     foundation.serial_write_string("[Module] DENIED: invalid module name pointer\n")
     return 0xFFFFFFFF
   }
+  if name_buf[0] == 0 { return 0xFFFFFFFF }
 
-  // Copy caller-supplied module bytes into kernel-private memory FIRST via
-  // SMAP-safe copy_from_user so Ed25519 verification cannot be bypassed by TOCTOU.
-  var mem: u64 = memory.kmalloc(size)
+  // Allocate page-aligned executable-capable vmalloc memory (RW during load, transitioned to RX below).
+  var mem: u64 = vmalloc.vmalloc(@as(u64, size))
   if mem == 0 {
     return 0xFFFFFFFF
   }
 
-  if copy_input_bytes(mem, data, @as(u64, size)) != 0 {
-    memory.kfree(mem)
+  if copy_input_bytes(mem, data, @as(u64, size), from_user) != 0 {
+    vmalloc.vfree(mem, @as(u64, size))
     foundation.serial_write_string("[Module] DENIED: failed to copy module image\n")
     return 0xFFFFFFFF
   }
@@ -214,16 +267,37 @@ export fn module_load(name: u64, data: u64, size: u32): u32 {
   }
   spinlock.spinlock_release(&module_lock)
 
+  var payload_size: u32 = size
   if enforce != 0 {
     if module_verify_signature_snapshot(mem, size, @intFromPtr(&keys_snapshot[0]), key_cnt) == 0 {
-      memory.kfree(mem)
+      vmalloc.vfree(mem, @as(u64, size))
       foundation.serial_write_string("[Module] DENIED: missing or invalid module signature\n")
       return 0xFFFFFFFF
     }
+    // Strip the 80-byte signature trailer from reported executable module size
+    payload_size = size - MOD_SIG_TRAILER_LEN
   }
 
-  // Re-acquire module_lock only to claim and populate the module slot.
+  // Transition module pages from RW-NX to RX (W^X enforcement) before activating
+  if module_protect_rx(mem, size) != 0 {
+    vmalloc.vfree(mem, @as(u64, size))
+    foundation.serial_write_string("[Module] DENIED: failed to apply RX protection\n")
+    return 0xFFFFFFFF
+  }
+
+  // Re-acquire module_lock to reject duplicate module names and claim a slot.
   module_lock_acquire()
+  var dup_i: u32 = 0
+  while dup_i < MAX_MODULES and dup_i < modules.len {
+    if modules[dup_i].loaded != 0 and mod_names_equal(&modules[dup_i].name[0], &name_buf[0]) == 1 {
+      spinlock.spinlock_release(&module_lock)
+      vmalloc.vfree(mem, @as(u64, size))
+      foundation.serial_write_string("[Module] DENIED: duplicate module name\n")
+      return 0xFFFFFFFF
+    }
+    dup_i = dup_i + 1
+  }
+
   var idx: u32 = 0xFFFFFFFF
   var s: u32 = 0
   while s < MAX_MODULES {
@@ -239,7 +313,7 @@ export fn module_load(name: u64, data: u64, size: u32): u32 {
   let slot: u32 = idx
   if slot == 0xFFFFFFFF or slot >= modules.len {
     spinlock.spinlock_release(&module_lock)
-    memory.kfree(mem)
+    vmalloc.vfree(mem, @as(u64, size))
     return 0xFFFFFFFF
   }
 
@@ -251,7 +325,8 @@ export fn module_load(name: u64, data: u64, size: u32): u32 {
   modules[slot].name[63] = 0
 
   modules[slot].base = mem
-  modules[slot].size = size
+  modules[slot].size = payload_size
+  modules[slot].alloc_size = size
   modules[slot].init = 0
   modules[slot].exit = 0
   modules[slot].loaded = 1
@@ -290,16 +365,25 @@ export fn module_unload(module_id: u32): u32 {
   unloaded_name[63] = 0
 
   let base_to_free: u64 = modules[module_id].base
+  let alloc_sz: u32 = modules[module_id].alloc_size
+  let exit_fn_addr: u64 = modules[module_id].exit
   modules[module_id].base = 0
   modules[module_id].size = 0
+  modules[module_id].alloc_size = 0
   modules[module_id].init = 0
   modules[module_id].exit = 0
   modules[module_id].name[0] = 0
   modules[module_id].loaded = 0
   spinlock.spinlock_release(&module_lock)
 
+  // Invoke module's registered exit callback outside module_lock BEFORE freeing its code pages
+  if exit_fn_addr != 0 {
+    let exit_cb: fn() void = @ptrFromInt(exit_fn_addr)
+    exit_cb()
+  }
+
   if base_to_free != 0 {
-    memory.kfree(base_to_free)
+    vmalloc.vfree(base_to_free, @as(u64, alloc_sz))
   }
 
   foundation.serial_write_string("[Module] Unloaded: ")

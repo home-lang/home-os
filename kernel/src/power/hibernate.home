@@ -502,6 +502,12 @@ export fn pm_hibernate(): i32 {
         return -2
     }
 
+    // Require authentication key before writing image so hibernate_resume will accept it
+    if hib_auth_key_set == 0 {
+        basics.print("hibernate: Refusing to write unauthenticated image (no auth key set)\n")
+        return -7
+    }
+
     hib_ctx.start_time = kernel.get_time_us() as u64
     basics.print("hibernate: Starting hibernate sequence...\n")
 
@@ -556,10 +562,16 @@ export fn pm_hibernate(): i32 {
         // ACPI S5 (soft off) or S4 (hibernate)
         kernel.acpi_enter_sleep(4)
     } else {
-        // PSCI SYSTEM_OFF
+        // PSCI SYSTEM_OFF (pass 32-bit function ID via register with full SMCCC clobbers)
+        let psci_off: u64 = 0x84000008
         asm volatile (
-            "mov x0, #0x84000008\n"  // PSCI_SYSTEM_OFF
+            "mov x0, %[func]\n"
             "smc #0\n"
+            :
+            : [func] "r" (psci_off)
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "memory"
         )
     }
 
@@ -575,11 +587,11 @@ export fn pm_hibernate(): i32 {
 // (keeps 4 KiB buffers off the kernel stack).
 var hib_io_page: [4096]u8 = [0; 4096]
 
-// Low-RAM trampoline staging area for pages that overlap live boot stack / hib_ctx / hib_io_page.
-// Pages overlapping live resume structures are staged here in Pass 2 and atomically copied
-// to their final physical destinations right before switching CR3/SP/IP.
-const MAX_DEFERRED_PAGES: u32 = 16
-var hib_trampoline_pages: [65536]u8 = [0; 65536]  // 16 * 4096 bytes
+// Low-RAM trampoline staging area for pages that overlap live boot stack / hib_ctx /
+// hib_io_page / deferred metadata / trampoline code / page tables.
+// Sized to 64 pages (256 KiB) with pre-Pass-2 overlap verification and non-overlapping copy order.
+const MAX_DEFERRED_PAGES: u32 = 64
+var hib_trampoline_pages: [262144]u8 = [0; 262144]  // 64 * 4096 bytes
 var hib_deferred_dst: [MAX_DEFERRED_PAGES]u64 = [0; MAX_DEFERRED_PAGES]
 var hib_deferred_src: [MAX_DEFERRED_PAGES]u64 = [0; MAX_DEFERRED_PAGES]
 var hib_deferred_count: u32 = 0
@@ -843,9 +855,8 @@ export fn hibernate_resume(): bool {
         cpu_id = cpu_id + 1
     }
 
-    // Snapshot resume parameters and compute live resume ranges. Pages overlapping
-    // these ranges are staged into hib_trampoline_pages during Pass 2 and relocated
-    // atomically by hibernate_trampoline_jump() instead of being silently dropped.
+    // Snapshot resume parameters and compute the COMPLETE live resume self-set:
+    // hib_ctx, boot stack, hib_io_page, deferred arrays, trampoline code, and staging pages.
     let saved_resume_cr3: u64 = hib_ctx.header.resume_cr3
     let saved_resume_stack: u64 = hib_ctx.header.resume_stack
     let saved_resume_entry: u64 = hib_ctx.header.resume_entry
@@ -854,7 +865,47 @@ export fn hibernate_resume(): bool {
     let cur_stack_page: u64 = (kernel.get_current_stack() as u64) & ~@as(u64, 4095)
     let io_page_addr: u64 = @intFromPtr(&hib_io_page) & ~@as(u64, 4095)
     let tramp_lo: u64 = @intFromPtr(&hib_trampoline_pages[0]) & ~@as(u64, 4095)
-    let tramp_hi: u64 = ((@intFromPtr(&hib_trampoline_pages[0]) + 65536 + 4095) & ~@as(u64, 4095))
+    let tramp_hi: u64 = ((@intFromPtr(&hib_trampoline_pages[0]) + 262144 + 4095) & ~@as(u64, 4095))
+    let def_dst_lo: u64 = @intFromPtr(&hib_deferred_dst[0]) & ~@as(u64, 4095)
+    let def_dst_hi: u64 = ((@intFromPtr(&hib_deferred_dst[0]) + (@as(u64, MAX_DEFERRED_PAGES) * 8) + 4095) & ~@as(u64, 4095))
+    let def_src_lo: u64 = @intFromPtr(&hib_deferred_src[0]) & ~@as(u64, 4095)
+    let def_src_hi: u64 = ((@intFromPtr(&hib_deferred_src[0]) + (@as(u64, MAX_DEFERRED_PAGES) * 8) + 4095) & ~@as(u64, 4095))
+    let tramp_code_lo: u64 = (@intFromPtr(&hibernate_trampoline_jump)) & ~@as(u64, 4095)
+    let tramp_code_hi: u64 = tramp_code_lo + 8192
+
+    // Pre-scan overlapping page count BEFORE Pass 2 overwrites any live RAM so we
+    // abort cleanly rather than leaving RAM half-corrupted if staging capacity is exceeded.
+    let total_entries: u64 = hib_ctx.header.pfn_map_entries
+    var pre_pos: u64 = hib_ctx.header.pfn_map_offset
+    var pre_overlaps: u32 = 0
+    var pi: u64 = 0
+    while pi < total_entries {
+        var pe: PageEntry
+        if !read_from_swap(pre_pos, &pe as *void, entry_sz) {
+            return false
+        }
+        if pe.pfn >= total_pages {
+            return false
+        }
+        pre_pos = pre_pos + entry_sz
+        let pa: u64 = kernel.pfn_to_virt(pe.pfn) as u64
+        let overlaps: bool = (pa >= hib_ctx_lo and pa < hib_ctx_hi) or
+                             pa == cur_stack_page or
+                             pa == (cur_stack_page - 4096) or
+                             pa == io_page_addr or
+                             (pa >= def_dst_lo and pa < def_dst_hi) or
+                             (pa >= def_src_lo and pa < def_src_hi) or
+                             (pa >= tramp_code_lo and pa < tramp_code_hi) or
+                             (pa >= tramp_lo and pa < tramp_hi)
+        if overlaps {
+            pre_overlaps = pre_overlaps + 1
+            if pre_overlaps > MAX_DEFERRED_PAGES {
+                basics.print("hibernate: Too many overlapping live pages for trampoline staging (aborted cleanly)\n")
+                return false
+            }
+        }
+        pi = pi + 1
+    }
 
     hib_deferred_count = 0
 
@@ -865,7 +916,6 @@ export fn hibernate_resume(): bool {
 
     var pfn_map_pos = hib_ctx.header.pfn_map_offset
     var page_data_pos = page_data_start
-    let total_entries: u64 = hib_ctx.header.pfn_map_entries
 
     var i: u64 = 0
     while i < total_entries {
@@ -884,6 +934,9 @@ export fn hibernate_resume(): bool {
                                  page_addr == cur_stack_page or
                                  page_addr == (cur_stack_page - 4096) or
                                  page_addr == io_page_addr or
+                                 (page_addr >= def_dst_lo and page_addr < def_dst_hi) or
+                                 (page_addr >= def_src_lo and page_addr < def_src_hi) or
+                                 (page_addr >= tramp_code_lo and page_addr < tramp_code_hi) or
                                  (page_addr >= tramp_lo and page_addr < tramp_hi)
         if !is_live_self {
             if !read_from_swap(page_data_pos, page_addr as *void, 4096) {
@@ -910,6 +963,31 @@ export fn hibernate_resume(): bool {
         }
 
         i = i + 1
+    }
+
+    // Order deferred copies so pages targeting outside [tramp_lo, tramp_hi) execute
+    // FIRST, and pages targeting inside [tramp_lo, tramp_hi) execute LAST (preventing
+    // an early copy into tramp_lo from clobbering later staged source pages).
+    var s_idx: u32 = 0
+    while s_idx < hib_deferred_count {
+        let d_in_tramp: bool = hib_deferred_dst[s_idx] >= tramp_lo and hib_deferred_dst[s_idx] < tramp_hi
+        if d_in_tramp {
+            var swap_j: u32 = s_idx + 1
+            while swap_j < hib_deferred_count {
+                let j_in_tramp: bool = hib_deferred_dst[swap_j] >= tramp_lo and hib_deferred_dst[swap_j] < tramp_hi
+                if !j_in_tramp {
+                    let td: u64 = hib_deferred_dst[s_idx]
+                    let ts: u64 = hib_deferred_src[s_idx]
+                    hib_deferred_dst[s_idx] = hib_deferred_dst[swap_j]
+                    hib_deferred_src[s_idx] = hib_deferred_src[swap_j]
+                    hib_deferred_dst[swap_j] = td
+                    hib_deferred_src[swap_j] = ts
+                    break
+                }
+                swap_j = swap_j + 1
+            }
+        }
+        s_idx = s_idx + 1
     }
 
     basics.print("\n")
@@ -972,11 +1050,11 @@ fn invalidate_hibernate_image(): void {
 // Statistics
 // ============================================
 
-// Get hibernate statistics
+// Get hibernate statistics (null-safe output pointers)
 export fn hibernate_get_stats(pages: *u64, snapshot_ms: *u64, write_ms: *u64): void {
-    *pages = hib_ctx.pages_written
-    *snapshot_ms = hib_ctx.snapshot_time / 1000
-    *write_ms = hib_ctx.write_time / 1000
+    if pages != null { *pages = hib_ctx.pages_written }
+    if snapshot_ms != null { *snapshot_ms = hib_ctx.snapshot_time / 1000 }
+    if write_ms != null { *write_ms = hib_ctx.write_time / 1000 }
 }
 
 // Print hibernate status

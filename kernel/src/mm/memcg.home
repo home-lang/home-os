@@ -332,6 +332,13 @@ export fn memcg_destroy(cgroup_id: u32) u32 {
         return 1
     }
 
+    // Cannot destroy if memory or swap usage is non-zero (prevents ancestor quota leak)
+    if (cg.usage.current != 0 or cg.usage.swap != 0) {
+        memcg_lock_release()
+        serial.write_string("[MEMCG] Cannot destroy: non-zero memory/swap usage\n")
+        return 1
+    }
+
     // Cannot destroy if has children
     var i: u32 = 0
     while (i < memcg_count) {
@@ -450,6 +457,12 @@ export fn memcg_get_cgroup_for_pid(pid: u32) u32 {
 // Memory Charging (Core Integration)
 // ============================================================================
 
+// Return codes from memcg_charge_locked:
+//   0 = charged cleanly
+//   1 = denied (hard limit / invalid)
+//   2 = over hard limit, needs unlocked swap-out + retry
+//   3 = charged, needs unlocked proactive reclaim (above high watermark)
+//   4 = over hard limit, swap disabled, needs unlocked OOM trigger if enabled
 fn memcg_charge_locked(cgroup_id: u32, size: u64, allow_reclaim: u32) u32 {
     if (cgroup_id >= memcg_count or cgroup_id >= memcgroups.len) { return 1 }
 
@@ -465,22 +478,12 @@ fn memcg_charge_locked(cgroup_id: u32, size: u64, allow_reclaim: u32) u32 {
             return 1
         }
 
-        // Try swap if enabled
         if (cg.swap_enabled == 1) {
-            var swap_result: u32 = try_swap_out(cgroup_id, size)
-            if (swap_result != 0) {
-                update_pressure(cgroup_id, PRESSURE_CRITICAL)
-                notify_pressure_change(cgroup_id)
-
-                if (cg.oom_kill_enabled == 1) {
-                    trigger_oom(cgroup_id)
-                }
-                return 1
-            }
+            return 2
         } else {
             update_pressure(cgroup_id, PRESSURE_CRITICAL)
             notify_pressure_change(cgroup_id)
-            return 1
+            return if (cg.oom_kill_enabled == 1) { 4 } else { 1 }
         }
     }
 
@@ -508,13 +511,14 @@ fn memcg_charge_locked(cgroup_id: u32, size: u64, allow_reclaim: u32) u32 {
         check_depth = check_depth + 1
     }
 
+    var need_proactive: u32 = 0
     // Check high threshold (throttle but don't fail)
     if (memcg_exceeds(cg.usage.current, size, cg.limits.high)) {
         cg.usage.events_high = cg.usage.events_high + 1
         update_pressure(cgroup_id, PRESSURE_MEDIUM)
 
         if (allow_reclaim != 0 and cg.reclaim_enabled == 1) {
-            proactive_reclaim(cgroup_id, size)
+            need_proactive = 1
         }
     }
 
@@ -553,14 +557,49 @@ fn memcg_charge_locked(cgroup_id: u32, size: u64, allow_reclaim: u32) u32 {
         depth = depth + 1
     }
 
-    return 0
+    return if (need_proactive != 0) { 3 } else { 0 }
 }
 
 export fn memcg_charge(cgroup_id: u32, size: u64) u32 {
-    memcg_lock_acquire()
-    let rc: u32 = memcg_charge_locked(cgroup_id, size, 1)
-    memcg_lock_release()
-    return rc
+    // Bounded retry loop so swap-out / proactive reclaim / OOM always run
+    // OUTSIDE IRQ-disabled memcg_lock (avoiding lock-inversion deadlocks).
+    var attempt: u32 = 0
+    while (attempt < 2) {
+        memcg_lock_acquire()
+        let rc: u32 = memcg_charge_locked(cgroup_id, size, if attempt == 0 { 1 } else { 0 })
+        memcg_lock_release()
+
+        if (rc == 0) { return 0 }
+        if (rc == 3) {
+            proactive_reclaim(cgroup_id, size)
+            return 0
+        }
+        if (rc == 2) {
+            let swap_result: u32 = try_swap_out(cgroup_id, size)
+            if (swap_result != 0) {
+                memcg_lock_acquire()
+                var should_oom: u32 = 0
+                if (cgroup_id < memcg_count and cgroup_id < memcgroups.len) {
+                    update_pressure(cgroup_id, PRESSURE_CRITICAL)
+                    notify_pressure_change(cgroup_id)
+                    should_oom = memcgroups[cgroup_id].oom_kill_enabled
+                }
+                memcg_lock_release()
+                if (should_oom == 1) {
+                    trigger_oom(cgroup_id)
+                }
+                return 1
+            }
+            attempt += 1
+            continue
+        }
+        if (rc == 4) {
+            trigger_oom(cgroup_id)
+            return 1
+        }
+        return 1
+    }
+    return 1
 }
 
 // Charge atomically under memcg_lock if it fits (no TOCTOU window between check & charge).

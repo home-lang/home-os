@@ -82,24 +82,26 @@ var current_cpu: u32 = 0
 // report how many pages came back. Called under memory pressure, before the
 // OOM killer picks a victim — reclaiming cache is always preferable to
 // killing something.
+// Reclaim unused empty magazines from slab depots and return the actual
+// number of bytes freed back to the heap allocator.
 export fn slab_shrink(): u32 {
-  // Report how many objects are currently reclaimable across all slabs.
-  //
-  // It counts rather than frees, and that is the honest state of it: handing
-  // a slab's pages back needs the page allocator to accept a partial return
-  // and the per-CPU magazines to be drained first, neither of which exists.
-  // A caller under memory pressure gets a true answer about what reclaiming
-  // would yield instead of a silent no-op that looks like it worked.
-  var reclaimable: u32 = 0
+  if slab_initialized == 0 { return 0 }
+  let count: u32 = foundation.atomic_load_u32(@intFromPtr(&slab_count))
+  foundation.memory_barrier()
+
+  var freed_bytes: u32 = 0
   var i: u32 = 0
-  while i < slab_count {
-    let idx: u32 = i
-    if idx < slabs.len {
-      reclaimable = reclaimable + slabs[idx].free_count
+  while i < count and i < slabs.len {
+    let slab: *Slab = &slabs[i]
+    loop {
+      let mag: *Magazine = depot_get_empty(slab)
+      if mag == 0 { break }
+      magazine_destroy(mag)
+      freed_bytes = freed_bytes + @truncate(@sizeOf(Magazine), u32)
     }
     i = i + 1
   }
-  return reclaimable
+  return freed_bytes
 }
 
 export fn slab_init() {
@@ -120,6 +122,7 @@ export fn slab_init() {
 fn slab_mark_allocated(slab: *Slab, obj: u64): u32 {
   if obj < slab.memory or obj >= slab.memory + SLAB_SIZE or slab.size == 0 { return 1 }
   let slot: u32 = @truncate((obj - slab.memory) / @as(u64, slab.size), u32)
+  if slot >= slab.total_count { return 1 }
   let byte_idx: u32 = slot / 8
   let bit_mask: u8 = @as(u8, 1) << @truncate(slot % 8, u3)
   if byte_idx >= 64 { return 1 }
@@ -132,6 +135,7 @@ fn slab_mark_allocated(slab: *Slab, obj: u64): u32 {
 fn slab_mark_freed(slab: *Slab, obj: u64): u32 {
   if obj < slab.memory or obj >= slab.memory + SLAB_SIZE or slab.size == 0 { return 1 }
   let slot: u32 = @truncate((obj - slab.memory) / @as(u64, slab.size), u32)
+  if slot >= slab.total_count { return 1 }
   let byte_idx: u32 = slot / 8
   let bit_mask: u8 = @as(u8, 1) << @truncate(slot % 8, u3)
   if byte_idx >= 64 { return 1 }
@@ -146,15 +150,25 @@ fn slab_mark_freed(slab: *Slab, obj: u64): u32 {
   return 0
 }
 
-// Get current CPU ID
+// Get current CPU ID (arch-aware: MPIDR_EL1 on ARM64, LAPIC ID on x86_64)
 fn get_cpu_id(): u32 {
-  // Read LAPIC ID register to determine current CPU.
-  // Falls back to current_cpu global for single-CPU / pre-APIC init.
-  var lapic_id: u32 = foundation.get_lapic_id()
-  if lapic_id < MAX_CPUS {
-    return lapic_id
+  if @targetIs("aarch64") {
+    var mpidr: u64 = 0
+    unsafe {
+      asm volatile ("mrs %[ret], mpidr_el1" : [ret] "=r" (mpidr))
+    }
+    let aff0: u32 = @truncate(mpidr & 0xFF, u32)
+    if aff0 < MAX_CPUS {
+      return aff0
+    }
+    return current_cpu
+  } else {
+    var lapic_id: u32 = foundation.get_lapic_id()
+    if lapic_id < MAX_CPUS {
+      return lapic_id
+    }
+    return current_cpu
   }
-  return current_cpu
 }
 
 // Create a new magazine
@@ -215,49 +229,59 @@ fn magazine_is_empty(mag: *Magazine): u32 {
   return if mag.count == 0 { 1 } else { 0 }
 }
 
-// Add magazine to depot (: depot_lock serialises list mutations).
+// Add magazine to depot (IRQ-safe depot_lock serialises list mutations across thread/IRQ context).
 fn depot_add_full(slab: *Slab, mag: *Magazine) {
   if mag == 0 { return }
+  let flags: u64 = foundation.irq_save()
   spinlock.spinlock_acquire(&slab.depot_lock)
   mag.next = slab.depot_full
   slab.depot_full = mag
   slab.depot_full_count = slab.depot_full_count + 1
   spinlock.spinlock_release(&slab.depot_lock)
+  foundation.irq_restore(flags)
 }
 
 fn depot_add_empty(slab: *Slab, mag: *Magazine) {
   if mag == 0 { return }
+  let flags: u64 = foundation.irq_save()
   spinlock.spinlock_acquire(&slab.depot_lock)
   mag.next = slab.depot_empty
   slab.depot_empty = mag
   slab.depot_empty_count = slab.depot_empty_count + 1
   spinlock.spinlock_release(&slab.depot_lock)
+  foundation.irq_restore(flags)
 }
 
-// Get magazine from depot ().
+// Get magazine from depot (IRQ-safe).
 fn depot_get_full(slab: *Slab): *Magazine {
+  let flags: u64 = foundation.irq_save()
   spinlock.spinlock_acquire(&slab.depot_lock)
   if slab.depot_full == 0 {
     spinlock.spinlock_release(&slab.depot_lock)
+    foundation.irq_restore(flags)
     return 0
   }
   let mag: *Magazine = slab.depot_full
   slab.depot_full = mag.next
   slab.depot_full_count = slab.depot_full_count - 1
   spinlock.spinlock_release(&slab.depot_lock)
+  foundation.irq_restore(flags)
   return mag
 }
 
 fn depot_get_empty(slab: *Slab): *Magazine {
+  let flags: u64 = foundation.irq_save()
   spinlock.spinlock_acquire(&slab.depot_lock)
   if slab.depot_empty == 0 {
     spinlock.spinlock_release(&slab.depot_lock)
+    foundation.irq_restore(flags)
     return 0
   }
   let mag: *Magazine = slab.depot_empty
   slab.depot_empty = mag.next
   slab.depot_empty_count = slab.depot_empty_count - 1
   spinlock.spinlock_release(&slab.depot_lock)
+  foundation.irq_restore(flags)
   return mag
 }
 
@@ -458,16 +482,13 @@ export fn slab_alloc(slab_id: u32): u64 {
   }
   let cache: *CpuCache = &slab.cpu_caches[cpu]
 
-  // stats are read by other CPUs (slab_print_stats); use
-  // atomic adds so concurrent allocs don't silently drop updates.
-  foundation.atomic_add_u64(@intFromPtr(&slab.total_allocs), 1)
-  foundation.atomic_add_u64(@intFromPtr(&cache.allocs), 1)
-
   // Try loaded magazine first
   if cache.loaded_mag != 0 && cache.loaded_mag.count > 0 {
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
       slab_mark_allocated(slab, obj)
+      foundation.atomic_add_u64(@intFromPtr(&slab.total_allocs), 1)
+      foundation.atomic_add_u64(@intFromPtr(&cache.allocs), 1)
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
       foundation.irq_restore(irq_flags)
       return obj
@@ -484,6 +505,8 @@ export fn slab_alloc(slab_id: u32): u64 {
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
       slab_mark_allocated(slab, obj)
+      foundation.atomic_add_u64(@intFromPtr(&slab.total_allocs), 1)
+      foundation.atomic_add_u64(@intFromPtr(&cache.allocs), 1)
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
       foundation.irq_restore(irq_flags)
       return obj
@@ -505,6 +528,8 @@ export fn slab_alloc(slab_id: u32): u64 {
     let obj: u64 = magazine_pop(cache.loaded_mag)
     if obj != MAGAZINE_EMPTY {
       slab_mark_allocated(slab, obj)
+      foundation.atomic_add_u64(@intFromPtr(&slab.total_allocs), 1)
+      foundation.atomic_add_u64(@intFromPtr(&cache.allocs), 1)
       foundation.atomic_add_u64(@intFromPtr(&slab.cache_hits), 1)
       foundation.irq_restore(irq_flags)
       return obj
@@ -513,11 +538,6 @@ export fn slab_alloc(slab_id: u32): u64 {
 
   // No full magazines in depot, allocate directly from slab
   foundation.atomic_add_u64(@intFromPtr(&slab.cache_misses), 1)
-
-  if slab.free_count == 0 {
-    foundation.irq_restore(irq_flags)
-    return 0
-  }
 
   // Avoid calling memory.kmalloc() while IRQs are disabled; obtain an empty
   // magazine only from the pre-existing depot, otherwise fall back directly to freelist.
@@ -531,6 +551,8 @@ export fn slab_alloc(slab_id: u32): u64 {
     if cache.loaded_mag.count > 0 {
       let res: u64 = magazine_pop(cache.loaded_mag)
       slab_mark_allocated(slab, res)
+      foundation.atomic_add_u64(@intFromPtr(&slab.total_allocs), 1)
+      foundation.atomic_add_u64(@intFromPtr(&cache.allocs), 1)
       foundation.irq_restore(irq_flags)
       return res
     }
@@ -543,31 +565,37 @@ export fn slab_alloc(slab_id: u32): u64 {
   let direct: u64 = slab_alloc_from_freelist(slab)
   if direct != 0 {
     slab_mark_allocated(slab, direct)
+    foundation.atomic_add_u64(@intFromPtr(&slab.total_allocs), 1)
+    foundation.atomic_add_u64(@intFromPtr(&cache.allocs), 1)
   }
   foundation.irq_restore(irq_flags)
   return direct
 }
 
-// Free object back to slab (per-CPU magazines guarded by irq_save/irq_restore)
-export fn slab_free(slab_id: u32, obj: u64) {
-  if slab_initialized == 0 { return }
+// Free object back to slab; returns 0 on valid free, 1 if rejected.
+export fn slab_free_checked(slab_id: u32, obj: u64): u32 {
+  if slab_initialized == 0 { return 1 }
   let count: u32 = foundation.atomic_load_u32(@intFromPtr(&slab_count))
   foundation.memory_barrier()
-  if slab_id >= count or slab_id >= slabs.len { return }
-  if obj == 0 { return }
+  if slab_id >= count or slab_id >= slabs.len { return 1 }
+  if obj == 0 { return 1 }
 
   let slab: *Slab = &slabs[slab_id]
 
-  // Reject objects outside the slab's backing memory or misaligned to object slots.
+  // Reject objects outside the slab's backing memory or misaligned/out-of-slot-bounds.
   if obj < slab.memory or obj >= slab.memory + SLAB_SIZE {
-    return
+    return 1
   }
   let obj_sz: u64 = @as(u64, slab.size)
   if obj_sz == 0 {
-    return
+    return 1
   }
   if ((obj - slab.memory) % obj_sz) != 0 {
-    return
+    return 1
+  }
+  let slot: u64 = (obj - slab.memory) / obj_sz
+  if slot >= @as(u64, slab.total_count) {
+    return 1
   }
 
   let irq_flags: u64 = foundation.irq_save()
@@ -575,14 +603,14 @@ export fn slab_free(slab_id: u32, obj: u64) {
   // Reject double-free before pushing to any magazine or freelist
   if slab_mark_freed(slab, obj) != 0 {
     foundation.irq_restore(irq_flags)
-    return
+    return 1
   }
 
   let cpu: u32 = get_cpu_id()
   if cpu >= MAX_CPUS {
     slab_free_to_freelist(slab, obj)
     foundation.irq_restore(irq_flags)
-    return
+    return 0
   }
   let cache: *CpuCache = &slab.cpu_caches[cpu]
 
@@ -593,7 +621,7 @@ export fn slab_free(slab_id: u32, obj: u64) {
   if cache.loaded_mag != 0 && cache.loaded_mag.count < MAGAZINE_SIZE {
     magazine_push(cache.loaded_mag, obj)
     foundation.irq_restore(irq_flags)
-    return
+    return 0
   }
 
   // Loaded magazine full, try swapping with previous
@@ -605,7 +633,7 @@ export fn slab_free(slab_id: u32, obj: u64) {
 
     magazine_push(cache.loaded_mag, obj)
     foundation.irq_restore(irq_flags)
-    return
+    return 0
   }
 
   // Both magazines full, move loaded to depot and try getting empty magazine from depot
@@ -620,13 +648,19 @@ export fn slab_free(slab_id: u32, obj: u64) {
     if cache.loaded_mag != 0 {
       magazine_push(cache.loaded_mag, obj)
       foundation.irq_restore(irq_flags)
-      return
+      return 0
     }
   }
 
   // Fallback: free directly to slab
   slab_free_to_freelist(slab, obj)
   foundation.irq_restore(irq_flags)
+  return 0
+}
+
+// Free object back to slab (per-CPU magazines guarded by irq_save/irq_restore)
+export fn slab_free(slab_id: u32, obj: u64) {
+  let _ = slab_free_checked(slab_id, obj)
 }
 
 // Print slab statistics

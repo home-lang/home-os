@@ -4,6 +4,7 @@
 import "../core/foundation.home" as foundation
 import "../core/memory.home" as memory
 import "../core/process.home" as process
+import "../sync/spinlock.home" as spinlock
 import "../sys/signal.home" as signal
 import "memcg.home" as memcg
 import "swap.home" as swap
@@ -33,6 +34,8 @@ const OOM_ADJUST_MAX: i32 = 1000
 
 // Per-process memory info
 struct ProcessMemInfo {
+  pid: u32,              // Owning PID (supports arbitrary PIDs >= 256)
+  in_use: u32,           // 1 if slot is occupied
   rss: u64,              // Resident set size
   vms: u64,              // Virtual memory size
   shared: u64,           // Shared memory
@@ -48,6 +51,7 @@ struct ProcessMemInfo {
 // ============================================================================
 
 var process_mem: [ProcessMemInfo; 256] = undefined
+var mm_lock: spinlock.Spinlock = undefined
 var mm_initialized: u32 = 0
 var current_pressure: u32 = PRESSURE_NONE
 var oom_in_progress: u32 = 0
@@ -63,16 +67,59 @@ var reclaim_attempts: u64 = 0
 var pages_reclaimed: u64 = 0
 
 // ============================================================================
+// SLOT HELPERS (supports arbitrary PIDs >= 256)
+// ============================================================================
+
+fn find_proc_slot_locked(pid: u32): u32 {
+  var i: u32 = 0
+  while i < process_mem.len {
+    if process_mem[i].in_use != 0 and process_mem[i].pid == pid {
+      return i
+    }
+    i = i + 1
+  }
+  return 0xFFFFFFFF
+}
+
+fn find_or_alloc_proc_slot_locked(pid: u32): u32 {
+  let existing: u32 = find_proc_slot_locked(pid)
+  if existing != 0xFFFFFFFF { return existing }
+
+  var i: u32 = 0
+  while i < process_mem.len {
+    if process_mem[i].in_use == 0 {
+      process_mem[i].pid = pid
+      process_mem[i].in_use = 1
+      process_mem[i].rss = 0
+      process_mem[i].vms = 0
+      process_mem[i].shared = 0
+      process_mem[i].swap = 0
+      process_mem[i].oom_score = 0
+      process_mem[i].oom_score_adj = 0
+      process_mem[i].memcg_id = 0
+      process_mem[i].in_oom = 0
+      return i
+    }
+    i = i + 1
+  }
+  return 0xFFFFFFFF
+}
+
+// ============================================================================
 // INITIALIZATION
 // ============================================================================
 
 export fn mm_integration_init() {
   if mm_initialized == 1 { return }
 
+  spinlock.spinlock_init(&mm_lock)
+
   var i: u32 = 0
   while i < process_mem.len {
     let idx: u32 = i
     if idx < process_mem.len {
+      process_mem[idx].pid = 0
+      process_mem[idx].in_use = 0
       process_mem[idx].rss = 0
       process_mem[idx].vms = 0
       process_mem[idx].shared = 0
@@ -124,9 +171,18 @@ export fn get_memory_pressure(): u32 {
 
 // Called before any allocation to check memcg limits
 export fn mm_charge(pid: u32, size: u64): u32 {
-  if pid >= process_mem.len { return 1 }
+  if mm_initialized == 0 { return 0 }
 
-  var cg_id: u32 = process_mem[pid].memcg_id
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_proc_slot_locked(pid)
+  var cg_id: u32 = 0
+  if slot != 0xFFFFFFFF {
+    cg_id = process_mem[slot].memcg_id
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
+
   if cg_id == 0 { return 0 }  // No cgroup, allow
 
   // Check cgroup limit
@@ -150,9 +206,18 @@ export fn mm_charge(pid: u32, size: u64): u32 {
 
 // Called after freeing memory
 export fn mm_uncharge(pid: u32, size: u64) {
-  if pid >= process_mem.len { return }
+  if mm_initialized == 0 { return }
 
-  var cg_id: u32 = process_mem[pid].memcg_id
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_proc_slot_locked(pid)
+  var cg_id: u32 = 0
+  if slot != 0xFFFFFFFF {
+    cg_id = process_mem[slot].memcg_id
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
+
   if cg_id == 0 { return }
 
   memcg.memcg_uncharge(cg_id, size)
@@ -181,9 +246,9 @@ fn try_reclaim_memory(pid: u32, needed: u64): u32 {
     }
   }
 
-  // Try slab shrinking
-  var slab_freed: u64 = slab.slab_shrink()
-  if evicted + slab_freed >= needed {
+  // Try slab shrinking (slab_shrink returns actual freed bytes)
+  var slab_freed: u64 = @as(u64, slab.slab_shrink())
+  if slab_freed > 0 and evicted + slab_freed >= needed {
     pages_reclaimed = pages_reclaimed + ((evicted + slab_freed) / 4096)
     return 0
   }
@@ -198,23 +263,29 @@ fn evict_page_cache(needed: u64): u64 {
 }
 
 fn try_swap_pages(pid: u32, needed: u64): u64 {
-  if pid >= process_mem.len { return 0 }
+  if mm_initialized == 0 { return 0 }
 
   // Find anonymous pages to swap out
   var swapped: u64 = 0
   var pages_needed: u32 = @intCast((needed + 4095) / 4096)
 
-  // Would iterate process page tables and swap out LRU pages
-  // Simplified: call swap subsystem
+  // Call swap subsystem
   swapped = swap.swap_out_pages(pid, pages_needed)
 
   if swapped > 0 {
-    process_mem[pid].swap = process_mem[pid].swap + swapped
-    if swapped >= process_mem[pid].rss {
-      process_mem[pid].rss = 0
-    } else {
-      process_mem[pid].rss = process_mem[pid].rss - swapped
+    let flags: u64 = foundation.irq_save()
+    spinlock.spinlock_acquire(&mm_lock)
+    let slot: u32 = find_or_alloc_proc_slot_locked(pid)
+    if slot != 0xFFFFFFFF {
+      process_mem[slot].swap = process_mem[slot].swap + swapped
+      if swapped >= process_mem[slot].rss {
+        process_mem[slot].rss = 0
+      } else {
+        process_mem[slot].rss = process_mem[slot].rss - swapped
+      }
     }
+    spinlock.spinlock_release(&mm_lock)
+    foundation.irq_restore(flags)
   }
 
   return swapped
@@ -224,122 +295,143 @@ fn try_swap_pages(pid: u32, needed: u64): u64 {
 // OOM KILLER INTEGRATION
 // ============================================================================
 
-fn calculate_oom_score(pid: u32): i32 {
-  if pid >= process_mem.len { return 0 }
+fn calculate_oom_score_slot(slot: u32): i32 {
+  if slot >= process_mem.len or process_mem[slot].in_use == 0 { return OOM_ADJUST_MIN }
+  let pid: u32 = process_mem[slot].pid
   if process.process_exists(pid) == 0 { return OOM_ADJUST_MIN }
+  if process.process_get_state(pid) == process.PROCESS_ZOMBIE { return OOM_ADJUST_MIN }
+  if process_mem[slot].in_oom != 0 { return OOM_ADJUST_MIN }
+
+  // PID 1 (init) should never be killed
+  if pid <= 1 { return OOM_ADJUST_MIN }
+
+  // Kernel threads should never be killed
+  if process.process_is_kernel(pid) != 0 { return OOM_ADJUST_MIN }
 
   // Base score from memory usage
   var total_mem: u64 = memory.get_total_memory()
   if total_mem == 0 { return 0 }
 
-  var mem_usage: u64 = process_mem[pid].rss + process_mem[pid].swap
+  var mem_usage: u64 = process_mem[slot].rss + process_mem[slot].swap
   var base_score: i32 = @intCast((mem_usage * 1000) / total_mem)
 
   // Apply adjustment
-  var score: i32 = base_score + process_mem[pid].oom_score_adj
+  var score: i32 = base_score + process_mem[slot].oom_score_adj
 
   // Clamp to valid range
   if score < OOM_ADJUST_MIN { score = OOM_ADJUST_MIN }
   if score > OOM_ADJUST_MAX { score = OOM_ADJUST_MAX }
 
-  // PID 1 (init) should never be killed
-  if pid == 1 { score = OOM_ADJUST_MIN }
-
-  // Kernel threads should never be killed
-  if process.process_is_kernel(pid) != 0 { score = OOM_ADJUST_MIN }
-
-  process_mem[pid].oom_score = score
+  process_mem[slot].oom_score = score
   return score
 }
 
 export fn oom_kill(): u32 {
-  if oom_in_progress != 0 { return 0 }
-  oom_in_progress = 1
+  if mm_initialized == 0 { return 1 }
+  if foundation.atomic_cas_u32(@intFromPtr(&oom_in_progress), 0, 1) == 0 { return 0 }
 
   foundation.serial_write_string("[OOM] Out of memory! Looking for victim...\n")
 
   var best_victim: u32 = 0
+  var best_slot: u32 = 0xFFFFFFFF
   var best_score: i32 = OOM_ADJUST_MIN
 
-  // Find process with highest OOM score
-  var pid: u32 = 1
-  while pid < process_mem.len {
-    if process.process_exists(pid) != 0 {
-      var score: i32 = calculate_oom_score(pid)
-      if score > best_score {
-        best_score = score
-        best_victim = pid
+  // Find process with highest OOM score across all tracked slots (supports PIDs >= 256)
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  var i: u32 = 0
+  while i < process_mem.len {
+    if process_mem[i].in_use != 0 and process_mem[i].in_oom == 0 {
+      let pid: u32 = process_mem[i].pid
+      if pid > 1 and process.process_exists(pid) != 0 and
+         process.process_get_state(pid) != process.PROCESS_ZOMBIE {
+        var score: i32 = calculate_oom_score_slot(i)
+        if score > best_score {
+          best_score = score
+          best_victim = pid
+          best_slot = i
+        }
       }
     }
-    pid = pid + 1
+    i = i + 1
   }
 
-  let victim: u32 = best_victim
-  if victim == 0 or victim >= process_mem.len or best_score <= OOM_ADJUST_MIN {
+  if best_victim != 0 and best_slot != 0xFFFFFFFF and best_score > OOM_ADJUST_MIN {
+    // Mark as being OOM killed before releasing lock to prevent duplicate selection
+    process_mem[best_slot].in_oom = 1
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
+
+  if best_victim == 0 or best_slot == 0xFFFFFFFF or best_score <= OOM_ADJUST_MIN {
     foundation.serial_write_string("[OOM] No killable process found!\n")
-    oom_in_progress = 0
+    foundation.atomic_store_u32(@intFromPtr(&oom_in_progress), 0)
     return 1
   }
 
   // Kill the victim
   foundation.serial_write_string("[OOM] Killing PID ")
-  foundation.serial_write_hex(victim)
+  foundation.serial_write_hex(best_victim)
   foundation.serial_write_string(" (score=")
   foundation.serial_write_hex(@intCast(best_score))
   foundation.serial_write_string(")\n")
 
   // Send SIGKILL
-  signal.signal_send(victim, 9, 0)  // SIGKILL
+  signal.signal_send(best_victim, 9, 0)  // SIGKILL
 
-  // Mark as being OOM killed
-  process_mem[victim].in_oom = 1
-
-  oom_kills = oom_kills + 1
-  oom_in_progress = 0
+  foundation.atomic_add_u64(@intFromPtr(&oom_kills), 1)
+  foundation.atomic_store_u32(@intFromPtr(&oom_in_progress), 0)
 
   return 0
 }
 
 fn oom_kill_memcg(cg_id: u32): u32 {
+  if mm_initialized == 0 { return 1 }
   foundation.serial_write_string("[OOM] Cgroup OOM for cgroup ")
   foundation.serial_write_hex(cg_id)
   foundation.serial_write_string("\n")
 
   // Find process in this cgroup with highest score
   var best_victim: u32 = 0
+  var best_slot: u32 = 0xFFFFFFFF
   var best_score: i32 = OOM_ADJUST_MIN
 
-  var pid: u32 = 1
-  while pid < process_mem.len {
-    let p: u32 = pid
-    if p < process_mem.len {
-      if process.process_exists(p) != 0 {
-        if process_mem[p].memcg_id == cg_id {
-          var score: i32 = calculate_oom_score(p)
-          if score > best_score {
-            best_score = score
-            best_victim = p
-          }
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  var i: u32 = 0
+  while i < process_mem.len {
+    if process_mem[i].in_use != 0 and process_mem[i].in_oom == 0 and process_mem[i].memcg_id == cg_id {
+      let pid: u32 = process_mem[i].pid
+      if pid > 1 and process.process_exists(pid) != 0 and
+         process.process_get_state(pid) != process.PROCESS_ZOMBIE {
+        var score: i32 = calculate_oom_score_slot(i)
+        if score > best_score {
+          best_score = score
+          best_victim = pid
+          best_slot = i
         }
       }
     }
-    pid = pid + 1
+    i = i + 1
   }
+  if best_victim != 0 and best_slot != 0xFFFFFFFF and best_score > OOM_ADJUST_MIN {
+    process_mem[best_slot].in_oom = 1
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
 
-  let victim: u32 = best_victim
-  if victim == 0 or victim >= process_mem.len {
+  if best_victim == 0 or best_slot == 0xFFFFFFFF or best_score <= OOM_ADJUST_MIN {
     return 1
   }
 
   foundation.serial_write_string("[OOM] Killing PID ")
-  foundation.serial_write_hex(victim)
+  foundation.serial_write_hex(best_victim)
   foundation.serial_write_string(" in cgroup ")
   foundation.serial_write_hex(cg_id)
   foundation.serial_write_string("\n")
 
-  signal.signal_send(victim, 9, 0)
-  process_mem[victim].in_oom = 1
-  oom_kills = oom_kills + 1
+  signal.signal_send(best_victim, 9, 0)
+  foundation.atomic_add_u64(@intFromPtr(&oom_kills), 1)
 
   return 0
 }
@@ -349,58 +441,93 @@ fn oom_kill_memcg(cg_id: u32): u32 {
 // ============================================================================
 
 export fn mm_process_fork(parent_pid: u32, child_pid: u32) {
-  if parent_pid >= process_mem.len or child_pid >= process_mem.len { return }
+  if mm_initialized == 0 { return }
 
-  // Inherit parent's memcg
-  process_mem[child_pid].memcg_id = process_mem[parent_pid].memcg_id
-
-  // Inherit OOM score adjustment
-  process_mem[child_pid].oom_score_adj = process_mem[parent_pid].oom_score_adj
-
-  // Start with zero memory (COW means pages are shared initially)
-  process_mem[child_pid].rss = 0
-  process_mem[child_pid].vms = process_mem[parent_pid].vms  // Virtual size is same
-  process_mem[child_pid].shared = process_mem[parent_pid].shared
-  process_mem[child_pid].swap = 0
-  process_mem[child_pid].in_oom = 0
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let pslot: u32 = find_proc_slot_locked(parent_pid)
+  let cslot: u32 = find_or_alloc_proc_slot_locked(child_pid)
+  if cslot != 0xFFFFFFFF {
+    if pslot != 0xFFFFFFFF {
+      process_mem[cslot].memcg_id = process_mem[pslot].memcg_id
+      process_mem[cslot].oom_score_adj = process_mem[pslot].oom_score_adj
+      process_mem[cslot].vms = process_mem[pslot].vms
+      process_mem[cslot].shared = process_mem[pslot].shared
+    }
+    process_mem[cslot].rss = 0
+    process_mem[cslot].swap = 0
+    process_mem[cslot].in_oom = 0
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
 }
 
 export fn mm_process_exit(pid: u32) {
-  if pid >= process_mem.len { return }
+  if mm_initialized == 0 { return }
 
-  // Uncharge all memory
-  var total: u64 = process_mem[pid].rss + process_mem[pid].swap
-  if process_mem[pid].memcg_id != 0 and total > 0 {
-    memcg.memcg_uncharge(process_mem[pid].memcg_id, total)
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_proc_slot_locked(pid)
+  var cg_id: u32 = 0
+  var total: u64 = 0
+  var had_swap: u64 = 0
+  if slot != 0xFFFFFFFF {
+    cg_id = process_mem[slot].memcg_id
+    total = process_mem[slot].rss + process_mem[slot].swap
+    had_swap = process_mem[slot].swap
+
+    process_mem[slot].pid = 0
+    process_mem[slot].in_use = 0
+    process_mem[slot].rss = 0
+    process_mem[slot].vms = 0
+    process_mem[slot].shared = 0
+    process_mem[slot].swap = 0
+    process_mem[slot].oom_score = 0
+    process_mem[slot].oom_score_adj = 0
+    process_mem[slot].memcg_id = 0
+    process_mem[slot].in_oom = 0
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
+
+  // Uncharge all memory outside mm_lock
+  if cg_id != 0 and total > 0 {
+    memcg.memcg_uncharge(cg_id, total)
   }
 
   // Free swap pages
-  if process_mem[pid].swap > 0 {
+  if had_swap > 0 {
     swap.swap_free_pages(pid)
   }
-
-  // Reset
-  process_mem[pid].rss = 0
-  process_mem[pid].vms = 0
-  process_mem[pid].shared = 0
-  process_mem[pid].swap = 0
-  process_mem[pid].memcg_id = 0
-  process_mem[pid].in_oom = 0
 }
 
 export fn mm_add_rss(pid: u32, pages: u32) {
-  if pid >= process_mem.len { return }
-  process_mem[pid].rss = process_mem[pid].rss + (@as(u64, pages) * 4096)
+  if mm_initialized == 0 { return }
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_or_alloc_proc_slot_locked(pid)
+  if slot != 0xFFFFFFFF {
+    process_mem[slot].rss = process_mem[slot].rss + (@as(u64, pages) * 4096)
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
 }
 
 export fn mm_sub_rss(pid: u32, pages: u32) {
-  if pid >= process_mem.len { return }
-  var sub: u64 = @as(u64, pages) * 4096
-  if sub > process_mem[pid].rss {
-    process_mem[pid].rss = 0
-  } else {
-    process_mem[pid].rss = process_mem[pid].rss - sub
+  if mm_initialized == 0 { return }
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_proc_slot_locked(pid)
+  if slot != 0xFFFFFFFF {
+    var sub: u64 = @as(u64, pages) * 4096
+    if sub > process_mem[slot].rss {
+      process_mem[slot].rss = 0
+    } else {
+      process_mem[slot].rss = process_mem[slot].rss - sub
+    }
   }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
 }
 
 // ============================================================================
@@ -408,16 +535,35 @@ export fn mm_sub_rss(pid: u32, pages: u32) {
 // ============================================================================
 
 export fn mm_set_oom_score_adj(pid: u32, adj: i32): u32 {
-  if pid >= process_mem.len { return 1 }
+  if mm_initialized == 0 { return 1 }
   if adj < OOM_ADJUST_MIN or adj > OOM_ADJUST_MAX { return 1 }
 
-  process_mem[pid].oom_score_adj = adj
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_or_alloc_proc_slot_locked(pid)
+  if slot == 0xFFFFFFFF {
+    spinlock.spinlock_release(&mm_lock)
+    foundation.irq_restore(flags)
+    return 1
+  }
+  process_mem[slot].oom_score_adj = adj
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
   return 0
 }
 
 export fn mm_get_oom_score(pid: u32): i32 {
-  if pid >= process_mem.len { return 0 }
-  return calculate_oom_score(pid)
+  if mm_initialized == 0 { return 0 }
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_proc_slot_locked(pid)
+  var score: i32 = 0
+  if slot != 0xFFFFFFFF {
+    score = calculate_oom_score_slot(slot)
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
+  return score
 }
 
 // ============================================================================
@@ -425,20 +571,27 @@ export fn mm_get_oom_score(pid: u32): i32 {
 // ============================================================================
 
 export fn mm_set_memcg(pid: u32, cg_id: u32): u32 {
-  if pid >= process_mem.len { return 1 }
+  if mm_initialized == 0 { return 1 }
 
-  // Uncharge from old cgroup
-  if process_mem[pid].memcg_id != 0 {
-    var total: u64 = process_mem[pid].rss + process_mem[pid].swap
-    memcg.memcg_uncharge(process_mem[pid].memcg_id, total)
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_or_alloc_proc_slot_locked(pid)
+  if slot == 0xFFFFFFFF {
+    spinlock.spinlock_release(&mm_lock)
+    foundation.irq_restore(flags)
+    return 1
   }
+  let old_cg: u32 = process_mem[slot].memcg_id
+  let total: u64 = process_mem[slot].rss + process_mem[slot].swap
+  process_mem[slot].memcg_id = cg_id
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
 
-  // Assign to new cgroup
-  process_mem[pid].memcg_id = cg_id
-
-  // Charge to new cgroup
-  if cg_id != 0 {
-    var total: u64 = process_mem[pid].rss + process_mem[pid].swap
+  // Uncharge from old cgroup and charge to new cgroup outside mm_lock
+  if old_cg != 0 and total > 0 {
+    memcg.memcg_uncharge(old_cg, total)
+  }
+  if cg_id != 0 and total > 0 {
     memcg.memcg_force_charge(cg_id, total)
   }
 
@@ -446,8 +599,17 @@ export fn mm_set_memcg(pid: u32, cg_id: u32): u32 {
 }
 
 export fn mm_get_memcg(pid: u32): u32 {
-  if pid >= process_mem.len { return 0 }
-  return process_mem[pid].memcg_id
+  if mm_initialized == 0 { return 0 }
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_proc_slot_locked(pid)
+  var cg_id: u32 = 0
+  if slot != 0xFFFFFFFF {
+    cg_id = process_mem[slot].memcg_id
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
+  return cg_id
 }
 
 // ============================================================================
@@ -455,18 +617,29 @@ export fn mm_get_memcg(pid: u32): u32 {
 // ============================================================================
 
 export fn mm_get_process_mem(pid: u32, rss: *u64, vms: *u64, shared: *u64, swap: *u64) {
-  if pid >= process_mem.len {
-    rss.* = 0
-    vms.* = 0
-    shared.* = 0
-    swap.* = 0
-    return
+  var r: u64 = 0
+  var v: u64 = 0
+  var sh: u64 = 0
+  var sw: u64 = 0
+
+  if mm_initialized != 0 {
+    let flags: u64 = foundation.irq_save()
+    spinlock.spinlock_acquire(&mm_lock)
+    let slot: u32 = find_proc_slot_locked(pid)
+    if slot != 0xFFFFFFFF {
+      r = process_mem[slot].rss
+      v = process_mem[slot].vms
+      sh = process_mem[slot].shared
+      sw = process_mem[slot].swap
+    }
+    spinlock.spinlock_release(&mm_lock)
+    foundation.irq_restore(flags)
   }
 
-  rss.* = process_mem[pid].rss
-  vms.* = process_mem[pid].vms
-  shared.* = process_mem[pid].shared
-  swap.* = process_mem[pid].swap
+  if rss != 0 { rss.* = r }
+  if vms != 0 { vms.* = v }
+  if shared != 0 { shared.* = sh }
+  if swap != 0 { swap.* = sw }
 }
 
 // ============================================================================
@@ -503,20 +676,34 @@ export fn mm_page_fault_alloc(pid: u32): u32 {
 
 // Called when a page is swapped out
 export fn mm_page_swapped_out(pid: u32) {
-  if pid >= process_mem.len { return }
+  if mm_initialized == 0 { return }
   mm_sub_rss(pid, 1)
-  process_mem[pid].swap = process_mem[pid].swap + 4096
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_or_alloc_proc_slot_locked(pid)
+  if slot != 0xFFFFFFFF {
+    process_mem[slot].swap = process_mem[slot].swap + 4096
+  }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
 }
 
 // Called when a page is swapped in
 export fn mm_page_swapped_in(pid: u32) {
-  if pid >= process_mem.len { return }
+  if mm_initialized == 0 { return }
   mm_add_rss(pid, 1)
-  if process_mem[pid].swap >= 4096 {
-    process_mem[pid].swap = process_mem[pid].swap - 4096
-  } else {
-    process_mem[pid].swap = 0
+  let flags: u64 = foundation.irq_save()
+  spinlock.spinlock_acquire(&mm_lock)
+  let slot: u32 = find_proc_slot_locked(pid)
+  if slot != 0xFFFFFFFF {
+    if process_mem[slot].swap >= 4096 {
+      process_mem[slot].swap = process_mem[slot].swap - 4096
+    } else {
+      process_mem[slot].swap = 0
+    }
   }
+  spinlock.spinlock_release(&mm_lock)
+  foundation.irq_restore(flags)
 }
 
 // ============================================================================
@@ -524,9 +711,9 @@ export fn mm_page_swapped_in(pid: u32) {
 // ============================================================================
 
 export fn mm_get_stats(kills: *u64, reclaims: *u64, pages: *u64) {
-  kills.* = oom_kills
-  reclaims.* = reclaim_attempts
-  pages.* = pages_reclaimed
+  if kills != 0 { kills.* = foundation.atomic_load_u64(@intFromPtr(&oom_kills)) }
+  if reclaims != 0 { reclaims.* = reclaim_attempts }
+  if pages != 0 { pages.* = pages_reclaimed }
 }
 
 export fn mm_set_thresholds(low: u32, med: u32, crit: u32) {

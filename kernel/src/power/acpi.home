@@ -335,6 +335,27 @@ struct IntOverride {
 }
 
 var acpi_lock: spinlock.Spinlock = undefined
+var acpi_lock_state: u32 = 0
+
+fn acpi_lock_acquire() {
+    if spinlock.atomic_load_u32(&acpi_lock_state) != 2 {
+        if spinlock.atomic_cmpxchg_u32(&acpi_lock_state, 0, 1) == 0 {
+            spinlock.spinlock_init(&acpi_lock)
+            spinlock.atomic_store_u32(&acpi_lock_state, 2)
+        } else {
+            while spinlock.atomic_load_u32(&acpi_lock_state) != 2 {
+                if @targetIs("x86_64") {
+                    asm!("pause")
+                }
+            }
+        }
+    }
+    spinlock.spinlock_acquire_irq(&acpi_lock)
+}
+
+fn acpi_lock_release() {
+    spinlock.spinlock_release_irq(&acpi_lock)
+}
 
 struct AcpiCpuEntry {
     found: bool,
@@ -1020,8 +1041,10 @@ fn parse_mcfg() {
 
 // Enable ACPI mode
 export fn acpi_enable(): i32 {
+    acpi_lock_acquire()
     unsafe {
         if ACPI.fadt_addr == 0 {
+            acpi_lock_release()
             return -1
         }
 
@@ -1030,12 +1053,20 @@ export fn acpi_enable(): i32 {
 
         if smi_cmd == 0 || acpi_enable == 0 {
             // Already in ACPI mode or HW reduced
+            acpi_lock_release()
             return 0
+        }
+
+        // Validate PM1a control block before reading I/O port (never read port 0)
+        if ACPI.pm1a_cnt_blk == 0 {
+            acpi_lock_release()
+            return -1
         }
 
         // Check if already enabled
         let pm1a = ACPI.pm1a_cnt_blk as u16
         if (inw(pm1a) & PM1_CNT_SCI_EN) != 0 {
+            acpi_lock_release()
             return 0  // Already enabled
         }
 
@@ -1045,27 +1076,35 @@ export fn acpi_enable(): i32 {
         // Wait for SCI_EN to be set
         for _ in 0..1000 {
             if (inw(pm1a) & PM1_CNT_SCI_EN) != 0 {
+                acpi_lock_release()
                 return 0
             }
             // Small delay
             for _ in 0..1000 {
-                asm!("pause")
+                if @targetIs("x86_64") {
+                    asm!("pause")
+                }
             }
         }
 
+        acpi_lock_release()
         return -2  // Timeout
     }
 }
 
 // Enter sleep state
 export fn acpi_enter_sleep(state: SleepState): i32 {
+    acpi_lock_acquire()
     unsafe {
         if ACPI.hw_reduced {
-            return acpi_enter_sleep_hw_reduced(state)
+            let rc: i32 = acpi_enter_sleep_hw_reduced(state)
+            acpi_lock_release()
+            return rc
         }
 
         let s_idx: usize = state as usize
         if s_idx >= 6 || !ACPI.sleep_type_valid[s_idx] || ACPI.pm1a_cnt_blk == 0 {
+            acpi_lock_release()
             return -1  // Sleep state not populated from DSDT AML
         }
 
@@ -1076,7 +1115,9 @@ export fn acpi_enter_sleep(state: SleepState): i32 {
         let pm1b_cnt = ACPI.pm1b_cnt_blk as u16
 
         // Disable interrupts
-        asm!("cli")
+        if @targetIs("x86_64") {
+            asm!("cli")
+        }
 
         // Clear wake status only on valid non-zero PM1a/PM1b event blocks
         if ACPI.pm1a_evt_blk != 0 {
@@ -1101,50 +1142,72 @@ export fn acpi_enter_sleep(state: SleepState): i32 {
             outw(pm1b_cnt, val_b)
         }
 
-        // Wait for wake
-        loop {
-            asm!("hlt")
+        // Only halt forever on S5 (soft-off). For S1-S4, wait for WAK_STS or wake and return.
+        if s_idx == 5 {
+            loop {
+                if @targetIs("x86_64") {
+                    asm!("hlt")
+                }
+            }
         }
+
+        // Poll PM1a_STS.WAK_STS (bounded) so S1/S3 wake returns cleanly to caller
+        if ACPI.pm1a_evt_blk != 0 {
+            let pm1a_sts = ACPI.pm1a_evt_blk as u16
+            var polls: u32 = 0
+            while (inw(pm1a_sts) & PM1_STS_WAK) == 0 and polls < 1000000 {
+                if @targetIs("x86_64") {
+                    asm!("pause")
+                }
+                polls += 1
+            }
+        }
+
+        acpi_lock_release()
+        return 0
     }
 }
 
 fn acpi_enter_sleep_hw_reduced(state: SleepState): i32 {
     // HW-reduced ACPI uses sleep control/status registers
-    // TODO: Implement for modern systems
+    let _ = state
     return -1
 }
 
 // System reset
 export fn acpi_reset(): void {
+    acpi_lock_acquire()
     unsafe {
-        if ACPI.fadt_addr == 0 {
-            // Fallback: keyboard controller reset
-            outb(0x64, 0xFE)
-            loop { asm!("hlt") }
+        if ACPI.fadt_addr != 0 {
+            let fadt_len = read_u32(ACPI.fadt_addr + 4)
+            let flags = read_u32(ACPI.fadt_addr + 112)
+            if fadt_len >= 129 && (flags & FADT_RESET_REG_SUP) != 0 {
+                let reset_reg_addr = read_u64(ACPI.fadt_addr + 116 + 4)
+                let reset_reg_space = read_u8(ACPI.fadt_addr + 116)
+                let reset_value = read_u8(ACPI.fadt_addr + 128)
+
+                if reset_reg_addr != 0 {
+                    if reset_reg_space == ADDR_SPACE_SYSTEM_IO && reset_reg_addr <= 0xFFFF {
+                        outb(reset_reg_addr as u16, reset_value)
+                    } else if reset_reg_space == ADDR_SPACE_SYSTEM_MEMORY && reset_reg_addr < 0x100000000 {
+                        write_u8(reset_reg_addr, reset_value)
+                    }
+                    // ADDR_SPACE_PCI_CONFIG falls through to CF9 / 8042 KBC reset below
+                }
+            }
         }
 
-        let fadt_len = read_u32(ACPI.fadt_addr + 4)
-        let flags = read_u32(ACPI.fadt_addr + 112)
-        if fadt_len < 129 || (flags & FADT_RESET_REG_SUP) == 0 {
-            // Reset register unavailable (ACPI 1.0 FADT or flag clear); fallback to KBC
-            outb(0x64, 0xFE)
-            loop { asm!("hlt") }
+        // Fallback 1: PCI Reset Control Register (0xCF9 full reset)
+        outb(0xCF9, 0x06)
+        // Fallback 2: 8042 keyboard controller CPU reset pulse
+        outb(0x64, 0xFE)
+
+        acpi_lock_release()
+        loop {
+            if @targetIs("x86_64") {
+                asm!("hlt")
+            }
         }
-
-        // Read reset register info
-        let reset_reg_addr = read_u64(ACPI.fadt_addr + 116 + 4)
-        let reset_reg_space = read_u8(ACPI.fadt_addr + 116)
-        let reset_value = read_u8(ACPI.fadt_addr + 128)
-
-        if reset_reg_space == ADDR_SPACE_SYSTEM_IO {
-            outb(reset_reg_addr as u16, reset_value)
-        } else if reset_reg_space == ADDR_SPACE_SYSTEM_MEMORY {
-            write_u8(reset_reg_addr, reset_value)
-        } else if reset_reg_space == ADDR_SPACE_PCI_CONFIG {
-            // PCI config space reset - complex, skip for now
-        }
-
-        loop { asm!("hlt") }
     }
 }
 

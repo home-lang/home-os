@@ -2,7 +2,34 @@
 // CPU thermal monitoring, throttling, and cooling control
 
 import "../sync/spinlock.home" as spinlock
+import "../drivers/pci.home" as pci
 import "./cpufreq_x86.home" as cpufreq
+
+// Distinct negative sentinel for invalid thermal sensor readings (unambiguous from 0°C)
+export const TEMP_INVALID: i32 = -273000
+
+var pci_cfg_lock: spinlock.Spinlock = undefined
+var pci_cfg_lock_state: u32 = 0
+
+fn pci_cfg_lock_acquire() {
+    if spinlock.atomic_load_u32(&pci_cfg_lock_state) != 2 {
+        if spinlock.atomic_cmpxchg_u32(&pci_cfg_lock_state, 0, 1) == 0 {
+            spinlock.spinlock_init(&pci_cfg_lock)
+            spinlock.atomic_store_u32(&pci_cfg_lock_state, 2)
+        } else {
+            while spinlock.atomic_load_u32(&pci_cfg_lock_state) != 2 {
+                if @targetIs("x86_64") {
+                    asm!("pause")
+                }
+            }
+        }
+    }
+    spinlock.spinlock_acquire_irq(&pci_cfg_lock)
+}
+
+fn pci_cfg_lock_release() {
+    spinlock.spinlock_release_irq(&pci_cfg_lock)
+}
 
 // =============================================================================
 // Thermal MSRs
@@ -266,20 +293,32 @@ fn inl(port: u16): u32 {
 }
 
 fn pci_cfg_read32(bus: u32, dev: u32, func: u32, reg: u32): u32 {
-    let addr: u32 = 0x80000000 | ((bus & 0xFF) << 16) | ((dev & 0x1F) << 11) |
-                    ((func & 0x7) << 8) | (reg & 0xFC)
-    outl(PCI_CONFIG_ADDR, addr)
-    return inl(PCI_CONFIG_DATA)
+    if !@targetIs("x86_64") { return 0xFFFFFFFF }
+    // Route through global PCI config reader under IRQ-safe lock
+    pci_cfg_lock_acquire()
+    let val: u32 = pci.pci_config_read(@as(u8, bus & 0xFF), @as(u8, dev & 0x1F), @as(u8, func & 0x7), @as(u8, reg & 0xFC))
+    pci_cfg_lock_release()
+    return val
 }
 
-fn pci_cfg_write32(bus: u32, dev: u32, func: u32, reg: u32, val: u32) {
+fn pci_cfg_write32_locked(bus: u32, dev: u32, func: u32, reg: u32, val: u32) {
+    if !@targetIs("x86_64") { return }
     let addr: u32 = 0x80000000 | ((bus & 0xFF) << 16) | ((dev & 0x1F) << 11) |
                     ((func & 0x7) << 8) | (reg & 0xFC)
     outl(PCI_CONFIG_ADDR, addr)
     outl(PCI_CONFIG_DATA, val)
 }
 
+fn pci_cfg_read32_locked(bus: u32, dev: u32, func: u32, reg: u32): u32 {
+    if !@targetIs("x86_64") { return 0xFFFFFFFF }
+    let addr: u32 = 0x80000000 | ((bus & 0xFF) << 16) | ((dev & 0x1F) << 11) |
+                    ((func & 0x7) << 8) | (reg & 0xFC)
+    outl(PCI_CONFIG_ADDR, addr)
+    return inl(PCI_CONFIG_DATA)
+}
+
 fn rdmsr(msr: u32): u64 {
+    if !@targetIs("x86_64") { return 0 }
     var lo: u32 = 0
     var hi: u32 = 0
     asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi)
@@ -287,12 +326,16 @@ fn rdmsr(msr: u32): u64 {
 }
 
 fn wrmsr(msr: u32, value: u64) {
+    if !@targetIs("x86_64") { return }
     let lo: u32 = @as(u32, value)
     let hi: u32 = @as(u32, value >> 32)
     asm!("wrmsr", in("ecx") msr, in("eax") lo, in("edx") hi)
 }
 
 fn cpuid(leaf: u32): CpuidResult {
+    if !@targetIs("x86_64") {
+        return CpuidResult { eax: 0, ebx: 0, ecx: 0, edx: 0 }
+    }
     var eax: u32 = 0
     var ebx: u32 = 0
     var ecx: u32 = 0
@@ -359,7 +402,7 @@ fn read_intel_core_temp(tj_max: i32): CoreTempReading {
 
     let valid: bool = (status & THERM_STATUS_READING_VALID) != 0
     if !valid {
-        return CoreTempReading { temp: 0, prochot: false, critical: false }
+        return CoreTempReading { temp: TEMP_INVALID, prochot: false, critical: false }
     }
 
     let offset: i32 = @as(i32, (status >> 16) & 0x7F)
@@ -375,7 +418,7 @@ fn read_intel_package_temp(tj_max: i32): PackageTempReading {
 
     let valid: bool = (status & THERM_STATUS_READING_VALID) != 0
     if !valid {
-        return PackageTempReading { temp: 0, power_limit: false }
+        return PackageTempReading { temp: TEMP_INVALID, power_limit: false }
     }
 
     let offset: i32 = @as(i32, (status >> 16) & 0x7F)
@@ -388,14 +431,15 @@ fn read_intel_package_temp(tj_max: i32): PackageTempReading {
 fn read_amd_temp(): i32 {
     // AMD exposes CPU die temperature via PCI Config Space (K10/Fam15h: B0:D18:F3 reg 0xA4)
     // or SMN via Northbridge root complex (Zen Fam17h+: B0:D0:F0 SMN 0x00059800).
-    // Never execute rdmsr(0xC0010419) which raises #GP on all AMD CPUs.
+    // Serialize the entire SMN index+data transaction under IRQ-safe pci_cfg_lock.
     let family: u32 = get_amd_family()
     var raw: u32 = 0
     if family >= 0x17 {
-        // Zen / Family 17h+: read THM_TCON_CUR_TMP via PCI SMN index/data
-        pci_cfg_write32(0, 0, 0, AMD_SMN_INDEX_REG, AMD_ZEN_THM_TCON_CUR_TMP)
-        raw = pci_cfg_read32(0, 0, 0, AMD_SMN_DATA_REG)
-        if raw == 0xFFFFFFFF { return 0 }
+        pci_cfg_lock_acquire()
+        pci_cfg_write32_locked(0, 0, 0, AMD_SMN_INDEX_REG, AMD_ZEN_THM_TCON_CUR_TMP)
+        raw = pci_cfg_read32_locked(0, 0, 0, AMD_SMN_DATA_REG)
+        pci_cfg_lock_release()
+        if raw == 0xFFFFFFFF { return TEMP_INVALID }
         var temp_c: i32 = @as(i32, (raw >> 21) & 0x7FF) / 8
         // Bit 19 (CUR_TEMP_RANGE_SEL) shifts scale by -49°C when set
         if (raw & (1 << 19)) != 0 {
@@ -403,11 +447,11 @@ fn read_amd_temp(): i32 {
         }
         return temp_c
     } else if family >= 0x10 {
-        // K10 / Family 10h-16h: read F3xA4 Reported Temperature Control Register
         raw = pci_cfg_read32(0, 0x18, 3, AMD_K10_F3X_REPORTED_TEMP)
-        if raw == 0xFFFFFFFF { return 0 }
+        if raw == 0xFFFFFFFF { return TEMP_INVALID }
         return @as(i32, (raw >> 21) & 0x7FF) / 8
     }
+    return TEMP_INVALID
     return 0
 }
 

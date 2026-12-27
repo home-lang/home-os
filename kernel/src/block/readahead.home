@@ -28,6 +28,7 @@ struct CacheEntry {
   data: u64                  // Cached data address
   size: u32                  // Entry size
   state: u32                 // Cache state
+  stale: u32                 // 1 if invalidated while pinned or in-flight reading
   ref_count: u32             // Active pin count (prevents eviction/free while read is copying)
   last_access: u64           // Last access time
   access_count: u32          // Number of accesses
@@ -85,6 +86,7 @@ export fn readahead_init() {
         cache_entries[idx].data = 0
       }
       cache_entries[idx].state = CACHE_STATE_FREE
+      cache_entries[idx].stale = 0
       cache_entries[idx].ref_count = 0
       cache_entries[idx].size = 0
       cache_entries[idx].prev = 0
@@ -231,6 +233,7 @@ fn find_cache_entry_page(file_id: u64, page_offset: u64): *CacheEntry {
       let entry: *CacheEntry = &cache_entries[idx]
 
       if (entry.state == CACHE_STATE_VALID or entry.state == CACHE_STATE_READING) &&
+         entry.stale == 0 &&
          entry.file_id == file_id &&
          entry.offset == page_offset {
         return entry
@@ -416,6 +419,7 @@ fn populate_cache_page(file_id: u64, page_offset: u64): *CacheEntry {
     entry.data = buf
     entry.size = 0
     entry.state = CACHE_STATE_READING
+    entry.stale = 0
     entry.ref_count = 1
     entry.last_access = current_time
     entry.access_count = 0
@@ -432,10 +436,12 @@ fn populate_cache_page(file_id: u64, page_offset: u64): *CacheEntry {
   let got: u32 = read_backing_page(file_id, page_offset, buf)
 
   let irq_flags2: u64 = readahead_lock_irq()
-  if got == 0 {
+  // Discard fill if EOF/error OR if readahead_invalidate() marked this entry stale while in-flight
+  if got == 0 or entry.stale != 0 {
     entry.data = 0
     entry.size = 0
     entry.state = CACHE_STATE_FREE
+    entry.stale = 0
     if entry.ref_count > 0 { entry.ref_count = entry.ref_count - 1 }
     readahead_unlock_irq(irq_flags2)
     memory.kfree(buf)
@@ -452,11 +458,23 @@ fn populate_cache_page(file_id: u64, page_offset: u64): *CacheEntry {
 
 fn unpin_cache_entry(entry: *CacheEntry) {
   if entry == 0 { return }
+  var stale_buf: u64 = 0
   let irq_flags: u64 = readahead_lock_irq()
   if entry.ref_count > 0 {
     entry.ref_count = entry.ref_count - 1
   }
+  if entry.ref_count == 0 and entry.stale != 0 and entry.state != CACHE_STATE_READING {
+    lru_remove(entry)
+    stale_buf = entry.data
+    entry.data = 0
+    entry.size = 0
+    entry.state = CACHE_STATE_FREE
+    entry.stale = 0
+  }
   readahead_unlock_irq(irq_flags)
+  if stale_buf != 0 {
+    memory.kfree(stale_buf)
+  }
 }
 
 // Trigger read-ahead OUTSIDE the IRQ spinlock so prefetch I/O never blocks IRQs.
@@ -528,9 +546,9 @@ fn readahead_unlock_irq(flags: u64) {
 }
 
 // Public read interface with read-ahead (drops lock around backing I/O & allocations,
-// handles short final pages at EOF cleanly without creating duplicate cache entries).
+// handles short final pages at EOF cleanly and returns actual bytes read, or 0xFFFFFFFF on error).
 export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32 {
-  if buffer == 0 or size == 0 { return 1 }
+  if buffer == 0 or size == 0 { return 0xFFFFFFFF }
 
   // Step 1: Update window/pattern under lock and snapshot prefetch parameters.
   let init_flags: u64 = readahead_lock_irq()
@@ -540,7 +558,7 @@ export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32
   if window == 0 {
     cache_misses = cache_misses + 1
     readahead_unlock_irq(init_flags)
-    return 1
+    return 0xFFFFFFFF
   }
 
   update_access_pattern(window, offset)
@@ -551,7 +569,7 @@ export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32
 
   var remaining: u32 = size
   var cur_off: u64 = offset
-  var dst_off: u64 = 0
+  var dst_off: u32 = 0
   var eof_reached: u32 = 0
 
   while remaining > 0 {
@@ -584,7 +602,7 @@ export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32
         // Page is currently CACHE_STATE_READING; wait outside lock.
         readahead_unlock_irq(f)
         wait_spins = wait_spins + 1
-        if wait_spins > 100000 { return 1 }
+        if wait_spins > 100000 { return if dst_off > 0 { dst_off } else { 0xFFFFFFFF } }
         foundation.cpu_pause()
         continue
       }
@@ -596,12 +614,12 @@ export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32
     if entry == 0 {
       entry = populate_cache_page(file_id, page_off)
       if entry == 0 {
-        // EOF on subsequent page after reading earlier bytes: return short read cleanly.
+        // EOF on subsequent page after reading earlier bytes: return short read count cleanly.
         if dst_off > 0 {
           eof_reached = 1
           break
         }
-        return 1
+        return 0
       }
       let snap_flags: u64 = readahead_lock_irq()
       entry_data = entry.data
@@ -612,27 +630,24 @@ export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32
 
     if entry_data == 0 or cur_off < entry_off {
       unpin_cache_entry(entry)
-      return 1
+      return if dst_off > 0 { dst_off } else { 0xFFFFFFFF }
     }
     let in_entry_off: u64 = cur_off - entry_off
     if in_entry_off >= @as(u64, entry_size) {
       // Requested offset is at or past EOF in this short final page.
       unpin_cache_entry(entry)
-      if dst_off > 0 {
-        eof_reached = 1
-        break
-      }
-      return 1
+      eof_reached = 1
+      break
     }
 
     let avail: u32 = entry_size - @as(u32, in_entry_off)
     let copy_size: u32 = if remaining > avail { avail } else { remaining }
-    memory.mem_copy(buffer + dst_off, entry_data + in_entry_off, copy_size)
+    memory.mem_copy(buffer + @as(u64, dst_off), entry_data + in_entry_off, copy_size)
 
     unpin_cache_entry(entry)
 
     cur_off = cur_off + @as(u64, copy_size)
-    dst_off = dst_off + @as(u64, copy_size)
+    dst_off = dst_off + copy_size
     remaining = remaining - copy_size
 
     // Short final page at EOF: stop cleanly instead of looping back to the same page.
@@ -646,10 +661,11 @@ export fn readahead_read(file_id: u64, offset: u64, size: u32, buffer: u64): u32
     trigger_readahead(file_id, strategy, window_size, stride, cur_off)
   }
 
-  return 0
+  return dst_off
 }
 
-// Invalidate cache entries for a file under IRQ-safe readahead lock, freeing buffers outside lock
+// Invalidate cache entries for a file under IRQ-safe readahead lock, marking pinned or
+// in-flight reading entries stale so they are discarded on completion / last unpin.
 export fn readahead_invalidate(file_id: u64) {
   var to_free: [MAX_CACHE_ENTRIES]u64 = [0; MAX_CACHE_ENTRIES]
   var free_count: u32 = 0
@@ -661,18 +677,26 @@ export fn readahead_invalidate(file_id: u64) {
     if idx < cache_entries.len {
       let entry: *CacheEntry = &cache_entries[idx]
 
-      if entry.file_id == file_id && entry.state != CACHE_STATE_FREE &&
-         entry.state != CACHE_STATE_READING && entry.ref_count == 0 {
-        lru_remove(entry)
-        if entry.data != 0 {
-          if free_count < to_free.len {
-            to_free[free_count] = entry.data
-            free_count = free_count + 1
+      if entry.file_id == file_id && entry.state != CACHE_STATE_FREE {
+        if entry.state == CACHE_STATE_READING || entry.ref_count > 0 {
+          // Mark stale so in-flight fill is discarded and pinned entry is freed on unpin
+          entry.stale = 1
+          if entry.state == CACHE_STATE_VALID {
+            lru_remove(entry)
           }
-          entry.data = 0
+        } else {
+          lru_remove(entry)
+          if entry.data != 0 {
+            if free_count < to_free.len {
+              to_free[free_count] = entry.data
+              free_count = free_count + 1
+            }
+            entry.data = 0
+          }
+          entry.size = 0
+          entry.stale = 0
+          entry.state = CACHE_STATE_FREE
         }
-        entry.size = 0
-        entry.state = CACHE_STATE_FREE
       }
     }
 

@@ -117,6 +117,9 @@ struct UserAddressSpace {
 
     // Reference count
     ref_count: u32
+
+    // Per-address-space lock protecting VMA list and page-table mutations
+    lock: spinlock.Spinlock
 }
 
 // VMA pool for allocation
@@ -336,6 +339,7 @@ export fn create_address_space(): *UserAddressSpace {
     }
 
     // Initialize fields
+    spinlock.spinlock_init(&as.lock)
     as.vma_list = null
     as.vma_count = 0
 
@@ -1079,10 +1083,12 @@ export fn user_brk(as: *UserAddressSpace, new_brk: u64): u64 {
     }
     // Shrinking heap
     else if aligned_brk < as.heap_end {
+        spinlock.spinlock_acquire_irq(&as.lock)
         var heap_vma: *VMA = find_vma(as, as.heap_start)
         if heap_vma != null {
-            // Unmap pages
+            // Unmap pages with IRQs masked across CR3 switch and unified core PMM free
             var addr: u64 = aligned_brk
+            let irq_flags: u64 = foundation.irq_save()
             var old_pml4: u64 = vmm.getCurrentAddressSpace()
             vmm.switchAddressSpace(as.pml4)
 
@@ -1094,11 +1100,7 @@ export fn user_brk(as: *UserAddressSpace, new_brk: u64): u64 {
                 var phys: u64 = vmm.getPhysicalAddr(addr)
                 if phys != 0 {
                     vmm.unmapPage(addr)
-                    if memory.pmm_ref_get(phys) > 1 {
-                        memory.pmm_ref_dec(phys)
-                    } else {
-                        pmm.free_page(phys)
-                    }
+                    memory.pmm_free_page(phys)
                     stats.pages_unmapped = stats.pages_unmapped + 1
                     if as.resident > 0 { as.resident = as.resident - 1 }
                 }
@@ -1107,6 +1109,7 @@ export fn user_brk(as: *UserAddressSpace, new_brk: u64): u64 {
             }
 
             vmm.switchAddressSpace(old_pml4)
+            foundation.irq_restore(irq_flags)
             heap_vma.end = aligned_brk
         }
 
@@ -1116,6 +1119,9 @@ export fn user_brk(as: *UserAddressSpace, new_brk: u64): u64 {
         } else {
             as.total_vm = 0
         }
+        as.heap_end = aligned_brk
+        spinlock.spinlock_release_irq(&as.lock)
+        return aligned_brk
     }
 
     as.heap_end = aligned_brk
@@ -1195,11 +1201,18 @@ export fn setup_user_stack(as: *UserAddressSpace, initial_size: u64): u64 {
     vma.flags = VMA_READ | VMA_WRITE | VMA_ANONYMOUS | VMA_PRIVATE | VMA_STACK | VMA_GROWSDOWN
     vma.vma_type = VMA_TYPE_STACK
 
+    spinlock.spinlock_acquire_irq(&as.lock)
     add_vma_to_list(as, vma)
-    map_vma_pages(as, vma)
+    if !map_vma_pages(as, vma) {
+        remove_vma_from_list(as, vma)
+        spinlock.spinlock_release_irq(&as.lock)
+        free_vma(vma)
+        return 0
+    }
 
     as.stack_bottom = stack_bottom
     as.total_vm = as.total_vm + size
+    spinlock.spinlock_release_irq(&as.lock)
 
     foundation.serial_write_string("[USER_SPACE] Stack: 0x")
     foundation.serial_write_hex(stack_bottom)
@@ -1290,19 +1303,23 @@ export fn handle_cow_fault(as: *UserAddressSpace, fault_addr: u64): bool {
     if as == null {
         return false
     }
+    spinlock.spinlock_acquire_irq(&as.lock)
     var vma: *VMA = find_vma(as, fault_addr)
     if vma == null {
+        spinlock.spinlock_release_irq(&as.lock)
         return false
     }
 
     // Check if this VMA is writable + private (COW is tracked per physical page via pmm_ref_get,
     // NOT by decrementing vma.cow_count once per page fault which broke multi-page COW VMAs!)
     if (vma.flags & VMA_WRITE) == 0 or (vma.flags & VMA_PRIVATE) == 0 {
+        spinlock.spinlock_release_irq(&as.lock)
         return false
     }
 
     // Get page-aligned address
     var page_addr: u64 = fault_addr & (~(PAGE_SIZE - 1))
+    let no_exec: bool = (vma.flags & VMA_EXEC) == 0
 
     // Save current address space and switch to target (IRQs masked)
     let irq_flags: u64 = foundation.irq_save()
@@ -1313,15 +1330,17 @@ export fn handle_cow_fault(as: *UserAddressSpace, fault_addr: u64): bool {
     if old_phys == 0 {
         vmm.switchAddressSpace(old_pml4)
         foundation.irq_restore(irq_flags)
+        spinlock.spinlock_release_irq(&as.lock)
         return false
     }
 
     // If this process is the sole owner of the physical frame (refcount <= 1),
     // promote the existing page to writable in place without copying.
     if memory.pmm_ref_get(old_phys) <= 1 {
-        vmm.setPageFlags(page_addr, true, true, (vma.flags & VMA_EXEC) == 0)
+        vmm.setPageFlags(page_addr, true, true, no_exec)
         vmm.switchAddressSpace(old_pml4)
         foundation.irq_restore(irq_flags)
+        spinlock.spinlock_release_irq(&as.lock)
         stats.cow_faults = stats.cow_faults + 1
         return true
     }
@@ -1331,21 +1350,31 @@ export fn handle_cow_fault(as: *UserAddressSpace, fault_addr: u64): bool {
     if new_phys == 0 {
         vmm.switchAddressSpace(old_pml4)
         foundation.irq_restore(irq_flags)
+        spinlock.spinlock_release_irq(&as.lock)
         return false
     }
 
     // Copy page contents
     foundation.mem_copy(new_phys, old_phys, PAGE_SIZE)
 
-    // Remap with new physical page (user=true, writable=true, honoring VMA_EXEC)
+    // Remap with new physical page; if mapPageWithFlags fails, restore original RO
+    // mapping and NEVER free old_phys (prevents UAF).
     vmm.unmapPage(page_addr)
-    vmm.mapPageWithFlags(page_addr, new_phys, true, true, (vma.flags & VMA_EXEC) == 0)
+    if !vmm.mapPageWithFlags(page_addr, new_phys, true, true, no_exec) {
+        let _ = vmm.mapPageWithFlags(page_addr, old_phys, false, true, no_exec)
+        memory.pmm_free_page(new_phys)
+        vmm.switchAddressSpace(old_pml4)
+        foundation.irq_restore(irq_flags)
+        spinlock.spinlock_release_irq(&as.lock)
+        return false
+    }
 
     // Release reference to old physical frame (pmm_free_page decrements refcount & frees at 0)
     memory.pmm_free_page(old_phys)
 
     vmm.switchAddressSpace(old_pml4)
     foundation.irq_restore(irq_flags)
+    spinlock.spinlock_release_irq(&as.lock)
 
     stats.cow_faults = stats.cow_faults + 1
 
@@ -1375,10 +1404,17 @@ export fn map_code_segment(as: *UserAddressSpace, virt_addr: u64, size: u64): *V
     vma.flags = VMA_READ | VMA_EXEC | VMA_PRIVATE
     vma.vma_type = VMA_TYPE_CODE
 
+    spinlock.spinlock_acquire_irq(&as.lock)
     add_vma_to_list(as, vma)
-    map_vma_pages(as, vma)
+    if !map_vma_pages(as, vma) {
+        remove_vma_from_list(as, vma)
+        spinlock.spinlock_release_irq(&as.lock)
+        free_vma(vma)
+        return @ptrFromInt(0)
+    }
 
     as.total_vm = as.total_vm + aligned_size
+    spinlock.spinlock_release_irq(&as.lock)
 
     return vma
 }
@@ -1402,10 +1438,17 @@ export fn map_data_segment(as: *UserAddressSpace, virt_addr: u64, size: u64): *V
     vma.flags = VMA_READ | VMA_WRITE | VMA_PRIVATE
     vma.vma_type = VMA_TYPE_DATA
 
+    spinlock.spinlock_acquire_irq(&as.lock)
     add_vma_to_list(as, vma)
-    map_vma_pages(as, vma)
+    if !map_vma_pages(as, vma) {
+        remove_vma_from_list(as, vma)
+        spinlock.spinlock_release_irq(&as.lock)
+        free_vma(vma)
+        return @ptrFromInt(0)
+    }
 
     as.total_vm = as.total_vm + aligned_size
+    spinlock.spinlock_release_irq(&as.lock)
 
     return vma
 }
@@ -1429,10 +1472,17 @@ export fn map_bss_segment(as: *UserAddressSpace, virt_addr: u64, size: u64): *VM
     vma.flags = VMA_READ | VMA_WRITE | VMA_ANONYMOUS | VMA_PRIVATE
     vma.vma_type = VMA_TYPE_BSS
 
+    spinlock.spinlock_acquire_irq(&as.lock)
     add_vma_to_list(as, vma)
-    map_vma_pages(as, vma)  // Pages are zeroed by map_vma_pages
+    if !map_vma_pages(as, vma) {
+        remove_vma_from_list(as, vma)
+        spinlock.spinlock_release_irq(&as.lock)
+        free_vma(vma)
+        return @ptrFromInt(0)
+    }
 
     as.total_vm = as.total_vm + aligned_size
+    spinlock.spinlock_release_irq(&as.lock)
 
     return vma
 }

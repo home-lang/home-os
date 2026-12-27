@@ -4,6 +4,7 @@
 import "../core/foundation.home" as foundation
 import "../core/process.home" as process
 import "../core/memory.home" as memory
+import "../sync/spinlock.home" as spinlock
 
 // OOM killer configuration
 var oom_enabled: u32 = 1
@@ -20,25 +21,72 @@ const OOM_THRESHOLD_LOW: u64 = 4 * 1024 * 1024     // 4MB - start monitoring
 const OOM_THRESHOLD_CRITICAL: u64 = 1024 * 1024   // 1MB - kill process
 const OOM_THRESHOLD_PANIC: u64 = 256 * 1024       // 256KB - panic
 
-// Per-process OOM configuration (stored in process structure)
+// Per-process OOM configuration (PID-keyed slot table supporting arbitrary u32 PIDs)
 struct OomProcessInfo {
+    pid: u32,                 // Owning PID
+    in_use: u32,              // 1 if slot is occupied
     oom_score_adj: i32,       // User-adjustable score (-1000 to 1000)
     oom_score: u32,           // Computed OOM score (0-1000)
     oom_killed: u32,          // Set when process is being killed
     oom_protected: u32        // Temporarily protected from OOM
 }
 
-// Global OOM process info table
+// Global OOM process info table protected by IRQ-safe spinlock
 var oom_info: [256]OomProcessInfo = undefined
+var oom_lock: spinlock.Spinlock = undefined
+var oom_initialized: u32 = 0
 var oom_total_killed: u32 = 0
 var oom_last_kill_time: u64 = 0
 
-// Calculate badness score for a process
-// Higher score = more likely to be killed
-// Based on Linux kernel's oom_badness() algorithm
-fn calculate_badness(pid: u32): u32 {
-    // Validate PID is within bounds of our info table
-    if pid >= 256 or pid >= oom_info.len { return 0 }
+fn oom_find_slot_locked(pid: u32): u32 {
+    var i: u32 = 0
+    while i < oom_info.len {
+        if oom_info[i].in_use != 0 and oom_info[i].pid == pid {
+            return i
+        }
+        i = i + 1
+    }
+    return 0xFFFFFFFF
+}
+
+fn oom_find_or_alloc_slot_locked(pid: u32): u32 {
+    let existing: u32 = oom_find_slot_locked(pid)
+    if existing != 0xFFFFFFFF { return existing }
+
+    var reclaim_slot: u32 = 0xFFFFFFFF
+    var i: u32 = 0
+    while i < oom_info.len {
+        if oom_info[i].in_use == 0 {
+            oom_info[i].pid = pid
+            oom_info[i].in_use = 1
+            oom_info[i].oom_score_adj = 0
+            oom_info[i].oom_score = 0
+            oom_info[i].oom_killed = 0
+            oom_info[i].oom_protected = 0
+            return i
+        } else if reclaim_slot == 0xFFFFFFFF {
+            let st: u32 = process.process_get_state(oom_info[i].pid)
+            if st == process.PROCESS_UNUSED {
+                reclaim_slot = i
+            }
+        }
+        i = i + 1
+    }
+    if reclaim_slot != 0xFFFFFFFF {
+        oom_info[reclaim_slot].pid = pid
+        oom_info[reclaim_slot].in_use = 1
+        oom_info[reclaim_slot].oom_score_adj = 0
+        oom_info[reclaim_slot].oom_score = 0
+        oom_info[reclaim_slot].oom_killed = 0
+        oom_info[reclaim_slot].oom_protected = 0
+        return reclaim_slot
+    }
+    return 0xFFFFFFFF
+}
+
+// Calculate badness score for a process (caller must hold oom_lock)
+fn calculate_badness_locked(pid: u32, slot: u32): u32 {
+    if slot >= oom_info.len { return 0 }
 
     // Get process memory information
     var rss: u64 = process.process_get_rss(pid)              // Resident set size
@@ -79,7 +127,7 @@ fn calculate_badness(pid: u32): u32 {
     }
 
     // Apply oom_score_adj (clamp defensively to prevent -i32::MIN overflow or u64 underflow)
-    var adj: i32 = oom_info[pid].oom_score_adj
+    var adj: i32 = oom_info[slot].oom_score_adj
 
     // OOM_SCORE_ADJ_MIN (-1000) or lower means never kill
     if adj <= OOM_SCORE_ADJ_MIN {
@@ -108,84 +156,101 @@ fn calculate_badness(pid: u32): u32 {
     return @truncate(score, u32)
 }
 
-// Full OOM score calculation
-fn oom_score_process(pid: u32): u32 {
-    // Skip kernel threads (pid 0 and 1)
-    if pid == 0 {
+// Full OOM score calculation (caller must hold oom_lock)
+fn oom_score_process_locked(pid: u32): u32 {
+    // Skip kernel/init (pid 0 and 1)
+    if pid <= 1 {
         return 0
     }
 
-    // Skip init process unless explicitly allowed
-    if pid == 1 {
-        return 0
-    }
-
-    // Skip processes that are already dying, and slots that hold no process
-    // at all. This read PROCESS_STATE_ZOMBIE and PROCESS_STATE_DEAD, neither
-    // of which has ever existed — the states are PROCESS_ZOMBIE and
-    // PROCESS_UNUSED, and there is no "dead" one. Both comparisons were
-    // therefore against nothing, so a zombie scored like any other process
-    // and could be chosen as the victim.
     var state: u32 = process.process_get_state(pid)
     if state == process.PROCESS_ZOMBIE or state == process.PROCESS_UNUSED {
         return 0
     }
 
-    if pid >= 256 or pid >= oom_info.len {
+    let slot: u32 = oom_find_or_alloc_slot_locked(pid)
+    if slot == 0xFFFFFFFF or slot >= oom_info.len {
         return 0
     }
 
     // Skip protected processes
-    if oom_info[pid].oom_protected != 0 {
+    if oom_info[slot].oom_protected != 0 {
         return 0
     }
 
     // Skip processes being killed
-    if oom_info[pid].oom_killed != 0 {
+    if oom_info[slot].oom_killed != 0 {
         return 0
     }
 
     // Calculate and cache the score
-    var score: u32 = calculate_badness(pid)
-    oom_info[pid].oom_score = score
+    var score: u32 = calculate_badness_locked(pid, slot)
+    oom_info[slot].oom_score = score
 
     return score
 }
 
-// Select the best victim process to kill
+// Select the best victim process to kill across all tracked PIDs (supports PIDs >= 256)
 fn select_victim(): u32 {
+    if oom_initialized == 0 { return 0 }
     var victim_pid: u32 = 0
     var highest_score: u32 = 0
 
-    // Scan the full tracked PID space (1..255) rather than 1..process_get_count()
-    // so monotonically growing PIDs are never missed.
-    var i: u32 = 1  // Skip pid 0 (idle/swapper)
+    spinlock.spinlock_acquire_irq(&oom_lock)
 
-    while i < 256 {
-        var score: u32 = oom_score_process(i)
-
-        // Check if this process has higher score
-        if score > highest_score {
-            // Verify process is killable
-            var can_kill: u32 = process.process_can_signal(i, 9)
-            if can_kill != 0 {
-                highest_score = score
-                victim_pid = i
+    // First scan all tracked slots (handles arbitrary PIDs >= 256)
+    var i: u32 = 0
+    while i < oom_info.len {
+        if oom_info[i].in_use != 0 {
+            let pid: u32 = oom_info[i].pid
+            var score: u32 = oom_score_process_locked(pid)
+            if score > highest_score {
+                if process.process_can_signal(pid, 9) != 0 {
+                    highest_score = score
+                    victim_pid = pid
+                }
             }
         }
         i = i + 1
     }
 
+    // Also probe low PIDs 2..255 in case a process never registered via oom_set_score_adj
+    var p: u32 = 2
+    while p < 256 {
+        if oom_find_slot_locked(p) == 0xFFFFFFFF and process.process_exists(p) != 0 {
+            var score: u32 = oom_score_process_locked(p)
+            if score > highest_score {
+                if process.process_can_signal(p, 9) != 0 {
+                    highest_score = score
+                    victim_pid = p
+                }
+            }
+        }
+        p = p + 1
+    }
+
+    spinlock.spinlock_release_irq(&oom_lock)
     return victim_pid
 }
 
 // Kill a process with OOM notification
 fn oom_kill_victim(pid: u32) {
-    if pid >= 256 or pid >= oom_info.len { return }
-    // Mark as being killed
-    oom_info[pid].oom_killed = 1
+    if oom_initialized == 0 or pid <= 1 { return }
+
+    var victim_score: u32 = 0
+    spinlock.spinlock_acquire_irq(&oom_lock)
+    let slot: u32 = oom_find_or_alloc_slot_locked(pid)
+    if slot != 0xFFFFFFFF and slot < oom_info.len {
+        if oom_info[slot].oom_killed != 0 {
+            spinlock.spinlock_release_irq(&oom_lock)
+            return
+        }
+        oom_info[slot].oom_killed = 1
+        victim_score = oom_info[slot].oom_score
+    }
     oom_total_killed = oom_total_killed + 1
     oom_last_kill_time = foundation.get_tick_count()
+    spinlock.spinlock_release_irq(&oom_lock)
 
     // Log victim information
     foundation.serial_write_string("[OOM] Killing pid ")
@@ -198,7 +263,7 @@ fn oom_kill_victim(pid: u32) {
     }
 
     foundation.serial_write_string(") score=")
-    foundation.serial_write_dec(oom_info[pid].oom_score)
+    foundation.serial_write_dec(victim_score)
     foundation.serial_write_string(" rss=")
     var rss: u64 = process.process_get_rss(pid) / 1024
     foundation.serial_write_u64(rss)
@@ -303,11 +368,15 @@ export fn oom_check() {
 
 // Initialize OOM killer
 export fn oom_init() {
+    spinlock.spinlock_init(&oom_lock)
+
     // Clear all OOM info
     var i: u32 = 0
-    while i < 256 {
+    while i < oom_info.len {
         let idx: u32 = i
         if idx < oom_info.len {
+            oom_info[idx].pid = 0
+            oom_info[idx].in_use = 0
             oom_info[idx].oom_score_adj = 0
             oom_info[idx].oom_score = 0
             oom_info[idx].oom_killed = 0
@@ -321,6 +390,7 @@ export fn oom_init() {
     oom_kill_allocating_task = 0
     oom_total_killed = 0
     oom_last_kill_time = 0
+    oom_initialized = 1
 
     foundation.serial_write_string("[OOM] Killer initialized\n")
 }
@@ -338,9 +408,7 @@ export fn oom_enable() {
 
 // Set OOM score adjustment for a process
 export fn oom_set_score_adj(pid: u32, adj: i32): i32 {
-    if pid >= 256 or pid >= oom_info.len {
-        return -1
-    }
+    if oom_initialized == 0 { return -1 }
 
     // Clamp to valid range
     var clamped: i32 = adj
@@ -351,40 +419,59 @@ export fn oom_set_score_adj(pid: u32, adj: i32): i32 {
         clamped = OOM_SCORE_ADJ_MAX
     }
 
-    oom_info[pid].oom_score_adj = clamped
+    spinlock.spinlock_acquire_irq(&oom_lock)
+    let slot: u32 = oom_find_or_alloc_slot_locked(pid)
+    if slot == 0xFFFFFFFF or slot >= oom_info.len {
+        spinlock.spinlock_release_irq(&oom_lock)
+        return -1
+    }
+    oom_info[slot].oom_score_adj = clamped
+    spinlock.spinlock_release_irq(&oom_lock)
     return 0
 }
 
 // Get OOM score adjustment for a process
 export fn oom_get_score_adj(pid: u32): i32 {
-    if pid >= 256 or pid >= oom_info.len {
-        return 0
+    if oom_initialized == 0 { return 0 }
+    spinlock.spinlock_acquire_irq(&oom_lock)
+    let slot: u32 = oom_find_slot_locked(pid)
+    var adj: i32 = 0
+    if slot != 0xFFFFFFFF and slot < oom_info.len {
+        adj = oom_info[slot].oom_score_adj
     }
-    return oom_info[pid].oom_score_adj
+    spinlock.spinlock_release_irq(&oom_lock)
+    return adj
 }
 
 // Get computed OOM score for a process
 export fn oom_get_score(pid: u32): u32 {
-    if pid >= 256 or pid >= oom_info.len {
-        return 0
-    }
-
-    // Recalculate fresh score
-    return oom_score_process(pid)
+    if oom_initialized == 0 { return 0 }
+    spinlock.spinlock_acquire_irq(&oom_lock)
+    let score: u32 = oom_score_process_locked(pid)
+    spinlock.spinlock_release_irq(&oom_lock)
+    return score
 }
 
 // Temporarily protect a process from OOM
 export fn oom_protect(pid: u32) {
-    if pid < 256 and pid < oom_info.len {
-        oom_info[pid].oom_protected = 1
+    if oom_initialized == 0 { return }
+    spinlock.spinlock_acquire_irq(&oom_lock)
+    let slot: u32 = oom_find_or_alloc_slot_locked(pid)
+    if slot != 0xFFFFFFFF and slot < oom_info.len {
+        oom_info[slot].oom_protected = 1
     }
+    spinlock.spinlock_release_irq(&oom_lock)
 }
 
 // Remove OOM protection
 export fn oom_unprotect(pid: u32) {
-    if pid < 256 and pid < oom_info.len {
-        oom_info[pid].oom_protected = 0
+    if oom_initialized == 0 { return }
+    spinlock.spinlock_acquire_irq(&oom_lock)
+    let slot: u32 = oom_find_slot_locked(pid)
+    if slot != 0xFFFFFFFF and slot < oom_info.len {
+        oom_info[slot].oom_protected = 0
     }
+    spinlock.spinlock_release_irq(&oom_lock)
 }
 
 // Set panic-on-oom behavior
@@ -404,22 +491,36 @@ export fn oom_allocation_failed(size: u64, gfp_flags: u32) {
     oom_check()
 }
 
-// Notify OOM killer that a process exited (cleanup)
+// Notify OOM killer that a process exited (cleanup PID-keyed slot under lock)
 export fn oom_process_exit(pid: u32) {
-    if pid < 256 and pid < oom_info.len {
-        oom_info[pid].oom_score_adj = 0
-        oom_info[pid].oom_score = 0
-        oom_info[pid].oom_killed = 0
-        oom_info[pid].oom_protected = 0
+    if oom_initialized == 0 { return }
+    spinlock.spinlock_acquire_irq(&oom_lock)
+    let slot: u32 = oom_find_slot_locked(pid)
+    if slot != 0xFFFFFFFF and slot < oom_info.len {
+        oom_info[slot].pid = 0
+        oom_info[slot].in_use = 0
+        oom_info[slot].oom_score_adj = 0
+        oom_info[slot].oom_score = 0
+        oom_info[slot].oom_killed = 0
+        oom_info[slot].oom_protected = 0
     }
+    spinlock.spinlock_release_irq(&oom_lock)
 }
 
 // Get OOM statistics
 export fn oom_get_stats(total_killed: *u32, last_kill_time: *u64) {
+    var tk: u32 = 0
+    var lt: u64 = 0
+    if oom_initialized != 0 {
+        spinlock.spinlock_acquire_irq(&oom_lock)
+        tk = oom_total_killed
+        lt = oom_last_kill_time
+        spinlock.spinlock_release_irq(&oom_lock)
+    }
     if total_killed != null {
-        total_killed.* = oom_total_killed
+        total_killed.* = tk
     }
     if last_kill_time != null {
-        last_kill_time.* = oom_last_kill_time
+        last_kill_time.* = lt
     }
 }

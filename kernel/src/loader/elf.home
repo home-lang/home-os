@@ -116,6 +116,16 @@ const PAGE_HUGE: u64 = 0x80
 const PAGE_NX: u64 = @as(u64, 1) << 63
 const PTE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000
 
+// ARM64 stage-1 user PTE flags
+const ARM64_PTE_VALID: u64 = 1 << 0
+const ARM64_PTE_PAGE: u64 = 1 << 1
+const ARM64_PTE_AP_USER: u64 = 1 << 6
+const ARM64_PTE_AP_RO: u64 = 1 << 7
+const ARM64_PTE_SH_INNER: u64 = 3 << 8
+const ARM64_PTE_AF: u64 = 1 << 10
+const ARM64_PTE_PXN: u64 = 1 << 53
+const ARM64_PTE_UXN: u64 = 1 << 54
+
 // ELF program header permission flags.
 const PF_X: u32 = 0x1
 const PF_W: u32 = 0x2
@@ -124,35 +134,30 @@ const PF_R: u32 = 0x4
 const ELF_CLASS_64: u8 = 2
 const ELF_DATA_LSB: u8 = 1
 const EM_X86_64: u16 = 62
+const EM_AARCH64: u16 = 183
 const ET_EXEC: u16 = 2
 
 const PAGE_SIZE: u64 = 4096
-const USER_ADDR_MIN: u64 = 0x0000_0000_4000_0000
-const USER_ADDR_MAX: u64 = 0x0000_0000_5000_0000
+const USER_ADDR_MIN: u64 = 0x0000_0000_0001_0000
+const USER_ADDR_MAX: u64 = 0x0000_7FFF_FFFF_0000
 
-// Sleeping mutex serializing ELF loads across blocking VFS I/O (never spins across I/O).
-var elf_mutex: mutex.Mutex = undefined
-var elf_mutex_state: u32 = 0  // 0 = uninit, 1 = init, 2 = ready
+// Atomic lock serializing ELF loads without PID 0 owner sentinel collision.
+var elf_lock_flag: u32 = 0
 
 fn ensure_elf_mutex() {
-  if foundation.atomic_load_u32(@intFromPtr(&elf_mutex_state)) == 2 { return }
-  if foundation.atomic_cas_u32(@intFromPtr(&elf_mutex_state), 0, 1) == 1 {
-    mutex.mutex_init(&elf_mutex)
-    foundation.atomic_store_u32(@intFromPtr(&elf_mutex_state), 2)
-  } else {
-    while foundation.atomic_load_u32(@intFromPtr(&elf_mutex_state)) != 2 {
-      foundation.cpu_pause()
-    }
-  }
+  // Atomic lock requires no separate runtime init
 }
 
 fn elf_lock_acquire() {
-  ensure_elf_mutex()
-  mutex.mutex_lock(&elf_mutex)
+  while foundation.atomic_cas_u32(@intFromPtr(&elf_lock_flag), 0, 1) == 0 {
+    foundation.cpu_pause()
+  }
+  foundation.memory_barrier()
 }
 
 fn elf_lock_release() {
-  mutex.mutex_unlock(&elf_mutex)
+  foundation.memory_barrier()
+  foundation.atomic_store_u32(@intFromPtr(&elf_lock_flag), 0)
 }
 
 var header_buf: [64]u8 = undefined
@@ -249,12 +254,23 @@ fn map_segment(target_pml4: u64, vaddr: u64, bytes: u64, phdr_flags: u32): u64 {
     return 0
   }
 
-  var page_flags: u64 = PAGE_PRESENT | PAGE_USER
-  if (phdr_flags & PF_W) != 0 {
-    page_flags = page_flags | PAGE_WRITE
-  }
-  if (phdr_flags & PF_X) == 0 {
-    page_flags = page_flags | PAGE_NX
+  var page_flags: u64 = 0
+  if @targetIs("aarch64") {
+    page_flags = ARM64_PTE_VALID | ARM64_PTE_PAGE | ARM64_PTE_SH_INNER | ARM64_PTE_AF | ARM64_PTE_AP_USER | ARM64_PTE_PXN
+    if (phdr_flags & PF_W) == 0 {
+      page_flags = page_flags | ARM64_PTE_AP_RO
+    }
+    if (phdr_flags & PF_X) == 0 {
+      page_flags = page_flags | ARM64_PTE_UXN
+    }
+  } else {
+    page_flags = PAGE_PRESENT | PAGE_USER
+    if (phdr_flags & PF_W) != 0 {
+      page_flags = page_flags | PAGE_WRITE
+    }
+    if (phdr_flags & PF_X) == 0 {
+      page_flags = page_flags | PAGE_NX
+    }
   }
 
   var first_phys: u64 = 0
@@ -414,7 +430,8 @@ fn elf_load_locked(path: u64, target_pml4: u64): u64 {
     var c4: u32 = filesystem.vfs_close(fd)
     return 0
   }
-  if header.machine != EM_X86_64 {
+  let expected_machine: u16 = if @targetIs("aarch64") { EM_AARCH64 } else { EM_X86_64 }
+  if header.machine != expected_machine {
     foundation.serial_write_string("[ELF] wrong machine\n")
     var c5: u32 = filesystem.vfs_close(fd)
     return 0
@@ -444,6 +461,9 @@ fn elf_load_locked(path: u64, target_pml4: u64): u64 {
   }
 
   tracked_page_count = 0
+  var seg_starts: [128]u64 = [0; 128]
+  var seg_ends: [128]u64 = [0; 128]
+  var seg_count: u32 = 0
   var loaded: u32 = 0
   var entry_in_exec_segment: u32 = 0
   var i: u16 = 0
@@ -496,6 +516,32 @@ fn elf_load_locked(path: u64, target_pml4: u64): u64 {
         rollback_loaded_pages(target_pml4)
         var c7b: u32 = filesystem.vfs_close(fd)
         return 0
+      }
+
+      // Reject overlapping PT_LOAD page ranges so a later segment cannot clobber
+      // or zero pages belonging to an earlier PT_LOAD segment.
+      let seg_lo: u64 = page_base(phdr.vaddr)
+      if phdr.memsz > USER_ADDR_MAX - phdr.vaddr {
+        foundation.serial_write_string("[ELF] segment exceeds user address space\n")
+        rollback_loaded_pages(target_pml4)
+        var c_rng: u32 = filesystem.vfs_close(fd)
+        return 0
+      }
+      let seg_hi: u64 = (phdr.vaddr + phdr.memsz + PAGE_SIZE - 1) & 0xFFFFFFFFFFFFF000
+      var sidx: u32 = 0
+      while sidx < seg_count and sidx < 128 {
+        if seg_lo < seg_ends[sidx] and seg_hi > seg_starts[sidx] {
+          foundation.serial_write_string("[ELF] rejecting overlapping PT_LOAD segments\n")
+          rollback_loaded_pages(target_pml4)
+          var c_ovl: u32 = filesystem.vfs_close(fd)
+          return 0
+        }
+        sidx = sidx + 1
+      }
+      if seg_count < 128 {
+        seg_starts[seg_count] = seg_lo
+        seg_ends[seg_count] = seg_hi
+        seg_count = seg_count + 1
       }
 
       var phys: u64 = map_segment(target_pml4, phdr.vaddr, phdr.memsz, phdr.flags)

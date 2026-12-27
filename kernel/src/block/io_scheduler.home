@@ -314,24 +314,77 @@ fn wait_ata_drq() u32 {
     return 1
 }
 
+// Registered block device driver ops (allows NVMe, SD/MMC, VirtIO-blk, AHCI, etc.
+// instead of hardcoding 28-bit x86 ATA PIO).
+const MAX_BLOCK_DEVICES: u32 = 16
+
+struct BlockDeviceOps {
+    registered: u32,
+    read_fn: fn(u32, u64, u32, u64) u32,
+    write_fn: fn(u32, u64, u32, u64) u32,
+    flush_fn: fn(u32) u32,
+}
+
+var block_dev_ops: [MAX_BLOCK_DEVICES]BlockDeviceOps = undefined
+var block_dev_ops_init: u32 = 0
+
+export fn io_scheduler_register_device_ops(
+    device_id: u32,
+    read_fn: fn(u32, u64, u32, u64) u32,
+    write_fn: fn(u32, u64, u32, u64) u32,
+    flush_fn: fn(u32) u32
+) u32 {
+    if (device_id >= MAX_BLOCK_DEVICES or device_id >= block_dev_ops.len) { return 1 }
+    io_sched_lock_acquire()
+    if (block_dev_ops_init == 0) {
+        var i: u32 = 0
+        while (i < MAX_BLOCK_DEVICES) {
+            block_dev_ops[i].registered = 0
+            i += 1
+        }
+        block_dev_ops_init = 1
+    }
+    block_dev_ops[device_id].read_fn = read_fn
+    block_dev_ops[device_id].write_fn = write_fn
+    block_dev_ops[device_id].flush_fn = flush_fn
+    block_dev_ops[device_id].registered = 1
+    io_sched_lock_release()
+    return 0
+}
+
 fn dispatch_to_block_layer(device_id: u32, req_type: u32, block_start: u64, block_count: u32, buffer: u64) u32 {
-    if (device_id > 3) { return 1 }
-
-    // Delegate disk I/O to drivers/ata.home which acquires ata_bus_lock on the
-    // appropriate bus and verifies ATA_STATUS_ERR | ATA_STATUS_DF + cache flush
-    // atomically before returning. Never read unlocked ATA ports here.
-    if (req_type == request_merge.REQ_TYPE_FLUSH) {
-        return ata.ata_flush_cache(device_id)
+    // Dispatch through registered block device ops table when available (supports
+    // 64-bit LBAs, NVMe, SD/eMMC, VirtIO-blk on both x86_64 and ARM64).
+    if (block_dev_ops_init != 0 and device_id < MAX_BLOCK_DEVICES and device_id < block_dev_ops.len) {
+        if (block_dev_ops[device_id].registered != 0) {
+            if (req_type == request_merge.REQ_TYPE_FLUSH) {
+                return block_dev_ops[device_id].flush_fn(device_id)
+            }
+            if (buffer == 0 or block_count == 0) { return 1 }
+            if (req_type == request_merge.REQ_TYPE_READ) {
+                return block_dev_ops[device_id].read_fn(device_id, block_start, block_count, buffer)
+            }
+            if (req_type == request_merge.REQ_TYPE_WRITE) {
+                return block_dev_ops[device_id].write_fn(device_id, block_start, block_count, buffer)
+            }
+            return 1
+        }
     }
 
-    if (buffer == 0 or block_count == 0) { return 1 }
-    if (block_start >= 0x10000000 or @as(u64, block_count) > 0x10000000 - block_start) { return 1 }
-
-    if (req_type == request_merge.REQ_TYPE_READ) {
-        return ata.ata_read_sectors(device_id, block_start, block_count, buffer)
-    }
-    if (req_type == request_merge.REQ_TYPE_WRITE) {
-        return ata.ata_write_sectors(device_id, block_start, block_count, buffer)
+    // Legacy x86_64 ATA PIO fallback (never execute x86 port I/O on ARM64)
+    if (@targetIs("x86_64")) {
+        if (device_id > 3) { return 1 }
+        if (req_type == request_merge.REQ_TYPE_FLUSH) {
+            return ata.ata_flush_cache(device_id)
+        }
+        if (buffer == 0 or block_count == 0) { return 1 }
+        if (block_start >= 0x10000000 or @as(u64, block_count) > 0x10000000 - block_start) { return 1 }
+        if (req_type == request_merge.REQ_TYPE_READ) {
+            return ata.ata_read_sectors(device_id, block_start, block_count, buffer)
+        }
+        if (req_type == request_merge.REQ_TYPE_WRITE) {
+            return ata.ata_write_sectors(device_id, block_start, block_count, buffer)
+        }
     }
     return 1
 }
@@ -364,6 +417,13 @@ export fn io_scheduler_init() void {
     io_sched_lock_acquire()
     scheduler_count = 0
     current_jiffies = 0
+    // Reset request_pool_bitmap so active pool slots are not leaked across re-init
+    var b: u32 = 0
+    while (b < 32 and b < request_pool_bitmap.len) {
+        request_pool_bitmap[b] = 0
+        b += 1
+    }
+    request_pool_initialized = 1
     io_sched_lock_release()
 
     serial.write_string("[IO Scheduler] Subsystem initialized\n")
@@ -534,6 +594,52 @@ export fn io_scheduler_submit(
         return 1
     }
     var ctx: *SchedulerContext = &schedulers[sched_id]
+    if (ctx.active == 0) {
+        io_sched_lock_release()
+        return 1
+    }
+
+    // Strict barrier semantics for REQ_TYPE_FLUSH: drain all pending queued writes
+    // in FIFO order BEFORE dispatching the flush so writes are never reordered past flush.
+    if (req_type == request_merge.REQ_TYPE_FLUSH) {
+        let dev_id: u32 = ctx.device_id
+        loop {
+            var wreq: *ScheduledRequest = ctx.write_fifo.head
+            if (wreq == null) { break }
+            ctx.write_fifo.head = wreq.next_fifo
+            if (ctx.write_fifo.head == null) { ctx.write_fifo.tail = null }
+            if (ctx.write_fifo.count > 0) { ctx.write_fifo.count -= 1 }
+
+            // Also unlink from sorted write_queue
+            var prev_p: *ScheduledRequest = null
+            var cur_p: *ScheduledRequest = ctx.write_queue.head
+            while (cur_p != null) {
+                if (cur_p == wreq) {
+                    if (prev_p == null) { ctx.write_queue.head = cur_p.next_prio } else { prev_p.next_prio = cur_p.next_prio }
+                    if (ctx.write_queue.tail == cur_p) { ctx.write_queue.tail = prev_p }
+                    if (ctx.write_queue.count > 0) { ctx.write_queue.count -= 1 }
+                    break
+                }
+                prev_p = cur_p
+                cur_p = cur_p.next_prio
+            }
+
+            let w_dev: u32 = wreq.device_id
+            let w_type: u32 = wreq.base.type
+            let w_start: u64 = wreq.base.block_start
+            let w_cnt: u32 = wreq.base.block_count
+            let w_buf: u64 = wreq.base.buffer
+            free_scheduled_request(wreq)
+            io_sched_lock_release()
+
+            let _ = dispatch_to_block_layer(w_dev, w_type, w_start, w_cnt, w_buf)
+            io_sched_lock_acquire()
+        }
+        io_scheduler_flush_batch_locked(sched_id)
+        ctx.total_requests += 1
+        io_sched_lock_release()
+        return dispatch_to_block_layer(dev_id, req_type, block_start, block_count, buffer)
+    }
 
     // For NOOP scheduler, capture device_id and drop io_sched_lock BEFORE
     // executing synchronous disk I/O so we never hold an IRQ-disabled spinlock across ATA PIO.
@@ -561,7 +667,11 @@ export fn io_scheduler_submit(
     req.deadline_jiffies = current_jiffies + (if (req_type == request_merge.REQ_TYPE_READ) { ctx.read_deadline } else { ctx.write_deadline })
     req.submit_jiffies = current_jiffies
     req.priority = priority
-    req.batch_id = 0
+    req.batch_id = if (req_type == request_merge.REQ_TYPE_WRITE and (ctx.flash_opts & FLASH_OPT_BATCH_WRITES) != 0) {
+        ctx.current_batch_id
+    } else {
+        0
+    }
     req.next_prio = null
     req.next_fifo = null
 
@@ -583,15 +693,17 @@ export fn io_scheduler_submit(
         insert_fifo(&ctx.write_fifo, req)
     }
 
-    // Check flash optimizations for writes
+    // Check flash optimizations for writes (with underflow guard on timestamp subtraction)
     if (req_type == request_merge.REQ_TYPE_WRITE and (ctx.flash_opts & FLASH_OPT_BATCH_WRITES) != 0) {
         // Add to current batch
         ctx.pending_batch_blocks += block_count
         ctx.batched_writes += 1
 
+        let batch_timed_out: bool = current_jiffies >= ctx.last_batch_time and
+            (current_jiffies - ctx.last_batch_time) >= ctx.batch_timeout_jiffies
+
         // Check if batch should be flushed
-        if (ctx.pending_batch_blocks >= ctx.batch_size or
-            (current_jiffies - ctx.last_batch_time) >= ctx.batch_timeout_jiffies) {
+        if (ctx.pending_batch_blocks >= ctx.batch_size or batch_timed_out) {
             io_scheduler_flush_batch_locked(sched_id)
         }
     }
@@ -913,17 +1025,23 @@ export fn io_scheduler_set_flash_opts(sched_id: u32, opts: u32) void {
 // ============================================================================
 
 export fn io_scheduler_sysfs_read(sched_id: u32, buffer: u64, max_len: u32) u32 {
-    if (sched_id >= scheduler_count or sched_id >= schedulers.len) { return 0 }
     if (buffer == 0 or max_len < 2) { return 0 }
 
-    var ctx: *SchedulerContext = &schedulers[sched_id]
+    io_sched_lock_acquire()
+    if (sched_id >= scheduler_count or sched_id >= schedulers.len) {
+        io_sched_lock_release()
+        return 0
+    }
+    let algo: u32 = schedulers[sched_id].algorithm
+    io_sched_lock_release()
+
     var buf: *u8 = @ptrFromInt(buffer)
     var pos: u32 = 0
 
     // Show available schedulers, bracket current one
     var i: u32 = 0
     while (i < 3) {
-        if (i == ctx.algorithm) {
+        if (i == algo) {
             pos = append_str(buf, pos, max_len, "[")
         }
 
@@ -935,7 +1053,7 @@ export fn io_scheduler_sysfs_read(sched_id: u32, buffer: u64, max_len: u32) u32 
             pos = append_str(buf, pos, max_len, "bfq")
         }
 
-        if (i == ctx.algorithm) {
+        if (i == algo) {
             pos = append_str(buf, pos, max_len, "]")
         }
 
@@ -944,6 +1062,9 @@ export fn io_scheduler_sysfs_read(sched_id: u32, buffer: u64, max_len: u32) u32 
     }
 
     pos = append_str(buf, pos, max_len, "\n")
+    if (pos < max_len) {
+        unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = 0 }
+    }
 
     return pos
 }
@@ -953,60 +1074,72 @@ export fn io_scheduler_sysfs_read(sched_id: u32, buffer: u64, max_len: u32) u32 
 // ============================================================================
 
 export fn io_scheduler_print_stats(sched_id: u32) void {
-    if (sched_id >= scheduler_count or sched_id >= schedulers.len) { return }
-
-    var ctx: *SchedulerContext = &schedulers[sched_id]
+    io_sched_lock_acquire()
+    if (sched_id >= scheduler_count or sched_id >= schedulers.len) {
+        io_sched_lock_release()
+        return
+    }
+    let dev_id: u32 = schedulers[sched_id].device_id
+    let algo: u32 = schedulers[sched_id].algorithm
+    let total: u64 = schedulers[sched_id].total_requests
+    let merged: u64 = schedulers[sched_id].merged_requests
+    let misses: u64 = schedulers[sched_id].deadline_misses
+    let rq_cnt: u32 = schedulers[sched_id].read_queue.count
+    let wq_cnt: u32 = schedulers[sched_id].write_queue.count
+    let fopts: u32 = schedulers[sched_id].flash_opts
+    let batched: u64 = schedulers[sched_id].batched_writes
+    let rand_avoids: u64 = schedulers[sched_id].random_write_avoids
+    io_sched_lock_release()
 
     serial.write_string("\n[IO Scheduler] Statistics for device ")
-    serial.write_u32(ctx.device_id)
+    serial.write_u32(dev_id)
     serial.write_string(":\n")
 
     serial.write_string("  Algorithm: ")
-    if (ctx.algorithm == SCHED_NOOP) {
+    if (algo == SCHED_NOOP) {
         serial.write_string("noop\n")
-    } else if (ctx.algorithm == SCHED_DEADLINE) {
+    } else if (algo == SCHED_DEADLINE) {
         serial.write_string("deadline\n")
     } else {
         serial.write_string("bfq\n")
     }
 
     serial.write_string("  Total requests: ")
-    serial.write_u64(ctx.total_requests)
+    serial.write_u64(total)
     serial.write_string("\n")
 
     serial.write_string("  Merged requests: ")
-    serial.write_u64(ctx.merged_requests)
+    serial.write_u64(merged)
     serial.write_string("\n")
 
-    let total: u64 = ctx.total_requests
     if (total > 0) {
-        var merge_rate: u64 = (ctx.merged_requests * 100) / total
+        var merge_rate: u64 = (merged * 100) / total
         serial.write_string("  Merge rate: ")
         serial.write_u64(merge_rate)
         serial.write_string("%\n")
     }
 
     serial.write_string("  Deadline misses: ")
-    serial.write_u64(ctx.deadline_misses)
+    serial.write_u64(misses)
     serial.write_string("\n")
 
     serial.write_string("  Read queue depth: ")
-    serial.write_u32(ctx.read_queue.count)
+    serial.write_u32(rq_cnt)
     serial.write_string("\n")
 
     serial.write_string("  Write queue depth: ")
-    serial.write_u32(ctx.write_queue.count)
+    serial.write_u32(wq_cnt)
     serial.write_string("\n")
 
-    if ((ctx.flash_opts & FLASH_OPT_BATCH_WRITES) != 0) {
+    if ((fopts & FLASH_OPT_BATCH_WRITES) != 0) {
         serial.write_string("  Batched writes: ")
-        serial.write_u64(ctx.batched_writes)
+        serial.write_u64(batched)
         serial.write_string("\n")
     }
 
-    if ((ctx.flash_opts & FLASH_OPT_AVOID_RANDOM) != 0) {
+    if ((fopts & FLASH_OPT_AVOID_RANDOM) != 0) {
         serial.write_string("  Random write avoidances: ")
-        serial.write_u64(ctx.random_write_avoids)
+        serial.write_u64(rand_avoids)
         serial.write_string("\n")
     }
 }
@@ -1020,39 +1153,61 @@ export fn io_scheduler_proc_read(buffer: u64, max_len: u32) u32 {
     var buf: *u8 = @ptrFromInt(buffer)
     var pos: u32 = 0
 
+    var snap_count: u32 = 0
+    var snap_algo: [MAX_SCHEDULERS]u32 = [0; MAX_SCHEDULERS]
+    var snap_total: [MAX_SCHEDULERS]u64 = [0; MAX_SCHEDULERS]
+    var snap_merged: [MAX_SCHEDULERS]u64 = [0; MAX_SCHEDULERS]
+    var snap_misses: [MAX_SCHEDULERS]u64 = [0; MAX_SCHEDULERS]
+    var snap_rq: [MAX_SCHEDULERS]u32 = [0; MAX_SCHEDULERS]
+    var snap_wq: [MAX_SCHEDULERS]u32 = [0; MAX_SCHEDULERS]
+
+    io_sched_lock_acquire()
+    snap_count = if (scheduler_count < MAX_SCHEDULERS) { scheduler_count } else { MAX_SCHEDULERS }
+    var si: u32 = 0
+    while (si < snap_count and si < schedulers.len) {
+        snap_algo[si] = schedulers[si].algorithm
+        snap_total[si] = schedulers[si].total_requests
+        snap_merged[si] = schedulers[si].merged_requests
+        snap_misses[si] = schedulers[si].deadline_misses
+        snap_rq[si] = schedulers[si].read_queue.count
+        snap_wq[si] = schedulers[si].write_queue.count
+        si += 1
+    }
+    io_sched_lock_release()
+
     var i: u32 = 0
-    while (i < scheduler_count and i < MAX_SCHEDULERS and pos < max_len - 100) {
+    while (i < snap_count and pos < max_len - 100) {
         let idx: u32 = i
-        if (idx < schedulers.len) {
-            var ctx: *SchedulerContext = &schedulers[idx]
+        // Format: device algorithm requests merged misses read_q write_q
+        pos = append_str(buf, pos, max_len, "sched")
+        pos = append_u32(buf, pos, max_len, idx)
+        pos = append_str(buf, pos, max_len, " ")
 
-            // Format: device algorithm requests merged misses read_q write_q
-            pos = append_str(buf, pos, max_len, "sched")
-            pos = append_u32(buf, pos, max_len, idx)
-            pos = append_str(buf, pos, max_len, " ")
-
-            if (ctx.algorithm == SCHED_NOOP) {
-                pos = append_str(buf, pos, max_len, "noop")
-            } else if (ctx.algorithm == SCHED_DEADLINE) {
-                pos = append_str(buf, pos, max_len, "deadline")
-            } else {
-                pos = append_str(buf, pos, max_len, "bfq")
-            }
-
-            pos = append_str(buf, pos, max_len, " ")
-            pos = append_u64(buf, pos, max_len, ctx.total_requests)
-            pos = append_str(buf, pos, max_len, " ")
-            pos = append_u64(buf, pos, max_len, ctx.merged_requests)
-            pos = append_str(buf, pos, max_len, " ")
-            pos = append_u64(buf, pos, max_len, ctx.deadline_misses)
-            pos = append_str(buf, pos, max_len, " ")
-            pos = append_u32(buf, pos, max_len, ctx.read_queue.count)
-            pos = append_str(buf, pos, max_len, " ")
-            pos = append_u32(buf, pos, max_len, ctx.write_queue.count)
-            pos = append_str(buf, pos, max_len, "\n")
+        if (snap_algo[idx] == SCHED_NOOP) {
+            pos = append_str(buf, pos, max_len, "noop")
+        } else if (snap_algo[idx] == SCHED_DEADLINE) {
+            pos = append_str(buf, pos, max_len, "deadline")
+        } else {
+            pos = append_str(buf, pos, max_len, "bfq")
         }
 
+        pos = append_str(buf, pos, max_len, " ")
+        pos = append_u64(buf, pos, max_len, snap_total[idx])
+        pos = append_str(buf, pos, max_len, " ")
+        pos = append_u64(buf, pos, max_len, snap_merged[idx])
+        pos = append_str(buf, pos, max_len, " ")
+        pos = append_u64(buf, pos, max_len, snap_misses[idx])
+        pos = append_str(buf, pos, max_len, " ")
+        pos = append_u32(buf, pos, max_len, snap_rq[idx])
+        pos = append_str(buf, pos, max_len, " ")
+        pos = append_u32(buf, pos, max_len, snap_wq[idx])
+        pos = append_str(buf, pos, max_len, "\n")
+
         i += 1
+    }
+
+    if (pos < max_len) {
+        unsafe { @as(*u8, @ptrFromInt(buffer + @as(u64, pos))).* = 0 }
     }
 
     return pos

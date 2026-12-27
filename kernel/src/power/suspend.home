@@ -112,9 +112,10 @@ extern struct PsciResumeMeta {
     sctlr_el1: u64
     resume_sp: u64
     resume_va: u64
+    resume_lr: u64
 }
 
-var psci_resume_meta: PsciResumeMeta = undefined
+var psci_resume_meta: PsciResumeMeta align(64) = undefined
 
 var suspend_ctx: SuspendContext = undefined
 var suspend_stats: SuspendStats = undefined
@@ -177,7 +178,8 @@ fn psci_complete(): void {
 }
 
 // ARM64 PSCI physical-address wake trampoline (entered with MMU OFF, x0 = PA of PsciResumeMeta).
-// Re-enables EL1 MMU from saved translation registers before jumping to virtual resume_entry.
+// Re-enables EL1 MMU from saved translation registers, calls virtual resume_entry
+// with blr, then returns cleanly to psci_enter_suspend's saved LR with x0 = 0.
 export fn psci_resume_trampoline(): void {
     if @targetIs("aarch64") {
         asm volatile (
@@ -194,6 +196,7 @@ export fn psci_resume_trampoline(): void {
             "msr vbar_el1, x1\n"
             "ldr x2, [x0, #48]\n"   // resume_sp
             "ldr x3, [x0, #56]\n"   // resume_va
+            "ldr x19, [x0, #64]\n"  // resume_lr (callee-saved across blr x3)
             "ldr x1, [x0, #40]\n"   // sctlr_el1
             "tlbi vmalle1\n"
             "dsb sy\n"
@@ -201,18 +204,21 @@ export fn psci_resume_trampoline(): void {
             "msr sctlr_el1, x1\n"
             "isb\n"
             "mov sp, x2\n"
-            "br x3\n"
+            "blr x3\n"
+            "mov x30, x19\n"
+            "mov x0, #0\n"
+            "ret\n"
             :
             :
-            : "x0", "x1", "x2", "x3", "memory"
+            : "x0", "x1", "x2", "x3", "x19", "x30", "memory"
         )
     }
 }
 
 fn psci_enter_suspend(state: u32): i32 {
     if @targetIs("aarch64") {
-        // Capture live MMU/stack state into psci_resume_meta and flush to PoC so
-        // psci_resume_trampoline can read it with MMU OFF immediately on wake.
+        // Capture live MMU/stack/LR state into psci_resume_meta and flush ALL
+        // covering cache lines to PoC so psci_resume_trampoline sees fresh RAM with MMU OFF.
         asm volatile (
             "mrs %0, mair_el1\n"
             "mrs %1, tcr_el1\n"
@@ -221,24 +227,31 @@ fn psci_enter_suspend(state: u32): i32 {
             "mrs %4, vbar_el1\n"
             "mrs %5, sctlr_el1\n"
             "mov %6, sp\n"
+            "mov %7, x30\n"
             : "=r" (psci_resume_meta.mair_el1),
               "=r" (psci_resume_meta.tcr_el1),
               "=r" (psci_resume_meta.ttbr0_el1),
               "=r" (psci_resume_meta.ttbr1_el1),
               "=r" (psci_resume_meta.vbar_el1),
               "=r" (psci_resume_meta.sctlr_el1),
-              "=r" (psci_resume_meta.resume_sp)
+              "=r" (psci_resume_meta.resume_sp),
+              "=r" (psci_resume_meta.resume_lr)
         )
         psci_resume_meta.resume_va = suspend_ctx.resume_entry
 
         let meta_va: u64 = @intFromPtr(&psci_resume_meta)
-        asm volatile (
-            "dc civac, %0\n"
-            "dsb sy\n"
-            :
-            : "r" (meta_va)
-            : "memory"
-        )
+        let meta_end: u64 = meta_va + @sizeOf(PsciResumeMeta)
+        var line: u64 = meta_va & ~@as(u64, 63)
+        while line < meta_end {
+            asm volatile (
+                "dc civac, %0\n"
+                :
+                : "r" (line)
+                : "memory"
+            )
+            line = line + 64
+        }
+        asm volatile ("dsb sy\n" : : : "memory")
 
         // Convert trampoline entry point and metadata to PHYSICAL addresses (PSCI wakes with MMU OFF)
         let entry_pa: u64 = kernel.virt_to_phys(&psci_resume_trampoline as u64) as u64
@@ -247,23 +260,26 @@ fn psci_enter_suspend(state: u32): i32 {
             return SUSPEND_ERR_PLATFORM
         }
 
-        // PSCI CPU_SUSPEND call
-        let power_state: u32 = 0x01000000  // Power down, platform-specific
+        // PSCI CPU_SUSPEND (64-bit SMC function ID passed in register, full SMCCC clobbers)
+        let psci_func: u64 = 0xC4000001
+        let power_state: u64 = 0x01000000  // Power down, platform-specific
 
-        // SMC call to EL3 with PA trampoline entry and PA metadata context_id
         var result: i64 = 0
         asm volatile (
-            "mov x0, #0xC4000001\n"  // PSCI_CPU_SUSPEND (64-bit)
+            "mov x0, %[func]\n"
             "mov x1, %[state]\n"
             "mov x2, %[entry]\n"
             "mov x3, %[ctx]\n"
             "smc #0\n"
             "mov %[result], x0\n"
             : [result] "=r" (result)
-            : [state] "r" (power_state as u64),
+            : [func] "r" (psci_func),
+              [state] "r" (power_state),
               [entry] "r" (entry_pa),
               [ctx] "r" (meta_pa)
-            : "x0", "x1", "x2", "x3", "memory"
+            : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+              "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+              "x16", "x17", "memory"
         )
 
         return result as i32
@@ -540,18 +556,35 @@ fn save_all_cpu_states(): i32 {
     }
 
     let num_cpus: u32 = cpu_state.get_online_cpu_count()
+    var parked_up_to: u32 = 1
     var cpu: u32 = 1
     while cpu < num_cpus {
         if cpu_state.is_cpu_online(cpu) {
             if !cpu_state.ipi_save_and_park(cpu) {
+                // Wake/restore already-parked secondary CPUs before aborting
+                var u: u32 = 1
+                while u < parked_up_to {
+                    if cpu_state.is_cpu_online(u) {
+                        cpu_state.restore_cpu_state(u)
+                    }
+                    u = u + 1
+                }
                 return SUSPEND_ERR_CPU
             }
+            parked_up_to = cpu + 1
         }
         cpu = cpu + 1
     }
 
-    // Wait for secondaries to acknowledge parked state.
+    // Wait for secondaries to acknowledge parked state; wake all on timeout.
     if !cpu_state.wait_for_cpus_parked(num_cpus, 100000) {
+        var u: u32 = 1
+        while u < num_cpus {
+            if cpu_state.is_cpu_online(u) {
+                cpu_state.restore_cpu_state(u)
+            }
+            u = u + 1
+        }
         return SUSPEND_ERR_CPU
     }
     return SUSPEND_OK
@@ -572,13 +605,12 @@ fn restore_all_cpu_states(): void {
 
 // Resume entry point (called by hardware/firmware on wake)
 export fn resume_entry(): void {
-    // This is the first code executed on resume
-    // Must be very careful here - minimal state available
-
-    // Restore CPU state
-    restore_all_cpu_states()
-
-    // Continue resume in main path
+    // Restore CPU state exactly once (clear cpu_state_saved so resume_from_suspend
+    // does not perform a duplicate restore_all_cpu_states() pass).
+    if suspend_ctx.cpu_state_saved {
+        restore_all_cpu_states()
+        suspend_ctx.cpu_state_saved = false
+    }
 }
 
 // Complete resume sequence

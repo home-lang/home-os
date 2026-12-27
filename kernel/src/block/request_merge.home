@@ -32,13 +32,16 @@ export struct RequestQueue {
   count: u32                 // Number of requests
   max_merge_size: u32        // Maximum blocks per merged request
   device_id: u32             // Associated device
+  sector_size: u32           // Logical sector size in bytes (e.g. 512 or 4096)
 }
 
 const MAX_QUEUES: u32 = 16
 const MAX_MERGE_SIZE: u32 = 128  // 64KB with 512-byte blocks
+const DEFAULT_SECTOR_SIZE: u32 = 512
 
 var queues: [MAX_QUEUES]RequestQueue = undefined
 var queue_count: u32 = 0
+var rm_initialized: u32 = 0
 
 // Statistics
 var total_requests: u64 = 0
@@ -62,15 +65,41 @@ fn rm_unlock_irq(flags: u64) {
   foundation.irq_restore(flags)
 }
 
-// Initialize block layer
+// Initialize block layer (drains and frees any previously queued BlockRequest nodes on re-init)
 export fn block_merge_init() {
+  var drained_head: *BlockRequest = 0
+
   let irq_flags: u64 = rm_lock_irq()
+  if rm_initialized != 0 {
+    var qi: u32 = 0
+    while qi < queue_count and qi < queues.len {
+      var cur: *BlockRequest = queues[qi].head
+      while cur != 0 {
+        let nxt: *BlockRequest = cur.next
+        cur.next = drained_head
+        drained_head = cur
+        cur = nxt
+      }
+      queues[qi].head = 0
+      queues[qi].tail = 0
+      queues[qi].count = 0
+      qi = qi + 1
+    }
+  }
   queue_count = 0
   total_requests = 0
   merged_requests = 0
   merge_operations = 0
   barrier_splits = 0
+  rm_initialized = 1
   rm_unlock_irq(irq_flags)
+
+  // Free drained BlockRequest nodes outside IRQ-disabled rm_lock
+  while drained_head != 0 {
+    let nxt: *BlockRequest = drained_head.next
+    memory.kfree(drained_head)
+    drained_head = nxt
+  }
 
   foundation.serial_write_string("[Block Merge] Subsystem initialized\n")
 }
@@ -92,9 +121,11 @@ export fn block_create_queue(device_id: u32, max_merge_size: u32): u32 {
   let effective_merge: u32 = if max_merge_size > 0 { max_merge_size } else { MAX_MERGE_SIZE }
   queue.max_merge_size = effective_merge
   queue.device_id = device_id
+  queue.sector_size = DEFAULT_SECTOR_SIZE
 
   let id: u32 = queue_count
   queue_count = queue_count + 1
+  rm_initialized = 1
   rm_unlock_irq(irq_flags)
 
   foundation.serial_write_string("[Block Merge] Created queue ")
@@ -106,6 +137,19 @@ export fn block_create_queue(device_id: u32, max_merge_size: u32): u32 {
   foundation.serial_write_string(" blocks)\n")
 
   return id
+}
+
+// Configure logical sector size for a queue (e.g., 4096 for 4Kn NVMe / AF drives)
+export fn block_set_sector_size(queue_id: u32, sector_size: u32): u32 {
+  if sector_size < 512 or (sector_size & (sector_size - 1)) != 0 { return 1 }
+  let irq_flags: u64 = rm_lock_irq()
+  if queue_id >= queue_count or queue_id >= queues.len {
+    rm_unlock_irq(irq_flags)
+    return 1
+  }
+  queues[queue_id].sector_size = sector_size
+  rm_unlock_irq(irq_flags)
+  return 0
 }
 
 // Check if two requests can be merged
@@ -130,18 +174,39 @@ fn can_merge_requests(req1: *BlockRequest, req2: *BlockRequest): u32 {
   return 1
 }
 
-// Validate size limit (overflow-safe) and contiguous DMA buffers for BOTH reads and writes.
+// Validate size limit (overflow-safe) and contiguous DMA buffers using device logical sector_size.
 fn can_coalesce_buffers(queue: *RequestQueue, req1: *BlockRequest, req2: *BlockRequest): u32 {
   if req1.block_count > queue.max_merge_size { return 0 }
   if req2.block_count > queue.max_merge_size - req1.block_count { return 0 }
 
-  let req1_bytes: u64 = @as(u64, req1.block_count) * 512
+  let sec_sz: u64 = if queue.sector_size >= 512 { @as(u64, queue.sector_size) } else { @as(u64, DEFAULT_SECTOR_SIZE) }
+  if @as(u64, req1.block_count) > 0xFFFFFFFFFFFFFFFF / sec_sz { return 0 }
+  let req1_bytes: u64 = @as(u64, req1.block_count) * sec_sz
   if req1.buffer > 0xFFFFFFFFFFFFFFFF - req1_bytes { return 0 }
   let req1_buffer_end: u64 = req1.buffer + req1_bytes
   if req1_buffer_end != req2.buffer {
     return 0  // Buffers not contiguous
   }
   return 1
+}
+
+// Check if two requests overlap on LBA ranges (overflow-safe).
+fn requests_overlap(a: *BlockRequest, b: *BlockRequest): u32 {
+  if a.block_count == 0 or b.block_count == 0 { return 0 }
+  let a_end: u64 = if a.block_start > 0xFFFFFFFFFFFFFFFF - @as(u64, a.block_count) {
+    0xFFFFFFFFFFFFFFFF
+  } else {
+    a.block_start + @as(u64, a.block_count)
+  }
+  let b_end: u64 = if b.block_start > 0xFFFFFFFFFFFFFFFF - @as(u64, b.block_count) {
+    0xFFFFFFFFFFFFFFFF
+  } else {
+    b.block_start + @as(u64, b.block_count)
+  }
+  if a.block_start < b_end and b.block_start < a_end {
+    return 1
+  }
+  return 0
 }
 
 // Forward merge: absorb unqueued `new_req` onto the tail of queued `existing`.
@@ -191,12 +256,15 @@ fn try_merge_with_queue(queue: *RequestQueue, new_req: *BlockRequest): *BlockReq
   if queue.head == 0 { return 0 }
   if (new_req.flags & REQ_FLAG_BARRIER) != 0 or new_req.type == REQ_TYPE_FLUSH { return 0 }
 
-  // Locate the first request strictly after the last barrier/flush in the queue.
+  // Locate the first request strictly after the last barrier/flush OR any
+  // overlapping opposite-direction request (preserves RAW/WAR ordering hazards).
   var scan_start: *BlockRequest = queue.head
   var scan_prev: *BlockRequest = 0
   var walk: *BlockRequest = queue.head
   while walk != 0 {
-    if (walk.flags & REQ_FLAG_BARRIER) != 0 or walk.type == REQ_TYPE_FLUSH {
+    let is_barrier: bool = (walk.flags & REQ_FLAG_BARRIER) != 0 or walk.type == REQ_TYPE_FLUSH
+    let is_hazard: bool = walk.type != new_req.type and requests_overlap(walk, new_req) != 0
+    if is_barrier or is_hazard {
       scan_prev = walk
       scan_start = walk.next
     }
