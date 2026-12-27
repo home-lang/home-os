@@ -192,7 +192,7 @@ pub fn enforceLimit(proc: *process.Process, resource: ResourceType, amount: u64)
         // Send SIGXCPU for CPU limits, otherwise fail the operation
         if (resource == .CPU) {
             const signal = @import("signal.zig");
-            try signal.sendSignal(proc, .SIGXCPU, .{});
+            try signal.sendSignal(proc, .SIGXCPU, signal.SigInfo.init(.SIGXCPU));
         }
         return error.ResourceLimitExceeded;
     }
@@ -211,12 +211,18 @@ pub fn updateUsage(proc: *process.Process, resource: ResourceType, current: u64)
     }
 }
 
-/// Get current resource usage
+/// Get current resource usage (CPU is converted from microseconds to seconds per RLIMIT_CPU)
 pub fn getUsage(proc: *process.Process, resource: ResourceType) u64 {
     return switch (resource) {
-        .CPU => proc.rusage.user_time_us + proc.rusage.system_time_us,
+        .CPU => (proc.rusage.user_time_us +| proc.rusage.system_time_us) / 1_000_000,
         .RSS => proc.rusage.max_rss,
-        .NOFILE => proc.open_files.count(),
+        .NOFILE => blk: {
+            var open_count: u64 = 0;
+            for (proc.fd_table) |fd| {
+                if (fd != null) open_count += 1;
+            }
+            break :blk open_count;
+        },
         .NPROC => countProcesses(proc.uid),
         else => 0,
     };
@@ -225,8 +231,9 @@ pub fn getUsage(proc: *process.Process, resource: ResourceType) u64 {
 fn countProcesses(uid: u32) u64 {
     var count: u64 = 0;
 
-    // Iterate all processes and count those owned by the specified UID
+    // Iterate all processes under lock and count those owned by the specified UID
     var it = process.allProcesses();
+    defer it.deinit();
     while (it.next()) |proc| {
         if (proc.uid == uid) {
             count += 1;
@@ -267,7 +274,8 @@ pub fn sysSetrlimit(resource: u32, user_rlim_addr: usize) !void {
     const old_limit = current.limits[resource];
     if (new_limit.hard > old_limit.hard) {
         // Requires CAP_SYS_RESOURCE capability
-        if (!current.hasCapability(.CAP_SYS_RESOURCE)) {
+        const capabilities = @import("capabilities.zig");
+        if (!capabilities.hasCapability(.CAP_SYS_RESOURCE)) {
             return error.PermissionDenied;
         }
     }
@@ -330,16 +338,18 @@ pub fn calculateOomScore(proc: *process.Process) i32 {
     return score;
 }
 
-/// Select a process to kill when out of memory
+/// Select a process to kill when out of memory (skips kernel, init, Zombie, and Dead processes)
 pub fn selectOomVictim() ?*process.Process {
     var highest_score: i32 = -1;
     var victim: ?*process.Process = null;
 
-    // Iterate all processes and find the one with highest OOM score
+    // Iterate all processes under lock and find the one with highest OOM score
     var it = process.allProcesses();
+    defer it.deinit();
     while (it.next()) |proc| {
-        // Skip kernel threads and init process
+        // Skip kernel threads, init process, and already-terminating processes
         if (proc.pid == 0 or proc.pid == 1) continue;
+        if (proc.state == .Zombie or proc.state == .Dead) continue;
 
         // Skip processes with oom_score_adj = OOM_SCORE_ADJ_MIN (protected)
         if (proc.oom_score_adj == OOM_SCORE_ADJ_MIN) continue;
@@ -364,7 +374,7 @@ pub fn oomKill(proc: *process.Process) void {
 
     // Send SIGKILL
     const signal = @import("signal.zig");
-    signal.sendSignal(proc, .SIGKILL, .{}) catch |err| {
+    signal.sendSignal(proc, .SIGKILL, signal.SigInfo.init(.SIGKILL)) catch |err| {
         Basics.debug.print("OOM: Failed to send SIGKILL: {}\n", .{err});
     };
 }
@@ -399,18 +409,18 @@ test "resource limits - enforcement" {
     const testing = Basics.testing;
     const allocator = testing.allocator;
 
-    // Create a test process
-    var proc = try process.Process.init(allocator, 1, "test");
-    defer proc.deinit();
+    // Create a test process using real Process lifecycle API
+    const proc = try process.Process.create(allocator, "test");
+    defer proc.destroy(allocator);
 
     // Set a file descriptor limit
     proc.limits[@intFromEnum(ResourceType.NOFILE)] = RLimit.init(10, 20);
 
     // Should succeed with 5 files
-    try testing.expect(checkLimit(&proc, .NOFILE, 5));
+    try testing.expect(checkLimit(proc, .NOFILE, 5));
 
     // Should fail with 15 files
-    try testing.expect(!checkLimit(&proc, .NOFILE, 15));
+    try testing.expect(!checkLimit(proc, .NOFILE, 15));
 }
 
 test "resource usage - tracking" {
@@ -438,8 +448,8 @@ test "oom score calculation" {
     const testing = Basics.testing;
     const allocator = testing.allocator;
 
-    var proc = try process.Process.init(allocator, 1, "test");
-    defer proc.deinit();
+    const proc = try process.Process.create(allocator, "test");
+    defer proc.destroy(allocator);
 
     // Set RSS to 10% of total memory
     limits.initGlobalMemory(1024 * 1024 * 1024);
@@ -447,11 +457,11 @@ test "oom score calculation" {
     proc.rusage.max_rss = total_mem / 10;
 
     // Score should be around 100 (10% * 1000)
-    const score = calculateOomScore(&proc);
+    const score = calculateOomScore(proc);
     try testing.expect(score >= 90 and score <= 110);
 
     // Adjust OOM score
     proc.oom_score_adj = 500;
-    const adjusted_score = calculateOomScore(&proc);
+    const adjusted_score = calculateOomScore(proc);
     try testing.expect(adjusted_score >= score + 450 and adjusted_score <= score + 550);
 }

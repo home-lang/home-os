@@ -2,6 +2,7 @@
 // Logs security-critical events for monitoring and forensics
 
 const Basics = @import("basics");
+const atomic = @import("atomic.zig");
 const process = @import("process.zig");
 const sync = @import("sync.zig");
 const timer = @import("timer.zig");
@@ -37,6 +38,7 @@ pub const AuditEventType = enum(u16) {
     AUDIT_PROCESS_CREATE = 400,
     AUDIT_PROCESS_EXIT = 401,
     AUDIT_SIGNAL_SEND = 402,
+    AUDIT_NAMESPACE_CHANGE = 403,
 
     /// Security violations
     AUDIT_ACCESS_DENIED = 500,
@@ -75,8 +77,10 @@ pub const AuditEvent = struct {
     timestamp: u64,
     /// Process ID
     pid: u32,
-    /// User ID
+    /// Real User ID
     uid: u32,
+    /// Effective User ID
+    euid: u32,
     /// Event-specific data
     data: [256]u8,
     data_len: usize,
@@ -90,6 +94,7 @@ pub const AuditEvent = struct {
             .timestamp = timer.getTicks(), // Milliseconds since boot
             .pid = if (current) |p| p.pid else 0,
             .uid = if (current) |p| p.uid else 0,
+            .euid = if (current) |p| p.euid else 0,
             .data = @splat(0),
             .data_len = 0,
         };
@@ -117,13 +122,19 @@ const AUDIT_LOG_SIZE = 1024; // Store last 1024 events
 var audit_log: [AUDIT_LOG_SIZE]AuditEvent = undefined;
 var audit_log_head: usize = 0;
 var audit_log_tail: usize = 0;
-var audit_log_lock = sync.Spinlock.init();
+var audit_log_lock = sync.IrqSpinlock.init();
 var audit_log_initialized = false;
+var dropped_events = atomic.AtomicU64.init(0);
+
+/// Return count of audit events dropped due to uninitialized log or ring overflow
+pub fn getDroppedEvents() u64 {
+    return dropped_events.load(.Acquire);
+}
 
 /// Initialize audit logging
 pub fn init() void {
-    audit_log_lock.acquire();
-    defer audit_log_lock.release();
+    const saved_irq = audit_log_lock.acquire();
+    defer audit_log_lock.release(saved_irq);
 
     if (audit_log_initialized) return;
 
@@ -132,33 +143,44 @@ pub fn init() void {
     audit_log_initialized = true;
 }
 
-/// Log an audit event
+/// Log an audit event (releases IRQ-safe lock BEFORE blocking serial UART output)
 pub fn logEvent(event: AuditEvent) void {
     if (!shouldLog(event.event_type, event.severity)) return;
 
-    audit_log_lock.acquire();
-    defer audit_log_lock.release();
+    {
+        const saved_irq = audit_log_lock.acquire();
+        defer audit_log_lock.release(saved_irq);
 
-    if (!audit_log_initialized) return;
+        if (!audit_log_initialized) {
+            _ = dropped_events.fetchAdd(1, .Relaxed);
+            return;
+        }
 
-    // Add event to ring buffer
-    audit_log[audit_log_head] = event;
-    audit_log_head = (audit_log_head + 1) % AUDIT_LOG_SIZE;
+        // Add event to ring buffer
+        audit_log[audit_log_head] = event;
+        audit_log_head = (audit_log_head + 1) % AUDIT_LOG_SIZE;
 
-    // If full, move tail forward (overwrite oldest)
-    if (audit_log_head == audit_log_tail) {
-        audit_log_tail = (audit_log_tail + 1) % AUDIT_LOG_SIZE;
+        // If full, move tail forward (overwrite oldest) and record drop
+        if (audit_log_head == audit_log_tail) {
+            audit_log_tail = (audit_log_tail + 1) % AUDIT_LOG_SIZE;
+            _ = dropped_events.fetchAdd(1, .Relaxed);
+        }
     }
 
-    // Write to serial console for persistence
+    // Write to serial console outside audit_log_lock so UART I/O never stalls other CPUs or ISRs
     const serial = @import("serial.zig");
-    serial.print("[AUDIT] {s} pid={d}\n", .{ @tagName(event.event_type), event.pid });
+    serial.print("[AUDIT] {s} pid={d} uid={d} euid={d}\n", .{
+        @tagName(event.event_type),
+        event.pid,
+        event.uid,
+        event.euid,
+    });
 }
 
 /// Get audit log events (for reading)
 pub fn getEvents(out: []AuditEvent) usize {
-    audit_log_lock.acquire();
-    defer audit_log_lock.release();
+    const saved_irq = audit_log_lock.acquire();
+    defer audit_log_lock.release(saved_irq);
 
     var count: usize = 0;
     var idx = audit_log_tail;
@@ -274,8 +296,7 @@ pub fn logSignalSend(target_pid: u32, signal: i32) void {
 
 /// Log process namespace change (setns)
 pub fn logProcessNamespaceChange(pid: u32, ns_type: u32) void {
-    var event = AuditEvent.init(.AUDIT_SECURITY_VIOLATION, .INFO);
-    event.severity = .INFO; // Namespace changes are normal ops
+    var event = AuditEvent.init(.AUDIT_NAMESPACE_CHANGE, .INFO);
 
     var buf: [64]u8 = undefined;
     const msg = Basics.fmt.bufPrint(&buf, "PID {} joined namespace type 0x{x}", .{ pid, ns_type }) catch "ns_change";

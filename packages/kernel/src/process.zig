@@ -9,6 +9,7 @@ const atomic = @import("atomic.zig");
 const sync = @import("sync.zig");
 const random = @import("random.zig");
 const limits = @import("limits.zig");
+const resource_limits = @import("resource_limits.zig");
 const namespaces = @import("namespaces.zig");
 
 // Forward declaration
@@ -355,6 +356,16 @@ pub const Process = struct {
 
     /// Memory statistics (RSS, VM size, peak usage)
     memory_stats: limits.MemoryStats,
+    /// Per-process POSIX resource limits (RLIMIT_*)
+    limits: [16]resource_limits.RLimit,
+    /// Per-process resource usage (RUSAGE_SELF)
+    rusage: resource_limits.ResourceUsage,
+    /// Children resource usage (RUSAGE_CHILDREN)
+    children_rusage: resource_limits.ResourceUsage,
+    /// OOM killer score adjustment (-1000..1000)
+    oom_score_adj: i16,
+    /// Reference count preventing premature destruction while held (e.g. OOM killer)
+    refcount: atomic.AtomicU32,
 
     /// Namespace set (PID, mount, network, IPC, UTS isolation)
     namespaces: ?*namespaces.NamespaceSet,
@@ -434,6 +445,11 @@ pub const Process = struct {
             .cap_bounding = 0x1_FFFF_FFFF,
             .no_new_privs = false,
             .memory_stats = limits.MemoryStats.init(),
+            .limits = resource_limits.DEFAULT_LIMITS,
+            .rusage = resource_limits.ResourceUsage.init(),
+            .children_rusage = resource_limits.ResourceUsage.init(),
+            .oom_score_adj = 0,
+            .refcount = atomic.AtomicU32.init(1),
             .namespaces = null, // Will be initialized later
             .heap_start = addr_space.heap_base,
             .brk_addr = addr_space.heap_base,
@@ -903,8 +919,40 @@ pub fn current() ?*Process {
     return current_process;
 }
 
+pub const getCurrent = current;
+pub const getCurrentProcess = current;
+
 pub fn setCurrent(process: ?*Process) void {
     current_process = process;
+}
+
+/// Locked iterator over all registered processes (caller MUST call `deinit()` to release lock)
+pub const ProcessIterator = struct {
+    items: []const *Process,
+    index: usize,
+
+    pub fn next(self: *ProcessIterator) ?*Process {
+        if (self.index >= self.items.len) return null;
+        const p = self.items[self.index];
+        self.index += 1;
+        return p;
+    }
+
+    pub fn deinit(self: *ProcessIterator) void {
+        _ = self;
+        process_list_lock.release();
+    }
+};
+
+/// Acquire `process_list_lock` and return an iterator over all registered processes.
+/// Caller MUST `defer it.deinit();`.
+pub fn allProcesses() ProcessIterator {
+    process_list_lock.acquire();
+    const items: []const *Process = if (process_list) |list| list.items else &[_]*Process{};
+    return .{
+        .items = items,
+        .index = 0,
+    };
 }
 
 /// Find process by PID

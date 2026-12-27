@@ -72,34 +72,42 @@ pub const MonotonicClock = struct {
 // ============================================================================
 
 pub const WallClock = struct {
-    /// Current wall time (Unix timestamp in nanoseconds)
+    /// Base wall time at last synchronization (Unix timestamp in nanoseconds)
     current_time_ns: atomic.AtomicU64,
-    /// Minimum allowed time (prevents setting clock too far back)
+    /// Monotonic timestamp corresponding to `current_time_ns` so wall time advances naturally
+    base_mono_ns: atomic.AtomicU64,
+    /// Minimum allowed time (base offset)
     min_time_ns: atomic.AtomicU64,
-    /// Maximum allowed time (prevents setting clock too far forward)
+    /// Maximum allowed time (base offset)
     max_time_ns: atomic.AtomicU64,
     /// Lock for time changes
     lock: sync.RwLock,
 
     pub fn init(initial_ns: u64) WallClock {
-        // Allow time to be set within reasonable bounds (saturating to prevent overflow)
+        // Allow time to be set within +/- 1 day of expected wall time
         const min = initial_ns -| 86400_000_000_000; // -1 day
         const max = initial_ns +| 86400_000_000_000; // +1 day
+        const now_mono = @import("timer.zig").getNanoseconds();
 
         return .{
             .current_time_ns = atomic.AtomicU64.init(initial_ns),
+            .base_mono_ns = atomic.AtomicU64.init(now_mono),
             .min_time_ns = atomic.AtomicU64.init(min),
             .max_time_ns = atomic.AtomicU64.init(max),
             .lock = sync.RwLock.init(),
         };
     }
 
-    /// Get current wall clock time
+    /// Get current wall clock time (advances with monotonic elapsed time)
     pub fn getTime(self: *const WallClock) u64 {
-        return self.current_time_ns.load(.Acquire);
+        const base_wall = self.current_time_ns.load(.Acquire);
+        const base_mono = self.base_mono_ns.load(.Acquire);
+        const now_mono = @import("timer.zig").getNanoseconds();
+        const elapsed = if (now_mono >= base_mono) now_mono - base_mono else 0;
+        return base_wall +| elapsed;
     }
 
-    /// Set wall clock time (requires CAP_SYS_TIME)
+    /// Set wall clock time (requires CAP_SYS_TIME; advances bounds with monotonic time)
     pub fn setTime(self: *WallClock, new_time_ns: u64) !void {
         if (!capabilities.hasCapability(.CAP_SYS_TIME)) {
             return error.PermissionDenied;
@@ -108,17 +116,24 @@ pub const WallClock = struct {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
-        // Check bounds
-        const min = self.min_time_ns.load(.Acquire);
-        const max = self.max_time_ns.load(.Acquire);
+        const now_mono = @import("timer.zig").getNanoseconds();
+        const base_mono = self.base_mono_ns.load(.Acquire);
+        const elapsed = if (now_mono >= base_mono) now_mono - base_mono else 0;
+
+        // Advance allowed bounds by elapsed monotonic time so NTP updates work past 24h uptime
+        const min = self.min_time_ns.load(.Acquire) +| elapsed;
+        const max = self.max_time_ns.load(.Acquire) +| elapsed;
 
         if (new_time_ns < min or new_time_ns > max) {
             audit.logSecurityViolation("Time change outside allowed bounds");
             return error.InvalidTime;
         }
 
-        const old_time = self.current_time_ns.load(.Acquire);
+        const old_time = self.current_time_ns.load(.Acquire) +| elapsed;
         self.current_time_ns.store(new_time_ns, .Release);
+        self.base_mono_ns.store(now_mono, .Release);
+        self.min_time_ns.store(new_time_ns -| 86400_000_000_000, .Release);
+        self.max_time_ns.store(new_time_ns +| 86400_000_000_000, .Release);
 
         // Log significant time changes
         const diff = if (new_time_ns > old_time) new_time_ns - old_time else old_time - new_time_ns;
@@ -196,7 +211,8 @@ pub const TimestampValidator = struct {
         return true;
     }
 
-    /// Validate timestamp and record nonce in expiring replay cache
+    /// Validate timestamp and record nonce in expiring replay cache.
+    /// Never evicts unexpired nonces (fails closed when cache is full to prevent replay-flood bypass).
     pub fn validateAndRecord(self: *TimestampValidator, timestamp_ns: u64, nonce: u64) bool {
         if (!self.validate(timestamp_ns)) {
             return false;
@@ -209,8 +225,6 @@ pub const TimestampValidator = struct {
         defer self.nonce_lock.release();
 
         var free_slot: ?usize = null;
-        var oldest_slot: usize = 0;
-        var oldest_expiry: u64 = std.math.maxInt(u64);
 
         for (&self.nonce_cache, 0..) |*entry, idx| {
             if (entry.used and entry.expires_at_ns <= now) {
@@ -220,16 +234,13 @@ pub const TimestampValidator = struct {
                 if (entry.nonce == nonce) {
                     return false; // Replay detected
                 }
-                if (entry.expires_at_ns < oldest_expiry) {
-                    oldest_expiry = entry.expires_at_ns;
-                    oldest_slot = idx;
-                }
             } else if (free_slot == null) {
                 free_slot = idx;
             }
         }
 
-        const target = free_slot orelse oldest_slot;
+        // Reject if all 256 slots hold unexpired nonces (do not evict unexpired entries)
+        const target = free_slot orelse return false;
         self.nonce_cache[target] = .{
             .nonce = nonce,
             .expires_at_ns = expires_at,
@@ -357,39 +368,41 @@ pub const IntervalTimer = struct {
 
 var monotonic_clock: MonotonicClock = undefined;
 var wall_clock: WallClock = undefined;
-var time_initialized = false;
+var time_init_once = sync.Once.init();
+var init_wall_time_ns = atomic.AtomicU64.init(0);
 
-/// Initialize time system
-pub fn init(initial_wall_time_ns: u64) void {
-    if (time_initialized) return;
-
+fn initTimeOnce() void {
     monotonic_clock = MonotonicClock.init();
-    wall_clock = WallClock.init(initial_wall_time_ns);
+    wall_clock = WallClock.init(init_wall_time_ns.load(.Acquire));
+}
 
-    time_initialized = true;
+/// Initialize time system (SMP-safe via sync.Once)
+pub fn init(initial_wall_time_ns: u64) void {
+    init_wall_time_ns.store(initial_wall_time_ns, .Release);
+    time_init_once.call(initTimeOnce, .{});
 }
 
 /// Get monotonic time (nanoseconds since boot)
 pub fn getMonotonicTime() u64 {
-    if (!time_initialized) return 0;
+    if (!time_init_once.isCalled()) return 0;
     return monotonic_clock.getTime();
 }
 
 /// Get wall clock time (Unix timestamp in nanoseconds)
 pub fn getWallTime() u64 {
-    if (!time_initialized) return 0;
+    if (!time_init_once.isCalled()) return 0;
     return wall_clock.getTime();
 }
 
 /// Set wall clock time (requires CAP_SYS_TIME)
 pub fn setWallTime(new_time_ns: u64) !void {
-    if (!time_initialized) return error.NotInitialized;
+    if (!time_init_once.isCalled()) return error.NotInitialized;
     try wall_clock.setTime(new_time_ns);
 }
 
 /// Get system uptime (nanoseconds)
 pub fn getUptime() u64 {
-    if (!time_initialized) return 0;
+    if (!time_init_once.isCalled()) return 0;
     return monotonic_clock.getUptime();
 }
 

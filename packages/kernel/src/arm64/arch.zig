@@ -179,17 +179,62 @@ pub const Cache = struct {
         );
     }
 
-    /// Invalidate instruction cache
+    /// Invalidate instruction cache (inner-shareable for SMP coherency)
     pub fn invalidateICache() void {
-        asm volatile ("ic iallu" ::: .{ .memory = true });
+        asm volatile ("ic ialluis" ::: .{ .memory = true });
+        asm volatile ("dsb ish" ::: .{ .memory = true });
         isb();
     }
 
-    /// Clean entire data cache
+    /// Clean entire data cache across all cache levels via CLIDR_EL1/CCSIDR_EL1 set/way walk
     pub fn cleanDCache() void {
-        // Simplified - should iterate through cache levels
-        asm volatile ("dc csw, xzr" ::: .{ .memory = true });
-        dsb();
+        var clidr: u64 = undefined;
+        asm volatile ("mrs %[val], clidr_el1"
+            : [val] "=r" (clidr),
+        );
+
+        const loc: u32 = @truncate((clidr >> 24) & 0x7);
+        var level: u32 = 0;
+        while (level < loc and level < 7) : (level += 1) {
+            const ctype = (clidr >> @intCast(level * 3)) & 0x7;
+            // 0 = no cache, 1 = I-cache only; 2/3/4 have D-cache or unified cache
+            if (ctype < 2) continue;
+
+            // Select data/unified cache at this level in CSSELR_EL1
+            const csselr: u64 = @as(u64, level) << 1;
+            asm volatile ("msr csselr_el1, %[val]"
+                :
+                : [val] "r" (csselr),
+            );
+            isb();
+
+            var ccsidr: u64 = undefined;
+            asm volatile ("mrs %[val], ccsidr_el1"
+                : [val] "=r" (ccsidr),
+            );
+
+            const line_shift: u6 = @intCast((ccsidr & 0x7) + 4);
+            const max_way: u32 = @truncate((ccsidr >> 3) & 0x3FF);
+            const max_set: u32 = @truncate((ccsidr >> 13) & 0x7FFF);
+            const way_shift: u6 = if (max_way == 0) 0 else @intCast(@clz(max_way));
+
+            var way: u32 = 0;
+            while (way <= max_way) : (way += 1) {
+                var set: u32 = 0;
+                while (set <= max_set) : (set += 1) {
+                    const sw: u64 = (@as(u64, way) << way_shift) |
+                        (@as(u64, set) << line_shift) |
+                        (@as(u64, level) << 1);
+                    asm volatile ("dc csw, %[sw]"
+                        :
+                        : [sw] "r" (sw),
+                        : .{ .memory = true }
+                    );
+                }
+            }
+        }
+        asm volatile ("dsb ish" ::: .{ .memory = true });
+        isb();
     }
 };
 
@@ -367,10 +412,10 @@ pub const MMU = struct {
         isb();
     }
 
-    /// Invalidate TLB
+    /// Invalidate TLB (inner-shareable for SMP coherency)
     pub fn invalidateTLB() void {
-        asm volatile ("tlbi vmalle1" ::: .{ .memory = true });
-        dsb();
+        asm volatile ("tlbi vmalle1is" ::: .{ .memory = true });
+        asm volatile ("dsb ish" ::: .{ .memory = true });
         isb();
     }
 };
@@ -379,13 +424,13 @@ pub const MMU = struct {
 // ARM64 Core Identification
 // ============================================================================
 
-/// Multiprocessor Affinity Register (MPIDR_EL1)
+/// Multiprocessor Affinity Register (MPIDR_EL1) — includes Aff0, Aff1, and Aff2
 pub fn getCoreID() u64 {
     var mpidr: u64 = undefined;
     asm volatile ("mrs %[id], mpidr_el1"
         : [id] "=r" (mpidr),
     );
-    return mpidr & 0xFF;
+    return mpidr & 0x00FF_FFFF;
 }
 
 // ============================================================================
@@ -443,11 +488,19 @@ pub inline fn sev() void {
 // ============================================================================
 
 test "ARM64 exception level" {
+    const builtin = @import("builtin");
+    if (comptime builtin.cpu.arch != .aarch64 or builtin.os.tag != .freestanding) {
+        return error.SkipZigTest;
+    }
     const el = getCurrentEL();
     try Basics.testing.expect(el <= 3);
 }
 
 test "ARM64 barriers compile" {
+    const builtin = @import("builtin");
+    if (comptime builtin.cpu.arch != .aarch64 or builtin.os.tag != .freestanding) {
+        return error.SkipZigTest;
+    }
     dmb();
     dsb();
     isb();

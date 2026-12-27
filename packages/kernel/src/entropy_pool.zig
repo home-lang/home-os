@@ -41,8 +41,8 @@ pub const EntropyPool = struct {
     pool_pos: atomic.AtomicU32,
     /// Estimated entropy bits available
     entropy_count: atomic.AtomicU32,
-    /// Pool lock for mixing
-    lock: sync.Spinlock,
+    /// Pool lock for mixing (IRQ-safe because InterruptEntropyCollector calls addEntropy from IRQ context)
+    lock: sync.IrqSpinlock,
     /// Initialized flag
     initialized: atomic.AtomicBool,
     /// Last reseed time
@@ -60,7 +60,7 @@ pub const EntropyPool = struct {
         pool.extract_counter = 0;
         pool.pool_pos = atomic.AtomicU32.init(0);
         pool.entropy_count = atomic.AtomicU32.init(0);
-        pool.lock = sync.Spinlock.init();
+        pool.lock = sync.IrqSpinlock.init();
         pool.initialized = atomic.AtomicBool.init(false);
         pool.last_reseed_ns = atomic.AtomicU64.init(0);
 
@@ -71,10 +71,10 @@ pub const EntropyPool = struct {
         return pool;
     }
 
-    /// Add entropy from a source
+    /// Add entropy from a source (IRQ-safe)
     pub fn addEntropy(self: *EntropyPool, source: EntropySource, data: []const u8, entropy_bits: u32) void {
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
         // Mix data into pool
         var pos = self.pool_pos.load(.Acquire);
@@ -119,10 +119,9 @@ pub const EntropyPool = struct {
 
     /// Extract random bytes (may block if not enough entropy)
     pub fn extractBlocking(self: *EntropyPool, output: []u8) !void {
-        // Wait for initialization
+        // Wait for initialization without burning CPU pipeline
         while (!self.isInitialized()) {
-            // In production, would sleep/wait
-            // For now, just spin
+            std.atomic.spinLoopHint();
         }
 
         try self.extractNonBlocking(output);
@@ -135,8 +134,8 @@ pub const EntropyPool = struct {
             return error.InsufficientEntropy;
         }
 
-        self.lock.acquire();
-        defer self.lock.release();
+        const saved_irq = self.lock.acquire();
+        defer self.lock.release(saved_irq);
 
         // Check if we need to reseed (guard against non-monotonic timestamps)
         const now = @import("timer.zig").getNanoseconds();
@@ -417,11 +416,9 @@ pub const CpuEntropyCollector = struct {
 // ============================================================================
 
 var global_entropy_pool: EntropyPool = undefined;
-var entropy_initialized = false;
+var entropy_once = sync.Once.init();
 
-pub fn init() void {
-    if (entropy_initialized) return;
-
+fn initEntropyOnce() void {
     global_entropy_pool = EntropyPool.init();
 
     // Add initial boot entropy
@@ -432,12 +429,14 @@ pub fn init() void {
         }
         global_entropy_pool.addEntropy(.BOOT_ENTROPY, &boot_entropy, 256);
     }
+}
 
-    entropy_initialized = true;
+pub fn init() void {
+    entropy_once.call(initEntropyOnce, .{});
 }
 
 pub fn getGlobalPool() *EntropyPool {
-    if (!entropy_initialized) init();
+    init();
     return &global_entropy_pool;
 }
 

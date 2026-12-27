@@ -176,9 +176,14 @@ pub const CpuFeatures = struct {
     nx: bool,           // No-Execute bit
 
     pub fn detect() CpuFeatures {
-        const leaf1 = cpuid(1, 0);
-        const leaf7 = cpuid(7, 0);
-        const extended = cpuid(0x80000001, 0);
+        const leaf0 = cpuid(0, 0);
+        const zero_leaf: @TypeOf(leaf0) = .{ .eax = 0, .ebx = 0, .ecx = 0, .edx = 0 };
+        const max_basic = leaf0.eax;
+        const max_ext = cpuid(0x80000000, 0).eax;
+
+        const leaf1 = if (max_basic >= 1) cpuid(1, 0) else zero_leaf;
+        const leaf7 = if (max_basic >= 7) cpuid(7, 0) else zero_leaf;
+        const extended = if (max_ext >= 0x80000001) cpuid(0x80000001, 0) else zero_leaf;
 
         return .{
             .fpu = (leaf1.edx & (1 << 0)) != 0,
@@ -507,9 +512,9 @@ pub inline fn lgdt(gdtr: *const DescriptorTablePointer) void {
 /// Store GDT
 pub fn sgdt() DescriptorTablePointer {
     var gdtr: DescriptorTablePointer = undefined;
-    asm volatile ("sgdt %[gdtr]"
-        : [gdtr] "=m" (gdtr),
+    asm volatile ("sgdt (%[ptr])"
         :
+        : [ptr] "r" (&gdtr),
         : .{ .memory = true }
     );
     return gdtr;
@@ -527,9 +532,9 @@ pub inline fn lidt(idtr: *const DescriptorTablePointer) void {
 /// Store IDT
 pub fn sidt() DescriptorTablePointer {
     var idtr: DescriptorTablePointer = undefined;
-    asm volatile ("sidt %[idtr]"
-        : [idtr] "=m" (idtr),
+    asm volatile ("sidt (%[ptr])"
         :
+        : [ptr] "r" (&idtr),
         : .{ .memory = true }
     );
     return idtr;
@@ -576,6 +581,9 @@ test "I/O port operations" {
 }
 
 test "CPU feature detection" {
+    if (comptime builtin.cpu.arch != .x86_64) {
+        return error.SkipZigTest;
+    }
     const features = CpuFeatures.detect();
 
     // Most modern CPUs have these

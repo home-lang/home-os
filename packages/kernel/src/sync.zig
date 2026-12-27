@@ -446,6 +446,11 @@ pub const Once = struct {
         }
     }
 
+    /// Convenience wrapper for zero-argument callbacks
+    pub fn callOnce(self: *Once, comptime func: fn () void) void {
+        self.call(func, .{});
+    }
+
     /// Check if already called
     pub fn isCalled(self: *const Once) bool {
         return self.state.load(.Acquire) == COMPLETE;
@@ -587,6 +592,68 @@ pub const WaitQueue = struct {
     /// Get current state
     pub fn getState(self: *const WaitQueue) u32 {
         return self.state.load(.Acquire);
+    }
+};
+
+// ============================================================================
+// Condition Variable
+// ============================================================================
+
+pub const ConditionVariable = struct {
+    wait_queue: WaitQueue,
+
+    pub fn init() ConditionVariable {
+        return .{
+            .wait_queue = WaitQueue.init(),
+        };
+    }
+
+    /// Atomically release `lock`, wait until signaled, and re-acquire `lock`.
+    pub fn wait(self: *ConditionVariable, lock: *Spinlock) !void {
+        const gen = self.wait_queue.getState();
+        lock.release();
+        defer lock.acquire();
+
+        while (self.wait_queue.getState() == gen) {
+            assembly.pause();
+        }
+    }
+
+    /// Atomically release `lock`, wait until signaled or `timeout_ns` elapses,
+    /// and re-acquire `lock`. Returns `true` if signaled, `false` on timeout.
+    pub fn waitTimeout(self: *ConditionVariable, lock: *Spinlock, timeout_ns: u64) !bool {
+        const timer = @import("timer.zig");
+        const gen = self.wait_queue.getState();
+        const start_ns = timer.getNanoseconds();
+
+        lock.release();
+        defer lock.acquire();
+
+        var spins: usize = 0;
+        while (self.wait_queue.getState() == gen) {
+            if (timeout_ns == 0) return false;
+            const now_ns = timer.getNanoseconds();
+            if (now_ns >= start_ns and (now_ns - start_ns) >= timeout_ns) {
+                return false;
+            }
+            // Fallback bound in case timer has not been initialized in host tests
+            spins += 1;
+            if (now_ns == start_ns and spins > 1_000_000) {
+                return false;
+            }
+            assembly.pause();
+        }
+        return true;
+    }
+
+    /// Wake one waiting thread.
+    pub fn signal(self: *ConditionVariable) void {
+        self.wait_queue.wakeOne();
+    }
+
+    /// Wake all waiting threads.
+    pub fn broadcast(self: *ConditionVariable) void {
+        self.wait_queue.wakeAll();
     }
 };
 

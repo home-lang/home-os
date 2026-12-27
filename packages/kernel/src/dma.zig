@@ -65,27 +65,56 @@ pub const DmaBuffer = struct {
         @memset(slice, 0);
     }
 
-    /// Ensure changes are visible to device (flush CPU cache)
+    /// Ensure changes are visible to device (flush CPU cache, arch-aware & overflow-safe)
     pub fn flush(self: DmaBuffer) void {
-        // Flush cache lines for this buffer
-        var addr = self.virtual;
-        const end = self.virtual +| self.size;
-        while (addr < end) : (addr += 64) { // 64-byte cache line
-            asm volatile ("clflush (%[addr])"
-                :
-                : [addr] "r" (addr),
-                : .{ .memory = true }
-            );
+        const builtin = @import("builtin");
+        var offset: usize = 0;
+        while (offset < self.size) {
+            const addr = self.virtual + offset;
+            switch (builtin.cpu.arch) {
+                .x86_64, .x86 => asm volatile ("clflush (%[addr])"
+                    :
+                    : [addr] "r" (addr),
+                    : .{ .memory = true }
+                ),
+                .aarch64 => asm volatile ("dc cvac, %[addr]"
+                    :
+                    : [addr] "r" (addr),
+                    : .{ .memory = true }
+                ),
+                else => {},
+            }
+            if (self.size - offset <= 64) break;
+            offset += 64;
         }
-        // Memory barrier to ensure flush completes
-        asm volatile ("mfence" ::: .{ .memory = true });
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("mfence" ::: .{ .memory = true }),
+            .aarch64 => asm volatile ("dsb sy" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        }
     }
 
-    /// Invalidate CPU cache (before reading device data)
+    /// Invalidate CPU cache (before reading device data, arch-aware & overflow-safe)
     pub fn invalidate(self: DmaBuffer) void {
-        _ = self;
-        // On x86, cache is coherent with DMA, but we still need a memory barrier
-        asm volatile ("mfence" ::: .{ .memory = true });
+        const builtin = @import("builtin");
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("mfence" ::: .{ .memory = true }),
+            .aarch64 => {
+                var offset: usize = 0;
+                while (offset < self.size) {
+                    const addr = self.virtual + offset;
+                    asm volatile ("dc ivac, %[addr]"
+                        :
+                        : [addr] "r" (addr),
+                        : .{ .memory = true }
+                    );
+                    if (self.size - offset <= 64) break;
+                    offset += 64;
+                }
+                asm volatile ("dsb sy" ::: .{ .memory = true });
+            },
+            else => asm volatile ("" ::: .{ .memory = true }),
+        }
     }
 
     /// Copy data to DMA buffer
@@ -406,8 +435,11 @@ pub const CoherentDmaBuffer = struct {
         return self.buffer.virtual;
     }
 
-    /// Cast to specific type
+    /// Cast to specific type (validates buffer size >= @sizeOf(T))
     pub fn as(self: CoherentDmaBuffer, comptime T: type) *volatile T {
+        if (self.buffer.size < @sizeOf(T)) {
+            @panic("CoherentDmaBuffer too small for target type");
+        }
         return @ptrFromInt(self.buffer.virtual);
     }
 
@@ -435,12 +467,16 @@ pub const BounceBuffer = struct {
     /// Allocator
     allocator: Basics.Allocator,
 
-    /// Allocate a bounce buffer in low memory (< 4GB)
+    /// Allocate a bounce buffer in low memory (< 4 GiB for 32-bit DMA devices)
     pub fn allocate(allocator: Basics.Allocator, size: usize, direction: DmaDirection) !BounceBuffer {
-        // Allocate DMA buffer from low memory zone (< 4GB for 32-bit DMA)
-        // The DmaBuffer.allocate ensures memory is allocated from DMA-capable region
-        // On x86_64, this means physical addresses below 4GB for legacy DMA controllers
-        const buffer = try DmaBuffer.allocate(allocator, size);
+        const DMA32_LIMIT: u64 = 0x1_0000_0000;
+        var buffer = try DmaBuffer.allocate(allocator, size);
+        errdefer buffer.free();
+
+        const phys_end = @as(u64, buffer.physical) +| @as(u64, buffer.size);
+        if (phys_end > DMA32_LIMIT) {
+            return error.AddressAbove32BitLimit;
+        }
 
         return BounceBuffer{
             .low_buffer = buffer,
@@ -639,8 +675,9 @@ pub const IommuPageEntry = packed struct(u64) {
 
 /// 4-level IOMMU page table (48-bit IOVA: PML4[47:39] -> PDPT[38:30] -> PD[29:21] -> PT[20:12])
 pub const IommuPageTable = struct {
+    /// Page-aligned (4096-byte) hardware SLPT level table so `virtToPhys >> 12` never truncates bits
     const LevelTable = struct {
-        entries: [512]IommuPageEntry = @splat(.{
+        entries: [512]IommuPageEntry align(4096) = @splat(.{
             .readable = false,
             .writable = false,
             .executable = false,
@@ -767,13 +804,24 @@ pub const IommuDomain = struct {
         };
     }
 
-    /// Map buffer for device DMA
+    /// Destroy IOMMU domain and free all page tables
+    pub fn deinit(self: *IommuDomain) void {
+        self.root_table.deinit();
+    }
+
+    /// Map buffer for device DMA (rolls back partial mappings on failure)
     pub fn mapBuffer(self: *IommuDomain, buffer: DmaBuffer, writable: bool) !void {
-        // Map all pages in the buffer
         const page_count = memory.pageCount(buffer.size);
-        var i: usize = 0;
-        while (i < page_count) : (i += 1) {
-            const offset = i * memory.PAGE_SIZE;
+        var mapped: usize = 0;
+        errdefer {
+            var j: usize = 0;
+            while (j < mapped) : (j += 1) {
+                const offset = j * memory.PAGE_SIZE;
+                self.root_table.unmapPage(buffer.physical + offset) catch {};
+            }
+        }
+        while (mapped < page_count) : (mapped += 1) {
+            const offset = mapped * memory.PAGE_SIZE;
             const device_addr = buffer.physical + offset;
             const phys_addr = buffer.physical + offset;
             try self.root_table.mapPage(device_addr, phys_addr, writable);

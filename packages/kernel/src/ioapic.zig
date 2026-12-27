@@ -154,7 +154,9 @@ pub const IoApic = struct {
         return RedirectionEntry.fromU64(value);
     }
 
-    /// Write redirection table entry (caller must hold self.lock)
+    /// Write redirection table entry (caller must hold self.lock).
+    /// Masks the entry first, writes high dword (destination) before low dword (vector/mask)
+    /// so an interrupt is never briefly routed to a stale destination APIC ID.
     fn writeRedirectionEntryLocked(self: *const IoApic, irq: u8, entry: RedirectionEntry) !void {
         if (irq > self.max_redirection_entry or irq > 119) {
             return error.InvalidIrq;
@@ -162,9 +164,13 @@ pub const IoApic = struct {
 
         const reg: u8 = IoapicReg.REDTBL_BASE + (irq * 2);
         const value = entry.toU64();
+        const low: u32 = @truncate(value & 0xFFFFFFFF);
+        const high: u32 = @truncate(value >> 32);
 
-        self.write(reg, @truncate(value & 0xFFFFFFFF));
-        self.write(reg + 1, @truncate(value >> 32));
+        // Mask first to avoid routing to a stale destination while updating
+        self.write(reg, low | (@as(u32, 1) << 16));
+        self.write(reg + 1, high);
+        self.write(reg, low);
     }
 
     /// Mask an IRQ (caller must hold self.lock)
@@ -365,17 +371,21 @@ pub fn unmaskGsi(gsi: u32) !void {
     try ioapic.unmaskIrq(irq);
 }
 
-/// Setup standard PC IRQ mappings (IRQ 0-15 -> Vectors 32-47)
+/// Setup standard PC IRQ mappings (IRQ 0-15 -> Vectors base_vector..base_vector+15)
 pub fn setupLegacyIrqs(base_vector: u8, destination: u8) !void {
-    // Map legacy IRQs 0-15
+    if (base_vector > 240) {
+        return error.InvalidVector;
+    }
+
+    // Map legacy IRQs 0-15 honoring ACPI MADT ISA IRQ overrides
     for (0..16) |i| {
-        const gsi: u32 = @intCast(i);
-        const vector = base_vector + @as(u8, @intCast(i));
+        const isa_irq: u8 = @intCast(i);
+        const vector = base_vector + isa_irq;
 
         // IRQ 2 is usually cascade to second PIC, skip it
         if (i == 2) continue;
 
-        routeGsi(gsi, vector, destination) catch |err| {
+        routeIsaIrq(isa_irq, vector, destination) catch |err| {
             // Ignore errors for IRQs not present
             if (err != error.NoIoApicForGsi) {
                 return err;
@@ -404,18 +414,26 @@ pub fn maskAllIrqs() void {
 // overridden by ACPI MADT Interrupt Source Override entries
 
 var isa_irq_to_gsi: [16]u32 = undefined;
+var isa_irq_active_low: [16]bool = @splat(false);
+var isa_irq_level_triggered: [16]bool = @splat(false);
 var isa_irq_overrides_set = false;
 
 /// Initialize ISA IRQ to GSI mapping with defaults
 pub fn initIsaIrqMapping() void {
     for (0..16) |i| {
         isa_irq_to_gsi[i] = @intCast(i);
+        isa_irq_active_low[i] = false;
+        isa_irq_level_triggered[i] = false;
     }
     isa_irq_overrides_set = true;
 }
 
 /// Set IRQ override (from ACPI MADT)
 pub fn setIrqOverride(isa_irq: u8, gsi: u32, flags: u16) void {
+    if (!isa_irq_overrides_set) {
+        initIsaIrqMapping();
+    }
+
     // Store flags for polarity/trigger mode configuration
     // Bits 0-1: Polarity (0=conform to bus, 1=active high, 2=reserved, 3=active low)
     // Bits 2-3: Trigger mode (0=conform to bus, 1=edge, 2=reserved, 3=level)
@@ -424,6 +442,8 @@ pub fn setIrqOverride(isa_irq: u8, gsi: u32, flags: u16) void {
 
     if (isa_irq < 16) {
         isa_irq_to_gsi[isa_irq] = gsi;
+        isa_irq_active_low[isa_irq] = (polarity == 3);
+        isa_irq_level_triggered[isa_irq] = (trigger == 3);
 
         // Configure the redirection entry on the owning IOAPIC with local IRQ index (gsi - gsi_base)
         if (findIoApicForGsi(gsi)) |ioapic| {
@@ -452,10 +472,14 @@ pub fn getGsiForIsaIrq(isa_irq: u8) u32 {
     return isa_irq; // Fallback to identity mapping
 }
 
-/// Route ISA IRQ (with override handling)
+/// Route ISA IRQ (with MADT override GSI, polarity, and trigger mode preserved)
 pub fn routeIsaIrq(isa_irq: u8, vector: u8, destination: u8) !void {
     const gsi = getGsiForIsaIrq(isa_irq);
-    try routeGsi(gsi, vector, destination);
+    const ioapic = findIoApicForGsi(gsi) orelse return error.NoIoApicForGsi;
+    const local_irq: u8 = @intCast(gsi - ioapic.gsi_base);
+    const trigger_level = if (isa_irq < 16) isa_irq_level_triggered[isa_irq] else false;
+    const active_low = if (isa_irq < 16) isa_irq_active_low[isa_irq] else false;
+    try ioapic.routeIrq(local_irq, vector, destination, trigger_level, active_low);
 }
 
 // ============================================================================

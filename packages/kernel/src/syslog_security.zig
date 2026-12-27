@@ -106,9 +106,12 @@ pub const SecureLog = struct {
         self.lock.acquire();
         defer self.lock.release();
 
-        const seq = self.sequence.fetchAdd(1, .Release);
+        // Construct and validate LogEntry BEFORE advancing sequence so validation errors
+        // (e.g. MessageTooLong) never leave a permanent sequence gap breaking verifyIntegrity().
+        const seq = self.sequence.load(.Acquire);
         const entry = try LogEntry.init(level, message, seq, &self.hmac_key, self.last_hmac);
 
+        self.sequence.store(seq + 1, .Release);
         const idx: usize = @intCast(self.count % 1024);
         self.entries[idx] = entry;
         self.last_hmac = entry.hmac;

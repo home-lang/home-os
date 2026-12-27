@@ -33,8 +33,6 @@ pub const PathResolutionFlags = struct {
     max_symlink_depth: u32 = 40,
 };
 
-var sanitize_path_buf: [MAX_PATH_LEN]u8 = @splat(0);
-
 /// Normalize and validate a filesystem path into a caller-provided buffer.
 /// Rejects NUL bytes, empty paths, oversized paths, and ".." escaping root.
 pub fn sanitizePathInto(path: []const u8, out: []u8) ![]const u8 {
@@ -102,11 +100,6 @@ pub fn sanitizePathInto(path: []const u8, out: []u8) ![]const u8 {
         return out[0..1];
     }
     return out[0..pos];
-}
-
-/// Normalize and validate a path into the module-level buffer
-pub fn sanitizePath(path: []const u8) ![]const u8 {
-    return sanitizePathInto(path, &sanitize_path_buf);
 }
 
 // ============================================================================
@@ -1131,7 +1124,7 @@ pub fn setRootMount(mnt: *Mount) void {
     root_mount = mnt;
 }
 
-/// Mount a filesystem
+/// Mount a filesystem (requires CAP_SYS_ADMIN)
 pub fn mount(
     source: ?[]const u8,
     target: []const u8,
@@ -1140,19 +1133,35 @@ pub fn mount(
     data: ?*anyopaque,
     proc: *process.Process,
 ) !void {
+    const capabilities = @import("capabilities.zig");
+    if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
+
     // Find filesystem type
     const fs_type = findFilesystem(fs_type_name) orelse return error.UnknownFilesystem;
 
     // Mount the filesystem
     const sb = try fs_type.mount(fs_type, source, flags, data);
+    errdefer {
+        if (fs_type.kill_sb) |kill_fn| {
+            kill_fn(sb);
+        } else {
+            sb.allocator.destroy(sb);
+        }
+    }
+
+    const sb_root = sb.root orelse return error.InvalidFilesystem;
 
     // Find target dentry
     const root = proc.fs_root orelse return error.NoRootFilesystem;
     const target_dentry = try pathLookup(target, .{ .directory = true }, root, root);
+    errdefer target_dentry.put(target_dentry.sb.allocator);
 
     // Create mount structure
     const mnt = try sb.allocator.create(Mount);
-    mnt.* = Mount.init(sb, target_dentry, sb.root.?);
+    errdefer sb.allocator.destroy(mnt);
+    mnt.* = Mount.init(sb, target_dentry, sb_root);
 
     // Mark dentry as mount point
     target_dentry.flags.mounted = true;
@@ -1160,7 +1169,7 @@ pub fn mount(
     // If this is root mount, set it
     if (target.len == 1 and target[0] == '/') {
         setRootMount(mnt);
-        proc.fs_root = sb.root;
+        proc.fs_root = sb_root;
     }
 }
 

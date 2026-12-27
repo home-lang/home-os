@@ -419,12 +419,17 @@ pub const Ext4Filesystem = struct {
 
         if (device.block_size == 0) return error.InvalidBlockDevice;
 
-        // Read superblock (at byte offset 1024) into aligned struct via byte copy
-        var sb_buffer: [1024]u8 = undefined;
-        try device.read(1024 / device.block_size, &sb_buffer);
+        // Read superblock (at byte offset 1024); supports 512B, 1K, 2K, and 4Kn block sizes
+        const start_sector: u64 = 1024 / device.block_size;
+        const sector_offset: usize = @intCast(1024 % device.block_size);
+        const read_bytes: usize = ((sector_offset + 1024 + device.block_size - 1) / device.block_size) * device.block_size;
+        const raw_buf = try allocator.alloc(u8, read_bytes);
+        defer allocator.free(raw_buf);
+
+        try device.read(start_sector, raw_buf);
 
         fs.superblock = Basics.mem.zeroes(Ext4Superblock);
-        @memcpy(Basics.mem.asBytes(&fs.superblock), &sb_buffer);
+        @memcpy(Basics.mem.asBytes(&fs.superblock), raw_buf[sector_offset..][0..1024]);
 
         // Validate superblock geometry invariants
         if (!fs.superblock.isValid()) {
@@ -493,10 +498,14 @@ pub const Ext4Filesystem = struct {
         return inode;
     }
 
-    /// Read a block from the device
+    /// Read a block from the device (with bounds check and overflow-safe sector math)
     pub fn readBlock(self: *Ext4Filesystem, block_num: u64, buffer: []u8) !void {
-        const sectors_per_block = self.block_size / self.device.block_size;
-        const start_sector = block_num * sectors_per_block;
+        const total_blocks: u64 = (@as(u64, self.superblock.s_blocks_count_hi) << 32) | self.superblock.s_blocks_count_lo;
+        if (total_blocks > 0 and block_num >= total_blocks) {
+            return error.BlockOutOfRange;
+        }
+        const sectors_per_block: u64 = self.block_size / self.device.block_size;
+        const start_sector = Basics.math.mul(u64, block_num, sectors_per_block) catch return error.BlockOutOfRange;
 
         try self.device.read(start_sector, buffer[0..self.block_size]);
     }
@@ -552,7 +561,14 @@ pub const Ext4Filesystem = struct {
         const block_offset = offset % self.block_size;
 
         const phys_block = try self.lookupExtent(header, &inode.i_block, logical_block);
-        if (phys_block == 0) return 0;
+        const available = self.block_size - block_offset;
+        const copy_len = @min(to_read, available);
+
+        // Sparse hole or uninitialized extent (ee_len > 32768): return zeroes (never leak raw disk blocks)
+        if (phys_block == 0) {
+            @memset(buffer[0..copy_len], 0);
+            return copy_len;
+        }
 
         // Read the block
         const block_buffer = try self.allocator.alloc(u8, self.block_size);
@@ -561,15 +577,14 @@ pub const Ext4Filesystem = struct {
         try self.readBlock(phys_block, block_buffer);
 
         // Copy data
-        const available = self.block_size - block_offset;
-        const copy_len = @min(to_read, available);
         @memcpy(buffer[0..copy_len], block_buffer[block_offset..][0..copy_len]);
         bytes_read += copy_len;
 
         return bytes_read;
     }
 
-    /// Look up physical block from inline i_block extent tree (max 4 entries in 60-byte i_block)
+    /// Look up physical block from inline i_block extent tree (max 4 entries in 60-byte i_block).
+    /// Returns 0 for sparse holes AND uninitialized extents (ee_len > 32768) so callers zero-fill.
     fn lookupExtent(self: *Ext4Filesystem, header: *const Ext4ExtentHeader, block_data: *const [15]u32, logical_block: u64) !u64 {
         _ = self;
         if (header.eh_depth == 0) {
@@ -584,9 +599,11 @@ pub const Ext4Filesystem = struct {
                 var ext: Ext4Extent = undefined;
                 @memcpy(Basics.mem.asBytes(&ext), raw_bytes[off..][0..@sizeOf(Ext4Extent)]);
                 const start: u64 = ext.ee_block;
-                const len: u64 = ext.getLength();
+                const is_uninitialized = ext.ee_len > 32768;
+                const len: u64 = if (is_uninitialized) @as(u64, ext.ee_len - 32768) else @as(u64, ext.ee_len);
 
                 if (logical_block >= start and logical_block < start + len) {
+                    if (is_uninitialized) return 0;
                     const offset = logical_block - start;
                     return ext.getStart() + offset;
                 }
@@ -595,6 +612,13 @@ pub const Ext4Filesystem = struct {
         } else {
             return error.UnsupportedExtentDepth;
         }
+    }
+
+    /// Alignment-safe little-endian u32 read from a byte buffer
+    fn readU32LE(buf: []const u8, index: u64) !u32 {
+        const byte_off = Basics.math.mul(usize, @intCast(index), 4) catch return error.InvalidBlockIndex;
+        if (byte_off + 4 > buf.len) return error.InvalidBlockIndex;
+        return Basics.mem.readInt(u32, buf[byte_off..][0..4], .little);
     }
 
     /// Read file data using direct/indirect blocks (legacy)
@@ -608,52 +632,62 @@ pub const Ext4Filesystem = struct {
 
         // Direct blocks (0-11)
         if (logical_block < 12) {
-            const phys_block = inode.i_block[logical_block];
-            if (phys_block == 0) return 0;
+            const phys_block = inode.i_block[@intCast(logical_block)];
+            const available = self.block_size - block_offset;
+            const copy_len = @min(to_read, available);
+            if (phys_block == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const block_buffer = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(block_buffer);
 
             try self.readBlock(phys_block, block_buffer);
-
-            const available = self.block_size - block_offset;
-            const copy_len = @min(to_read, available);
             @memcpy(buffer[0..copy_len], block_buffer[block_offset..][0..copy_len]);
-
             return copy_len;
         }
 
-        const ptrs_per_block = self.block_size / 4;
+        const ptrs_per_block: u64 = self.block_size / 4;
 
         // Single indirect (block 12)
         if (logical_block < 12 + ptrs_per_block) {
             const indirect_block = inode.i_block[12];
-            if (indirect_block == 0) return 0;
+            const available = self.block_size - block_offset;
+            const copy_len = @min(to_read, available);
+            if (indirect_block == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const ind_buf = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(ind_buf);
             try self.readBlock(indirect_block, ind_buf);
 
-            const table = @as([*]const u32, @ptrCast(@alignCast(ind_buf.ptr)));
-            const phys_block = table[logical_block - 12];
-            if (phys_block == 0) return 0;
+            const phys_block = try readU32LE(ind_buf, logical_block - 12);
+            if (phys_block == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const block_buffer = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(block_buffer);
             try self.readBlock(phys_block, block_buffer);
-
-            const available = self.block_size - block_offset;
-            const copy_len = @min(to_read, available);
             @memcpy(buffer[0..copy_len], block_buffer[block_offset..][0..copy_len]);
             return copy_len;
         }
 
         // Double indirect (block 13)
-        const double_start = 12 + ptrs_per_block;
-        const double_range = ptrs_per_block * ptrs_per_block;
+        const double_start: u64 = 12 + ptrs_per_block;
+        const double_range: u64 = ptrs_per_block * ptrs_per_block;
         if (logical_block < double_start + double_range) {
             const dbl_block = inode.i_block[13];
-            if (dbl_block == 0) return 0;
+            const available = self.block_size - block_offset;
+            const copy_len = @min(to_read, available);
+            if (dbl_block == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const adjusted = logical_block - double_start;
             const l1_idx = adjusted / ptrs_per_block;
@@ -662,63 +696,75 @@ pub const Ext4Filesystem = struct {
             const l1_buf = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(l1_buf);
             try self.readBlock(dbl_block, l1_buf);
-            const l1_table = @as([*]const u32, @ptrCast(@alignCast(l1_buf.ptr)));
-            if (l1_table[l1_idx] == 0) return 0;
+            const l1_entry = try readU32LE(l1_buf, l1_idx);
+            if (l1_entry == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const l2_buf = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(l2_buf);
-            try self.readBlock(l1_table[l1_idx], l2_buf);
-            const l2_table = @as([*]const u32, @ptrCast(@alignCast(l2_buf.ptr)));
-            const phys_block = l2_table[l2_idx];
-            if (phys_block == 0) return 0;
+            try self.readBlock(l1_entry, l2_buf);
+            const phys_block = try readU32LE(l2_buf, l2_idx);
+            if (phys_block == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const block_buffer = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(block_buffer);
             try self.readBlock(phys_block, block_buffer);
-
-            const available = self.block_size - block_offset;
-            const copy_len = @min(to_read, available);
             @memcpy(buffer[0..copy_len], block_buffer[block_offset..][0..copy_len]);
             return copy_len;
         }
 
         // Triple indirect (block 14)
-        const triple_start = double_start + double_range;
-        const triple_range = ptrs_per_block * ptrs_per_block * ptrs_per_block;
-        if (logical_block < triple_start + triple_range) {
+        const triple_start: u64 = double_start + double_range;
+        const triple_range: u64 = Basics.math.mul(u64, double_range, ptrs_per_block) catch return error.UnsupportedBlockType;
+        if (logical_block < triple_start +| triple_range) {
             const tri_block = inode.i_block[14];
-            if (tri_block == 0) return 0;
+            const available = self.block_size - block_offset;
+            const copy_len = @min(to_read, available);
+            if (tri_block == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const adjusted = logical_block - triple_start;
-            const l1_idx = adjusted / (ptrs_per_block * ptrs_per_block);
+            const l1_idx = adjusted / double_range;
             const l2_idx = (adjusted / ptrs_per_block) % ptrs_per_block;
             const l3_idx = adjusted % ptrs_per_block;
 
             const l1_buf = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(l1_buf);
             try self.readBlock(tri_block, l1_buf);
-            const l1_table = @as([*]const u32, @ptrCast(@alignCast(l1_buf.ptr)));
-            if (l1_table[l1_idx] == 0) return 0;
+            const l1_entry = try readU32LE(l1_buf, l1_idx);
+            if (l1_entry == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const l2_buf = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(l2_buf);
-            try self.readBlock(l1_table[l1_idx], l2_buf);
-            const l2_table = @as([*]const u32, @ptrCast(@alignCast(l2_buf.ptr)));
-            if (l2_table[l2_idx] == 0) return 0;
+            try self.readBlock(l1_entry, l2_buf);
+            const l2_entry = try readU32LE(l2_buf, l2_idx);
+            if (l2_entry == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const l3_buf = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(l3_buf);
-            try self.readBlock(l2_table[l2_idx], l3_buf);
-            const l3_table = @as([*]const u32, @ptrCast(@alignCast(l3_buf.ptr)));
-            const phys_block = l3_table[l3_idx];
-            if (phys_block == 0) return 0;
+            try self.readBlock(l2_entry, l3_buf);
+            const phys_block = try readU32LE(l3_buf, l3_idx);
+            if (phys_block == 0) {
+                @memset(buffer[0..copy_len], 0);
+                return copy_len;
+            }
 
             const block_buffer = try self.allocator.alloc(u8, self.block_size);
             defer self.allocator.free(block_buffer);
             try self.readBlock(phys_block, block_buffer);
-
-            const available = self.block_size - block_offset;
-            const copy_len = @min(to_read, available);
             @memcpy(buffer[0..copy_len], block_buffer[block_offset..][0..copy_len]);
             return copy_len;
         }
@@ -782,25 +828,73 @@ const Ext4InodeData = struct {
 
 fn ext4Lookup(dir: *vfs.Inode, name: []const u8) anyerror!?*vfs.Dentry {
     const data: *Ext4InodeData = @ptrCast(@alignCast(dir.private_data));
+    const fs = data.fs;
+    if (!data.ext4_inode.isDirectory()) return error.NotADirectory;
 
-    const found_ino: u32 = 0;
-    const found_type: u8 = 0;
+    const dir_size = data.ext4_inode.getSize();
+    var offset: u64 = 0;
 
-    try data.fs.readDirectory(&data.ext4_inode, struct {
-        fn callback(entry_name: []const u8, ino: u32, file_type: u8) bool {
-            _ = entry_name;
-            _ = ino;
-            _ = file_type;
-            return true; // Simplified - would need to match name
+    const block_buffer = try fs.allocator.alloc(u8, fs.block_size);
+    defer fs.allocator.free(block_buffer);
+
+    var found_ino: ?u32 = null;
+    search: while (offset < dir_size) {
+        const bytes_read = try fs.readFileData(&data.ext4_inode, offset, block_buffer);
+        if (bytes_read == 0) break;
+
+        var pos: usize = 0;
+        while (pos + @sizeOf(Ext4DirEntry) <= bytes_read) {
+            var entry: Ext4DirEntry = undefined;
+            @memcpy(Basics.mem.asBytes(&entry), block_buffer[pos..][0..@sizeOf(Ext4DirEntry)]);
+
+            if (entry.rec_len < @sizeOf(Ext4DirEntry) or pos + entry.rec_len > bytes_read) {
+                break;
+            }
+
+            if (entry.inode != 0 and entry.name_len > 0) {
+                if (@sizeOf(Ext4DirEntry) + @as(usize, entry.name_len) > entry.rec_len) {
+                    break;
+                }
+                const entry_name = block_buffer[pos + @sizeOf(Ext4DirEntry) ..][0..entry.name_len];
+                if (Basics.mem.eql(u8, entry_name, name)) {
+                    found_ino = entry.inode;
+                    break :search;
+                }
+            }
+
+            pos += entry.rec_len;
         }
-    }.callback);
 
-    _ = name;
-    _ = found_ino;
-    _ = found_type;
+        offset += bytes_read;
+    }
 
-    // Simplified lookup - full implementation would search for name
-    return null;
+    const child_ino = found_ino orelse return null;
+    const child_ext4_inode = try fs.readInode(child_ino);
+    const sb = dir.sb;
+
+    const inode_type: vfs.InodeType = if (child_ext4_inode.isDirectory())
+        .Directory
+    else if (child_ext4_inode.isSymlink())
+        .Symlink
+    else
+        .RegularFile;
+
+    const child_inode = try sb.allocator.create(vfs.Inode);
+    errdefer sb.allocator.destroy(child_inode);
+    child_inode.* = vfs.Inode.init(sb, child_ino, inode_type, &ext4_inode_ops);
+    child_inode.size = child_ext4_inode.getSize();
+    child_inode.mode = vfs.FileMode.fromU16(child_ext4_inode.i_mode);
+
+    const child_data = try sb.allocator.create(Ext4InodeData);
+    errdefer sb.allocator.destroy(child_data);
+    child_data.* = .{
+        .ino = child_ino,
+        .ext4_inode = child_ext4_inode,
+        .fs = fs,
+    };
+    child_inode.private_data = child_data;
+
+    return try vfs.Dentry.init(sb, null, name, child_inode);
 }
 
 fn ext4Read(file: *vfs.File, buffer: []u8, offset: u64) anyerror!usize {
@@ -813,17 +907,46 @@ fn ext4Read(file: *vfs.File, buffer: []u8, offset: u64) anyerror!usize {
 fn ext4Readdir(file: *vfs.File, callback: *const fn (name: []const u8, ino: u64, dtype: u8) bool) anyerror!void {
     const inode = file.dentry.inode;
     const data: *Ext4InodeData = @ptrCast(@alignCast(inode.private_data));
+    const fs = data.fs;
 
-    try data.fs.readDirectory(&data.ext4_inode, struct {
-        fn inner_callback(name: []const u8, ino: u32, file_type: u8) bool {
-            _ = name;
-            _ = ino;
-            _ = file_type;
-            return true; // Would call outer callback
+    if (!data.ext4_inode.isDirectory()) {
+        return error.NotADirectory;
+    }
+
+    const dir_size = data.ext4_inode.getSize();
+    var offset: u64 = 0;
+
+    const block_buffer = try fs.allocator.alloc(u8, fs.block_size);
+    defer fs.allocator.free(block_buffer);
+
+    while (offset < dir_size) {
+        const bytes_read = try fs.readFileData(&data.ext4_inode, offset, block_buffer);
+        if (bytes_read == 0) break;
+
+        var pos: usize = 0;
+        while (pos + @sizeOf(Ext4DirEntry) <= bytes_read) {
+            var entry: Ext4DirEntry = undefined;
+            @memcpy(Basics.mem.asBytes(&entry), block_buffer[pos..][0..@sizeOf(Ext4DirEntry)]);
+
+            if (entry.rec_len < @sizeOf(Ext4DirEntry) or pos + entry.rec_len > bytes_read) {
+                break;
+            }
+
+            if (entry.inode != 0 and entry.name_len > 0) {
+                if (@sizeOf(Ext4DirEntry) + @as(usize, entry.name_len) > entry.rec_len) {
+                    break;
+                }
+                const entry_name = block_buffer[pos + @sizeOf(Ext4DirEntry) ..][0..entry.name_len];
+                if (!callback(entry_name, entry.inode, entry.file_type)) {
+                    return;
+                }
+            }
+
+            pos += entry.rec_len;
         }
-    }.inner_callback);
 
-    _ = callback;
+        offset += bytes_read;
+    }
 }
 
 const ext4_inode_ops = vfs.InodeOperations{
@@ -850,12 +973,14 @@ fn ext4Mount(sb: *vfs.Superblock, source: ?[]const u8, mount_data: ?*anyopaque) 
 
     // Create VFS inode
     const root_inode = try sb.allocator.create(vfs.Inode);
+    errdefer sb.allocator.destroy(root_inode);
     root_inode.* = vfs.Inode.init(sb, 2, .Directory, &ext4_inode_ops);
     root_inode.size = root_ext4_inode.getSize();
     root_inode.mode = vfs.FileMode.fromU16(root_ext4_inode.i_mode);
 
     // Create inode data
     const inode_data = try sb.allocator.create(Ext4InodeData);
+    errdefer sb.allocator.destroy(inode_data);
     inode_data.* = .{
         .ino = 2,
         .ext4_inode = root_ext4_inode,
@@ -863,20 +988,30 @@ fn ext4Mount(sb: *vfs.Superblock, source: ?[]const u8, mount_data: ?*anyopaque) 
     };
     root_inode.private_data = inode_data;
 
-    // Create root dentry
-    const root_dentry = try sb.allocator.create(vfs.Dentry);
-    const root_name = try sb.allocator.alloc(u8, 1);
-    root_name[0] = '/';
-    root_dentry.* = vfs.Dentry.init(root_name, root_inode, null);
+    // Create root dentry using vfs.Dentry.init(sb, parent, name, inode)
+    const root_dentry = try vfs.Dentry.init(sb, null, "/", root_inode);
 
     sb.root = root_dentry;
     sb.fs_data = fs;
 }
 
 fn ext4Umount(sb: *vfs.Superblock) void {
+    if (sb.root) |root_dentry| {
+        const root_inode = root_dentry.inode;
+        if (root_inode.private_data) |priv| {
+            const inode_data: *Ext4InodeData = @ptrCast(@alignCast(priv));
+            sb.allocator.destroy(inode_data);
+            root_inode.private_data = null;
+        }
+        sb.allocator.destroy(root_inode);
+        sb.allocator.free(root_dentry.name);
+        sb.allocator.destroy(root_dentry);
+        sb.root = null;
+    }
     if (sb.fs_data) |fs_ptr| {
         const fs: *Ext4Filesystem = @ptrCast(@alignCast(fs_ptr));
         fs.unmount();
+        sb.fs_data = null;
     }
 }
 

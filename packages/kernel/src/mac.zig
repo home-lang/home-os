@@ -508,23 +508,28 @@ pub const Profile = struct {
             return true;
         }
 
+        // Union permissions across ALL matching path rules instead of returning on first match
+        var matched = false;
+        var union_allowed_bits: u32 = 0;
         for (self.path_rules) |maybe_rule| {
             if (maybe_rule) |rule| {
                 if (rule.matches(path)) {
-                    const requested_bits = requested.toBits();
-                    const allowed_bits = rule.access.toBits();
-
-                    const allowed = (requested_bits & allowed_bits) == requested_bits;
-
-                    if (!allowed and self.mode == .COMPLAIN) {
-                        // Log but allow
-                        audit.logSecurityViolation("AppArmor COMPLAIN: access denied");
-                        return true;
-                    }
-
-                    return allowed;
+                    matched = true;
+                    union_allowed_bits |= rule.access.toBits();
                 }
             }
+        }
+
+        if (matched) {
+            const requested_bits = requested.toBits();
+            const allowed = (requested_bits & union_allowed_bits) == requested_bits;
+
+            if (!allowed and self.mode == .COMPLAIN) {
+                audit.logSecurityViolation("AppArmor COMPLAIN: access denied");
+                return true;
+            }
+
+            return allowed;
         }
 
         // No matching rule - deny unless in complain mode
@@ -545,33 +550,32 @@ var global_framework: MacFramework = undefined;
 var global_avc: Avc = undefined;
 var global_te: TypeEnforcement = undefined;
 var mac_once = sync.Once.init();
-var mac_init_mode: MacMode = .ENFORCING;
+var mac_init_mode = atomic.AtomicU8.init(@intFromEnum(MacMode.ENFORCING));
 
 fn initMacOnce() void {
-    global_framework = MacFramework.init(mac_init_mode);
+    const mode: MacMode = @enumFromInt(mac_init_mode.load(.Acquire));
+    global_framework = MacFramework.init(mode);
     global_avc = Avc.init();
     global_te = TypeEnforcement.init();
 }
 
 pub fn init(mode: MacMode) void {
-    mac_init_mode = mode;
-    mac_once.callOnce(initMacOnce);
-
-    audit.logSecurityViolation("MAC framework initialized");
+    mac_init_mode.store(@intFromEnum(mode), .Release);
+    mac_once.call(initMacOnce, .{});
 }
 
 pub fn getFramework() *MacFramework {
-    init(.PERMISSIVE);
+    mac_once.call(initMacOnce, .{});
     return &global_framework;
 }
 
 pub fn getAvc() *Avc {
-    init(.PERMISSIVE);
+    mac_once.call(initMacOnce, .{});
     return &global_avc;
 }
 
 pub fn getTe() *TypeEnforcement {
-    init(.PERMISSIVE);
+    mac_once.call(initMacOnce, .{});
     return &global_te;
 }
 
@@ -681,9 +685,19 @@ test "profile complain mode" {
 }
 
 test "mac framework mode" {
+    const process = @import("process.zig");
     var framework = MacFramework.init(.PERMISSIVE);
 
     try Basics.testing.expect(framework.getMode() == .PERMISSIVE);
+
+    // Without CAP_MAC_ADMIN (no active privileged process), mode change must be denied
+    try Basics.testing.expectError(error.PermissionDenied, framework.setMode(.ENFORCING));
+
+    // With privileged root process context (CAP_MAC_ADMIN), transition succeeds
+    const root_proc = try process.Process.create(Basics.testing.allocator, "test_mac");
+    defer root_proc.destroy(Basics.testing.allocator);
+    process.setCurrent(root_proc);
+    defer process.setCurrent(null);
 
     try framework.setMode(.ENFORCING);
     try Basics.testing.expect(framework.getMode() == .ENFORCING);

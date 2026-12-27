@@ -154,51 +154,45 @@ pub fn getUidProcessCount(uid: u32) u32 {
 // Resource Limit Checking
 // ============================================================================
 
-/// Check if a resource limit would be exceeded
+/// Check if a resource limit would be exceeded (consults per-process limits and uses strict `>`)
 pub fn checkLimit(resource: ResourceType, requested: u64) !void {
     const current_proc = process.getCurrentProcess() orelse return error.NoProcess;
+    const rl = @import("resource_limits.zig");
 
-    const limit = switch (resource) {
-        .RLIMIT_NPROC => blk: {
+    switch (resource) {
+        .RLIMIT_NPROC => {
             const count = getUidProcessCount(current_proc.uid);
-            const limit_val = DEFAULT_LIMITS.NPROC.soft;
+            const limit_val = current_proc.limits[@intFromEnum(rl.ResourceType.NPROC)].soft;
             if (count >= limit_val) {
                 return error.ResourceLimitExceeded;
             }
-            break :blk limit_val;
         },
-        .RLIMIT_NOFILE => blk: {
-            const limit_val = DEFAULT_LIMITS.NOFILE.soft;
-            if (requested >= limit_val) {
+        .RLIMIT_NOFILE => {
+            const limit_val = current_proc.limits[@intFromEnum(rl.ResourceType.NOFILE)].soft;
+            if (requested > limit_val) {
                 return error.TooManyOpenFiles;
             }
-            break :blk limit_val;
         },
-        .RLIMIT_RSS => blk: {
-            const limit_val = DEFAULT_LIMITS.RSS.soft;
-            if (requested >= limit_val) {
+        .RLIMIT_RSS => {
+            const limit_val = current_proc.limits[@intFromEnum(rl.ResourceType.RSS)].soft;
+            if (requested > limit_val) {
                 return error.OutOfMemory;
             }
-            break :blk limit_val;
         },
-        .RLIMIT_FSIZE => blk: {
-            const limit_val = DEFAULT_LIMITS.FSIZE.soft;
-            if (requested >= limit_val) {
+        .RLIMIT_FSIZE => {
+            const limit_val = current_proc.limits[@intFromEnum(rl.ResourceType.FSIZE)].soft;
+            if (requested > limit_val) {
                 return error.FileTooLarge;
             }
-            break :blk limit_val;
         },
-        .RLIMIT_STACK => blk: {
-            const limit_val = DEFAULT_LIMITS.STACK.soft;
-            if (requested >= limit_val) {
+        .RLIMIT_STACK => {
+            const limit_val = current_proc.limits[@intFromEnum(rl.ResourceType.STACK)].soft;
+            if (requested > limit_val) {
                 return error.StackOverflow;
             }
-            break :blk limit_val;
         },
         else => return, // Other limits not enforced yet
-    };
-
-    _ = limit;
+    }
 }
 
 /// Check if a new process can be created (fork bomb prevention)
@@ -234,19 +228,21 @@ pub const RateLimiter = struct {
     max_ops: u32,
     /// Current operation count
     count: atomic.AtomicU32,
-    /// Window start timestamp
+    /// Window start timestamp (0 = uninitialized; lazily populated on first checkLimit)
     window_start: atomic.AtomicU64,
+    /// Whether window_start has been initialized from runtime timer
+    initialized: atomic.AtomicBool,
     /// Lock for window reset
     lock: sync.Spinlock,
 
+    /// Comptime-safe initializer (defers reading runtime timer.getTicks() to first checkLimit())
     pub fn init(window_ms: u64, max_ops: u32) RateLimiter {
-        // Get current time in milliseconds from timer subsystem
-        const current_time_ms = timer.getTicks(); // 1 tick = 1ms
         return .{
             .window_ms = window_ms,
             .max_ops = max_ops,
             .count = atomic.AtomicU32.init(0),
-            .window_start = atomic.AtomicU64.init(current_time_ms),
+            .window_start = atomic.AtomicU64.init(0),
+            .initialized = atomic.AtomicBool.init(false),
             .lock = sync.Spinlock.init(),
         };
     }
@@ -258,6 +254,11 @@ pub const RateLimiter = struct {
 
         // Get current timestamp in milliseconds from timer
         const now: u64 = timer.getTicks();
+
+        if (!self.initialized.load(.Acquire)) {
+            self.window_start.store(now, .Relaxed);
+            self.initialized.store(true, .Release);
+        }
 
         const window_start = self.window_start.load(.Relaxed);
         const elapsed = now -% window_start;
@@ -280,15 +281,63 @@ pub const RateLimiter = struct {
 };
 
 // ============================================================================
-// Global Rate Limiters
+// Per-UID Fork Rate Limiters (prevents unprivileged users from DoS'ing root forks)
 // ============================================================================
 
-// Fork rate limiter: 100 forks per second per UID
-var fork_rate_limiter = RateLimiter.init(1000, 100);
+const FORK_LIMITER_SLOTS: usize = 64;
+const UidForkLimiter = struct {
+    uid: u32,
+    in_use: bool,
+    limiter: RateLimiter,
+};
 
-/// Check if fork is rate-limited
+var uid_fork_limiters: [FORK_LIMITER_SLOTS]UidForkLimiter = blk: {
+    var arr: [FORK_LIMITER_SLOTS]UidForkLimiter = undefined;
+    for (&arr) |*slot| {
+        slot.* = .{
+            .uid = 0,
+            .in_use = false,
+            .limiter = RateLimiter.init(1000, 100),
+        };
+    }
+    break :blk arr;
+};
+var uid_fork_limiters_lock = sync.Spinlock.init();
+
+/// Check if fork is rate-limited for the calling UID (exempts CAP_SYS_RESOURCE / root)
 pub fn checkForkRateLimit() !void {
-    return fork_rate_limiter.checkLimit();
+    const capabilities = @import("capabilities.zig");
+    const current_proc = process.getCurrentProcess() orelse return;
+    if (current_proc.euid == 0 or capabilities.hasCapability(.CAP_SYS_RESOURCE)) {
+        return;
+    }
+
+    const uid = current_proc.uid;
+    var target_limiter: ?*RateLimiter = null;
+
+    uid_fork_limiters_lock.acquire();
+    for (&uid_fork_limiters) |*slot| {
+        if (slot.in_use and slot.uid == uid) {
+            target_limiter = &slot.limiter;
+            break;
+        }
+    }
+    if (target_limiter == null) {
+        const bucket = uid % FORK_LIMITER_SLOTS;
+        if (!uid_fork_limiters[bucket].in_use) {
+            uid_fork_limiters[bucket] = .{
+                .uid = uid,
+                .in_use = true,
+                .limiter = RateLimiter.init(1000, 100),
+            };
+        }
+        target_limiter = &uid_fork_limiters[bucket].limiter;
+    }
+    uid_fork_limiters_lock.release();
+
+    if (target_limiter) |lim| {
+        try lim.checkLimit();
+    }
 }
 
 // ============================================================================
@@ -488,32 +537,37 @@ pub fn calculateOomScore(proc: *const process.Process) u64 {
     return score;
 }
 
-/// Find the best process to kill (highest OOM score)
+/// Find the best process to kill (highest OOM score); increments victim.refcount under lock
+/// to prevent UAF after releasing process_list_lock, and skips Zombie/Dead/init/kernel processes.
 fn findOomVictim() ?*process.Process {
     var best_victim: ?*process.Process = null;
     var best_score: u64 = 0;
 
-    // Iterate through all processes
-    process.process_table_lock.acquire();
-    defer process.process_table_lock.release();
+    var it = process.allProcesses();
+    defer it.deinit();
 
-    for (process.process_table) |maybe_proc| {
-        if (maybe_proc) |proc| {
-            const score = calculateOomScore(proc);
+    while (it.next()) |proc| {
+        if (proc.pid == 0 or proc.pid == 1) continue;
+        if (proc.state == .Zombie or proc.state == .Dead) continue;
 
-            if (score > best_score) {
-                best_score = score;
-                best_victim = proc;
-            }
+        const score = calculateOomScore(proc);
+
+        if (score > best_score) {
+            best_score = score;
+            best_victim = proc;
         }
     }
 
+    if (best_victim) |victim| {
+        _ = victim.refcount.fetchAdd(1, .AcqRel);
+    }
     return best_victim;
 }
 
 /// OOM killer - kills a process to free memory
 pub fn invokeOomKiller() !void {
     const victim = findOomVictim() orelse return error.NoVictimFound;
+    defer _ = victim.refcount.fetchSub(1, .AcqRel);
 
     // Log OOM kill event
     const audit = @import("audit.zig");
@@ -531,15 +585,17 @@ pub fn invokeOomKiller() !void {
     const siginfo = signal.SigInfo.init(.SIGKILL);
     signal.sendSignal(victim, .SIGKILL, siginfo) catch {
         // If signal delivery fails, forcibly mark as zombie
-        victim.state = .ZOMBIE;
+        victim.state = .Zombie;
     };
 }
 
-/// Check memory limits before allocation
+/// Check memory limits before allocation (rolls back global reservation on OomThreshold error)
 pub fn checkMemoryAllocation(proc: *process.Process, bytes: u64) !void {
     // Check per-process RSS limit with overflow-safe addition
+    const rl = @import("resource_limits.zig");
+    const rss_limit = proc.limits[@intFromEnum(rl.ResourceType.RSS)].soft;
     const new_rss = Basics.math.add(u64, proc.memory_stats.getRssBytes(), bytes) catch return error.ProcessMemoryLimitExceeded;
-    if (new_rss >= DEFAULT_LIMITS.RSS.soft) {
+    if (new_rss > rss_limit) {
         return error.ProcessMemoryLimitExceeded;
     }
 
@@ -547,7 +603,8 @@ pub fn checkMemoryAllocation(proc: *process.Process, bytes: u64) !void {
     if (getGlobalMemoryStats()) |stats| {
         stats.allocate(bytes) catch |err| {
             if (err == error.OomThreshold) {
-                // Try to kill a process to free memory
+                // Roll back the failed allocation reservation before invoking OOM killer
+                stats.free(bytes);
                 invokeOomKiller() catch {};
             }
             return err;

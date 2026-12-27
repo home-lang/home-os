@@ -136,6 +136,9 @@ pub const Thread = struct {
 
     /// Wait queue this thread is on (if any)
     wait_queue: ?*WaitQueue,
+    /// Next/previous in wait queue (dedicated links separate from scheduler RunQueue)
+    wait_next: ?*Thread,
+    wait_prev: ?*Thread,
     /// Threads waiting to join this thread
     join_waiters: WaitQueue,
 
@@ -191,6 +194,8 @@ pub const Thread = struct {
             .wake_time = 0,
             .exit_code = 0,
             .wait_queue = null,
+            .wait_next = null,
+            .wait_prev = null,
             .join_waiters = WaitQueue.init(),
             .sched_next = null,
             .sched_prev = null,
@@ -219,7 +224,7 @@ pub const Thread = struct {
         self.context.rdi = arg;
 
         // Set initial RFLAGS (enable interrupts)
-        self.context.rflags.interrupt_enable = true;
+        self.context.rflags |= cpu_context.RFlags.IF;
 
         // Setup segments for kernel mode
         self.context.cs = 0x08; // Kernel code segment
@@ -300,7 +305,8 @@ pub const Thread = struct {
 
     /// Pin thread to specific CPU
     pub fn pinToCpu(self: *Thread, cpu: u8) void {
-        self.setAffinity(@as(u64, 1) << @intCast(cpu));
+        if (cpu >= 64) return;
+        self.setAffinity(@as(u64, 1) << @as(u6, @intCast(cpu)));
     }
 
     /// Mark thread as ready to run
@@ -345,7 +351,8 @@ pub const Thread = struct {
 
     /// Can thread run on given CPU?
     pub fn canRunOnCpu(self: *const Thread, cpu: u8) bool {
-        return (self.cpu_affinity & (@as(u64, 1) << @intCast(cpu))) != 0;
+        if (cpu >= 64) return false;
+        return (self.cpu_affinity & (@as(u64, 1) << @as(u6, @intCast(cpu)))) != 0;
     }
 
     /// Save current CPU context
@@ -396,45 +403,56 @@ pub const WaitQueue = struct {
         };
     }
 
-    /// Add thread to wait queue and block it
-    pub fn wait(self: *WaitQueue, thread: *Thread) void {
-        self.lock.acquire();
-        defer self.lock.release();
-
+    /// Add thread to wait queue (caller must hold self.lock)
+    fn enqueueLocked(self: *WaitQueue, thread: *Thread) void {
         thread.markBlocked();
         thread.wait_queue = self;
 
-        // Add to tail
-        thread.sched_next = null;
-        thread.sched_prev = self.tail;
+        // Use dedicated wait_next/wait_prev links (never clobber sched_next/sched_prev)
+        thread.wait_next = null;
+        thread.wait_prev = self.tail;
 
         if (self.tail) |tail| {
-            tail.sched_next = thread;
+            tail.wait_next = thread;
         } else {
             self.head = thread;
         }
         self.tail = thread;
     }
 
-    /// Wake up one thread from queue
-    pub fn wakeOne(self: *WaitQueue) ?*Thread {
+    /// Add thread to wait queue and block it
+    pub fn wait(self: *WaitQueue, thread: *Thread) void {
         self.lock.acquire();
         defer self.lock.release();
 
-        const thread = self.head orelse return null;
+        self.enqueueLocked(thread);
+    }
 
-        // Remove from queue
-        self.head = thread.sched_next;
+    /// Wake up one thread from queue and re-enqueue it onto the scheduler
+    pub fn wakeOne(self: *WaitQueue) ?*Thread {
+        const sched = @import("sched.zig");
+
+        self.lock.acquire();
+        const thread = self.head orelse {
+            self.lock.release();
+            return null;
+        };
+
+        // Remove from queue using dedicated wait links
+        self.head = thread.wait_next;
         if (self.head == null) {
             self.tail = null;
         } else if (self.head) |head| {
-            head.sched_prev = null;
+            head.wait_prev = null;
         }
 
-        thread.sched_next = null;
-        thread.sched_prev = null;
+        thread.wait_next = null;
+        thread.wait_prev = null;
         thread.wait_queue = null;
-        thread.markReady();
+        self.lock.release();
+
+        // Mark ready and re-enqueue onto scheduler outside WaitQueue.lock
+        sched.addThread(thread);
 
         return thread;
     }
@@ -471,16 +489,19 @@ pub fn sleep(thread: *Thread, milliseconds: u64) void {
     sched.yield();
 }
 
-/// Wake up a sleeping thread
+/// Wake up a sleeping thread (releases thread.lock before calling sched.addThread to avoid self-deadlock)
 pub fn wake(thread: *Thread) void {
     const sched = @import("sched.zig");
 
     thread.lock.acquire();
-    defer thread.lock.release();
-
-    if (thread.state == .Sleeping) {
+    const should_wake = (thread.state == .Sleeping);
+    if (should_wake) {
         thread.state = .Ready;
-        // Add back to scheduler run queue
+    }
+    thread.lock.release();
+
+    if (should_wake) {
+        // Add back to scheduler run queue without holding thread.lock
         sched.addThread(thread);
     }
 }
@@ -493,7 +514,10 @@ pub fn wake(thread: *Thread) void {
 pub fn exit(thread: *Thread, exit_code: i32) void {
     const sched = @import("sched.zig");
 
+    // Synchronize Dead state transition with join_waiters.lock so join() cannot miss wakeup
+    thread.join_waiters.lock.acquire();
     thread.markDead(exit_code);
+    thread.join_waiters.lock.release();
 
     // Remove from process thread list
     thread.process.removeThread(thread);
@@ -508,14 +532,23 @@ pub fn exit(thread: *Thread, exit_code: i32) void {
     sched.schedule();
 }
 
-/// Join thread (wait for it to finish)
+/// Join thread (wait for it to finish) without lost-wakeup race
 pub fn join(target: *Thread) i32 {
     const sched = @import("sched.zig");
 
-    // Block until target thread is dead
-    while (target.isAlive()) {
-        // Add current thread to join waiters and yield
-        target.join_waiters.wait(getCurrentThread() orelse break);
+    // Atomically check liveness and enqueue under target.join_waiters.lock
+    while (true) {
+        target.join_waiters.lock.acquire();
+        if (!target.isAlive()) {
+            target.join_waiters.lock.release();
+            break;
+        }
+        const cur = getCurrentThread() orelse {
+            target.join_waiters.lock.release();
+            break;
+        };
+        target.join_waiters.enqueueLocked(cur);
+        target.join_waiters.lock.release();
         sched.yield();
     }
 

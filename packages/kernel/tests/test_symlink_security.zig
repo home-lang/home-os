@@ -10,33 +10,39 @@ const vfs = kernel.vfs;
 // ============================================================================
 
 test "sanitize path removes .." {
-    const result = try vfs.sanitizePath("/etc/../etc/passwd");
+    var buf: [vfs.MAX_PATH_LEN]u8 = undefined;
+    const result = try vfs.sanitizePathInto("/etc/../etc/passwd", &buf);
     try Basics.testing.expectEqualStrings("/etc/passwd", result);
 }
 
 test "sanitize path removes ." {
-    const result = try vfs.sanitizePath("/etc/./passwd");
+    var buf: [vfs.MAX_PATH_LEN]u8 = undefined;
+    const result = try vfs.sanitizePathInto("/etc/./passwd", &buf);
     try Basics.testing.expectEqualStrings("/etc/passwd", result);
 }
 
 test "sanitize path rejects absolute traversal" {
-    const result = vfs.sanitizePath("/../../../etc/passwd");
+    var buf: [vfs.MAX_PATH_LEN]u8 = undefined;
+    const result = vfs.sanitizePathInto("/../../../etc/passwd", &buf);
     try Basics.testing.expectError(error.InvalidPath, result);
 }
 
 test "sanitize path handles multiple slashes" {
-    const result = try vfs.sanitizePath("/etc///passwd");
+    var buf: [vfs.MAX_PATH_LEN]u8 = undefined;
+    const result = try vfs.sanitizePathInto("/etc///passwd", &buf);
     try Basics.testing.expectEqualStrings("/etc/passwd", result);
 }
 
 test "sanitize path handles trailing slash" {
-    const result = try vfs.sanitizePath("/etc/passwd/");
+    var buf: [vfs.MAX_PATH_LEN]u8 = undefined;
+    const result = try vfs.sanitizePathInto("/etc/passwd/", &buf);
     try Basics.testing.expectEqualStrings("/etc/passwd", result);
 }
 
 test "sanitize path rejects null bytes" {
+    var buf: [vfs.MAX_PATH_LEN]u8 = undefined;
     const path_with_null = "/etc/passwd\x00/../../root";
-    const result = vfs.sanitizePath(path_with_null);
+    const result = vfs.sanitizePathInto(path_with_null, &buf);
     try Basics.testing.expectError(error.InvalidPath, result);
 }
 

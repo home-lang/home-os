@@ -17,9 +17,24 @@ pub const RefCount = struct {
         return .{ .count = atomic.AtomicU32.init(initial) };
     }
 
-    /// Acquire a reference (increment)
+    /// Acquire a reference (saturating CAS prevents u32 wraparound to 0 / premature free)
     pub fn acquire(self: *RefCount) u32 {
-        return self.count.fetchAdd(1, .Acquire);
+        var current = self.count.load(.Acquire);
+        while (true) {
+            if (current == Basics.math.maxInt(u32)) {
+                @panic("RefCount overflow");
+            }
+            if (self.count.compareExchange(
+                current,
+                current + 1,
+                .AcqRel,
+                .Acquire,
+            )) |actual| {
+                current = actual;
+            } else {
+                return current;
+            }
+        }
     }
 
     /// Release a reference (decrement with AcqRel + underflow guard), returns true if last reference
@@ -79,15 +94,17 @@ pub const SeqLock = struct {
         };
     }
 
-    /// Begin write (acquire exclusive access)
+    /// Begin write (acquire exclusive access with AcqRel + full barrier for ARM64 ordering)
     pub fn writeBegin(self: *SeqLock) void {
         self.writer_lock.acquire();
         // Increment sequence (make it odd = write in progress)
-        _ = self.sequence.fetchAdd(1, .Release);
+        _ = self.sequence.fetchAdd(1, .AcqRel);
+        atomic.Barrier.full();
     }
 
     /// End write
     pub fn writeEnd(self: *SeqLock) void {
+        atomic.Barrier.full();
         // Increment sequence (make it even = write complete)
         _ = self.sequence.fetchAdd(1, .Release);
         self.writer_lock.release();
@@ -350,9 +367,8 @@ pub const RenameContext = struct {
         };
     }
 
-    /// Lock in correct order to prevent deadlock
+    /// Lock in canonical pointer order (both RwLock and SeqLock) to prevent AB-BA deadlocks
     pub fn lockForRename(self: *RenameContext) void {
-        // Lock in pointer order to prevent deadlock
         const src_ptr = @intFromPtr(self.src_lock);
         const dst_ptr = @intFromPtr(self.dst_lock);
 
@@ -367,21 +383,34 @@ pub const RenameContext = struct {
             self.src_lock.acquireWrite();
         }
 
-        self.src_seq.writeBegin();
-        if (src_ptr != dst_ptr) {
+        const src_seq_ptr = @intFromPtr(self.src_seq);
+        const dst_seq_ptr = @intFromPtr(self.dst_seq);
+        if (src_seq_ptr < dst_seq_ptr) {
+            self.src_seq.writeBegin();
             self.dst_seq.writeBegin();
+        } else if (src_seq_ptr > dst_seq_ptr) {
+            self.dst_seq.writeBegin();
+            self.src_seq.writeBegin();
+        } else {
+            self.src_seq.writeBegin();
         }
     }
 
     pub fn unlockAfterRename(self: *RenameContext) void {
+        const src_seq_ptr = @intFromPtr(self.src_seq);
+        const dst_seq_ptr = @intFromPtr(self.dst_seq);
+        if (src_seq_ptr < dst_seq_ptr) {
+            self.dst_seq.writeEnd();
+            self.src_seq.writeEnd();
+        } else if (src_seq_ptr > dst_seq_ptr) {
+            self.src_seq.writeEnd();
+            self.dst_seq.writeEnd();
+        } else {
+            self.src_seq.writeEnd();
+        }
+
         const src_ptr = @intFromPtr(self.src_lock);
         const dst_ptr = @intFromPtr(self.dst_lock);
-
-        if (src_ptr != dst_ptr) {
-            self.dst_seq.writeEnd();
-        }
-        self.src_seq.writeEnd();
-
         if (src_ptr < dst_ptr) {
             self.dst_lock.releaseWrite();
             self.src_lock.releaseWrite();

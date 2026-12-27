@@ -48,11 +48,18 @@ pub const Hpet = struct {
     const MAIN_COUNTER_REG: u64 = 0xF0;
 
     pub fn init(base_addr: u64) !Hpet {
+        if (base_addr == 0) {
+            return error.InvalidAddress;
+        }
         const cap = readReg(base_addr, GEN_CAP_REG);
+        const period_fs = cap >> 32;
+        if (period_fs == 0 or period_fs > 0x05F5E100) {
+            return error.InvalidHpetPeriod;
+        }
 
         return .{
             .base_addr = base_addr,
-            .period_fs = cap >> 32,
+            .period_fs = period_fs,
             .capable_64bit = (cap & (1 << 13)) != 0,
         };
     }
@@ -149,32 +156,37 @@ pub const Tsc = struct {
         return 0; // CPUID method not available
     }
 
-    /// Calibrate TSC using PIT channel 2
+    /// Calibrate TSC using PIT channel 2 with interrupts disabled
     fn calibrateUsingPit() u64 {
         const PIT_CHANNEL2: u16 = 0x42;
         const PIT_COMMAND: u16 = 0x43;
         const PIT_GATE: u16 = 0x61;
         const PIT_FREQUENCY: u64 = 1193182;
 
-        // Calibration period: 10ms (119318 PIT ticks at 1193182 Hz)
+        // Calibration period: 10ms (11932 PIT ticks at 1193182 Hz)
         const CALIBRATION_TICKS: u16 = 11932; // ~10ms
+
+        // Disable interrupts across the 10ms calibration window to avoid skew
+        const saved_irq = assembly.interruptsEnabled();
+        assembly.cli();
+        defer if (saved_irq) assembly.sti();
 
         // Save current gate value
         const old_gate = assembly.inb(PIT_GATE);
 
-        // Disable speaker, enable PIT channel 2 gate
-        assembly.outb(PIT_GATE, (old_gate & 0xFD) | 0x01);
+        // Disable speaker (bit 1 = 0) and gate low (bit 0 = 0) before programming mode 1
+        assembly.outb(PIT_GATE, old_gate & 0xFC);
 
-        // Command: Channel 2, lobyte/hibyte, one-shot mode
-        assembly.outb(PIT_COMMAND, 0xB0);
+        // Command: Channel 2 (bits 7:6 = 10), lobyte/hibyte (bits 5:4 = 11),
+        // mode 1 hardware retriggerable one-shot (bits 3:1 = 001), binary (bit 0 = 0) = 0xB2
+        assembly.outb(PIT_COMMAND, 0xB2);
 
         // Set countdown value
         assembly.outb(PIT_CHANNEL2, @truncate(CALIBRATION_TICKS & 0xFF));
         assembly.outb(PIT_CHANNEL2, @truncate((CALIBRATION_TICKS >> 8) & 0xFF));
 
-        // Reset channel 2 gate to start countdown
-        assembly.outb(PIT_GATE, assembly.inb(PIT_GATE) & 0xFE);
-        assembly.outb(PIT_GATE, assembly.inb(PIT_GATE) | 0x01);
+        // Rising edge on channel 2 gate starts the mode 1 one-shot countdown
+        assembly.outb(PIT_GATE, (old_gate & 0xFC) | 0x01);
 
         // Read TSC at start
         const tsc_start = assembly.rdtsc();
@@ -286,18 +298,34 @@ pub const TimerManager = struct {
 };
 
 var timer_manager: ?TimerManager = null;
+var timer_lock = sync.IrqSpinlock.init();
+var tsc_epoch_offset: u64 = 0;
 
 pub fn init() !void {
-    timer_manager = try TimerManager.init();
+    const mgr = try TimerManager.init();
+    const saved_irq = timer_lock.acquire();
+    defer timer_lock.release(saved_irq);
+
+    const pre_init_ns = fallback_ns_counter.load(.Acquire);
+    const current_tsc_ns = if (mgr.tsc.calibrated) mgr.tsc.toNanoseconds(Tsc.read()) else 0;
+    // Ensure getNanoseconds() never jumps backwards when transitioning from fallback to calibrated TSC
+    tsc_epoch_offset = if (pre_init_ns > current_tsc_ns) pre_init_ns - current_tsc_ns else 0;
+    timer_manager = mgr;
 }
 
 pub fn tick() void {
+    const saved_irq = timer_lock.acquire();
+    defer timer_lock.release(saved_irq);
+
     if (timer_manager) |*mgr| {
         mgr.tick();
     }
 }
 
 pub fn getTicks() u64 {
+    const saved_irq = timer_lock.acquire();
+    defer timer_lock.release(saved_irq);
+
     if (timer_manager) |*mgr| {
         return mgr.getTicks();
     }
@@ -308,14 +336,15 @@ pub fn getTicks() u64 {
 var fallback_ns_counter = atomic.AtomicU64.init(0);
 
 pub fn getNanoseconds() u64 {
+    const saved_irq = timer_lock.acquire();
+    defer timer_lock.release(saved_irq);
+
     if (timer_manager) |*mgr| {
         if (mgr.tsc.calibrated) {
-            return mgr.tsc.toNanoseconds(Tsc.read());
+            return mgr.tsc.toNanoseconds(Tsc.read()) +| tsc_epoch_offset;
         }
-        return mgr.getTicks() *| 1_000_000;
+        return (mgr.getTicks() *| 1_000_000) +| tsc_epoch_offset;
     }
-    if (@import("builtin").cpu.arch == .x86_64) {
-        return Tsc.read();
-    }
+    // Before timer.init(), return monotonic fallback rather than raw unscaled TSC cycles
     return fallback_ns_counter.fetchAdd(1000, .Relaxed);
 }

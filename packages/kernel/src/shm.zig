@@ -62,6 +62,11 @@ pub const ShmIdDs = struct {
     shm_nattch: u32,
 };
 
+const ShmAttachment = struct {
+    pid: u32,
+    addr: usize,
+};
+
 pub const ShmSegment = struct {
     key: i32, // IPC key
     id: u32, // Segment ID
@@ -69,6 +74,7 @@ pub const ShmSegment = struct {
     physical_pages: []usize, // Physical page addresses
     perms: ShmPermissions,
     attach_count: u32, // Number of processes attached
+    attachments: Basics.ArrayList(ShmAttachment),
     lock: sync.RwLock,
     allocator: Basics.Allocator,
     created_time: u64,
@@ -116,6 +122,7 @@ pub const ShmSegment = struct {
             .physical_pages = pages,
             .perms = perms,
             .attach_count = 0,
+            .attachments = Basics.ArrayList(ShmAttachment).empty,
             .lock = sync.RwLock.init(),
             .allocator = allocator,
             .created_time = getTimeSeconds(),
@@ -130,12 +137,32 @@ pub const ShmSegment = struct {
     }
 
     pub fn deinit(self: *ShmSegment) void {
+        self.attachments.deinit(self.allocator);
         // Free physical pages
         for (self.physical_pages) |page| {
             freePhysicalPage(page);
         }
         self.allocator.free(self.physical_pages);
         self.allocator.destroy(self);
+    }
+
+    /// Check if this segment is attached at `addr` (optionally scoped to `pid`)
+    pub fn isAttachedAt(self: *ShmSegment, addr: usize) bool {
+        self.lock.acquireRead();
+        defer self.lock.releaseRead();
+        for (self.attachments.items) |att| {
+            if (att.addr == addr) return true;
+        }
+        return false;
+    }
+
+    pub fn isAttachedByProcessAt(self: *ShmSegment, pid: u32, addr: usize) bool {
+        self.lock.acquireRead();
+        defer self.lock.releaseRead();
+        for (self.attachments.items) |att| {
+            if (att.pid == pid and att.addr == addr) return true;
+        }
+        return false;
     }
 
     pub fn attach(self: *ShmSegment, proc: *process.Process, addr: ?usize, flags: u32) !usize {
@@ -189,6 +216,10 @@ pub const ShmSegment = struct {
             mapped_count += 1;
         }
 
+        try self.attachments.append(self.allocator, .{
+            .pid = proc.pid,
+            .addr = virt_addr,
+        });
         self.attach_count += 1;
         self.attached_time = getTimeSeconds();
         self.last_pid = proc.pid;
@@ -200,14 +231,27 @@ pub const ShmSegment = struct {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
+        // Find and remove matching per-process attachment
+        var found_idx: ?usize = null;
+        for (self.attachments.items, 0..) |att, i| {
+            if (att.pid == proc.pid and att.addr == addr) {
+                found_idx = i;
+                break;
+            }
+        }
+        const idx = found_idx orelse return error.InvalidAddress;
+
         // Unmap pages from process address space
         var offset: usize = 0;
         for (self.physical_pages) |_| {
             const virt_page = addr + offset;
-            try proc.vmm.?.unmapPage(virt_page);
+            if (proc.vmm) |proc_vmm| {
+                proc_vmm.unmapPage(virt_page) catch {};
+            }
             offset += 4096;
         }
 
+        _ = self.attachments.swapRemove(idx);
         if (self.attach_count > 0) {
             self.attach_count -= 1;
         }
@@ -365,8 +409,9 @@ pub fn getManager() *ShmManager {
 
 /// sys_shmget - Get shared memory segment
 pub fn sysShmget(key: i32, size: usize, flags: i32) !i32 {
+    if (flags < 0) return error.InvalidArgument;
     const proc = process.current() orelse return error.NoProcess;
-    const perms = ShmPermissions.init(proc.uid, proc.gid, @intCast(flags & 0o777));
+    const perms = ShmPermissions.init(proc.euid, proc.egid, @intCast(flags & 0o777));
 
     const manager = getManager();
     const id = try manager.get(key, size, @intCast(flags), perms, proc.pid);
@@ -376,6 +421,7 @@ pub fn sysShmget(key: i32, size: usize, flags: i32) !i32 {
 
 /// sys_shmat - Attach shared memory segment
 pub fn sysShmat(shmid: i32, addr: ?usize, flags: i32) !usize {
+    if (shmid < 0 or flags < 0) return error.InvalidArgument;
     const proc = process.current() orelse return error.NoProcess;
     const manager = getManager();
 
@@ -384,24 +430,38 @@ pub fn sysShmat(shmid: i32, addr: ?usize, flags: i32) !usize {
     return try segment.attach(proc, addr, @intCast(flags));
 }
 
-/// sys_shmdt - Detach shared memory segment
+/// sys_shmdt - Detach shared memory segment (reclaims marked segments at attach_count == 0)
 pub fn sysShmdt(addr: usize) !void {
     const proc = process.current() orelse return error.NoProcess;
 
-    // Find segment that contains this address under manager.lock
+    // Find segment that contains this address for proc under manager.lock
     const manager = getManager();
     manager.lock.acquireWrite();
     defer manager.lock.releaseWrite();
-    var it = manager.segments.valueIterator();
 
-    while (it.next()) |segment| {
-        if (segment.*.isAttachedAt(addr)) {
-            try segment.*.detach(proc, addr);
-            return;
+    var target_id: ?u32 = null;
+    var target_seg: ?*ShmSegment = null;
+    var it = manager.segments.iterator();
+    while (it.next()) |entry| {
+        if (entry.value_ptr.*.isAttachedByProcessAt(proc.pid, addr)) {
+            target_id = entry.key_ptr.*;
+            target_seg = entry.value_ptr.*;
+            break;
         }
     }
 
-    return error.InvalidAddress;
+    const seg = target_seg orelse return error.InvalidAddress;
+    const seg_id = target_id.?;
+    try seg.detach(proc, addr);
+
+    // Reclaim segment if marked for deletion and no attachments remain
+    if (seg.marked_for_deletion and seg.attach_count == 0) {
+        _ = manager.segments.remove(seg_id);
+        if (seg.key != 0) {
+            _ = manager.key_to_id.remove(seg.key);
+        }
+        seg.deinit();
+    }
 }
 
 /// sys_shmctl - Control shared memory segment
@@ -429,7 +489,7 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
                 return error.PermissionDenied;
             }
             if (buf) |user_buf| {
-                segment.lock.acquire();
+                segment.lock.acquireRead();
                 const shmid_ds = ShmIdDs{
                     .shm_perm = .{
                         .uid = segment.perms.uid,
@@ -444,7 +504,7 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
                     .shm_lpid = segment.last_pid,
                     .shm_nattch = segment.attach_count,
                 };
-                segment.lock.release();
+                segment.lock.releaseRead();
                 try vmm.copyToUser(@intFromPtr(user_buf), Basics.mem.asBytes(&shmid_ds));
             }
             return 0;
@@ -456,8 +516,8 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
             if (buf) |user_buf| {
                 var shmid_ds: ShmIdDs = undefined;
                 try vmm.copyFromUser(Basics.mem.asBytes(&shmid_ds), @intFromPtr(user_buf), @sizeOf(ShmIdDs));
-                segment.lock.acquire();
-                defer segment.lock.release();
+                segment.lock.acquireWrite();
+                defer segment.lock.releaseWrite();
                 segment.perms.uid = shmid_ds.shm_perm.uid;
                 segment.perms.gid = shmid_ds.shm_perm.gid;
                 segment.perms.mode = shmid_ds.shm_perm.mode;
@@ -468,7 +528,7 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
             if (!is_owner_or_priv) {
                 return error.PermissionDenied;
             }
-            try manager.remove(id);
+            try manager.markForDeletion(id);
             return 0;
         },
         else => return error.InvalidCommand,
@@ -479,20 +539,52 @@ pub fn sysShmctl(shmid: i32, cmd: i32, buf: ?*anyopaque) !i32 {
 // POSIX Shared Memory (shm_open/shm_unlink)
 // ============================================================================
 
+/// Dedicated name -> segment ID table for POSIX SHM (avoids DJB2 key collisions & IPC_PRIVATE=0)
+var posix_shm_table: ?Basics.StringHashMap(u32) = null;
+var posix_shm_lock = sync.Spinlock.init();
+
+fn getPosixShmTable() *Basics.StringHashMap(u32) {
+    if (posix_shm_table == null) {
+        posix_shm_table = Basics.StringHashMap(u32).init(Basics.heap.page_allocator);
+    }
+    return &posix_shm_table.?;
+}
+
 pub const PosixShm = struct {
     name: []const u8,
     segment: *ShmSegment,
 
     pub fn open(allocator: Basics.Allocator, name: []const u8, flags: u32, mode: u16, size: usize) !*PosixShm {
+        const IPC_CREAT = 0o1000;
+        const IPC_EXCL = 0o2000;
         const proc = process.current() orelse return error.NoProcess;
-        const perms = ShmPermissions.init(proc.uid, proc.gid, mode);
-
+        const perms = ShmPermissions.init(proc.euid, proc.egid, mode);
         const manager = getManager();
-        const key = hashName(name);
-        const id = try manager.get(key, size, flags, perms, proc.pid);
-        const segment = manager.getById(id) orelse return error.NoSuchSegment;
+
+        posix_shm_lock.acquire();
+        defer posix_shm_lock.release();
+
+        const table = getPosixShmTable();
+        const seg_id: u32 = if (table.get(name)) |existing_id| blk: {
+            if ((flags & IPC_EXCL) != 0 and (flags & IPC_CREAT) != 0) {
+                return error.AlreadyExists;
+            }
+            break :blk existing_id;
+        } else blk: {
+            if ((flags & IPC_CREAT) == 0) {
+                return error.NoSuchSegment;
+            }
+            const new_id = try manager.get(0, size, flags, perms, proc.pid);
+            const key_copy = try Basics.heap.page_allocator.dupe(u8, name);
+            errdefer Basics.heap.page_allocator.free(key_copy);
+            try table.put(key_copy, new_id);
+            break :blk new_id;
+        };
+
+        const segment = manager.getById(seg_id) orelse return error.NoSuchSegment;
 
         const shm = try allocator.create(PosixShm);
+        errdefer allocator.destroy(shm);
         shm.* = .{
             .name = try allocator.dupe(u8, name),
             .segment = segment,
@@ -501,19 +593,25 @@ pub const PosixShm = struct {
         return shm;
     }
 
+    pub fn unlink(name: []const u8) !void {
+        posix_shm_lock.acquire();
+        defer posix_shm_lock.release();
+
+        const table = getPosixShmTable();
+        if (table.fetchRemove(name)) |kv| {
+            Basics.heap.page_allocator.free(kv.key);
+            const manager = getManager();
+            manager.markForDeletion(kv.value) catch {};
+            return;
+        }
+        return error.NoSuchSegment;
+    }
+
     pub fn close(self: *PosixShm, allocator: Basics.Allocator) void {
         allocator.free(self.name);
         allocator.destroy(self);
     }
 };
-
-fn hashName(name: []const u8) i32 {
-    var hash: u32 = 5381;
-    for (name) |c| {
-        hash = ((hash << 5) +% hash) +% c;
-    }
-    return @bitCast(hash);
-}
 
 // ============================================================================
 // Helper Functions
@@ -537,17 +635,53 @@ fn getTimeSeconds() u64 {
     return timer.getTicks() / 1000;
 }
 
-/// Detach all shared memory segments for a process (called on process exit)
+/// Detach all shared memory segments attached by `proc` (called on process exit)
 pub fn detachAllSegments(proc: *process.Process) void {
     const manager = getManager();
     manager.lock.acquireWrite();
     defer manager.lock.releaseWrite();
 
-    // Iterate through all segments and detach any belonging to this process
-    var it = manager.segments.valueIterator();
-    while (it.next()) |segment| {
-        if (segment.*.creator_pid == proc.pid and segment.*.attach_count > 0) {
-            segment.*.attach_count -= 1;
+    var to_delete: [64]u32 = undefined;
+    var delete_count: usize = 0;
+
+    var it = manager.segments.iterator();
+    while (it.next()) |entry| {
+        const seg = entry.value_ptr.*;
+        seg.lock.acquireWrite();
+        var i: usize = 0;
+        while (i < seg.attachments.items.len) {
+            if (seg.attachments.items[i].pid == proc.pid) {
+                const addr = seg.attachments.items[i].addr;
+                if (proc.vmm) |proc_vmm| {
+                    var offset: usize = 0;
+                    for (seg.physical_pages) |_| {
+                        proc_vmm.unmapPage(addr + offset) catch {};
+                        offset += 4096;
+                    }
+                }
+                _ = seg.attachments.swapRemove(i);
+                if (seg.attach_count > 0) {
+                    seg.attach_count -= 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        const should_delete = seg.marked_for_deletion and seg.attach_count == 0;
+        seg.lock.releaseWrite();
+
+        if (should_delete and delete_count < to_delete.len) {
+            to_delete[delete_count] = entry.key_ptr.*;
+            delete_count += 1;
+        }
+    }
+
+    for (to_delete[0..delete_count]) |seg_id| {
+        if (manager.segments.fetchRemove(seg_id)) |kv| {
+            if (kv.value.key != 0) {
+                _ = manager.key_to_id.remove(kv.value.key);
+            }
+            kv.value.deinit();
         }
     }
 }

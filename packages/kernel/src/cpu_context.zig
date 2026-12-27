@@ -2,6 +2,7 @@
 // Full CPU state capture for exception handling and task switching
 
 const Basics = @import("basics");
+const builtin = @import("builtin");
 
 // ============================================================================
 // CPU Register State
@@ -42,6 +43,12 @@ pub const CpuContext = extern struct {
     rflags: u64,
     rsp: u64,
     ss: u64,
+
+    pub fn init() CpuContext {
+        var ctx = Basics.mem.zeroes(CpuContext);
+        ctx.rflags = RFlags.KERNEL_DEFAULT;
+        return ctx;
+    }
 
     pub fn format(
         self: CpuContext,
@@ -98,6 +105,10 @@ pub const RFlags = packed struct(u64) {
     virtual_interrupt_pending: bool, // 20: Virtual interrupt pending
     cpuid_available: bool,    // 21: CPUID available
     reserved5: u42 = 0,       // 22-63: Reserved
+
+    pub const IF: u64 = 1 << 9;
+    pub const RESERVED1: u64 = 1 << 1;
+    pub const KERNEL_DEFAULT: u64 = RESERVED1 | IF;
 
     pub fn fromU64(value: u64) RFlags {
         return @bitCast(value);
@@ -203,7 +214,14 @@ pub const FpuState = extern struct {
     data: [512]u8 align(16),
 
     pub fn init() FpuState {
-        return .{ .data = @as([512]u8, @splat(0)) };
+        var data: [512]u8 = @splat(0);
+        // x87 FPU Control Word (FCW) at offset 0: 0x037F (all FP exceptions masked, 64-bit precision)
+        data[0] = 0x7F;
+        data[1] = 0x03;
+        // SSE MXCSR at offset 24: 0x1F80 (all SIMD FP exceptions masked, round-to-nearest)
+        data[24] = 0x80;
+        data[25] = 0x1F;
+        return .{ .data = data };
     }
 
     /// Save FPU state
@@ -255,6 +273,9 @@ pub const TaskState = struct {
 
 // Tests
 test "rflags operations" {
+    if (comptime builtin.cpu.arch != .x86_64 or builtin.os.tag != .freestanding) {
+        return error.SkipZigTest;
+    }
     const flags = RFlags.read();
 
     // Interrupt flag should be set in test environment
@@ -262,6 +283,9 @@ test "rflags operations" {
 }
 
 test "stack frame" {
+    if (comptime builtin.cpu.arch != .x86_64 or builtin.os.tag != .freestanding) {
+        return error.SkipZigTest;
+    }
     const frame = StackFrame.current();
     try Basics.testing.expect(frame.rbp != 0);
     try Basics.testing.expect(frame.rip != 0);

@@ -41,9 +41,9 @@ pub const QuotaLimits = struct {
 
     pub fn init(blocks_hard: u64, inodes_hard: u64) QuotaLimits {
         return .{
-            .blocks_soft = (blocks_hard * 90) / 100, // 90% of hard limit
+            .blocks_soft = @intCast((@as(u128, blocks_hard) * 90) / 100), // 90% of hard limit (overflow-safe)
             .blocks_hard = blocks_hard,
-            .inodes_soft = (inodes_hard * 90) / 100,
+            .inodes_soft = @intCast((@as(u128, inodes_hard) * 90) / 100),
             .inodes_hard = inodes_hard,
             .blocks_used = atomic.AtomicU64.init(0),
             .inodes_used = atomic.AtomicU64.init(0),
@@ -195,7 +195,7 @@ pub const Xattr = struct {
             return error.XattrTooLarge;
         }
 
-        var xattr: Xattr = undefined;
+        var xattr = Basics.mem.zeroes(Xattr);
         xattr.namespace = namespace;
         xattr.name_len = name.len;
         xattr.value_len = value.len;
@@ -502,14 +502,46 @@ pub const InodeCache = struct {
         };
     }
 
-    /// Lookup inode in cache
-    pub fn lookup(self: *InodeCache, inode_num: u64) ?usize {
-        self.lock.acquireRead();
-        defer self.lock.releaseRead();
+    /// Move an existing entry at `idx` to the MRU head (caller holds write lock)
+    fn moveToHeadLocked(self: *InodeCache, idx: usize) void {
+        if (self.lru_head == idx) return;
+        const entry = &(self.entries[idx] orelse return);
 
-        for (self.entries, 0..) |maybe_entry, i| {
-            if (maybe_entry) |entry| {
+        // Detach from current position
+        const prev = entry.lru_prev;
+        const next = entry.lru_next;
+        if (prev) |p| {
+            if (self.entries[p]) |*pe| pe.lru_next = next;
+        }
+        if (next) |n| {
+            if (self.entries[n]) |*ne| ne.lru_prev = prev;
+        }
+        if (self.lru_tail == idx) {
+            self.lru_tail = prev;
+        }
+
+        // Insert at head
+        entry.lru_prev = null;
+        entry.lru_next = self.lru_head;
+        if (self.lru_head) |head| {
+            if (self.entries[head]) |*he| he.lru_prev = idx;
+        }
+        self.lru_head = idx;
+        if (self.lru_tail == null) {
+            self.lru_tail = idx;
+        }
+    }
+
+    /// Lookup inode in cache and promote hit to MRU head
+    pub fn lookup(self: *InodeCache, inode_num: u64) ?usize {
+        self.lock.acquireWrite();
+        defer self.lock.releaseWrite();
+
+        for (&self.entries, 0..) |*maybe_entry, i| {
+            if (maybe_entry.*) |*entry| {
                 if (entry.inode_num == inode_num) {
+                    entry.access_time = @import("timer.zig").getNanoseconds();
+                    self.moveToHeadLocked(i);
                     _ = self.hit_count.fetchAdd(1, .Release);
                     return i;
                 }
@@ -520,12 +552,24 @@ pub const InodeCache = struct {
         return null;
     }
 
-    /// Insert inode into cache
+    /// Insert inode into cache (deduplicates existing entries; never evicts refcount > 0)
     pub fn insert(self: *InodeCache, inode_num: u64) !usize {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
-        // Find empty slot or evict LRU
+        // Deduplicate: if already cached, bump refcount, promote to MRU, and return slot
+        for (&self.entries, 0..) |*maybe_entry, i| {
+            if (maybe_entry.*) |*entry| {
+                if (entry.inode_num == inode_num) {
+                    _ = entry.refcount.acquire();
+                    entry.access_time = @import("timer.zig").getNanoseconds();
+                    self.moveToHeadLocked(i);
+                    return i;
+                }
+            }
+        }
+
+        // Find empty slot
         for (self.entries, 0..) |maybe_entry, i| {
             if (maybe_entry == null) {
                 self.entries[i] = .{
@@ -551,33 +595,25 @@ pub const InodeCache = struct {
             }
         }
 
-        // Cache full - evict LRU (save old_prev BEFORE overwriting self.entries[tail]!)
-        if (self.lru_tail) |tail| {
-            const old_prev = if (self.entries[tail]) |existing| existing.lru_prev else null;
-            const old_head = self.lru_head;
-
-            self.entries[tail] = .{
-                .inode_num = inode_num,
-                .refcount = vfs_sync.RefCount.init(1),
-                .access_time = @import("timer.zig").getNanoseconds(),
-                .lru_prev = null,
-                .lru_next = if (old_head != null and old_head.? != tail) old_head else null,
-            };
-
-            if (old_head != null and old_head.? != tail) {
-                self.lru_tail = old_prev;
-                if (old_prev) |new_tail| {
-                    if (self.entries[new_tail]) |*new_tail_entry| {
-                        new_tail_entry.lru_next = null;
-                    }
+        // Cache full - walk from LRU tail to find an unreferenced (refcount == 0) victim
+        var victim_opt = self.lru_tail;
+        while (victim_opt) |victim| {
+            if (self.entries[victim]) |existing| {
+                if (existing.refcount.get() == 0) {
+                    self.entries[victim] = .{
+                        .inode_num = inode_num,
+                        .refcount = vfs_sync.RefCount.init(1),
+                        .access_time = @import("timer.zig").getNanoseconds(),
+                        .lru_prev = existing.lru_prev,
+                        .lru_next = existing.lru_next,
+                    };
+                    self.moveToHeadLocked(victim);
+                    return victim;
                 }
-                if (self.entries[old_head.?]) |*head_entry| {
-                    head_entry.lru_prev = tail;
-                }
-                self.lru_head = tail;
+                victim_opt = existing.lru_prev;
+            } else {
+                break;
             }
-
-            return tail;
         }
 
         return error.CacheFull;
@@ -624,6 +660,8 @@ test "quota limits" {
 
 test "xattr storage" {
     var store = XattrStore.init();
+    store.owner_uid = 1000;
+    store.inode_writable = true;
 
     const xattr = try Xattr.init(.USER, "test.attr", "value123");
     try store.set(1000, xattr);
@@ -635,15 +673,16 @@ test "xattr storage" {
 test "xattr permissions" {
     var store = XattrStore.init();
 
+    // Without CAP_SYS_ADMIN process context, .SECURITY xattr writes must be denied
     const secure_attr = try Xattr.init(.SECURITY, "security.test", "secret");
-    try store.set(0, secure_attr); // Root can set
+    try Basics.testing.expectError(error.PermissionDenied, store.set(1000, secure_attr));
 
-    // Non-root cannot get TRUSTED
+    // Root can set .TRUSTED, and non-root cannot read .TRUSTED
     const trusted_attr = try Xattr.init(.TRUSTED, "trusted.test", "data");
     try store.set(0, trusted_attr);
 
     const result = store.get(1000, .TRUSTED, "trusted.test");
-    try Basics.testing.expect(result == error.PermissionDenied or result == error.XattrNotFound);
+    try Basics.testing.expectError(error.PermissionDenied, result);
 }
 
 test "acl basic" {

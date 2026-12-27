@@ -167,19 +167,16 @@ pub const ExecutionTimer = struct {
         };
     }
 
-    /// Wait until target time is reached (guards backward clock jumps)
+    /// Wait until target elapsed time is genuinely reached using monotonic clock
     pub fn normalize(self: *const ExecutionTimer) void {
-        const now = @import("timer.zig").getNanoseconds();
-        if (now < self.start_time_ns) return;
-        const elapsed = now - self.start_time_ns;
-
-        if (elapsed < self.target_time_ns) {
-            const remaining = self.target_time_ns - elapsed;
-
-            var i: u64 = 0;
-            while (i < remaining / 10) : (i += 1) {
-                lfence();
-            }
+        const timer = @import("timer.zig");
+        while (true) {
+            const now = timer.getNanoseconds();
+            if (now < self.start_time_ns) return;
+            const elapsed = now - self.start_time_ns;
+            if (elapsed >= self.target_time_ns) break;
+            lfence();
+            @import("std").atomic.spinLoopHint();
         }
     }
 };
@@ -214,10 +211,10 @@ pub fn storeBufferFlush() void {
     if (builtin.cpu.arch == .x86_64) {
         var ds_sel: u16 = 0;
         asm volatile (
-            \\mov %%ds, %[sel]
-            \\verw %[sel]
-            : [sel] "+m" (ds_sel),
+            \\mov %%ds, (%[sel])
+            \\verw (%[sel])
             :
+            : [sel] "r" (&ds_sel),
             : .{ .cc = true, .memory = true }
         );
         lfence();

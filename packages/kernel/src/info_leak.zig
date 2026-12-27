@@ -20,7 +20,7 @@ fn initPointerCookieOnce() void {
 
 /// Initialize pointer obfuscation 128-bit SipHash key (SMP-safe via Once)
 pub fn initPointerCookie() void {
-    cookie_once.callOnce(initPointerCookieOnce);
+    cookie_once.call(initPointerCookieOnce, .{});
 }
 
 /// Obfuscate a kernel pointer using keyed SipHash-2-4 so ptr=0 never leaks the key
@@ -80,7 +80,7 @@ pub const ProcFilter = struct {
         return capabilities.hasCapability(.CAP_SYSLOG);
     }
 
-    /// Check if current user can see process maps
+    /// Check if current user can see process maps (checks euid == 0 or CAP_SYS_PTRACE)
     pub fn canSeeMaps(self: *const ProcFilter, target_uid: u32) bool {
         if (!self.restrict_maps) return true;
 
@@ -88,26 +88,31 @@ pub const ProcFilter = struct {
         const current = process.getCurrentProcess() orelse return false;
 
         // Owner can always see their own maps
-        if (current.uid == target_uid) return true;
+        if (current.euid == target_uid) return true;
 
-        // Root can see all maps
-        if (current.uid == 0) return true;
+        // Effective root or CAP_SYS_PTRACE can see all maps
+        if (current.euid == 0 or capabilities.hasCapability(.CAP_SYS_PTRACE)) return true;
 
         return false;
     }
 };
 
 var global_proc_filter = ProcFilter.init();
+var proc_filter_lock = sync.RwLock.init();
 
 pub fn setProcFilter(filter: ProcFilter) !void {
     if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
         return error.PermissionDenied;
     }
+    proc_filter_lock.acquireWrite();
+    defer proc_filter_lock.releaseWrite();
     global_proc_filter = filter;
 }
 
-pub fn getProcFilter() *const ProcFilter {
-    return &global_proc_filter;
+pub fn getProcFilter() ProcFilter {
+    proc_filter_lock.acquireRead();
+    defer proc_filter_lock.releaseRead();
+    return global_proc_filter;
 }
 
 // ============================================================================
@@ -125,15 +130,60 @@ pub const LogLevel = enum(u8) {
     DEBUG = 7,   // Debug-level messages
 };
 
-/// Filter kernel log message to remove sensitive information
+fn isHexDigit(c: u8) bool {
+    return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+}
+
+fn isKernelHexPtrAt(msg: []const u8, pos: usize) ?usize {
+    if (pos + 6 > msg.len) return null;
+    if (msg[pos] != '0' or (msg[pos + 1] != 'x' and msg[pos + 1] != 'X')) return null;
+    // Match canonical high-half kernel pointers starting with 0xffff (case-insensitive)
+    var j: usize = pos + 2;
+    while (j < pos + 6) : (j += 1) {
+        if (msg[j] != 'f' and msg[j] != 'F') return null;
+    }
+    while (j < msg.len and isHexDigit(msg[j])) : (j += 1) {}
+    return j;
+}
+
+/// Sanitize kernel log message into caller-provided buffer, replacing `0xffff...` pointers with `<kernel>`
+pub fn filterLogMessageInto(msg: []const u8, level: LogLevel, out: []u8) []const u8 {
+    _ = level;
+    if (canReadKernelLog()) {
+        const n = @min(msg.len, out.len);
+        @memcpy(out[0..n], msg[0..n]);
+        return out[0..n];
+    }
+
+    const placeholder = "<kernel>";
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < msg.len and o < out.len) {
+        if (isKernelHexPtrAt(msg, i)) |end_idx| {
+            const copy_len = @min(placeholder.len, out.len - o);
+            @memcpy(out[o .. o + copy_len], placeholder[0..copy_len]);
+            o += copy_len;
+            i = end_idx;
+        } else {
+            out[o] = msg[i];
+            o += 1;
+            i += 1;
+        }
+    }
+    return out[0..o];
+}
+
+/// Filter kernel log message to prevent leaking kernel addresses when kptr restriction is active
 pub fn filterLogMessage(msg: []const u8, level: LogLevel) []const u8 {
     _ = level;
+    if (canReadKernelLog()) return msg;
 
-    // In production, this would:
-    // 1. Replace kernel addresses with <kernel>
-    // 2. Remove function names from stack traces
-    // 3. Sanitize user data
-    // For now, just return as-is
+    var i: usize = 0;
+    while (i < msg.len) : (i += 1) {
+        if (isKernelHexPtrAt(msg, i) != null) {
+            return "<kernel log sanitized>";
+        }
+    }
     return msg;
 }
 
@@ -152,8 +202,11 @@ pub const StackFrame = struct {
     function_len: usize,
 
     pub fn init(ip: usize, name: []const u8) StackFrame {
-        var frame: StackFrame = undefined;
-        frame.ip = ip;
+        var frame = StackFrame{
+            .ip = ip,
+            .function_name = @splat(0),
+            .function_len = 0,
+        };
 
         const len = @min(name.len, 63);
         @memcpy(frame.function_name[0..len], name[0..len]);
@@ -227,15 +280,16 @@ pub fn constantTimeStringEqual(a: []const u8, b: []const u8) bool {
 // KASLR Cookie Management
 // ============================================================================
 
-var kaslr_offset: usize = 0;
-var kaslr_initialized = false;
+const atomic = @import("atomic.zig");
+var kaslr_offset = atomic.AtomicUsize.init(0);
+var kaslr_initialized = atomic.AtomicBool.init(false);
 
-/// Initialize KASLR offset (called at boot)
+/// Initialize KASLR offset (called once at boot, SMP-safe)
 pub fn initKaslrOffset(offset: usize) void {
-    if (kaslr_initialized) return;
-
-    kaslr_offset = offset;
-    kaslr_initialized = true;
+    if (kaslr_initialized.compareExchange(false, true, .AcqRel, .Acquire) != null) {
+        return;
+    }
+    kaslr_offset.store(offset, .Release);
 }
 
 /// Get KASLR offset (privileged only)
@@ -244,7 +298,7 @@ pub fn getKaslrOffset() !usize {
         return error.PermissionDenied;
     }
 
-    return kaslr_offset;
+    return kaslr_offset.load(.Acquire);
 }
 
 /// Convert kernel address to obfuscated form for export

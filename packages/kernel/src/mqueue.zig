@@ -155,8 +155,13 @@ pub const MessageQueue = struct {
         return true;
     }
 
-    /// Send a message to the queue
+    /// Send a message to the queue (using queue's default flags)
     pub fn send(self: *MessageQueue, data: []const u8, priority: u32, timeout_ns: ?u64) !void {
+        return self.sendWithFlags(data, priority, timeout_ns, self.attr.mq_flags);
+    }
+
+    /// Send a message to the queue with per-open descriptor flags (e.g. O_NONBLOCK)
+    pub fn sendWithFlags(self: *MessageQueue, data: []const u8, priority: u32, timeout_ns: ?u64, open_flags: i32) !void {
         self.lock.acquire();
         defer self.lock.release();
 
@@ -170,7 +175,7 @@ pub const MessageQueue = struct {
         // Check if queue is full
         while (self.attr.mq_curmsgs >= self.attr.mq_maxmsg) {
             // Non-blocking mode?
-            if ((self.attr.mq_flags & O_NONBLOCK) != 0) {
+            if ((open_flags & O_NONBLOCK) != 0) {
                 return error.WouldBlock;
             }
 
@@ -225,8 +230,13 @@ pub const MessageQueue = struct {
         self.recv_cond.signal();
     }
 
-    /// Receive a message from the queue (validates buffer size BEFORE dequeuing per POSIX EMSGSIZE)
+    /// Receive a message from the queue (using queue's default flags)
     pub fn receive(self: *MessageQueue, buffer: []u8, priority: ?*u32, timeout_ns: ?u64) !usize {
+        return self.receiveWithFlags(buffer, priority, timeout_ns, self.attr.mq_flags);
+    }
+
+    /// Receive a message from the queue with per-open descriptor flags (validates buffer size BEFORE dequeuing)
+    pub fn receiveWithFlags(self: *MessageQueue, buffer: []u8, priority: ?*u32, timeout_ns: ?u64, open_flags: i32) !usize {
         self.lock.acquire();
         defer self.lock.release();
 
@@ -240,7 +250,7 @@ pub const MessageQueue = struct {
         // Wait for a message
         while (self.head == null) {
             // Non-blocking mode?
-            if ((self.attr.mq_flags & O_NONBLOCK) != 0) {
+            if ((open_flags & O_NONBLOCK) != 0) {
                 return error.WouldBlock;
             }
 
@@ -359,7 +369,7 @@ pub fn mqOpen(
                 if ((flags & O_CREAT) != 0 and (flags & O_EXCL) != 0) {
                     return error.AlreadyExists;
                 }
-                if (!mq.checkPermission(current.uid, current.gid, want_read, want_write)) {
+                if (!mq.checkPermission(current.euid, current.egid, want_read, want_write)) {
                     return error.PermissionDenied;
                 }
                 mq.ref();
@@ -384,8 +394,8 @@ pub fn mqOpen(
         allocator,
         name,
         queue_attr,
-        current.uid,
-        current.gid,
+        current.euid,
+        current.egid,
         mode,
     );
 
@@ -418,7 +428,7 @@ pub fn mqUnlink(name: []const u8) !void {
     for (&mqueue_registry) |*slot| {
         if (slot.*) |mq| {
             if (Basics.mem.eql(u8, mq.name, name)) {
-                if (current.uid != 0 and current.uid != mq.uid) {
+                if (current.euid != 0 and current.euid != mq.uid) {
                     return error.PermissionDenied;
                 }
                 slot.* = null;
@@ -443,19 +453,18 @@ const MqFdEntry = struct {
     mq: *MessageQueue,
 };
 
+const MQ_FD_BASE: i32 = 1000;
 var mq_fd_map: [MAX_MQ_FDS]?MqFdEntry = @as([MAX_MQ_FDS]?MqFdEntry, @splat(null));
 var mq_fd_lock = sync.Spinlock.init();
-var next_mq_fd = atomic.AtomicI32.init(1000);
 
-/// Transfer caller-owned `mq` reference into a per-process FD slot (no duplicate ref)
+/// Transfer caller-owned `mq` reference into a recycled per-process FD slot (no monotonic FD leak)
 fn allocateMqFd(mq: *MessageQueue, owner_pid: u32, open_flags: i32) !i32 {
     mq_fd_lock.acquire();
     defer mq_fd_lock.release();
 
-    for (&mq_fd_map) |*slot| {
+    for (&mq_fd_map, 0..) |*slot, idx| {
         if (slot.* == null) {
-            const fd = next_mq_fd.fetchAdd(1, .Relaxed);
-            if (fd < 0) return error.TooManyOpenFiles;
+            const fd: i32 = MQ_FD_BASE + @as(i32, @intCast(idx));
             slot.* = .{
                 .fd = fd,
                 .owner_pid = owner_pid,
@@ -467,6 +476,21 @@ fn allocateMqFd(mq: *MessageQueue, owner_pid: u32, open_flags: i32) !i32 {
     }
 
     return error.TooManyOpenFiles;
+}
+
+/// Close and release all message queue descriptors owned by `pid` (called on process exit)
+pub fn closeAllForProcess(pid: u32) void {
+    mq_fd_lock.acquire();
+    defer mq_fd_lock.release();
+
+    for (&mq_fd_map) |*slot| {
+        if (slot.*) |entry| {
+            if (entry.owner_pid == pid) {
+                slot.* = null;
+                entry.mq.unref();
+            }
+        }
+    }
 }
 
 fn getMqEntryFromFd(fd: i32, owner_pid: u32) ?MqFdEntry {
@@ -606,7 +630,7 @@ pub fn sysMqTimedsend(
     if (msg_len > 0) @memcpy(kbuf, msg_ptr[0..msg_len]);
 
     const timeout_opt: ?u64 = if (timeout_ns == 0) null else timeout_ns;
-    try entry.mq.send(kbuf, msg_prio, timeout_opt);
+    try entry.mq.sendWithFlags(kbuf, msg_prio, timeout_opt, entry.open_flags);
 }
 
 /// Receive message (mq_receive syscall)
@@ -633,33 +657,41 @@ pub fn sysMqTimedreceive(
 
     const acc = entry.open_flags & 0x3;
     if (acc == 1) return error.BadFileDescriptor; // Opened O_WRONLY
-    if (msg_len > MAX_MQ_MSGSIZE) return error.InvalidArgument;
-    if (msg_len > 0) try validateUserRange(@intFromPtr(msg_ptr), msg_len);
+
+    // POSIX allows any user buffer >= mq_msgsize (even > MAX_MQ_MSGSIZE);
+    // cap the kernel receive buffer allocation to mq_msgsize.
+    const mq_msgsize: usize = @intCast(entry.mq.attr.mq_msgsize);
+    if (msg_len < mq_msgsize) return error.BufferTooSmall;
+    if (mq_msgsize > 0) try validateUserRange(@intFromPtr(msg_ptr), mq_msgsize);
     if (msg_prio) |p| try validateUserRange(@intFromPtr(p), @sizeOf(u32));
 
     const kalloc = kheap.allocator();
-    const kbuf = try kalloc.alloc(u8, msg_len);
+    const kbuf = try kalloc.alloc(u8, mq_msgsize);
     defer kalloc.free(kbuf);
 
     var local_prio: u32 = 0;
     const timeout_opt: ?u64 = if (timeout_ns == 0) null else timeout_ns;
-    const bytes_read = try entry.mq.receive(kbuf, &local_prio, timeout_opt);
+    const bytes_read = try entry.mq.receiveWithFlags(kbuf, &local_prio, timeout_opt, entry.open_flags);
 
     if (bytes_read > 0) @memcpy(msg_ptr[0..bytes_read], kbuf[0..bytes_read]);
     if (msg_prio) |p| p.* = local_prio;
     return @intCast(bytes_read);
 }
 
-/// Get queue attributes (mq_getattr syscall)
+/// Get queue attributes (mq_getattr syscall; reflects per-open O_NONBLOCK flag)
 pub fn sysMqGetattr(mqdes: i32, attr: *MqAttr) !void {
     const current = process.getCurrent() orelse return error.NoCurrentProcess;
     try validateUserRange(@intFromPtr(attr), @sizeOf(MqAttr));
     const entry = getMqEntryFromFd(mqdes, current.pid) orelse return error.BadFileDescriptor;
     defer entry.mq.unref();
-    attr.* = entry.mq.getAttr();
+
+    const O_NONBLOCK: i32 = 0x800;
+    var out = entry.mq.getAttr();
+    out.mq_flags = entry.open_flags & O_NONBLOCK;
+    attr.* = out;
 }
 
-/// Set queue attributes (mq_setattr syscall)
+/// Set queue attributes (mq_setattr syscall; updates per-open O_NONBLOCK on MqFdEntry)
 pub fn sysMqSetattr(
     mqdes: i32,
     new_attr: *const MqAttr,
@@ -669,13 +701,26 @@ pub fn sysMqSetattr(
     try validateUserRange(@intFromPtr(new_attr), @sizeOf(MqAttr));
     if (old_attr) |old| try validateUserRange(@intFromPtr(old), @sizeOf(MqAttr));
 
-    const entry = getMqEntryFromFd(mqdes, current.pid) orelse return error.BadFileDescriptor;
-    defer entry.mq.unref();
-
+    const O_NONBLOCK: i32 = 0x800;
     const local_new = new_attr.*;
-    var local_old: MqAttr = undefined;
-    entry.mq.setAttr(&local_new, &local_old);
-    if (old_attr) |old| old.* = local_old;
+
+    mq_fd_lock.acquire();
+    defer mq_fd_lock.release();
+
+    for (&mq_fd_map) |*slot| {
+        if (slot.*) |*entry| {
+            if (entry.fd == mqdes and entry.owner_pid == current.pid) {
+                if (old_attr) |old| {
+                    var prev = entry.mq.getAttr();
+                    prev.mq_flags = entry.open_flags & O_NONBLOCK;
+                    old.* = prev;
+                }
+                entry.open_flags = (entry.open_flags & ~O_NONBLOCK) | (local_new.mq_flags & O_NONBLOCK);
+                return;
+            }
+        }
+    }
+    return error.BadFileDescriptor;
 }
 
 // ============================================================================

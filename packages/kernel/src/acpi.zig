@@ -193,9 +193,9 @@ pub const MadtLocalApic = extern struct {
     header: MadtEntryHeader,
     processor_id: u8,
     apic_id: u8,
-    flags: u32, // Bit 0: Processor Enabled, Bit 1: Online Capable
+    flags: u32 align(1), // Bit 0: Processor Enabled, Bit 1: Online Capable
 
-    pub fn isEnabled(self: *const MadtLocalApic) bool {
+    pub fn isEnabled(self: *align(1) const MadtLocalApic) bool {
         return (self.flags & 1) != 0;
     }
 };
@@ -205,8 +205,8 @@ pub const MadtIoApic = extern struct {
     header: MadtEntryHeader,
     ioapic_id: u8,
     reserved: u8,
-    ioapic_address: u32,
-    global_system_interrupt_base: u32,
+    ioapic_address: u32 align(1),
+    global_system_interrupt_base: u32 align(1),
 };
 
 /// Interrupt Source Override (exact packed ACPI layout)
@@ -290,11 +290,23 @@ pub const Fadt = extern struct {
     day_alarm: u8,
     month_alarm: u8,
     century: u8,
-    boot_arch_flags: u16,
+    boot_arch_flags: u16 align(1),
     reserved2: u8,
-    flags: u32,
+    flags: u32 align(1),
     // ... more fields for ACPI 2.0+
 };
+
+comptime {
+    if (@offsetOf(MadtLocalApic, "flags") != 4) {
+        @compileError("ACPI MadtLocalApic.flags must be at offset 4");
+    }
+    if (@offsetOf(MadtIoApic, "ioapic_address") != 4 or @offsetOf(MadtIoApic, "global_system_interrupt_base") != 8) {
+        @compileError("ACPI MadtIoApic fields must match ACPI specification offsets");
+    }
+    if (@offsetOf(Fadt, "boot_arch_flags") != 109 or @offsetOf(Fadt, "flags") != 112) {
+        @compileError("ACPI Fadt.boot_arch_flags (109) and Fadt.flags (112) offsets must match ACPI spec");
+    }
+}
 
 // ============================================================================
 // HPET (High Precision Event Timer)
@@ -399,9 +411,11 @@ pub const AcpiContext = struct {
         if (rsdp.revision >= 2 and rsdp.xsdt_address != 0) {
             self.xsdt = @ptrFromInt(rsdp.xsdt_address);
             try self.parseXsdt();
-        } else {
+        } else if (rsdp.rsdt_address != 0) {
             self.rsdt = @ptrFromInt(rsdp.rsdt_address);
             try self.parseRsdt();
+        } else {
+            return error.NoRsdt;
         }
     }
 
@@ -416,8 +430,10 @@ pub const AcpiContext = struct {
         const count = rsdt.getTableCount();
         for (0..count) |i| {
             if (rsdt.getTablePointer(@intCast(i))) |ptr| {
+                if (ptr == 0) continue;
                 const header: *const SdtHeader = @ptrFromInt(ptr);
-                try self.processTable(header);
+                // Skip individual non-essential tables with bad checksums instead of aborting
+                self.processTable(header) catch continue;
             }
         }
     }
@@ -433,8 +449,10 @@ pub const AcpiContext = struct {
         const count = xsdt.getTableCount();
         for (0..count) |i| {
             if (xsdt.getTablePointer(@intCast(i))) |ptr| {
+                if (ptr == 0) continue;
                 const header: *const SdtHeader = @ptrFromInt(ptr);
-                try self.processTable(header);
+                // Skip individual non-essential tables with bad checksums instead of aborting
+                self.processTable(header) catch continue;
             }
         }
     }

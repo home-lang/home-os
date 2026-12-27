@@ -407,12 +407,12 @@ fn initTpmInternalKeys() void {
 }
 
 fn getTpmAikKeyPair() std.crypto.sign.Ed25519.KeyPair {
-    tpm_keys_once.callOnce(initTpmInternalKeys);
+    tpm_keys_once.call(initTpmInternalKeys, .{});
     return tpm_aik_keypair;
 }
 
 fn getTpmSrk() [32]u8 {
-    tpm_keys_once.callOnce(initTpmInternalKeys);
+    tpm_keys_once.call(initTpmInternalKeys, .{});
     return tpm_srk;
 }
 

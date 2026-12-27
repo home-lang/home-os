@@ -489,7 +489,7 @@ fn initModuleSigningOnce() void {
 
 pub fn init(policy: VerificationPolicy) void {
     module_signing_init_policy = policy;
-    module_signing_once.callOnce(initModuleSigningOnce);
+    module_signing_once.call(initModuleSigningOnce, .{});
 }
 
 pub fn getVerifier() *ModuleVerifier {

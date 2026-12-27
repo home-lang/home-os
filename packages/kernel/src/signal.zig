@@ -197,16 +197,31 @@ pub const SignalQueue = struct {
         self.info_queue.deinit(self.allocator);
     }
 
-    /// Queue a signal for delivery (blocked signals remain pending until unblocked)
+    /// Maximum queued SigInfo entries per process (RLIMIT_SIGPENDING)
+    pub const MAX_PENDING_SIGNALS: usize = 1024;
+
+    /// Queue a signal for delivery (bounded by MAX_PENDING_SIGNALS; deduplicates standard signals)
     pub fn queue(self: *SignalQueue, sig: Signal, info: SigInfo) !void {
         self.lock.acquire();
         defer self.lock.release();
 
-        self.pending.add(sig);
+        const sig_num = @intFromEnum(sig);
+        const is_standard = sig_num < 32;
+
+        // Standard (non-RT) signals are coalesced per POSIX: if already pending, do not duplicate SigInfo
+        if (is_standard and self.pending.contains(sig)) {
+            return;
+        }
+
+        if (self.info_queue.items.len >= MAX_PENDING_SIGNALS) {
+            return error.SignalQueueFull;
+        }
+
         try self.info_queue.append(self.allocator, info);
+        self.pending.add(sig);
     }
 
-    /// Get the next pending signal
+    /// Get the next pending signal (preserves pending bit if additional queued entries remain)
     pub fn dequeue(self: *SignalQueue) ?SigInfo {
         self.lock.acquire();
         defer self.lock.release();
@@ -216,17 +231,29 @@ pub const SignalQueue = struct {
         if (deliverable.isEmpty()) return null;
 
         const sig = deliverable.firstSignal() orelse return null;
-        self.pending.remove(sig);
 
-        // Find and remove the corresponding SigInfo
-        for (self.info_queue.items, 0..) |info, i| {
-            if (info.signal == sig) {
-                _ = self.info_queue.orderedRemove(i);
-                return info;
+        // Find and remove the first matching SigInfo, and check if more entries remain for `sig`
+        var found: ?SigInfo = null;
+        var has_more = false;
+        var i: usize = 0;
+        while (i < self.info_queue.items.len) {
+            if (self.info_queue.items[i].signal == sig) {
+                if (found == null) {
+                    found = self.info_queue.orderedRemove(i);
+                    continue;
+                } else {
+                    has_more = true;
+                    break;
+                }
             }
+            i += 1;
         }
 
-        return SigInfo.init(sig);
+        if (!has_more) {
+            self.pending.remove(sig);
+        }
+
+        return found orelse SigInfo.init(sig);
     }
 
     /// Set signal action (SIGKILL and SIGSTOP cannot be caught or ignored)
@@ -467,27 +494,56 @@ fn coreDump(proc: *process.Process, sig: Signal) void {
     proc.exit_code = 128 + @as(i32, @intFromEnum(sig));
 }
 
-/// Setup signal handler frame on user stack
-fn setupSignalFrame(thr: *thread.Thread, handler: *const fn (Signal) void, info: SigInfo) void {
-    // Architecture-specific signal frame setup for x86_64:
-    // 1. Save current thread context (RIP, RSP, registers) to ucontext_t
-    // 2. Push signal info (siginfo_t) onto user stack
-    // 3. Push saved context (ucontext_t) onto user stack
-    // 4. Setup return address to point to sigreturn trampoline
-    // 5. Set RIP to handler address
-    // 6. Set RSP to new stack pointer
-    //
-    // The sigreturn trampoline typically looks like:
-    //   mov rax, SYS_rt_sigreturn
-    //   syscall
-    //
-    // This allows the handler to return and restore original context.
+/// Saved user signal frame pushed onto the user stack for signal delivery & sigreturn
+const UserSignalFrame = extern struct {
+    saved_rip: u64,
+    saved_rsp: u64,
+    saved_rflags: u64,
+    saved_rdi: u64,
+    saved_rsi: u64,
+    signal_num: u64,
+};
 
-    // For now, skip frame setup as this requires user-space memory mapping
-    // When implemented, use thr.context to save/restore registers
-    _ = thr;
-    _ = handler;
-    _ = info;
+/// Setup signal handler frame on user stack using copyToUser
+fn setupSignalFrame(thr: *thread.Thread, handler: *const fn (Signal) void, info: SigInfo) void {
+    const vmm = @import("vmm.zig");
+
+    // Reserve red zone (128 bytes per x86-64 System V ABI) + frame size, aligned down to 16 bytes
+    const frame_bytes = @sizeOf(UserSignalFrame) + @sizeOf(SigInfo);
+    const needed = 128 + frame_bytes;
+    if (thr.context.rsp <= needed + 4096) {
+        // User stack exhausted: terminate process with SIGSEGV
+        if (thr.process) |proc| {
+            handleDefaultAction(proc, .SIGSEGV);
+        }
+        return;
+    }
+
+    const new_rsp = (thr.context.rsp - needed) & ~@as(u64, 0xF);
+    const frame = UserSignalFrame{
+        .saved_rip = thr.context.rip,
+        .saved_rsp = thr.context.rsp,
+        .saved_rflags = thr.context.rflags,
+        .saved_rdi = thr.context.rdi,
+        .saved_rsi = thr.context.rsi,
+        .signal_num = @intFromEnum(info.signal),
+    };
+
+    const siginfo_addr = new_rsp + @sizeOf(UserSignalFrame);
+    vmm.copyToUser(new_rsp, Basics.mem.asBytes(&frame)) catch {
+        if (thr.process) |proc| handleDefaultAction(proc, .SIGSEGV);
+        return;
+    };
+    vmm.copyToUser(siginfo_addr, Basics.mem.asBytes(&info)) catch {
+        if (thr.process) |proc| handleDefaultAction(proc, .SIGSEGV);
+        return;
+    };
+
+    // Redirect execution to user signal handler with (sig, &siginfo) in (RDI, RSI)
+    thr.context.rsp = new_rsp;
+    thr.context.rdi = @intFromEnum(info.signal);
+    thr.context.rsi = siginfo_addr;
+    thr.context.rip = @intFromPtr(handler);
 }
 
 // ============================================================================
@@ -524,8 +580,10 @@ pub fn sysKill(pid: i32, sig: i32) !void {
     try sendSignal(proc, signal, info);
 }
 
-/// sys_sigaction - Set signal action
+/// sys_sigaction - Set signal action (validates and copies user pointers via vmm.copyFromUser/copyToUser)
 pub fn sysSigaction(sig: i32, act: ?*const SigAction, oldact: ?*SigAction) !void {
+    const vmm = @import("vmm.zig");
+
     if (sig < 1 or sig >= MAX_SIGNALS) return error.InvalidSignal;
     if (sig == @intFromEnum(Signal.SIGKILL) or sig == @intFromEnum(Signal.SIGSTOP)) {
         return error.CannotCatch;
@@ -534,49 +592,72 @@ pub fn sysSigaction(sig: i32, act: ?*const SigAction, oldact: ?*SigAction) !void
     const signal: Signal = @enumFromInt(@as(u8, @intCast(sig)));
     const proc = process.current() orelse return error.NoProcess;
 
-    // Save old action if requested
-    if (oldact) |old| {
-        old.* = proc.signals.getAction(signal);
+    // Copy new action from userspace BEFORE mutating state
+    var new_action: SigAction = undefined;
+    if (act) |user_act| {
+        try vmm.copyFromUser(Basics.mem.asBytes(&new_action), @intFromPtr(user_act), @sizeOf(SigAction));
+    }
+
+    // Save old action to userspace if requested
+    if (oldact) |user_old| {
+        const prev = proc.signals.getAction(signal);
+        try vmm.copyToUser(@intFromPtr(user_old), Basics.mem.asBytes(&prev));
     }
 
     // Set new action if provided
-    if (act) |new| {
-        proc.signals.setAction(signal, new.*);
+    if (act != null) {
+        proc.signals.setAction(signal, new_action);
     }
 }
 
-/// sys_sigprocmask - Change signal mask
+/// sys_sigprocmask - Change signal mask (synchronized and validated via copyFromUser/copyToUser)
 pub fn sysSigprocmask(how: i32, set: ?*const SignalSet, oldset: ?*SignalSet) !void {
+    const vmm = @import("vmm.zig");
     const proc = process.current() orelse return error.NoProcess;
 
-    // Save old mask if requested
-    if (oldset) |old| {
-        old.* = proc.signals.blocked;
+    var new_set: SignalSet = undefined;
+    if (set) |user_set| {
+        try vmm.copyFromUser(Basics.mem.asBytes(&new_set), @intFromPtr(user_set), @sizeOf(SignalSet));
+    }
+
+    // Atomically read old mask under lock
+    proc.signals.lock.acquire();
+    const prev_blocked = proc.signals.blocked;
+    proc.signals.lock.release();
+
+    if (oldset) |user_old| {
+        try vmm.copyToUser(@intFromPtr(user_old), Basics.mem.asBytes(&prev_blocked));
     }
 
     // Update mask if set is provided (SIGKILL and SIGSTOP can never be blocked)
-    if (set) |new| {
+    if (set != null) {
         switch (how) {
             0 => {
                 proc.signals.lock.acquire();
                 defer proc.signals.lock.release();
-                var sanitized = new.*;
+                var sanitized = new_set;
                 sanitized.bits &= 0x7FFFFFFF;
                 sanitized.remove(.SIGKILL);
                 sanitized.remove(.SIGSTOP);
                 proc.signals.blocked = sanitized;
             }, // SIG_SETMASK
-            1 => proc.signals.block(new.*), // SIG_BLOCK
-            2 => proc.signals.unblock(new.*), // SIG_UNBLOCK
+            1 => proc.signals.block(new_set), // SIG_BLOCK
+            2 => proc.signals.unblock(new_set), // SIG_UNBLOCK
             else => return error.InvalidArgument,
         }
     }
 }
 
-/// sys_sigpending - Get pending signals
+/// sys_sigpending - Get pending signals (synchronized and validated via copyToUser)
 pub fn sysSigpending(set: *SignalSet) !void {
+    const vmm = @import("vmm.zig");
     const proc = process.current() orelse return error.NoProcess;
-    set.* = proc.signals.pending;
+
+    proc.signals.lock.acquire();
+    const pending_copy = proc.signals.pending;
+    proc.signals.lock.release();
+
+    try vmm.copyToUser(@intFromPtr(set), Basics.mem.asBytes(&pending_copy));
 }
 
 // ============================================================================

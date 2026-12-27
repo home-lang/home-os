@@ -465,7 +465,7 @@ fn initKasanOnce() void {
 }
 
 pub fn init() void {
-    kasan_once.callOnce(initKasanOnce);
+    kasan_once.call(initKasanOnce, .{});
 }
 
 pub fn getShadow() *ShadowMemory {

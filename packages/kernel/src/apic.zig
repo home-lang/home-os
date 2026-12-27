@@ -188,17 +188,39 @@ pub const LocalApic = struct {
         return apic;
     }
 
-    /// Enable x2APIC mode
+    /// Enable x2APIC mode on the current CPU following Intel SDM Vol. 3A §10.12.5.1:
+    /// From disabled (EN=0, EXTD=0), must first transition to xAPIC (EN=1, EXTD=0)
+    /// before setting EXTD=1, otherwise wrmsr raises #GP(0).
+    pub fn enableX2ApicOnCurrentCpu(self: *const LocalApic) void {
+        if (!self.x2apic_enabled) return;
+        const apic_base = assembly.rdmsr(ApicMsr.BASE);
+        if ((apic_base & APIC_BASE_GLOBAL_ENABLE) == 0) {
+            const xapic_val = (apic_base & ~APIC_BASE_X2APIC_ENABLE) | APIC_BASE_GLOBAL_ENABLE;
+            assembly.wrmsr(ApicMsr.BASE, xapic_val);
+        }
+        const x2apic_val = apic_base | APIC_BASE_GLOBAL_ENABLE | APIC_BASE_X2APIC_ENABLE;
+        assembly.wrmsr(ApicMsr.BASE, x2apic_val);
+    }
+
+    /// Enable x2APIC mode (two-step transition when starting from disabled state)
     fn enableX2Apic(self: *LocalApic) !void {
         const apic_base = assembly.rdmsr(ApicMsr.BASE);
+        if ((apic_base & APIC_BASE_GLOBAL_ENABLE) == 0) {
+            const xapic_val = (apic_base & ~APIC_BASE_X2APIC_ENABLE) | APIC_BASE_GLOBAL_ENABLE;
+            assembly.wrmsr(ApicMsr.BASE, xapic_val);
+        }
         const new_value = apic_base | APIC_BASE_X2APIC_ENABLE | APIC_BASE_GLOBAL_ENABLE;
         assembly.wrmsr(ApicMsr.BASE, new_value);
         self.x2apic_enabled = true;
     }
 
-    /// Enable xAPIC mode
+    /// Enable xAPIC mode (two-step transition when leaving x2APIC mode to avoid #GP(0))
     fn enableXApic(self: *LocalApic) !void {
         const apic_base = assembly.rdmsr(ApicMsr.BASE);
+        if ((apic_base & APIC_BASE_X2APIC_ENABLE) != 0) {
+            const disabled_val = apic_base & ~(APIC_BASE_GLOBAL_ENABLE | APIC_BASE_X2APIC_ENABLE);
+            assembly.wrmsr(ApicMsr.BASE, disabled_val);
+        }
         const new_value = (apic_base & ~APIC_BASE_X2APIC_ENABLE) | APIC_BASE_GLOBAL_ENABLE;
         assembly.wrmsr(ApicMsr.BASE, new_value);
         self.x2apic_enabled = false;
@@ -316,6 +338,9 @@ pub const LocalApic = struct {
             icr |= @as(u64, @intFromEnum(dest_shorthand)) << 18;
             icr |= @as(u64, destination) << 32;
 
+            // Intel SDM Vol. 3A §10.12.9: x2APIC ICR WRMSR is non-serializing;
+            // fence prior memory writes (e.g. pending_requests) before issuing IPI.
+            asm volatile ("mfence; lfence" ::: .{ .memory = true });
             assembly.wrmsr(ApicMsr.X2APIC_ICR, icr);
         } else {
             // xAPIC: Two 32-bit registers
@@ -440,9 +465,9 @@ pub const LocalApic = struct {
         return self.readReg(ApicReg.ERROR);
     }
 
-    /// Get CPU ID from APIC ID
+    /// Get current CPU's hardware APIC ID (reads per-CPU hardware register, not cached BSP ID)
     pub fn getCpuId(self: *const LocalApic) u32 {
-        return self.apic_id;
+        return self.readApicId();
     }
 
     /// Check if this is the Bootstrap Processor
@@ -522,17 +547,17 @@ pub const TlbShootdownManager = struct {
     generation: atomic.AtomicU64,
     /// Pending shootdown requests (per-CPU)
     pending_requests: [256]?*TlbShootdownRequest,
-    /// Lock for request table management
-    lock: sync.Spinlock,
+    /// Lock for request table management (IRQ-safe to prevent self-deadlock with handleShootdownIpi)
+    lock: sync.IrqSpinlock,
     /// Serialize concurrent shootdowns so pending slots are never overwritten
-    shootdown_lock: sync.Spinlock,
+    shootdown_lock: sync.IrqSpinlock,
 
     /// Global shootdown manager
     var global: TlbShootdownManager = .{
         .generation = atomic.AtomicU64.init(0),
         .pending_requests = @as([256]?*TlbShootdownRequest, @splat(null)),
-        .lock = sync.Spinlock.init(),
-        .shootdown_lock = sync.Spinlock.init(),
+        .lock = sync.IrqSpinlock.init(),
+        .shootdown_lock = sync.IrqSpinlock.init(),
     };
 
     /// Shootdown IPI vector (must be configured in IDT)
@@ -558,8 +583,8 @@ pub const TlbShootdownManager = struct {
         }
 
         // Serialize shootdowns so a second initiator cannot clobber pending_requests[cpu]
-        global.shootdown_lock.acquire();
-        defer global.shootdown_lock.release();
+        const saved_sd_irq = global.shootdown_lock.acquire();
+        defer global.shootdown_lock.release(saved_sd_irq);
 
         // Create shootdown request
         const request = try allocator.create(TlbShootdownRequest);
@@ -576,7 +601,7 @@ pub const TlbShootdownManager = struct {
         };
 
         // Store request for each target CPU using usize counter (avoids u6 overflow at 63)
-        global.lock.acquire();
+        const saved_tbl_irq = global.lock.acquire();
         var cpu: usize = 0;
         while (cpu < 64) : (cpu += 1) {
             const bit: u6 = @intCast(cpu);
@@ -584,7 +609,7 @@ pub const TlbShootdownManager = struct {
                 global.pending_requests[cpu] = request;
             }
         }
-        global.lock.release();
+        global.lock.release(saved_tbl_irq);
 
         // Send IPI to all target CPUs
         if (getLocalApic()) |apic| {
@@ -624,7 +649,7 @@ pub const TlbShootdownManager = struct {
 
         // Detach any unconsumed slots under lock and release their refs before destroying
         var reclaimed_refs: u32 = 1; // initiator's own ref
-        global.lock.acquire();
+        const saved_cleanup_irq = global.lock.acquire();
         cpu = 0;
         while (cpu < 64) : (cpu += 1) {
             if (global.pending_requests[cpu] == request) {
@@ -632,7 +657,7 @@ pub const TlbShootdownManager = struct {
                 reclaimed_refs += 1;
             }
         }
-        global.lock.release();
+        global.lock.release(saved_cleanup_irq);
 
         const prev_refs = request.refcount.fetchSub(reclaimed_refs, .AcqRel);
         if (prev_refs == reclaimed_refs) {
@@ -652,10 +677,10 @@ pub const TlbShootdownManager = struct {
         }
     }
 
-    /// Broadcast TLB shootdown to all other CPUs
+    /// Broadcast TLB shootdown to all other online CPUs
     pub fn shootdownAll(address: u64, page_count: u64, allocator: Basics.Allocator) !void {
-        // Send to all CPUs except self
-        const cpu_mask = ~@as(u64, 0); // All CPUs
+        const smp = @import("smp.zig");
+        const cpu_mask = smp.getOnlineCpuMask();
         try shootdown(address, page_count, cpu_mask, allocator);
     }
 
@@ -665,10 +690,10 @@ pub const TlbShootdownManager = struct {
         var request: ?*TlbShootdownRequest = null;
 
         if (current_cpu < global.pending_requests.len) {
-            global.lock.acquire();
+            const saved_irq = global.lock.acquire();
             request = global.pending_requests[current_cpu];
             global.pending_requests[current_cpu] = null;
-            global.lock.release();
+            global.lock.release(saved_irq);
         }
 
         if (request) |req| {

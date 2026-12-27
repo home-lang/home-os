@@ -102,6 +102,10 @@ pub const GicDriver = struct {
     allocator: Basics.Allocator,
 
     pub fn init(allocator: Basics.Allocator, dist_base: u64, cpu_base: u64) !*GicDriver {
+        if (dist_base == 0 or cpu_base == 0) {
+            return error.InvalidAddress;
+        }
+
         const gic = try allocator.create(GicDriver);
 
         gic.dist = @ptrFromInt(dist_base);
@@ -147,10 +151,13 @@ pub const GicDriver = struct {
             self.dist.ipriorityr[i] = 0xA0A0A0A0;
         }
 
-        // Set all SPIs to target CPU 0
+        // Set all SPIs to target the boot CPU's actual GIC interface mask
+        const cpu_mask: u32 = self.dist.itargetsr[0] & 0xFF;
+        const effective_mask: u32 = if (cpu_mask != 0) cpu_mask else 0x01;
+        const target_word: u32 = effective_mask * 0x01010101;
         i = 8; // Start at SPI offset / 4
         while (i < prio_words and i < 255) : (i += 1) {
-            self.dist.itargetsr[i] = 0x01010101;
+            self.dist.itargetsr[i] = target_word;
         }
 
         // Configure all interrupts as level-sensitive
@@ -308,40 +315,41 @@ pub const GicDriver = struct {
 // ============================================================================
 
 pub const RaspberryPiIRQ = struct {
-    // Timer interrupts
+    // GICv2 INTIDs (32 + SPI) for BCM2711 (Raspberry Pi 4)
+    // System Timer interrupts (SPI 64..67)
     pub const TIMER0 = 96;
     pub const TIMER1 = 97;
     pub const TIMER2 = 98;
     pub const TIMER3 = 99;
 
-    // UART interrupts
-    pub const UART0 = 57;
-    pub const UART1 = 29; // Mini UART
+    // UART interrupts (PL011 UART0 = SPI 121 -> 153; AUX/Mini-UART1 = SPI 93 -> 125)
+    pub const UART0 = 153;
+    pub const UART1 = 125;
 
-    // I2C interrupts
-    pub const I2C0 = 69;
-    pub const I2C1 = 70;
-    pub const I2C2 = 71;
+    // I2C interrupts (SPI 117 -> 149)
+    pub const I2C0 = 149;
+    pub const I2C1 = 149;
+    pub const I2C2 = 149;
 
-    // SPI interrupts
-    pub const SPI0 = 54;
-    pub const SPI1 = 55;
-    pub const SPI2 = 56;
+    // SPI interrupts (SPI 118 -> 150)
+    pub const SPI0 = 150;
+    pub const SPI1 = 125; // Shared AUX interrupt
+    pub const SPI2 = 125; // Shared AUX interrupt
 
-    // GPIO interrupts
-    pub const GPIO0 = 49;
-    pub const GPIO1 = 50;
-    pub const GPIO2 = 51;
-    pub const GPIO3 = 52;
+    // GPIO interrupts (SPI 113..116 -> 145..148)
+    pub const GPIO0 = 145;
+    pub const GPIO1 = 146;
+    pub const GPIO2 = 147;
+    pub const GPIO3 = 148;
 
-    // USB interrupt
-    pub const USB = 9;
+    // USB interrupt (SPI 73 -> 105)
+    pub const USB = 105;
 
-    // DMA interrupts
-    pub const DMA0 = 16;
-    pub const DMA1 = 17;
-    pub const DMA2 = 18;
-    pub const DMA3 = 19;
+    // DMA interrupts (SPI 80..83 -> 112..115)
+    pub const DMA0 = 112;
+    pub const DMA1 = 113;
+    pub const DMA2 = 114;
+    pub const DMA3 = 115;
 };
 
 // ============================================================================

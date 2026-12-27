@@ -81,8 +81,14 @@ pub const ResourceGroup = struct {
         self.cpu_quota_ns.store(quota_ns, .Release);
     }
 
-    /// Set memory limit
+    /// Set memory limit (requires CAP_SYS_RESOURCE and write lock)
     pub fn setMemoryLimit(self: *ResourceGroup, limit: u64) !void {
+        if (!capabilities.hasCapability(.CAP_SYS_RESOURCE)) {
+            return error.PermissionDenied;
+        }
+        self.lock.acquireWrite();
+        defer self.lock.releaseWrite();
+
         const current_usage = self.memory_usage.load(.Acquire);
         if (limit < current_usage) {
             return error.LimitBelowUsage;
@@ -144,9 +150,16 @@ pub const ResourceGroup = struct {
         _ = count;
     }
 
-    /// Remove process from group
+    /// Remove process from group (CAS loop prevents u32 underflow at 0)
     pub fn removeProcess(self: *ResourceGroup) void {
-        _ = self.process_count.fetchSub(1, .Release);
+        var cur = self.process_count.load(.Acquire);
+        while (cur > 0) {
+            if (self.process_count.compareExchange(cur, cur - 1, .AcqRel, .Acquire)) |actual| {
+                cur = actual;
+            } else {
+                return;
+            }
+        }
     }
 };
 
@@ -256,8 +269,14 @@ pub const IoThrottle = struct {
         }
     }
 
-    /// Set I/O limits
-    pub fn setLimits(self: *IoThrottle, read_bps: u64, write_bps: u64, read_ops: u32, write_ops: u32) void {
+    /// Set I/O limits (requires CAP_SYS_RESOURCE and lock)
+    pub fn setLimits(self: *IoThrottle, read_bps: u64, write_bps: u64, read_ops: u32, write_ops: u32) !void {
+        if (!capabilities.hasCapability(.CAP_SYS_RESOURCE)) {
+            return error.PermissionDenied;
+        }
+        self.lock.acquire();
+        defer self.lock.release();
+
         self.read_bps_limit.store(read_bps, .Release);
         self.write_bps_limit.store(write_bps, .Release);
         self.read_ops_limit.store(read_ops, .Release);
@@ -341,7 +360,14 @@ pub const NetworkThrottle = struct {
         }
     }
 
-    pub fn setLimits(self: *NetworkThrottle, rx_bps: u64, tx_bps: u64) void {
+    /// Set network limits (requires CAP_SYS_RESOURCE and lock)
+    pub fn setLimits(self: *NetworkThrottle, rx_bps: u64, tx_bps: u64) !void {
+        if (!capabilities.hasCapability(.CAP_SYS_RESOURCE)) {
+            return error.PermissionDenied;
+        }
+        self.lock.acquire();
+        defer self.lock.release();
+
         self.rx_bps_limit.store(rx_bps, .Release);
         self.tx_bps_limit.store(tx_bps, .Release);
     }
@@ -490,9 +516,10 @@ pub const RtLimit = struct {
         };
     }
 
-    /// Check if RT priority is allowed
+    /// Check if RT priority is allowed (enforces POSIX upper bound 0..99)
     pub fn allowRtPriority(self: *RtLimit, priority: u8) !void {
         if (priority == 0) return; // Not RT
+        if (priority > 99) return error.InvalidPriority;
 
         if (!capabilities.hasCapability(.CAP_SYS_NICE)) {
             const max = self.max_rt_priority.load(.Acquire);
@@ -514,6 +541,12 @@ pub const RtLimit = struct {
 // ============================================================================
 
 test "resource group memory charging" {
+    const process = @import("process.zig");
+    const proc = try process.Process.create(Basics.testing.allocator, "test_rlimit");
+    defer proc.destroy(Basics.testing.allocator);
+    process.setCurrent(proc);
+    defer process.setCurrent(null);
+
     var root = ResourceGroup.init(1, null);
     var child = ResourceGroup.init(2, &root);
 
@@ -530,8 +563,14 @@ test "resource group memory charging" {
 }
 
 test "io throttle rate limiting" {
+    const process = @import("process.zig");
+    const proc = try process.Process.create(Basics.testing.allocator, "test_io");
+    defer proc.destroy(Basics.testing.allocator);
+    process.setCurrent(proc);
+    defer process.setCurrent(null);
+
     var throttle = IoThrottle.init();
-    throttle.setLimits(1000, 1000, 10, 10);
+    try throttle.setLimits(1000, 1000, 10, 10);
 
     // Should allow
     try Basics.testing.expect(throttle.allowRead(500, 1000));
@@ -542,8 +581,14 @@ test "io throttle rate limiting" {
 }
 
 test "network throttle reset period" {
+    const process = @import("process.zig");
+    const proc = try process.Process.create(Basics.testing.allocator, "test_net");
+    defer proc.destroy(Basics.testing.allocator);
+    process.setCurrent(proc);
+    defer process.setCurrent(null);
+
     var throttle = NetworkThrottle.init();
-    throttle.setLimits(1000, 1000);
+    try throttle.setLimits(1000, 1000);
 
     try Basics.testing.expect(throttle.allowTransmit(1000, 1000));
     try Basics.testing.expect(!throttle.allowTransmit(1, 1000));

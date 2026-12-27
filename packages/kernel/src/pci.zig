@@ -6,8 +6,8 @@ const assembly = @import("asm.zig");
 const memory = @import("memory.zig");
 const sync = @import("sync.zig");
 
-/// Serialize PCI 0xCF8/0xCFC configuration space accesses across CPUs/threads
-var pci_config_lock = sync.Spinlock.init();
+/// Serialize PCI 0xCF8/0xCFC configuration space accesses across CPUs and ISRs
+var pci_config_lock = sync.IrqSpinlock.init();
 
 // ============================================================================
 // PCI Configuration Space Access
@@ -47,42 +47,26 @@ pub const PciAddress = struct {
     }
 };
 
-/// Read 32-bit value from PCI configuration space (synchronized)
-pub fn readConfig32(addr: PciAddress, offset: u8) u32 {
-    pci_config_lock.acquire();
-    defer pci_config_lock.release();
-
+fn readConfig32Locked(addr: PciAddress, offset: u8) u32 {
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
     return assembly.inl(CONFIG_DATA);
 }
 
-/// Write 32-bit value to PCI configuration space (synchronized)
-pub fn writeConfig32(addr: PciAddress, offset: u8, value: u32) void {
-    pci_config_lock.acquire();
-    defer pci_config_lock.release();
-
+fn writeConfig32Locked(addr: PciAddress, offset: u8, value: u32) void {
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
     assembly.outl(CONFIG_DATA, value);
 }
 
-/// Read 16-bit value from PCI configuration space (synchronized)
-pub fn readConfig16(addr: PciAddress, offset: u8) u16 {
-    pci_config_lock.acquire();
-    defer pci_config_lock.release();
-
+fn readConfig16Locked(addr: PciAddress, offset: u8) u16 {
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
     const shift: u5 = @intCast((offset & 2) * 8);
     return @truncate(assembly.inl(CONFIG_DATA) >> shift);
 }
 
-/// Write 16-bit value to PCI configuration space (synchronized RMW)
-pub fn writeConfig16(addr: PciAddress, offset: u8, value: u16) void {
-    pci_config_lock.acquire();
-    defer pci_config_lock.release();
-
+fn writeConfig16Locked(addr: PciAddress, offset: u8, value: u16) void {
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
 
@@ -95,10 +79,42 @@ pub fn writeConfig16(addr: PciAddress, offset: u8, value: u16) void {
     assembly.outl(CONFIG_DATA, new);
 }
 
+/// Read 32-bit value from PCI configuration space (synchronized)
+pub fn readConfig32(addr: PciAddress, offset: u8) u32 {
+    const saved_irq = pci_config_lock.acquire();
+    defer pci_config_lock.release(saved_irq);
+
+    return readConfig32Locked(addr, offset);
+}
+
+/// Write 32-bit value to PCI configuration space (synchronized)
+pub fn writeConfig32(addr: PciAddress, offset: u8, value: u32) void {
+    const saved_irq = pci_config_lock.acquire();
+    defer pci_config_lock.release(saved_irq);
+
+    writeConfig32Locked(addr, offset, value);
+}
+
+/// Read 16-bit value from PCI configuration space (synchronized)
+pub fn readConfig16(addr: PciAddress, offset: u8) u16 {
+    const saved_irq = pci_config_lock.acquire();
+    defer pci_config_lock.release(saved_irq);
+
+    return readConfig16Locked(addr, offset);
+}
+
+/// Write 16-bit value to PCI configuration space (synchronized RMW)
+pub fn writeConfig16(addr: PciAddress, offset: u8, value: u16) void {
+    const saved_irq = pci_config_lock.acquire();
+    defer pci_config_lock.release(saved_irq);
+
+    writeConfig16Locked(addr, offset, value);
+}
+
 /// Read 8-bit value from PCI configuration space (synchronized)
 pub fn readConfig8(addr: PciAddress, offset: u8) u8 {
-    pci_config_lock.acquire();
-    defer pci_config_lock.release();
+    const saved_irq = pci_config_lock.acquire();
+    defer pci_config_lock.release(saved_irq);
 
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
@@ -108,8 +124,8 @@ pub fn readConfig8(addr: PciAddress, offset: u8) u8 {
 
 /// Write 8-bit value to PCI configuration space (synchronized RMW)
 pub fn writeConfig8(addr: PciAddress, offset: u8, value: u8) void {
-    pci_config_lock.acquire();
-    defer pci_config_lock.release();
+    const saved_irq = pci_config_lock.acquire();
+    defer pci_config_lock.release(saved_irq);
 
     const config_addr = addr.toConfigAddress(offset);
     assembly.outl(CONFIG_ADDRESS, config_addr);
@@ -278,30 +294,36 @@ pub const PciDevice = struct {
         return device;
     }
 
-    /// Read and size a specific BAR with I/O and memory decode temporarily disabled
+    /// Read and size a specific BAR with pci_config_lock held across the entire probe
+    /// (including temporary COMMAND decode disable) to protect concurrent MMIO/ISR access.
     fn readBar(self: PciDevice, bar_index: u8, max_bars: u8) Bar {
         if (bar_index >= max_bars) return .None;
 
+        const saved_irq = pci_config_lock.acquire();
+        defer pci_config_lock.release(saved_irq);
+
         const bar_offset = ConfigOffset.BAR0 + (bar_index * 4);
-        const bar_value = readConfig32(self.address, bar_offset);
+        const bar_value = readConfig32Locked(self.address, bar_offset);
 
-        if (bar_value == 0) return .None;
-
-        // Disable I/O and Memory decoding while probing BAR size mask
-        const saved_cmd = readConfig16(self.address, ConfigOffset.COMMAND);
-        writeConfig16(self.address, ConfigOffset.COMMAND, saved_cmd & ~(CommandBits.IO_SPACE | CommandBits.MEMORY_SPACE));
-        defer writeConfig16(self.address, ConfigOffset.COMMAND, saved_cmd);
+        // Disable I/O and Memory decoding while probing BAR size mask (including unprogrammed 0 BARs)
+        const saved_cmd = readConfig16Locked(self.address, ConfigOffset.COMMAND);
+        writeConfig16Locked(self.address, ConfigOffset.COMMAND, saved_cmd & ~(CommandBits.IO_SPACE | CommandBits.MEMORY_SPACE));
+        defer writeConfig16Locked(self.address, ConfigOffset.COMMAND, saved_cmd);
 
         // Check if I/O or Memory
         if ((bar_value & 1) == 1) {
             // I/O BAR
             const base_address = bar_value & 0xFFFFFFFC;
 
-            writeConfig32(self.address, bar_offset, 0xFFFFFFFF);
-            const size_mask = readConfig32(self.address, bar_offset) & 0xFFFFFFFC;
-            writeConfig32(self.address, bar_offset, bar_value);
+            writeConfig32Locked(self.address, bar_offset, 0xFFFFFFFF);
+            var size_mask = readConfig32Locked(self.address, bar_offset) & 0xFFFFFFFC;
+            writeConfig32Locked(self.address, bar_offset, bar_value);
 
             if (size_mask == 0) return .None;
+            // 16-bit I/O BARs hardwire upper 16 bits to 0; set them before inverting
+            if ((size_mask & 0xFFFF0000) == 0) {
+                size_mask |= 0xFFFF0000;
+            }
             const size = (~size_mask) +% 1;
 
             return .{ .Io = .{
@@ -317,9 +339,9 @@ pub const PciDevice = struct {
                 // 32-bit address
                 const base_address = bar_value & 0xFFFFFFF0;
 
-                writeConfig32(self.address, bar_offset, 0xFFFFFFFF);
-                const size_mask = readConfig32(self.address, bar_offset) & 0xFFFFFFF0;
-                writeConfig32(self.address, bar_offset, bar_value);
+                writeConfig32Locked(self.address, bar_offset, 0xFFFFFFFF);
+                const size_mask = readConfig32Locked(self.address, bar_offset) & 0xFFFFFFF0;
+                writeConfig32Locked(self.address, bar_offset, bar_value);
 
                 if (size_mask == 0) return .None;
                 const size = (~size_mask) +% 1;
@@ -335,15 +357,15 @@ pub const PciDevice = struct {
                 if (bar_index + 1 >= max_bars) return .None;
 
                 const low = bar_value & 0xFFFFFFF0;
-                const high = readConfig32(self.address, bar_offset + 4);
+                const high = readConfig32Locked(self.address, bar_offset + 4);
                 const base_address = (@as(u64, high) << 32) | low;
 
-                writeConfig32(self.address, bar_offset, 0xFFFFFFFF);
-                writeConfig32(self.address, bar_offset + 4, 0xFFFFFFFF);
-                const size_low = readConfig32(self.address, bar_offset) & 0xFFFFFFF0;
-                const size_high = readConfig32(self.address, bar_offset + 4);
-                writeConfig32(self.address, bar_offset, bar_value);
-                writeConfig32(self.address, bar_offset + 4, high);
+                writeConfig32Locked(self.address, bar_offset, 0xFFFFFFFF);
+                writeConfig32Locked(self.address, bar_offset + 4, 0xFFFFFFFF);
+                const size_low = readConfig32Locked(self.address, bar_offset) & 0xFFFFFFF0;
+                const size_high = readConfig32Locked(self.address, bar_offset + 4);
+                writeConfig32Locked(self.address, bar_offset, bar_value);
+                writeConfig32Locked(self.address, bar_offset + 4, high);
 
                 const size_mask = (@as(u64, size_high) << 32) | size_low;
                 if (size_mask == 0) return .None;

@@ -54,8 +54,9 @@ pub const UsbDevice = struct {
             return error.SerialTooLong;
         }
 
-        self.serial_len = serial.len;
         @memcpy(self.serial[0..serial.len], serial);
+        @memset(self.serial[serial.len..], 0);
+        self.serial_len = serial.len;
     }
 
     pub fn authorize(self: *UsbDevice) void {
@@ -104,6 +105,12 @@ pub const UsbAuthority = struct {
     }
 
     pub fn authorizeDevice(self: *UsbAuthority, device: *UsbDevice) !void {
+        // Resolve whitelist trust FIRST so trusted HID devices added via addTrustedDevice are not blocked
+        const known = self.isKnownDevice(device);
+        if (known) {
+            device.trusted = true;
+        }
+
         // BadUSB protection: check HID policy BEFORE authorizing to eliminate TOCTOU window
         if (device.device_class == @intFromEnum(UsbDeviceClass.HID)) {
             if (self.block_hid.load(.Acquire) and !device.trusted) {
@@ -118,7 +125,7 @@ pub const UsbAuthority = struct {
         switch (current_policy) {
             .ALLOW_ALL => device.authorize(),
             .ALLOW_KNOWN => {
-                if (self.isKnownDevice(device)) {
+                if (known) {
                     device.authorize();
                 } else {
                     return error.UnknownDevice;
@@ -179,19 +186,20 @@ pub const UsbAuthority = struct {
 
 var global_authority: UsbAuthority = undefined;
 var usb_init_once = sync.Once.init();
-var init_policy: AuthorizationPolicy = .ALLOW_KNOWN;
+var init_policy = atomic.AtomicU8.init(@intFromEnum(AuthorizationPolicy.ALLOW_KNOWN));
 
 fn initGlobalAuthority() void {
-    global_authority = UsbAuthority.init(init_policy);
+    const pol: AuthorizationPolicy = @enumFromInt(init_policy.load(.Acquire));
+    global_authority = UsbAuthority.init(pol);
 }
 
 pub fn init(policy: AuthorizationPolicy) void {
-    init_policy = policy;
+    init_policy.store(@intFromEnum(policy), .Release);
     usb_init_once.call(initGlobalAuthority, .{});
 }
 
 pub fn getAuthority() *UsbAuthority {
-    init(.ALLOW_KNOWN);
+    usb_init_once.call(initGlobalAuthority, .{});
     return &global_authority;
 }
 

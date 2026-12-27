@@ -69,9 +69,13 @@ pub const Barrier = struct {
         load();
     }
 
-    /// Release barrier
+    /// Release barrier (orders all prior loads and stores before subsequent stores)
     pub inline fn release() void {
-        store();
+        switch (builtin.cpu.arch) {
+            .x86_64, .x86 => asm volatile ("sfence" ::: .{ .memory = true }),
+            .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        }
     }
 };
 
@@ -352,14 +356,32 @@ pub const AtomicRefCount = struct {
 
 /// Pack a canonical 48-bit pointer with a 16-bit ABA generation counter into usize
 fn packTaggedPtr(ptr_addr: usize, tag: u16) usize {
+    comptime {
+        if (@bitSizeOf(usize) != 64) {
+            @compileError("Tagged pointer packing requires a 64-bit architecture");
+        }
+    }
+    // Verify 48-bit canonical VA (LA57 57-bit pointers cannot be safely packed into 48 bits)
+    const upper17 = ptr_addr >> 47;
+    std.debug.assert(upper17 == 0 or upper17 == 0x1FFFF);
     return (@as(usize, tag) << 48) | (ptr_addr & 0x0000_FFFF_FFFF_FFFF);
 }
 
 fn unpackTaggedTag(tagged: usize) u16 {
+    comptime {
+        if (@bitSizeOf(usize) != 64) {
+            @compileError("Tagged pointer unpacking requires a 64-bit architecture");
+        }
+    }
     return @truncate(tagged >> 48);
 }
 
 fn unpackTaggedAddr(tagged: usize) usize {
+    comptime {
+        if (@bitSizeOf(usize) != 64) {
+            @compileError("Tagged pointer unpacking requires a 64-bit architecture");
+        }
+    }
     const low48 = tagged & 0x0000_FFFF_FFFF_FFFF;
     if (low48 == 0) return 0;
     // Sign-extend bit 47 back to canonical 64-bit address
@@ -462,14 +484,20 @@ pub fn AtomicQueue(comptime T: type) type {
             }
         }
 
+        /// Dequeue a node safely without exposing the new sentinel to caller UAF.
+        /// Copies the dequeued payload into the previous sentinel node, advances
+        /// `self.tail` to `next_node` (which becomes the new internal sentinel),
+        /// and returns the detached previous sentinel node to the caller.
         pub fn dequeue(self: *Self) ?*Node {
             const tail = self.tail;
             const next_addr = tail.next.load(.Acquire);
 
             if (next_addr != 0) {
                 const next_node: *Node = @ptrFromInt(next_addr);
+                tail.data = next_node.data;
+                tail.next.store(0, .Relaxed);
                 self.tail = next_node;
-                return next_node;
+                return tail;
             }
 
             return null;
@@ -537,13 +565,21 @@ pub fn AtomicBitset(comptime size: usize) type {
 
 pub const SeqLock = struct {
     sequence: AtomicUsize,
+    writer_lock: AtomicFlag,
 
     pub fn init() SeqLock {
-        return .{ .sequence = AtomicUsize.init(0) };
+        return .{
+            .sequence = AtomicUsize.init(0),
+            .writer_lock = AtomicFlag.init(false),
+        };
     }
 
     pub fn beginWrite(self: *SeqLock) usize {
-        const seq = self.sequence.fetchAdd(1, .Acquire);
+        // Serialize concurrent writers so sequence never advances odd->even mid-write
+        while (self.writer_lock.testAndSet(.Acquire)) {
+            std.atomic.spinLoopHint();
+        }
+        const seq = self.sequence.fetchAdd(1, .AcqRel);
         Barrier.full();
         return seq;
     }
@@ -551,6 +587,7 @@ pub const SeqLock = struct {
     pub fn endWrite(self: *SeqLock) void {
         Barrier.full();
         _ = self.sequence.fetchAdd(1, .Release);
+        self.writer_lock.clear(.Release);
     }
 
     pub fn beginRead(self: *const SeqLock) usize {

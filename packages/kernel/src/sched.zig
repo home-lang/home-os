@@ -175,6 +175,7 @@ pub const CpuScheduler = struct {
         defer self.lock.release(saved_irq);
 
         thread.markReady();
+        thread.current_cpu = self.cpu_id;
         const priority = thread.priority;
         self.run_queues[priority].enqueue(thread);
 
@@ -248,24 +249,32 @@ pub const CpuScheduler = struct {
         const saved_irq = self.lock.acquire();
 
         const prev = self.current;
-        const next = self.pickNextLocked();
 
-        if (next == prev) {
-            // Same thread, just continue
-            self.lock.release(saved_irq);
-            return;
-        }
-
-        // Put previous thread back in run queue if still runnable
+        // Re-enqueue previous thread BEFORE picking next (never enqueue idle_thread)
         if (prev) |p| {
-            if (p.isRunnable()) {
+            if (p != self.idle_thread and p.isRunnable() and !p.in_run_queue) {
                 self.run_queues[p.priority].enqueue(p);
+                p.current_cpu = self.cpu_id;
 
                 // Set bit in priority bitmap
                 const word_idx = p.priority / 64;
                 const bit_idx: u6 = @intCast(p.priority % 64);
                 self.priority_bitmap[word_idx] |= @as(u64, 1) << bit_idx;
             }
+        }
+
+        const next = self.pickNextLocked();
+
+        if (next == prev) {
+            // Same thread, just continue
+            if (next) |n| {
+                n.markRunning(self.cpu_id);
+                if (n.time_slice == 0) {
+                    n.time_slice = TIME_SLICE_MS;
+                }
+            }
+            self.lock.release(saved_irq);
+            return;
         }
 
         // Switch to next thread
@@ -356,7 +365,7 @@ pub const CpuScheduler = struct {
 const MAX_CPUS = 256;
 
 var cpu_schedulers: [MAX_CPUS]?CpuScheduler = @as([MAX_CPUS]?CpuScheduler, @splat(null));
-var num_cpus: atomic.AtomicU8 = atomic.AtomicU8.init(0);
+var num_cpus: atomic.AtomicU16 = atomic.AtomicU16.init(0);
 var scheduler_lock = sync.Spinlock.init();
 
 /// Initialize scheduler for a CPU
@@ -367,8 +376,9 @@ pub fn initCpu(cpu_id: u8) void {
     cpu_schedulers[cpu_id] = CpuScheduler.init(cpu_id);
 
     const current_num = num_cpus.load(.Acquire);
-    if (cpu_id >= current_num) {
-        num_cpus.store(cpu_id + 1, .Release);
+    const needed: u16 = @as(u16, cpu_id) + 1;
+    if (needed > current_num) {
+        num_cpus.store(needed, .Release);
     }
 }
 
@@ -532,10 +542,10 @@ fn migrateThreadFromCpu(from_sched: *CpuScheduler) void {
     var dest_sched: ?*CpuScheduler = null;
 
     // Dequeue candidate thread while holding from_sched.lock (never peek unlocked)
-    from_sched.lock.acquire();
+    const saved_irq = from_sched.lock.acquire();
     const from_load = from_sched.countRunnable();
     if (from_load > 1) {
-        outer: for (&from_sched.run_queues) |*rq| {
+        outer: for (&from_sched.run_queues, 0..) |*rq, prio| {
             if (rq.peek()) |thread| {
                 for (0..n) |cpu| {
                     const cpu_id: u8 = @intCast(cpu);
@@ -545,7 +555,12 @@ fn migrateThreadFromCpu(from_sched: *CpuScheduler) void {
                     if (getCpuScheduler(cpu_id)) |to_sched| {
                         if (to_sched.countRunnable() + 1 < from_load) {
                             rq.remove(thread);
-                            thread.in_run_queue = false;
+                            // Clear priority_bitmap bit when queue becomes empty
+                            if (rq.isEmpty()) {
+                                const word_idx = prio / 64;
+                                const bit_idx: u6 = @intCast(prio % 64);
+                                from_sched.priority_bitmap[word_idx] &= ~(@as(u64, 1) << bit_idx);
+                            }
                             migrated = thread;
                             dest_sched = to_sched;
                             break :outer;
@@ -555,12 +570,52 @@ fn migrateThreadFromCpu(from_sched: *CpuScheduler) void {
             }
         }
     }
-    from_sched.lock.release();
+    from_sched.lock.release(saved_irq);
 
     // Enqueue onto destination CPU after releasing source lock (no AB-BA deadlock)
     if (migrated) |thread| {
         if (dest_sched) |to_sched| {
             to_sched.addThread(thread);
+        }
+    }
+}
+
+/// Migrate all runnable threads off `cpu_id` (used when taking a CPU offline)
+pub fn migrateThreadsFromCpu(cpu_id: u8) void {
+    const from_sched = getCpuScheduler(cpu_id) orelse return;
+    const n = num_cpus.load(.Acquire);
+
+    while (true) {
+        const saved_irq = from_sched.lock.acquire();
+        var popped: ?*Thread = null;
+        for (&from_sched.run_queues, 0..) |*rq, prio| {
+            if (rq.dequeue()) |thread| {
+                if (rq.isEmpty()) {
+                    const word_idx = prio / 64;
+                    const bit_idx: u6 = @intCast(prio % 64);
+                    from_sched.priority_bitmap[word_idx] &= ~(@as(u64, 1) << bit_idx);
+                }
+                popped = thread;
+                break;
+            }
+        }
+        from_sched.lock.release(saved_irq);
+
+        const thread = popped orelse break;
+
+        // Pick another online CPU for the migrated thread
+        var target: ?*CpuScheduler = null;
+        for (0..n) |c| {
+            const cid: u8 = @intCast(c);
+            if (cid == cpu_id) continue;
+            if (!thread.canRunOnCpu(cid)) continue;
+            if (getCpuScheduler(cid)) |sched| {
+                target = sched;
+                break;
+            }
+        }
+        if (target orelse getCpuScheduler(0)) |dest| {
+            dest.addThread(thread);
         }
     }
 }
@@ -590,6 +645,13 @@ pub fn getGlobalStats(allocator: Basics.Allocator) ![]SchedulerStats {
     for (0..n) |cpu| {
         if (getCpuScheduler(@intCast(cpu))) |sched| {
             stats[cpu] = sched.getStats();
+        } else {
+            stats[cpu] = .{
+                .cpu_id = @intCast(cpu),
+                .runnable = 0,
+                .total_switches = 0,
+                .total_ticks = 0,
+            };
         }
     }
 

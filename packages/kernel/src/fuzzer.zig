@@ -72,17 +72,30 @@ pub const InputGenerator = struct {
         }
     }
 
+    fn truncateTo(comptime T: type, val: u64) T {
+        return switch (@typeInfo(T)) {
+            .int => |info| if (info.signedness == .signed)
+                @truncate(@as(i64, @bitCast(val)))
+            else
+                @truncate(val),
+            else => @truncate(val),
+        };
+    }
+
     fn randomInt(self: *InputGenerator, comptime T: type) T {
-        return @truncate(self.nextRandom());
+        return truncateTo(T, self.nextRandom());
     }
 
     fn validInt(self: *InputGenerator, comptime T: type) T {
         // Generate small valid values
         const max_valid: u64 = switch (@typeInfo(T)) {
-            .int => |int_info| if (int_info.bits <= 8) 255 else 1000,
+            .int => |int_info| if (int_info.bits <= 8)
+                (if (int_info.signedness == .signed) 127 else 255)
+            else
+                1000,
             else => 1000,
         };
-        return @truncate(self.nextRandom() % max_valid);
+        return truncateTo(T, self.nextRandom() % max_valid);
     }
 
     fn invalidInt(self: *InputGenerator, comptime T: type) T {
@@ -106,9 +119,9 @@ pub const InputGenerator = struct {
     }
 
     fn edgeCaseInt(self: *InputGenerator, comptime T: type) T {
-        const cases = [_]u64{ 0, 1, Basics.math.maxInt(T), Basics.math.maxInt(T) - 1 };
+        const cases = [_]T{ 0, 1, Basics.math.maxInt(T), Basics.math.maxInt(T) - 1 };
         const idx = self.nextRandom() % cases.len;
-        return @truncate(cases[idx]);
+        return cases[idx];
     }
 
     fn edgeCasePtr(self: *InputGenerator) usize {

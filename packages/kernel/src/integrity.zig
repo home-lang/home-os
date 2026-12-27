@@ -95,16 +95,26 @@ pub const IntegrityDB = struct {
         };
     }
 
-    /// Add file to integrity monitoring
+    /// Add file to integrity monitoring (replaces existing entry for the same path to prevent shadowing)
     pub fn addFile(self: *IntegrityDB, path: []const u8, hash: Hash) !void {
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
+        const record = try IntegrityRecord.init(path, hash);
+
+        // Replace existing record if path is already monitored
+        for (&self.records) |*slot| {
+            if (slot.*) |*existing| {
+                if (Basics.mem.eql(u8, existing.getPath(), path)) {
+                    existing.* = record;
+                    return;
+                }
+            }
+        }
+
         if (self.count >= MAX_MONITORED_FILES) {
             return error.DatabaseFull;
         }
-
-        const record = try IntegrityRecord.init(path, hash);
 
         // Find empty slot
         for (&self.records) |*slot| {
@@ -161,8 +171,16 @@ pub const IntegrityDB = struct {
         return false;
     }
 
-    /// Update expected hash for a file
+    /// Update expected hash for a file (requires CAP_SYS_ADMIN and unlocked integrity policy)
     pub fn updateHash(self: *IntegrityDB, path: []const u8, new_hash: Hash) !void {
+        const capabilities = @import("capabilities.zig");
+        if (integrity_locked_down.load(.Acquire)) {
+            return error.KernelLockedDown;
+        }
+        if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+            return error.PermissionDenied;
+        }
+
         self.lock.acquireWrite();
         defer self.lock.releaseWrite();
 
@@ -182,30 +200,33 @@ pub const IntegrityDB = struct {
 // Global integrity database (SMP-safe initialization via sync.Once)
 var global_integrity_db: IntegrityDB = undefined;
 var integrity_once = sync.Once.init();
+var integrity_locked_down = @import("atomic.zig").AtomicBool.init(false);
+
+/// Seal integrity database and trusted module keyring (irreversible kernel lockdown)
+pub fn sealIntegrityPolicy() void {
+    integrity_locked_down.store(true, .Release);
+}
 
 fn initIntegrityOnce() void {
     global_integrity_db = IntegrityDB.init();
-    initializeCriticalFiles() catch {};
 }
 
 /// Initialize integrity monitoring
 pub fn init() void {
-    integrity_once.callOnce(initIntegrityOnce);
+    integrity_once.call(initIntegrityOnce, .{});
 }
 
-/// Initialize monitoring for critical system files
-fn initializeCriticalFiles() !void {
-    // Monitor kernel binary
-    const kernel_hash = hashData("kernel_binary_placeholder");
-    try global_integrity_db.addFile("/boot/kernel", kernel_hash);
-
-    // Monitor init process
-    const init_hash = hashData("init_binary_placeholder");
-    try global_integrity_db.addFile("/sbin/init", init_hash);
-
-    // Monitor critical system libraries
-    const libc_hash = hashData("libc_placeholder");
-    try global_integrity_db.addFile("/lib/libc.so", libc_hash);
+/// Register a real measured hash for a critical system binary from boot manifest/initramfs
+pub fn registerMeasuredFile(path: []const u8, expected_hash: Hash) !void {
+    const capabilities = @import("capabilities.zig");
+    if (integrity_locked_down.load(.Acquire)) {
+        return error.KernelLockedDown;
+    }
+    if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
+    init();
+    try global_integrity_db.addFile(path, expected_hash);
 }
 
 /// Verify file integrity before execution
@@ -236,8 +257,15 @@ pub fn verifyBeforeExec(path: []const u8, data: []const u8) !void {
     }
 }
 
-/// Add file to integrity monitoring
+/// Add file to integrity monitoring (requires CAP_SYS_ADMIN and unlocked policy)
 pub fn addMonitoredFile(path: []const u8, data: []const u8) !void {
+    const capabilities = @import("capabilities.zig");
+    if (integrity_locked_down.load(.Acquire)) {
+        return error.KernelLockedDown;
+    }
+    if (!capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
     init();
 
     const hash = hashData(data);
@@ -254,13 +282,38 @@ var trusted_key_count: usize = 0;
 var trusted_keys_lock = sync.RwLock.init();
 
 /// Register a trusted Ed25519 public key into the pinned kernel keyring
+/// Requires CAP_SYS_MODULE (or CAP_SYS_ADMIN) and must occur before kernel lockdown seal.
 pub fn addTrustedModuleKey(pub_key: [32]u8) !void {
+    const capabilities = @import("capabilities.zig");
+    if (integrity_locked_down.load(.Acquire)) {
+        return error.KernelLockedDown;
+    }
+    if (!capabilities.hasCapability(.CAP_SYS_MODULE) and !capabilities.hasCapability(.CAP_SYS_ADMIN)) {
+        return error.PermissionDenied;
+    }
+
     trusted_keys_lock.acquireWrite();
     defer trusted_keys_lock.releaseWrite();
 
     if (trusted_key_count >= MAX_TRUSTED_KEYS) return error.KeyringFull;
     trusted_keys[trusted_key_count] = pub_key;
     trusted_key_count += 1;
+}
+
+/// Remove a trusted public key from the keyring (test/teardown helper)
+fn removeTrustedModuleKey(pub_key: [32]u8) void {
+    trusted_keys_lock.acquireWrite();
+    defer trusted_keys_lock.releaseWrite();
+
+    var i: usize = 0;
+    while (i < trusted_key_count) : (i += 1) {
+        if (std.crypto.timing_safe.eql([32]u8, trusted_keys[i], pub_key)) {
+            trusted_keys[i] = trusted_keys[trusted_key_count - 1];
+            trusted_keys[trusted_key_count - 1] = @splat(0);
+            trusted_key_count -= 1;
+            return;
+        }
+    }
 }
 
 /// Check in constant time whether a public key is pinned in the kernel keyring
@@ -397,12 +450,22 @@ test "hash to hex" {
 
 test "module signature verification" {
     const Ed25519 = std.crypto.sign.Ed25519;
+    const process = @import("process.zig");
     const module_data = "module code here";
     const hash = hashData(module_data);
 
     const kp = try Ed25519.KeyPair.generateDeterministic(@as([32]u8, @splat(0x42)));
     const ed_sig = try kp.sign(&hash.bytes, null);
     const sig_bytes = ed_sig.toBytes();
+
+    // Register test key with privileged process context (and clean up afterward)
+    const root_proc = try process.Process.create(Basics.testing.allocator, "test_modsign");
+    defer root_proc.destroy(Basics.testing.allocator);
+    process.setCurrent(root_proc);
+    defer process.setCurrent(null);
+
+    try addTrustedModuleKey(kp.public_key.bytes);
+    defer removeTrustedModuleKey(kp.public_key.bytes);
 
     var sig = ModuleSignature{
         .hash = hash,

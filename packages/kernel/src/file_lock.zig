@@ -106,16 +106,29 @@ pub const FileLockTable = struct {
         };
     }
 
-    /// Try to acquire a lock
+    /// Try to acquire a lock (upgrades/replaces existing lock for same owner & range)
     pub fn acquireLock(self: *FileLockTable, new_lock: FileLock) !void {
         self.lock.acquire();
         defer self.lock.release();
 
-        // Check for conflicts
+        // Check for conflicts with other processes
         for (self.locks) |maybe_lock| {
             if (maybe_lock) |existing_lock| {
                 if (new_lock.conflicts(&existing_lock)) {
                     return error.LockConflict;
+                }
+            }
+        }
+
+        // Coalesce/upgrade existing lock held by the same (pid, start, length)
+        for (&self.locks) |*slot| {
+            if (slot.*) |existing_lock| {
+                if (existing_lock.owner_pid == new_lock.owner_pid and
+                    existing_lock.start == new_lock.start and
+                    existing_lock.length == new_lock.length)
+                {
+                    slot.* = new_lock;
+                    return;
                 }
             }
         }
@@ -137,7 +150,7 @@ pub const FileLockTable = struct {
         return error.TooManyLocks;
     }
 
-    /// Release a lock
+    /// Release all locks matching (pid, start, length)
     pub fn releaseLock(self: *FileLockTable, pid: u32, start: u64, length: u64) void {
         self.lock.acquire();
         defer self.lock.release();
@@ -147,7 +160,6 @@ pub const FileLockTable = struct {
                 if (lock.owner_pid == pid and lock.start == start and lock.length == length) {
                     slot.* = null;
                     self.count -= 1;
-                    return;
                 }
             }
         }
@@ -194,6 +206,8 @@ const MAX_LOCKED_FILES = 256;
 const LockedFile = struct {
     /// File inode number (unique identifier)
     inode: u64,
+    /// Active caller references preventing concurrent slot reclamation (UAF)
+    refcount: u32,
     /// Lock table for this file
     lock_table: FileLockTable,
 };
@@ -201,7 +215,7 @@ const LockedFile = struct {
 var locked_files: [MAX_LOCKED_FILES]?LockedFile = @as([MAX_LOCKED_FILES]?LockedFile, @splat(null));
 var global_lock = sync.RwLock.init();
 
-/// Find existing lock table (read-only, never allocates a slot)
+/// Find existing lock table (read-only, never allocates a slot; caller holds global_lock)
 fn findLockTable(inode: u64) ?*FileLockTable {
     for (&locked_files) |*slot| {
         if (slot.*) |*file| {
@@ -213,11 +227,13 @@ fn findLockTable(inode: u64) ?*FileLockTable {
     return null;
 }
 
-/// Reclaim slot if its lock table is now empty (caller must hold global_lock write lock)
+/// Reclaim slot only when no active callers hold a reference AND no locks remain
+/// (caller must hold global_lock write lock)
 fn reclaimIfEmptyLocked(inode: u64) void {
     for (&locked_files) |*slot| {
         if (slot.*) |*file| {
             if (file.inode == inode) {
+                if (file.refcount != 0) return;
                 file.lock_table.lock.acquire();
                 const empty = (file.lock_table.count == 0);
                 file.lock_table.lock.release();
@@ -230,19 +246,27 @@ fn reclaimIfEmptyLocked(inode: u64) void {
     }
 }
 
-/// Get or create lock table for a file
-fn getLockTable(inode: u64) !*FileLockTable {
+/// Acquire a refcounted lock table for a file (prevents UAF on concurrent reclamation)
+fn acquireLockTable(inode: u64) !*FileLockTable {
     global_lock.acquireWrite();
     defer global_lock.releaseWrite();
 
-    // Find existing table
-    if (findLockTable(inode)) |table| return table;
+    // Find existing table and bump refcount
+    for (&locked_files) |*slot| {
+        if (slot.*) |*file| {
+            if (file.inode == inode) {
+                file.refcount += 1;
+                return &file.lock_table;
+            }
+        }
+    }
 
-    // Create new table
+    // Create new table with refcount = 1
     for (&locked_files) |*slot| {
         if (slot.* == null) {
             slot.* = LockedFile{
                 .inode = inode,
+                .refcount = 1,
                 .lock_table = FileLockTable.init(),
             };
             return &slot.*.?.lock_table;
@@ -250,6 +274,31 @@ fn getLockTable(inode: u64) !*FileLockTable {
     }
 
     return error.TooManyLockedFiles;
+}
+
+/// Release a caller reference to a lock table and reclaim slot if empty & unreferenced
+fn releaseLockTableRef(inode: u64) void {
+    global_lock.acquireWrite();
+    defer global_lock.releaseWrite();
+
+    for (&locked_files) |*slot| {
+        if (slot.*) |*file| {
+            if (file.inode == inode) {
+                if (file.refcount > 0) {
+                    file.refcount -= 1;
+                }
+                if (file.refcount == 0) {
+                    file.lock_table.lock.acquire();
+                    const empty = (file.lock_table.count == 0);
+                    file.lock_table.lock.release();
+                    if (empty) {
+                        slot.* = null;
+                    }
+                }
+                return;
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -260,13 +309,14 @@ fn getLockTable(inode: u64) !*FileLockTable {
 pub fn flock(inode: u64, lock_type: LockType, mode: LockMode) !void {
     const current = process.getCurrentProcess() orelse return error.NoProcess;
 
-    const lock_table = try getLockTable(inode);
+    const lock_table = try acquireLockTable(inode);
+    defer releaseLockTableRef(inode);
 
     const new_lock = FileLock.init(lock_type, mode, current.pid);
     try lock_table.acquireLock(new_lock);
 }
 
-/// Release file lock (and reclaim empty inode slot)
+/// Release file lock (and reclaim empty unreferenced inode slot)
 pub fn funlock(inode: u64) !void {
     const current = process.getCurrentProcess() orelse return error.NoProcess;
 
@@ -283,7 +333,8 @@ pub fn funlock(inode: u64) !void {
 pub fn lockRange(inode: u64, lock_type: LockType, start: u64, length: u64) !void {
     const current = process.getCurrentProcess() orelse return error.NoProcess;
 
-    const lock_table = try getLockTable(inode);
+    const lock_table = try acquireLockTable(inode);
+    defer releaseLockTableRef(inode);
 
     var new_lock = FileLock.init(lock_type, .ADVISORY, current.pid);
     new_lock.start = start;
@@ -318,7 +369,7 @@ pub fn isLocked(inode: u64, lock_type: LockType) bool {
     return lock_table.wouldConflict(&test_lock);
 }
 
-/// Release all locks for a process (called on exit) and reclaim empty slots
+/// Release all locks for a process (called on exit) and reclaim empty unreferenced slots
 pub fn releaseAllLocksForProcess(pid: u32) void {
     global_lock.acquireWrite();
     defer global_lock.releaseWrite();
@@ -326,11 +377,13 @@ pub fn releaseAllLocksForProcess(pid: u32) void {
     for (&locked_files) |*slot| {
         if (slot.*) |*file| {
             file.lock_table.releaseAllForProcess(pid);
-            file.lock_table.lock.acquire();
-            const empty = (file.lock_table.count == 0);
-            file.lock_table.lock.release();
-            if (empty) {
-                slot.* = null;
+            if (file.refcount == 0) {
+                file.lock_table.lock.acquire();
+                const empty = (file.lock_table.count == 0);
+                file.lock_table.lock.release();
+                if (empty) {
+                    slot.* = null;
+                }
             }
         }
     }

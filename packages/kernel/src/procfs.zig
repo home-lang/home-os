@@ -500,16 +500,8 @@ fn createProcfsDentry(parent: *vfs.Inode, name: []const u8, entry_type: ProcfsEn
         else => vfs.FileMode.fromU16(0o444),
     };
 
-    // Create dentry
-    const dentry = try allocator.create(vfs.Dentry);
-    errdefer allocator.destroy(dentry);
-    const name_copy = try allocator.alloc(u8, name.len);
-    errdefer allocator.free(name_copy);
-    @memcpy(name_copy, name);
-
-    dentry.* = vfs.Dentry.init(name_copy, inode, null);
-
-    return dentry;
+    // Create dentry using vfs.Dentry.init(sb, parent, name, inode)
+    return try vfs.Dentry.init(parent.sb, null, name, inode);
 }
 
 fn createProcfsDentryForProcess(name: []const u8, entry_type: ProcfsEntryType, inode_type: vfs.InodeType, pid: u32) !*vfs.Dentry {
@@ -542,16 +534,8 @@ fn createProcfsDentryForProcess(name: []const u8, entry_type: ProcfsEntryType, i
         else => vfs.FileMode.fromU16(0o444),
     };
 
-    // Create dentry
-    const dentry = try allocator.create(vfs.Dentry);
-    errdefer allocator.destroy(dentry);
-    const name_copy = try allocator.alloc(u8, name.len);
-    errdefer allocator.free(name_copy);
-    @memcpy(name_copy, name);
-
-    dentry.* = vfs.Dentry.init(name_copy, inode, null);
-
-    return dentry;
+    // Create dentry using vfs.Dentry.init(sb, parent, name, inode)
+    return try vfs.Dentry.init(sb, null, name, inode);
 }
 
 fn procfsReadlink(inode: *vfs.Inode, buffer: []u8) anyerror!usize {
@@ -747,19 +731,18 @@ fn procfsMount(sb: *vfs.Superblock, _: ?[]const u8, _: ?*anyopaque) anyerror!voi
 
     // Create root inode
     const root_inode = try sb.allocator.create(vfs.Inode);
+    errdefer sb.allocator.destroy(root_inode);
     root_inode.* = vfs.Inode.init(sb, allocInodeNum(), .Directory, &procfs_inode_ops);
     root_inode.mode = vfs.FileMode.fromU16(0o555);
 
     // Create root inode data
     const root_data = try sb.allocator.create(ProcfsInodeData);
+    errdefer sb.allocator.destroy(root_data);
     root_data.* = ProcfsInodeData.init(sb.allocator, .Root, 0);
     root_inode.private_data = root_data;
 
-    // Create root dentry
-    const root_dentry = try sb.allocator.create(vfs.Dentry);
-    const root_name = try sb.allocator.alloc(u8, 1);
-    root_name[0] = '/';
-    root_dentry.* = vfs.Dentry.init(root_name, root_inode, null);
+    // Create root dentry using vfs.Dentry.init(sb, parent, name, inode)
+    const root_dentry = try vfs.Dentry.init(sb, null, "/", root_inode);
 
     sb.root = root_dentry;
     procfs_superblock = sb;
